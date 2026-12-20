@@ -5237,9 +5237,12 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         daemon_stopped: false,
         daemon_restarted: false,
         refreshed_hosts: Vec::new(),
+        hooks_changed_hosts: Vec::new(),
         elapsed_secs: 1.2,
     };
     assert!(format_human_update_summary(&base_rep).contains("already up to date"));
+    assert!(kernel_cli::updater::format_human_update_summary_with_color(&base_rep, true)
+        .contains("\x1b[1;32m✓\x1b[0m"));
     let avail_rep = SelfUpdateReport {
         up_to_date: false,
         latest_version: "0.2.0".into(),
@@ -5253,10 +5256,21 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         daemon_stopped: true,
         daemon_restarted: true,
         refreshed_hosts: vec!["antigravity".into(), "codex".into()],
+        hooks_changed_hosts: Vec::new(),
         ..avail_rep.clone()
     };
     let s1 = format_human_update_summary(&upd_restarted);
     assert!(s1.contains("Daemon: restarted") && s1.contains("antigravity, codex"));
+    assert!(!s1.contains("Next steps"));
+    let upd_hooks_changed = SelfUpdateReport {
+        hooks_changed_hosts: vec!["antigravity".into(), "codex".into()],
+        ..upd_restarted.clone()
+    };
+    let s_hooks_color =
+        kernel_cli::updater::format_human_update_summary_with_color(&upd_hooks_changed, true);
+    assert!(s_hooks_color.contains("\x1b[1;33m! Next steps (hook definitions changed):\x1b[0m"));
+    assert!(s_hooks_color.contains("Settings -> Hooks"));
+    assert!(s_hooks_color.contains("start a new conversation"));
     let upd_stopped = SelfUpdateReport {
         updated: true,
         daemon_stopped: true,
@@ -5339,6 +5353,44 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
     assert!(!kernel_cli::updater::is_homebrew_managed_dir(std::path::Path::new(
         "/Users/demo/.local/bin"
     )));
+    // Exercise resolve_homebrew_exec_bin & resolve_brew_bin across all branches
+    assert_eq!(kernel_cli::updater::resolve_brew_bin(None), "brew");
+    assert_eq!(kernel_cli::updater::resolve_brew_bin(Some("   ")), "brew");
+    assert_eq!(
+        kernel_cli::updater::resolve_brew_bin(Some(" /opt/homebrew/bin/brew ")),
+        "/opt/homebrew/bin/brew"
+    );
+    let brew_res_tmp = short_tempdir();
+    assert_eq!(
+        kernel_cli::updater::resolve_homebrew_exec_bin(brew_res_tmp.path()),
+        brew_res_tmp.path().join("chaosfold")
+    );
+    let non_cellar_bin = brew_res_tmp.path().join("other/chaosfold/0.1.2/bin");
+    fs::create_dir_all(&non_cellar_bin).unwrap();
+    assert_eq!(
+        kernel_cli::updater::resolve_homebrew_exec_bin(&non_cellar_bin),
+        non_cellar_bin.join("chaosfold")
+    );
+    let cellar_d = brew_res_tmp.path().join("Cellar/chaosfold/0.1.2/bin");
+    fs::create_dir_all(&cellar_d).unwrap();
+    assert_eq!(
+        kernel_cli::updater::resolve_homebrew_exec_bin(&cellar_d),
+        cellar_d.join("chaosfold")
+    );
+    let opt_b = brew_res_tmp.path().join("opt/chaosfold/bin/chaosfold");
+    fs::create_dir_all(opt_b.parent().unwrap()).unwrap();
+    fs::write(&opt_b, "").unwrap();
+    assert_eq!(
+        kernel_cli::updater::resolve_homebrew_exec_bin(&cellar_d),
+        opt_b
+    );
+    let direct_b = brew_res_tmp.path().join("bin/chaosfold");
+    fs::create_dir_all(direct_b.parent().unwrap()).unwrap();
+    fs::write(&direct_b, "").unwrap();
+    assert_eq!(
+        kernel_cli::updater::resolve_homebrew_exec_bin(&cellar_d),
+        direct_b
+    );
 
     let tok_home = short_tempdir();
     assert_eq!(
@@ -5727,11 +5779,121 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
     assert!(!rep_check.up_to_date);
     assert_eq!(rep_check.latest_version, "0.2.0");
 
-    // Non-check update targeting Homebrew-managed dir must fail closed advising `brew upgrade`
+    // Homebrew --tag pinning fails closed cleanly
+    let mut brew_tag_opts = make_opts();
+    brew_tag_opts.install_dir = Some(PathBuf::from("/opt/homebrew/bin"));
+    brew_tag_opts.tag = Some("v0.2.0".into());
+    let brew_tag_err = run_self_update_with_env(&brew_tag_opts, &|_| None).unwrap_err();
+    assert!(brew_tag_err.to_string().contains("cannot pin --tag"));
+
+    // Homebrew upgrade failure paths (missing binary, stderr error, stdout-only error)
+    let brew_sim = short_tempdir();
+    let brew_cellar = brew_sim.path().join("Cellar/chaosfold/0.1.1/bin");
+    let brew_linked_dir = brew_sim.path().join("bin");
+    fs::create_dir_all(&brew_cellar).unwrap();
+    fs::create_dir_all(&brew_linked_dir).unwrap();
     let mut brew_opts = make_opts();
-    brew_opts.install_dir = Some(PathBuf::from("/opt/homebrew/bin"));
-    let brew_err = run_self_update_with_env(&brew_opts, &|_| None).unwrap_err();
-    assert!(brew_err.to_string().contains("brew upgrade"));
+    brew_opts.install_dir = Some(brew_cellar.clone());
+    assert!(run_self_update_with_env(&brew_opts, &|k| {
+        if k == "CHAOSFOLD_BREW_BIN" {
+            Some(brew_sim.path().join("missing-brew").to_string_lossy().to_string())
+        } else {
+            None
+        }
+    })
+    .is_err());
+
+    let mock_brew_err = brew_sim.path().join("mock-brew-err.sh");
+    fs::write(&mock_brew_err, "#!/bin/sh\necho 'brew stderr failure' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_brew_err, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let e_stderr = run_self_update_with_env(&brew_opts, &|k| {
+        (k == "CHAOSFOLD_BREW_BIN").then(|| mock_brew_err.to_string_lossy().to_string())
+    })
+    .unwrap_err();
+    assert!(e_stderr.to_string().contains("brew stderr failure"));
+
+    let mock_brew_out = brew_sim.path().join("mock-brew-out.sh");
+    fs::write(&mock_brew_out, "#!/bin/sh\necho 'brew stdout failure'\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_brew_out, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let e_stdout = run_self_update_with_env(&brew_opts, &|k| {
+        (k == "CHAOSFOLD_BREW_BIN").then(|| mock_brew_out.to_string_lossy().to_string())
+    })
+    .unwrap_err();
+    assert!(e_stdout.to_string().contains("brew stdout failure"));
+
+    // Full Homebrew upgrade happy path + custom host config env dirs + hooks_changed_hosts detection
+    let brew_user_home = short_tempdir();
+    let custom_claude = brew_sim.path().join("custom-claude");
+    let custom_codex = brew_sim.path().join("custom-codex");
+    let custom_cursor = brew_sim.path().join("custom-cursor");
+    let agy_plugin = brew_user_home.path().join(".gemini/config/plugins/chaosfold");
+    fs::create_dir_all(custom_claude.join("skills/chaosfold")).unwrap();
+    fs::create_dir_all(custom_codex.join("skills/chaosfold")).unwrap();
+    fs::create_dir_all(custom_cursor.join("skills/chaosfold")).unwrap();
+    fs::create_dir_all(&agy_plugin).unwrap();
+    fs::write(custom_claude.join("skills/chaosfold/SKILL.md"), "old").unwrap();
+    fs::write(custom_codex.join("skills/chaosfold/SKILL.md"), "old").unwrap();
+    fs::write(custom_cursor.join("skills/chaosfold/SKILL.md"), "old").unwrap();
+    fs::write(agy_plugin.join("plugin.json"), "{}").unwrap();
+    fs::write(custom_codex.join("hooks.json"), "{\"hooks\":{}}\n").unwrap();
+    fs::write(agy_plugin.join("hooks.json"), "{\"chaosfold\":{}}\n").unwrap();
+
+    // Mock upgraded binary writes updated codex/agy hooks on first run and stays unchanged on second run
+    let brew_stub_bin = brew_linked_dir.join("chaosfold");
+    let mock_brew_ok = brew_sim.path().join("mock-brew-ok.sh");
+    let seen_home_file = brew_sim.path().join("seen-home.txt");
+    fs::write(
+        &brew_stub_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$CHAOSFOLD_HOME\" > \"{}\"\nprintf '{{\"hooks\":{{\"Stop\":[]}}}}\\n' > \"$CODEX_HOME/hooks.json\"\nprintf '{{\"chaosfold\":{{\"Stop\":[]}}}}\\n' > \"$HOME/.gemini/config/plugins/chaosfold/hooks.json\"\nexit 0\n",
+            seen_home_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&mock_brew_ok, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&brew_stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_brew_ok, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    brew_opts.user_home = brew_user_home.path().to_path_buf();
+    let brew_env = |k: &str| match k {
+        "CHAOSFOLD_BREW_BIN" => Some(mock_brew_ok.to_string_lossy().to_string()),
+        "CLAUDE_CONFIG_DIR" => Some(custom_claude.to_string_lossy().to_string()),
+        "CODEX_HOME" => Some(custom_codex.to_string_lossy().to_string()),
+        "CURSOR_CONFIG_DIR" => Some(custom_cursor.to_string_lossy().to_string()),
+        _ => None,
+    };
+    let rep_brew_1 = run_self_update_with_env(&brew_opts, &brew_env).unwrap();
+    assert!(rep_brew_1.updated);
+    assert_eq!(
+        fs::read_to_string(&seen_home_file).unwrap(),
+        brew_opts.home.to_string_lossy()
+    );
+    assert_eq!(rep_brew_1.install_dir, brew_linked_dir.to_string_lossy());
+    assert_eq!(
+        rep_brew_1.refreshed_hosts,
+        vec!["claude", "antigravity", "codex", "cursor"]
+    );
+    assert_eq!(
+        rep_brew_1.hooks_changed_hosts,
+        vec!["antigravity", "codex"]
+    );
+
+    // Second forced Homebrew update with unchanged hooks.json -> hooks_changed_hosts is empty!
+    brew_opts.force = true;
+    let rep_brew_2 = run_self_update_with_env(&brew_opts, &brew_env).unwrap();
+    assert!(rep_brew_2.updated);
+    assert!(rep_brew_2.hooks_changed_hosts.is_empty());
 
     // B. Already up-to-date short-circuit without `--force`
     let mut same_opts = make_opts();

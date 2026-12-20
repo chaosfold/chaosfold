@@ -3345,7 +3345,10 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             if json {
                 print_stdout_line(&serde_json::to_string_pretty(&report)?);
             } else {
-                print_stdout_line(&updater::format_human_update_summary(&report));
+                print_stdout_line(&updater::format_human_update_summary_with_color(
+                    &report,
+                    installer::stdout_supports_color(),
+                ));
             }
         }
         Commands::Sync { action } => {

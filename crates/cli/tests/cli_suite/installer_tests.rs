@@ -1175,3 +1175,112 @@ fn install_summary_formatting_and_ansi_color_resolution() {
     assert!(colored.contains("/tmp/cursor (4 files)"));
     assert!(!colored.contains("! Next steps:"));
 }
+
+#[test]
+fn homebrew_stable_bin_resolution_and_noop_unchanged_hook_writes() {
+    use kernel_cli::installer::{
+        install_antigravity_global_with, install_codex_global_with, resolve_cli_command_path_for,
+        resolve_homebrew_stable_bin, InstallBinMode,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    // Non-bin & non-Cellar paths return None
+    assert_eq!(resolve_homebrew_stable_bin(&tmp.path().join("chaosfold")), None);
+    assert_eq!(
+        resolve_homebrew_stable_bin(&tmp.path().join("other/pkg/0.1.2/bin/chaosfold")),
+        None
+    );
+
+    // Build synthetic Homebrew Cellar layout: <prefix>/Cellar/chaosfold/0.1.2/bin/chaosfold
+    let prefix = tmp.path().join("brew");
+    let cellar_bin_dir = prefix.join("Cellar/chaosfold/0.1.2/bin");
+    let brew_bin_dir = prefix.join("bin");
+    let opt_bin_dir = prefix.join("opt/chaosfold/bin");
+    fs::create_dir_all(&cellar_bin_dir).unwrap();
+    fs::create_dir_all(&brew_bin_dir).unwrap();
+    fs::create_dir_all(&opt_bin_dir).unwrap();
+    let cellar_exe = cellar_bin_dir.join("chaosfold");
+    fs::write(&cellar_exe, "#!/bin/sh\nexit 0\n").unwrap();
+    let canon_exe = fs::canonicalize(&cellar_exe).unwrap();
+
+    // Neither symlink exists yet -> None
+    assert_eq!(resolve_homebrew_stable_bin(&canon_exe), None);
+
+    // Only opt symlink exists -> resolves to <prefix>/opt/chaosfold/bin/chaosfold
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let opt_link = opt_bin_dir.join("chaosfold");
+        symlink(&cellar_exe, &opt_link).unwrap();
+        let resolved_opt = resolve_homebrew_stable_bin(&canon_exe).unwrap();
+        assert_eq!(
+            fs::canonicalize(&resolved_opt).unwrap(),
+            canon_exe
+        );
+        assert!(resolved_opt.to_string_lossy().ends_with("opt/chaosfold/bin/chaosfold"));
+
+        // Direct <prefix>/bin/chaosfold symlink takes priority over opt/
+        let direct_link = brew_bin_dir.join("chaosfold");
+        symlink(&cellar_exe, &direct_link).unwrap();
+        let resolved_direct = resolve_homebrew_stable_bin(&canon_exe).unwrap();
+        assert!(resolved_direct.to_string_lossy().ends_with("brew/bin/chaosfold"));
+
+        let resolved_via_cli = resolve_cli_command_path_for(
+            InstallBinMode::Global,
+            Ok(cellar_exe.clone()),
+            None,
+            Some(tmp.path()),
+        );
+        assert!(resolved_via_cli.ends_with("brew/bin/chaosfold"));
+    }
+
+    // Re-running global installs with identical inputs skips rewriting unchanged hook files
+    let codex_dir = tmp.path().join("codex-noop");
+    install_codex_global_with(Some(&codex_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let hooks_path = codex_dir.join("hooks.json");
+    let cfg_path = codex_dir.join("config.toml");
+    let before_hooks = fs::read(&hooks_path).unwrap();
+    let before_cfg = fs::read(&cfg_path).unwrap();
+    install_codex_global_with(Some(&codex_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    assert_eq!(fs::read(&hooks_path).unwrap(), before_hooks);
+    assert_eq!(fs::read(&cfg_path).unwrap(), before_cfg);
+
+    let agy_dir = tmp.path().join("agy-noop");
+    install_antigravity_global_with(Some(&agy_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let agy_before = fs::read(agy_dir.join("hooks.json")).unwrap();
+    install_antigravity_global_with(Some(&agy_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    assert_eq!(fs::read(agy_dir.join("hooks.json")).unwrap(), agy_before);
+
+    // Atomic rewrite preserves existing file permissions and leaves zero temp files behind
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    install_codex_global_with(Some(&codex_dir), None, Some("/usr/local/bin/chaosfold")).unwrap();
+    let updated_hooks = fs::read_to_string(&hooks_path).unwrap();
+    assert!(updated_hooks.contains("/usr/local/bin/chaosfold"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&hooks_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let leftover_tmp: Vec<_> = fs::read_dir(&codex_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftover_tmp.is_empty());
+
+    // Atomic rename failure (target is a directory) cleans up its temporary file
+    let agy_conflict = tmp.path().join("agy-atomic-conflict");
+    fs::create_dir_all(agy_conflict.join("plugin.json")).unwrap();
+    assert!(install_antigravity_global_with(Some(&agy_conflict), None, Some("chaosfold")).is_err());
+    let conflict_tmp: Vec<_> = fs::read_dir(&agy_conflict)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(conflict_tmp.is_empty());
+}

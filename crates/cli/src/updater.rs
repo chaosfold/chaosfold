@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use kernel_core::branding::{
-    APP_NAME, APP_VERSION, BUILD_GIT_SHA, CLI_BIN, DAEMON_LOG_NAME, ENV_RELEASE_BASE_URL,
+    APP_NAME, APP_VERSION, BUILD_GIT_SHA, CLI_BIN, DAEMON_LOG_NAME, ENV_HOME, ENV_RELEASE_BASE_URL,
     ENV_RELEASE_REPO, ENV_RELEASE_TOKEN, PLUGIN_NAME, RELEASE_REPO,
 };
 use kernel_core::config::{Config, CredentialsFile};
@@ -111,15 +111,26 @@ pub struct SelfUpdateReport {
     pub daemon_stopped: bool,
     pub daemon_restarted: bool,
     pub refreshed_hosts: Vec<String>,
+    #[serde(default)]
+    pub hooks_changed_hosts: Vec<String>,
     #[serde(skip)]
     pub elapsed_secs: f64,
 }
 
 pub fn format_human_update_summary(report: &SelfUpdateReport) -> String {
+    format_human_update_summary_with_color(report, false)
+}
+
+pub fn format_human_update_summary_with_color(report: &SelfUpdateReport, color: bool) -> String {
+    let (bold_green, bold, dim, yellow, bold_yellow, reset) = if color {
+        ("\x1b[1;32m", "\x1b[1m", "\x1b[2m", "\x1b[33m", "\x1b[1;33m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "", "")
+    };
     if !report.updated {
         if report.up_to_date {
             return format!(
-                "✓ {} {} ({}) is already up to date ({}, {}).",
+                "{bold_green}✓{reset} {} {} ({}) is already up to date ({}, {}).",
                 APP_NAME, report.current_version, report.current_git_sha, report.repo, report.target
             );
         }
@@ -146,8 +157,8 @@ pub fn format_human_update_summary(report: &SelfUpdateReport) -> String {
     } else {
         report.refreshed_hosts.join(", ")
     };
-    format!(
-        "✓ Updated {} {} ({}) -> {} ({}) in {:.1}s\n  Install dir: {}\n  Daemon: {}\n  Hosts refreshed: {}",
+    let mut out = format!(
+        "{bold_green}✓{reset} {bold}Updated {} {} ({}) -> {} ({}){reset} {dim}in {:.1}s{reset}\n  Install dir: {}\n  Daemon: {}\n  Hosts refreshed: {}",
         APP_NAME,
         report.current_version,
         report.current_git_sha,
@@ -157,7 +168,21 @@ pub fn format_human_update_summary(report: &SelfUpdateReport) -> String {
         report.install_dir,
         daemon_state,
         hosts_state
-    )
+    );
+    let mut notices: Vec<&'static str> = Vec::new();
+    if report.hooks_changed_hosts.iter().any(|h| h == "antigravity") {
+        notices.push(crate::installer::ANTIGRAVITY_INSTALL_NOTICE);
+    }
+    if report.hooks_changed_hosts.iter().any(|h| h == "codex") {
+        notices.push(crate::installer::CODEX_DESKTOP_HOOKS_NOTICE);
+    }
+    if !notices.is_empty() {
+        out.push_str(&format!("\n\n{bold_yellow}! Next steps (hook definitions changed):{reset}"));
+        for notice in notices {
+            out.push_str(&format!("\n  {bold_yellow}•{reset} {yellow}{notice}{reset}"));
+        }
+    }
+    out
 }
 
 const SHA256_K: [u32; 64] = [
@@ -449,6 +474,60 @@ pub fn is_homebrew_managed_dir(dir: &Path) -> bool {
         || norm.starts_with("/opt/homebrew/")
         || norm.starts_with("/usr/local/Cellar/")
         || norm.starts_with("/home/linuxbrew/")
+        || norm.contains("/Cellar/")
+}
+
+fn resolve_homebrew_cellar_linked(install_dir: &Path) -> Option<PathBuf> {
+    if install_dir.file_name()?.to_str()? != "bin" {
+        return None;
+    }
+    let formula_dir = install_dir.parent()?.parent()?;
+    let formula_name = formula_dir.file_name()?;
+    let cellar_dir = formula_dir.parent()?;
+    if cellar_dir.file_name()?.to_str()? != "Cellar" {
+        return None;
+    }
+    let prefix = cellar_dir.parent()?;
+    let linked = prefix.join("bin").join(CLI_BIN);
+    if linked.is_file() {
+        return Some(linked);
+    }
+    let opt_linked = prefix.join("opt").join(formula_name).join("bin").join(CLI_BIN);
+    opt_linked.is_file().then_some(opt_linked)
+}
+
+/// Resolve the stable executable path after `brew upgrade` completes.
+/// When `install_dir` is a versioned Cellar dir (`<prefix>/Cellar/<formula>/<ver>/bin`),
+/// Homebrew cleanup may remove the old versioned dir, so prefer `<prefix>/bin/<cli>`
+/// or `<prefix>/opt/<formula>/bin/<cli>` when present.
+pub fn resolve_homebrew_exec_bin(install_dir: &Path) -> PathBuf {
+    resolve_homebrew_cellar_linked(install_dir).unwrap_or_else(|| install_dir.join(CLI_BIN))
+}
+
+pub fn resolve_brew_bin(env_val: Option<&str>) -> String {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v.to_string(),
+        None => "brew".to_string(),
+    }
+}
+
+fn run_homebrew_upgrade(brew_bin: &str) -> Result<()> {
+    let formula = format!("{}/tap/{}", PLUGIN_NAME, PLUGIN_NAME);
+    let out = Command::new(brew_bin)
+        .args(["upgrade", &formula])
+        .output()
+        .with_context(|| format!("failed to execute `{}` upgrade {}", brew_bin, formula))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        anyhow::bail!("Homebrew upgrade failed (`{} upgrade {}`): {}", brew_bin, formula, detail);
+    }
+    Ok(())
 }
 
 pub fn resolve_default_install_dir(exe_path: Option<&Path>, user_home: &Path) -> PathBuf {
@@ -682,46 +761,6 @@ fn find_github_asset<'a>(
     anyhow::bail!("release asset '{}' not found in GitHub release metadata", name);
 }
 
-fn stop_running_daemon(home: &Path) -> bool {
-    let pid_path = home.join("run").join("daemon.pid");
-    let Ok(raw_pid) = fs::read_to_string(&pid_path) else {
-        return false;
-    };
-    let Ok(pid) = raw_pid.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid <= 1 {
-        return false;
-    }
-    let pid_arg = pid.to_string();
-    let killed = matches!(
-        Command::new("kill")
-            .args(["-TERM", &pid_arg])
-            .stderr(Stdio::null())
-            .status(),
-        Ok(st) if st.success()
-    );
-    if !killed {
-        return false;
-    }
-    let mut polls = 0usize;
-    while polls < 250 && (kernel_uds::is_daemon_running(home) || pid_is_alive(&pid_arg)) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        polls += 1;
-    }
-    true
-}
-
-fn pid_is_alive(pid_arg: &str) -> bool {
-    matches!(
-        Command::new("kill")
-            .args(["-0", pid_arg])
-            .stderr(Stdio::null())
-            .status(),
-        Ok(st) if st.success()
-    )
-}
-
 fn spawn_updated_daemon(
     home: &Path,
     dst_bin: &Path,
@@ -819,53 +858,96 @@ fn install_single_binary(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn refresh_installed_global_hosts(user_home: &Path, new_cli_bin: &Path) -> Vec<String> {
-    let mut flags: Vec<&'static str> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
+fn resolve_host_config_dir(
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    env_key: &str,
+    fallback: PathBuf,
+) -> PathBuf {
+    env_lookup(env_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(fallback)
+}
 
-    if user_home
-        .join(".claude")
+struct HostConfigDirs {
+    claude: PathBuf,
+    antigravity: PathBuf,
+    codex: PathBuf,
+    cursor: PathBuf,
+}
+
+fn resolve_host_config_dirs(
+    user_home: &Path,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> HostConfigDirs {
+    HostConfigDirs {
+        claude: resolve_host_config_dir(env_lookup, "CLAUDE_CONFIG_DIR", user_home.join(".claude")),
+        antigravity: user_home
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join(PLUGIN_NAME),
+        codex: resolve_host_config_dir(env_lookup, "CODEX_HOME", user_home.join(".codex")),
+        cursor: resolve_host_config_dir(env_lookup, "CURSOR_CONFIG_DIR", user_home.join(".cursor")),
+    }
+}
+
+fn refresh_installed_global_hosts(
+    home: &Path,
+    user_home: &Path,
+    new_cli_bin: &Path,
+    dirs: &HostConfigDirs,
+) -> (Vec<String>, Vec<String>) {
+    let claude_dir = &dirs.claude;
+    let agy_dir = &dirs.antigravity;
+    let codex_dir = &dirs.codex;
+    let cursor_dir = &dirs.cursor;
+
+    let mut flags: Vec<&'static str> = Vec::new();
+    let mut tracked: Vec<(&'static str, PathBuf, Option<Vec<u8>>)> = Vec::new();
+
+    if claude_dir
         .join("skills")
         .join(PLUGIN_NAME)
         .join("SKILL.md")
         .is_file()
     {
         flags.push("--claude");
-        names.push("claude".to_string());
+        let hook_file = claude_dir.join("settings.json");
+        let before = fs::read(&hook_file).ok();
+        tracked.push(("claude", hook_file, before));
     }
-    if user_home
-        .join(".gemini")
-        .join("config")
-        .join("plugins")
-        .join(PLUGIN_NAME)
-        .join("plugin.json")
-        .is_file()
-    {
+    if agy_dir.join("plugin.json").is_file() {
         flags.push("--antigravity");
-        names.push("antigravity".to_string());
+        let hook_file = agy_dir.join("hooks.json");
+        let before = fs::read(&hook_file).ok();
+        tracked.push(("antigravity", hook_file, before));
     }
-    if user_home
-        .join(".codex")
+    if codex_dir
         .join("skills")
         .join(PLUGIN_NAME)
         .join("SKILL.md")
         .is_file()
     {
         flags.push("--codex");
-        names.push("codex".to_string());
+        let hook_file = codex_dir.join("hooks.json");
+        let before = fs::read(&hook_file).ok();
+        tracked.push(("codex", hook_file, before));
     }
-    if user_home
-        .join(".cursor")
+    if cursor_dir
         .join("skills")
         .join(PLUGIN_NAME)
         .join("SKILL.md")
         .is_file()
     {
         flags.push("--cursor");
-        names.push("cursor".to_string());
+        let hook_file = cursor_dir.join("hooks.json");
+        let before = fs::read(&hook_file).ok();
+        tracked.push(("cursor", hook_file, before));
     }
     if flags.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let mut cmd = Command::new(new_cli_bin);
@@ -874,13 +956,50 @@ fn refresh_installed_global_hosts(user_home: &Path, new_cli_bin: &Path) -> Vec<S
         cmd.arg(flag);
     }
     cmd.env("HOME", user_home);
-    cmd.env("CLAUDE_CONFIG_DIR", user_home.join(".claude"));
-    cmd.env("CODEX_HOME", user_home.join(".codex"));
-    cmd.env("CURSOR_CONFIG_DIR", user_home.join(".cursor"));
+    cmd.env(ENV_HOME, home);
+    cmd.env("CLAUDE_CONFIG_DIR", &claude_dir);
+    cmd.env("CODEX_HOME", &codex_dir);
+    cmd.env("CURSOR_CONFIG_DIR", &cursor_dir);
     match cmd.output() {
-        Ok(out) if out.status.success() => names,
-        _ => Vec::new(),
+        Ok(out) if out.status.success() => {
+            let names: Vec<String> = tracked.iter().map(|(n, _, _)| (*n).to_string()).collect();
+            let changed: Vec<String> = tracked
+                .into_iter()
+                .filter_map(|(name, hook_file, before)| {
+                    let after = fs::read(&hook_file).ok();
+                    (after != before).then(|| name.to_string())
+                })
+                .collect();
+            (names, changed)
+        }
+        _ => (Vec::new(), Vec::new()),
     }
+}
+
+fn restart_and_refresh_hosts(
+    home: &Path,
+    user_home: &Path,
+    dst_bin: &Path,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> (bool, bool, Vec<String>, Vec<String>) {
+    let dirs = resolve_host_config_dirs(user_home, env_lookup);
+    let daemon_stopped = kernel_uds::stop_running_daemon(home);
+    let (daemon_restarted, (refreshed_hosts, hooks_changed_hosts)) = std::thread::scope(|s| {
+        let h_hosts = s.spawn(|| refresh_installed_global_hosts(home, user_home, dst_bin, &dirs));
+        let restarted = if daemon_stopped {
+            restart_updated_daemon(home, dst_bin, 400, 25)
+        } else {
+            false
+        };
+        let hosts = h_hosts.join().expect("refresh hosts thread");
+        (restarted, hosts)
+    });
+    (
+        daemon_stopped,
+        daemon_restarted,
+        refreshed_hosts,
+        hooks_changed_hosts,
+    )
 }
 
 pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateReport> {
@@ -901,12 +1020,16 @@ pub fn run_self_update_with_env(
         Some(dir) => dir.clone(),
         None => resolve_default_install_dir(exe_opt.as_deref(), &opts.user_home),
     };
-    if !opts.check_only && is_homebrew_managed_dir(&install_dir) {
+    let homebrew_managed = is_homebrew_managed_dir(&install_dir);
+    let clean_tag = match opts.tag.as_deref() {
+        Some(t) if !t.trim().is_empty() => Some(t.trim()),
+        _ => None,
+    };
+    if !opts.check_only && homebrew_managed && clean_tag.is_some() {
         anyhow::bail!(
-            "{} is managed by Homebrew ({}). Run `brew upgrade {}` instead of `{} update`.",
+            "{} is managed by Homebrew ({}) and cannot pin --tag. Run `{} update` to upgrade via Homebrew, or install via install.sh.",
             CLI_BIN,
             install_dir.display(),
-            CLI_BIN,
             CLI_BIN
         );
     }
@@ -920,15 +1043,12 @@ pub fn run_self_update_with_env(
         env_lookup,
         &opts.home,
     );
-    let clean_tag = match opts.tag.as_deref() {
-        Some(t) if !t.trim().is_empty() => Some(t.trim()),
-        _ => None,
-    };
 
+    let total_steps = if homebrew_managed { 3 } else { 5 };
     let overall_start = Instant::now();
     emit_status_line(&format!(
-        "[1/5] Checking latest release ({}, {})...",
-        repo, target
+        "[1/{}] Checking latest release ({}, {})...",
+        total_steps, repo, target
     ));
 
     let (manifest, asset_download_url, asset_headers, expected_size): (
@@ -1007,6 +1127,42 @@ pub fn run_self_update_with_env(
             daemon_stopped: false,
             daemon_restarted: false,
             refreshed_hosts: Vec::new(),
+            hooks_changed_hosts: Vec::new(),
+            elapsed_secs: overall_start.elapsed().as_secs_f64(),
+        });
+    }
+
+    if homebrew_managed {
+        let brew_env_val = env_lookup("CHAOSFOLD_BREW_BIN");
+        let brew_bin = resolve_brew_bin(brew_env_val.as_deref());
+        emit_status_line(&format!(
+            "[2/3] Upgrading via Homebrew ({}/tap/{})...",
+            PLUGIN_NAME, PLUGIN_NAME
+        ));
+        run_homebrew_upgrade(&brew_bin)?;
+        let dst_bin = resolve_homebrew_exec_bin(&install_dir);
+        let effective_install_dir = dst_bin.parent().unwrap_or(&install_dir);
+
+        emit_status_line("[3/3] Restarting daemon & refreshing host integrations...");
+        let (daemon_stopped, daemon_restarted, refreshed_hosts, hooks_changed_hosts) =
+            restart_and_refresh_hosts(&opts.home, &opts.user_home, &dst_bin, env_lookup);
+
+        return Ok(SelfUpdateReport {
+            ok: true,
+            updated: true,
+            up_to_date: true,
+            repo,
+            target,
+            current_version: opts.current_version.clone(),
+            current_git_sha: opts.current_git_sha.clone(),
+            latest_version: manifest.version,
+            latest_tag: manifest.tag,
+            latest_git_sha: manifest.git_sha,
+            install_dir: effective_install_dir.to_string_lossy().to_string(),
+            daemon_stopped,
+            daemon_restarted,
+            refreshed_hosts,
+            hooks_changed_hosts,
             elapsed_secs: overall_start.elapsed().as_secs_f64(),
         });
     }
@@ -1066,17 +1222,8 @@ pub fn run_self_update_with_env(
     install_single_binary(&staged_bin, &dst_bin)?;
 
     emit_status_line("[5/5] Restarting daemon & refreshing host integrations...");
-    let daemon_stopped = stop_running_daemon(&opts.home);
-    let (daemon_restarted, refreshed_hosts) = std::thread::scope(|s| {
-        let h_hosts = s.spawn(|| refresh_installed_global_hosts(&opts.user_home, &dst_bin));
-        let restarted = if daemon_stopped {
-            restart_updated_daemon(&opts.home, &dst_bin, 400, 25)
-        } else {
-            false
-        };
-        let hosts = h_hosts.join().expect("refresh hosts thread");
-        (restarted, hosts)
-    });
+    let (daemon_stopped, daemon_restarted, refreshed_hosts, hooks_changed_hosts) =
+        restart_and_refresh_hosts(&opts.home, &opts.user_home, &dst_bin, env_lookup);
 
     Ok(SelfUpdateReport {
         ok: true,
@@ -1093,6 +1240,7 @@ pub fn run_self_update_with_env(
         daemon_stopped,
         daemon_restarted,
         refreshed_hosts,
+        hooks_changed_hosts,
         elapsed_secs: overall_start.elapsed().as_secs_f64(),
     })
 }

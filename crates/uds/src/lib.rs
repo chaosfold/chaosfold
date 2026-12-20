@@ -5,7 +5,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use kernel_core::branding::{CLI_BIN, DAEMON_LOG_NAME};
+use kernel_core::branding::{APP_VERSION, BUILD_GIT_SHA, CLI_BIN, DAEMON_LOG_NAME};
 use kernel_core::config::resolve_socket_path;
 use kernel_core::protocol::{
     CLI_CLIENT_ID, HEADER_CLIENT, HEADER_CWD, HEADER_SCOPE, HEADER_SESSION_ID, HEADER_SPACE,
@@ -91,21 +91,28 @@ impl UdsClient {
         false
     }
 
-    async fn healthz_once(&self, timeout_ms: u64) -> bool {
-        matches!(
-            tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                self.request(Method::GET, "/healthz", None, None, None),
-            )
-            .await,
-            Ok(Ok((StatusCode::OK, _)))
+    async fn healthz_json_once(&self, timeout_ms: u64) -> Option<Value> {
+        match tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.request(Method::GET, "/healthz", None, None, None),
         )
+        .await
+        {
+            Ok(Ok((StatusCode::OK, val))) => Some(val),
+            _ => None,
+        }
+    }
+
+    async fn healthz_once(&self, timeout_ms: u64) -> bool {
+        self.healthz_json_once(timeout_ms).await.is_some()
     }
 
     /// Ensure the local daemon is running, lazily spawning it guarded by OS `flock`
-    /// so concurrent agents never race on startup. Uses a generous deadline (default 120s,
-    /// overridable via `CHAOSFOLD_DAEMON_START_TIMEOUT_MS`) so large schema upgrades and
-    /// index rebuilds do not trigger premature timeouts.
+    /// so concurrent agents never race on startup. Also detects version/SHA drift on
+    /// an already-running daemon (e.g. after `brew upgrade`) and smoothly hot-restarts
+    /// it once under `daemon.lock`. Uses a generous deadline (default 120s, overridable
+    /// via `CHAOSFOLD_DAEMON_START_TIMEOUT_MS`) so large schema upgrades and index
+    /// rebuilds do not trigger premature timeouts.
     pub async fn ensure_daemon_running(&self) -> Result<()> {
         let daemon_exe = resolve_daemon_binary();
         let timeout = resolve_daemon_start_timeout(
@@ -121,8 +128,28 @@ impl UdsClient {
         total_timeout: Duration,
         base_delay: Duration,
     ) -> Result<()> {
-        if self.healthz_once(1500).await {
-            return Ok(());
+        self.ensure_daemon_running_with_expected(
+            daemon_exe,
+            total_timeout,
+            base_delay,
+            APP_VERSION,
+            BUILD_GIT_SHA,
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_daemon_running_with_expected(
+        &self,
+        daemon_exe: &Path,
+        total_timeout: Duration,
+        base_delay: Duration,
+        expected_version: &str,
+        expected_sha: &str,
+    ) -> Result<()> {
+        if let Some(val) = self.healthz_json_once(1500).await {
+            if !is_daemon_version_stale(&val, expected_version, expected_sha) {
+                return Ok(());
+            }
         }
 
         let run_dir = self.home.join("run");
@@ -138,10 +165,17 @@ impl UdsClient {
             .lock_exclusive()
             .context("acquire flock on daemon.lock")?;
 
-        // Double-checked locking after acquiring flock
-        if self.healthz_once(1500).await {
-            let _ = lock_file.unlock();
-            return Ok(());
+        // Double-checked locking after acquiring flock; hot-restart once if daemon build drifted.
+        if let Some(val) = self.healthz_json_once(1500).await {
+            if !is_daemon_version_stale(&val, expected_version, expected_sha) {
+                let _ = lock_file.unlock();
+                return Ok(());
+            }
+            if !stop_running_daemon(&self.home) || is_instance_lock_held(&run_dir) {
+                let _ = lock_file.unlock();
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&self.sock_path);
         }
 
         // Only spawn a new daemon if no live daemon process currently holds `daemon.instance.lock`
@@ -319,6 +353,83 @@ pub fn try_acquire_instance_lock(home: &Path) -> Result<std::fs::File> {
         );
     }
     Ok(file)
+}
+
+/// Return `true` when a running daemon's `/healthz` response indicates a different Chaosfold build
+/// than the invoking CLI binary (version mismatch, commit SHA mismatch, or pre-0.1.2 daemon
+/// reporting `replica_id` without a `version` field). Lightweight mock servers returning e.g.
+/// `{"ok": true}` without `version` or `replica_id` are treated as non-stale.
+pub fn is_daemon_version_stale(
+    healthz: &Value,
+    expected_version: &str,
+    expected_sha: &str,
+) -> bool {
+    let ver = healthz
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(running_ver) = ver {
+        if running_ver != expected_version {
+            return true;
+        }
+        let running_sha = healthz
+            .get("git_sha")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match running_sha {
+            Some(sha) if !expected_sha.is_empty() => sha != expected_sha,
+            _ => false,
+        };
+    }
+    healthz
+        .get("replica_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Gracefully stop the running daemon for `home` via `SIGTERM` and wait until its
+/// `run/daemon.instance.lock` is released and process exits (up to 5 seconds).
+pub fn stop_running_daemon(home: &Path) -> bool {
+    let pid_path = home.join("run").join("daemon.pid");
+    let Ok(raw_pid) = std::fs::read_to_string(&pid_path) else {
+        return false;
+    };
+    let Ok(pid) = raw_pid.trim().parse::<u32>() else {
+        return false;
+    };
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let pid_arg = pid.to_string();
+    let killed = matches!(
+        Command::new("kill")
+            .args(["-TERM", &pid_arg])
+            .stderr(Stdio::null())
+            .status(),
+        Ok(st) if st.success()
+    );
+    if !killed {
+        return false;
+    }
+    let mut polls = 0usize;
+    while polls < 250 && (is_daemon_running(home) || pid_is_alive(&pid_arg)) {
+        std::thread::sleep(Duration::from_millis(20));
+        polls += 1;
+    }
+    true
+}
+
+fn pid_is_alive(pid_arg: &str) -> bool {
+    matches!(
+        Command::new("kill")
+            .args(["-0", pid_arg])
+            .stderr(Stdio::null())
+            .status(),
+        Ok(st) if st.success()
+    )
 }
 
 /// Return `true` when a live daemon or offline writer currently holds `<home>/run/daemon.instance.lock`.

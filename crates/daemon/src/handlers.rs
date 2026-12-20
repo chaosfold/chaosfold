@@ -400,6 +400,8 @@ pub async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "app": APP_NAME,
+        "version": APP_VERSION,
+        "git_sha": BUILD_GIT_SHA,
         "replica_id": state.store.replica().replica_id,
         "device_label": state.store.replica().device_label,
     }))

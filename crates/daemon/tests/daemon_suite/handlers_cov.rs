@@ -52,6 +52,8 @@ async fn handlers_all_routes_actions_edges_and_sse() {
     let (st, v) = call_json(&app, Method::GET, "/healthz", None, &[]).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["status"], "ok");
+    assert_eq!(v["version"], kernel_core::branding::APP_VERSION);
+    assert_eq!(v["git_sha"], kernel_core::branding::BUILD_GIT_SHA);
 
     let (st, v) = call_json(&app, Method::GET, "/api/v1/status", None, &[]).await;
     assert_eq!(st, StatusCode::OK);

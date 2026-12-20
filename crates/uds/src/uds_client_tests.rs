@@ -344,3 +344,189 @@ fn try_acquire_instance_lock_enforces_exclusive_ownership_until_dropped() {
     drop(guard2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn spawn_custom_healthz_uds_server(
+    sock_path: PathBuf,
+    healthz_body: String,
+) -> tokio::task::JoinHandle<()> {
+    let _ = std::fs::remove_file(&sock_path);
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let body = healthz_body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    })
+}
+
+#[test]
+fn is_daemon_version_stale_truth_table_and_pid_guards() {
+    use serde_json::json;
+
+    // Matching version & SHA -> not stale
+    assert!(!is_daemon_version_stale(
+        &json!({"status": "ok", "version": "0.1.2", "git_sha": "abc1234", "replica_id": "rep_1"}),
+        "0.1.2",
+        "abc1234"
+    ));
+    // Matching version, mismatched SHA -> stale
+    assert!(is_daemon_version_stale(
+        &json!({"status": "ok", "version": "0.1.2", "git_sha": "old0000", "replica_id": "rep_1"}),
+        "0.1.2",
+        "abc1234"
+    ));
+    // Matching version, omitted SHA or empty expected SHA -> not stale
+    assert!(!is_daemon_version_stale(
+        &json!({"status": "ok", "version": "0.1.2", "replica_id": "rep_1"}),
+        "0.1.2",
+        "abc1234"
+    ));
+    assert!(!is_daemon_version_stale(
+        &json!({"status": "ok", "version": "0.1.2", "git_sha": "abc1234", "replica_id": "rep_1"}),
+        "0.1.2",
+        ""
+    ));
+    // Mismatched version -> stale
+    assert!(is_daemon_version_stale(
+        &json!({"status": "ok", "version": "0.1.1", "git_sha": "abc1234", "replica_id": "rep_1"}),
+        "0.1.2",
+        "abc1234"
+    ));
+    // Pre-0.1.2 real daemon (replica_id present, no version) -> stale
+    assert!(is_daemon_version_stale(
+        &json!({"status": "ok", "app": "Chaosfold", "replica_id": "rep_legacy"}),
+        "0.1.2",
+        "abc1234"
+    ));
+    // Lightweight mock server (no version, no replica_id) -> never stale
+    assert!(!is_daemon_version_stale(&json!({"ok": true}), "0.1.2", "abc1234"));
+
+    // stop_running_daemon refuses missing, non-numeric, <= 1, self, and dead PIDs
+    let dir = std::env::temp_dir().join(format!("cf-uds-stop-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    assert!(!stop_running_daemon(&dir));
+    let pid_file = dir.join("run/daemon.pid");
+    std::fs::write(&pid_file, "bad\n").unwrap();
+    assert!(!stop_running_daemon(&dir));
+    std::fs::write(&pid_file, "1\n").unwrap();
+    assert!(!stop_running_daemon(&dir));
+    std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
+    assert!(!stop_running_daemon(&dir));
+    std::fs::write(&pid_file, "999999\n").unwrap();
+    assert!(!stop_running_daemon(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully_without_pid() {
+    let dir = std::env::temp_dir().join(format!("cf-uds-drift-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    let sock = resolve_socket_path(&dir);
+    let client = UdsClient::new(&dir);
+
+    let old_body = r#"{"status":"ok","app":"Chaosfold","version":"0.1.1","git_sha":"oldsha","replica_id":"rep_1"}"#.to_string();
+    let new_body = r#"{"status":"ok","app":"Chaosfold","version":"0.1.2","git_sha":"newsha","replica_id":"rep_1"}"#.to_string();
+
+    // 1. Stale daemon without daemon.pid -> degrades gracefully without failing or spawning
+    let old_srv = spawn_custom_healthz_uds_server(sock.clone(), old_body).await;
+    client
+        .ensure_daemon_running_with_expected(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+            "0.1.2",
+            "newsha",
+        )
+        .await
+        .unwrap();
+
+    // 2. Stale daemon WITH live child PID -> SIGTERMs old process, unlinks stale socket,
+    //    spawns new binary, and waits for healthy new daemon!
+    let mut old_proc = Command::new("sleep").arg("30").spawn().unwrap();
+    std::fs::write(dir.join("run/daemon.pid"), format!("{}\n", old_proc.id())).unwrap();
+    // Reap old_proc on exit (matching init/launchd reaping a detached background daemon so it
+    // doesn't linger as a zombie where `kill -0` still reports exit 0).
+    let reap_old = std::thread::spawn(move || old_proc.wait().unwrap());
+
+    let spawned_marker = dir.join("new-daemon-spawned");
+    let new_daemon_script = dir.join("new-daemon.sh");
+    std::fs::write(
+        &new_daemon_script,
+        format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", spawned_marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_daemon_script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+
+    // Once ensure_daemon_running stops the old process, unlinks the stale socket, and spawns
+    // `new_daemon_script`, abort the old mock listener and bring up the upgraded mock listener.
+    let sock_watch = sock.clone();
+    let marker_watch = spawned_marker.clone();
+    let new_body_bg = new_body.clone();
+    let upgrade_task = tokio::spawn(async move {
+        for _ in 0..500 {
+            if marker_watch.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(marker_watch.exists(), "new daemon script was never spawned");
+        old_srv.abort();
+        spawn_custom_healthz_uds_server(sock_watch, new_body_bg).await
+    });
+
+    client
+        .ensure_daemon_running_with_expected(
+            &new_daemon_script,
+            Duration::from_secs(5),
+            Duration::from_millis(15),
+            "0.1.2",
+            "newsha",
+        )
+        .await
+        .unwrap();
+
+    let exit_st = reap_old.join().unwrap();
+    assert!(!exit_st.success(), "stale child must have been terminated by SIGTERM");
+    let new_srv = upgrade_task.await.unwrap();
+
+    // Verify client now talks to upgraded daemon and fast-path skips restart
+    let (st, val) = client
+        .request(Method::GET, "/healthz", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val["version"], "0.1.2");
+    assert_eq!(val["git_sha"], "newsha");
+    client
+        .ensure_daemon_running_with_expected(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            "0.1.2",
+            "newsha",
+        )
+        .await
+        .unwrap();
+
+    new_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

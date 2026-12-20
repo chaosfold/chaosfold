@@ -82,6 +82,35 @@ pub fn resolve_cli_command_path(exe: std::io::Result<PathBuf>) -> String {
     resolve_cli_command_path_for(InstallBinMode::Global, exe, None, Some(&home))
 }
 
+/// If `canonical_exe` lives inside a Homebrew Cellar (`<prefix>/Cellar/<formula>/<ver>/bin/<bin>`),
+/// return the version-independent stable Homebrew symlink (`<prefix>/bin/<bin>` or
+/// `<prefix>/opt/<formula>/bin/<bin>`) when it resolves to the same binary so `brew upgrade`
+/// never breaks installed host hooks or forces re-enabling hooks.
+pub fn resolve_homebrew_stable_bin(canonical_exe: &Path) -> Option<PathBuf> {
+    let bin_dir = canonical_exe.parent()?;
+    if bin_dir.file_name()?.to_str()? != "bin" {
+        return None;
+    }
+    let ver_dir = bin_dir.parent()?;
+    let formula_dir = ver_dir.parent()?;
+    let formula_name = formula_dir.file_name()?;
+    let cellar_dir = formula_dir.parent()?;
+    if cellar_dir.file_name()?.to_str()? != "Cellar" {
+        return None;
+    }
+    let prefix = cellar_dir.parent()?;
+    let bin_name = canonical_exe.file_name()?;
+    let direct = prefix.join("bin").join(bin_name);
+    if fs::canonicalize(&direct).ok().as_deref() == Some(canonical_exe) {
+        return Some(direct);
+    }
+    let opt_link = prefix.join("opt").join(formula_name).join("bin").join(bin_name);
+    if fs::canonicalize(&opt_link).ok().as_deref() == Some(canonical_exe) {
+        return Some(opt_link);
+    }
+    None
+}
+
 pub fn resolve_cli_command_path_for(
     mode: InstallBinMode,
     exe: std::io::Result<PathBuf>,
@@ -102,6 +131,9 @@ pub fn resolve_cli_command_path_for(
                 if fs::canonicalize(&stable).ok().as_ref() == Some(&canonical_exe) {
                     return stable.to_string_lossy().to_string();
                 }
+            }
+            if let Some(brew_stable) = resolve_homebrew_stable_bin(&canonical_exe) {
+                return brew_stable.to_string_lossy().to_string();
             }
             canonical_exe.to_string_lossy().to_string()
         }
@@ -161,10 +193,35 @@ fn default_cursor_home() -> PathBuf {
         .unwrap_or_else(|| default_user_home().join(".cursor"))
 }
 
+fn write_if_changed(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
+    let bytes = content.as_ref();
+    if fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{}.tmp.{}", file_name, ulid::Ulid::new()));
+    let existing_perms = fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
+    fs::write(&tmp, bytes)?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp, perms);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 fn write_pretty_json(path: &Path, value: &Value) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
-    fs::write(path, text)?;
-    Ok(())
+    write_if_changed(path, text)
 }
 
 fn read_json_object_strict(path: &Path) -> Result<Map<String, Value>> {
@@ -451,11 +508,11 @@ pub fn install_antigravity_global_with(
     write_pretty_json(&plugin_dir.join("hooks.json"), &agy_hooks)?;
 
     let rules_body = format!("# {} Memory & Context Rules\n\n{}\n", APP_NAME, CLI_INSTRUCTIONS);
-    fs::write(plugin_dir.join("rules/AGENTS.md"), rules_body)?;
+    write_if_changed(&plugin_dir.join("rules/AGENTS.md"), rules_body)?;
     let cli_skill = render_cli_skill();
-    fs::write(plugin_dir.join("skills").join(PLUGIN_NAME).join("SKILL.md"), cli_skill)?;
+    write_if_changed(&plugin_dir.join("skills").join(PLUGIN_NAME).join("SKILL.md"), cli_skill)?;
     let dream_skill = render_cli_dream_skill();
-    fs::write(plugin_dir.join("skills").join(DREAM_SKILL_NAME).join("SKILL.md"), dream_skill)?;
+    write_if_changed(&plugin_dir.join("skills").join(DREAM_SKILL_NAME).join("SKILL.md"), dream_skill)?;
 
     Ok(GlobalAntigravityInstallOutcome {
         plugin_dir,
@@ -500,11 +557,11 @@ pub fn install_claude_global_with(
     written.push(claude_md_path);
 
     let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, render_cli_skill())?;
+    write_if_changed(&skill_path, render_cli_skill())?;
     written.push(skill_path);
 
     let dream_skill_path = dream_skill_dir.join("SKILL.md");
-    fs::write(&dream_skill_path, render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_path, render_cli_dream_skill())?;
     written.push(dream_skill_path);
 
     Ok(GlobalClaudeInstallOutcome {
@@ -527,20 +584,20 @@ pub fn write_codex_bundle_with(
     fs::create_dir_all(target_root)?;
     let bin = global_cli_command_path(bin_override);
 
-    fs::write(target_root.join("config.toml.snippet"), "[features]\nhooks = true\n")?;
+    write_if_changed(&target_root.join("config.toml.snippet"), "[features]\nhooks = true\n")?;
     let codex_hooks = build_hooks_json_value(codex_hooks_map(&bin, scope_id));
     write_pretty_json(&target_root.join("hooks.json"), &codex_hooks)?;
     let agents_snip = format!(
         "<!-- {0}:start -->\n## {1}\n{2}\n<!-- {0}:end -->\n",
         PLUGIN_NAME, APP_NAME, CLI_INSTRUCTIONS
     );
-    fs::write(target_root.join("AGENTS.md.snippet"), agents_snip)?;
+    write_if_changed(&target_root.join("AGENTS.md.snippet"), agents_snip)?;
     let skill_dir = target_root.join("skills").join(PLUGIN_NAME);
     fs::create_dir_all(&skill_dir)?;
-    fs::write(skill_dir.join("SKILL.md"), render_cli_skill())?;
+    write_if_changed(&skill_dir.join("SKILL.md"), render_cli_skill())?;
     let dream_skill_dir = target_root.join("skills").join(DREAM_SKILL_NAME);
     fs::create_dir_all(&dream_skill_dir)?;
-    fs::write(dream_skill_dir.join("SKILL.md"), render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_dir.join("SKILL.md"), render_cli_dream_skill())?;
     Ok(target_root.to_path_buf())
 }
 
@@ -581,11 +638,11 @@ pub fn install_codex_global_with(
     written.push(agents_path);
 
     let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, render_cli_skill())?;
+    write_if_changed(&skill_path, render_cli_skill())?;
     written.push(skill_path);
 
     let dream_skill_path = dream_skill_dir.join("SKILL.md");
-    fs::write(&dream_skill_path, render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_path, render_cli_dream_skill())?;
     written.push(dream_skill_path);
 
     Ok(GlobalCodexInstallOutcome {
@@ -619,15 +676,15 @@ fn install_cursor_dir_with(
         "---\ndescription: {} Memory Graph, Daily Episodic Log, Workstream, Todo, Data Asset, and Dynamic View workflow\nglobs: *\nalwaysApply: true\n---\n\n# {} Memory & Context Rules\n\n{}\n",
         APP_NAME, APP_NAME, CLI_INSTRUCTIONS
     );
-    fs::write(&rule_path, rule_body)?;
+    write_if_changed(&rule_path, rule_body)?;
     written.push(rule_path);
 
     let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, render_cli_skill())?;
+    write_if_changed(&skill_path, render_cli_skill())?;
     written.push(skill_path);
 
     let dream_skill_path = dream_skill_dir.join("SKILL.md");
-    fs::write(&dream_skill_path, render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_path, render_cli_dream_skill())?;
     written.push(dream_skill_path);
 
     Ok(written)
@@ -808,7 +865,7 @@ fn upsert_codex_hooks_feature(path: &Path) -> Result<()> {
         }
     };
     toml::from_str::<toml::Value>(&final_text)?;
-    fs::write(path, final_text)?;
+    write_if_changed(path, final_text)?;
     Ok(())
 }
 
@@ -843,13 +900,13 @@ pub fn install_codex_project(
 
     // 3. .agents/skills/{chaosfold,chaosfold-dream}/SKILL.md
     let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, render_cli_skill())?;
+    write_if_changed(&skill_path, render_cli_skill())?;
     written.push(skill_path);
 
     let dream_skill_dir = project_root.join(".agents").join("skills").join(DREAM_SKILL_NAME);
     fs::create_dir_all(&dream_skill_dir)?;
     let dream_skill_path = dream_skill_dir.join("SKILL.md");
-    fs::write(&dream_skill_path, render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_path, render_cli_dream_skill())?;
     written.push(dream_skill_path);
 
     // 4. Optional opt-in project root AGENTS.md (off by default to keep user repos zero-intrusion)
@@ -889,13 +946,13 @@ pub fn install_claude_project(
     written.push(settings_path);
 
     let skill_path = skill_dir.join("SKILL.md");
-    fs::write(&skill_path, render_cli_skill())?;
+    write_if_changed(&skill_path, render_cli_skill())?;
     written.push(skill_path);
 
     let dream_skill_dir = claude_dir.join("skills").join(DREAM_SKILL_NAME);
     fs::create_dir_all(&dream_skill_dir)?;
     let dream_skill_path = dream_skill_dir.join("SKILL.md");
-    fs::write(&dream_skill_path, render_cli_dream_skill())?;
+    write_if_changed(&dream_skill_path, render_cli_dream_skill())?;
     written.push(dream_skill_path);
 
     if opts.write_agents_md {
@@ -985,7 +1042,7 @@ fn remove_codex_hooks_feature(
             fs::remove_file(path)?;
             out.removed.push(path.to_path_buf());
         } else {
-            fs::write(path, next)?;
+            write_if_changed(path, next)?;
             out.updated.push(path.to_path_buf());
         }
     }
@@ -1203,7 +1260,7 @@ fn remove_marked_block_from_file(
             fs::remove_file(path)?;
             out.removed.push(path.to_path_buf());
         } else {
-            fs::write(path, stripped)?;
+            write_if_changed(path, stripped)?;
             out.updated.push(path.to_path_buf());
         }
     }
@@ -1220,14 +1277,13 @@ fn upsert_marked_file(path: &Path, start_marker: &str, end_marker: &str, block: 
                 next.push_str(&existing[..s]);
                 next.push_str(block.trim_end());
                 next.push_str(&existing[after..]);
-                fs::write(path, next)?;
-                return Ok(());
+                return write_if_changed(path, next);
             }
         }
         let sep = if existing.ends_with('\n') || existing.is_empty() { "\n" } else { "\n\n" };
-        fs::write(path, format!("{}{}{}", existing, sep, block))?;
+        write_if_changed(path, format!("{}{}{}", existing, sep, block))?;
     } else {
-        fs::write(path, block)?;
+        write_if_changed(path, block)?;
     }
     Ok(())
 }
