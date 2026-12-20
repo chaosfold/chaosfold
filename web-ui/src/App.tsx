@@ -43,6 +43,7 @@ interface NavEntry {
   tab: TabId;
   wsSlug: string | null;
   wsMode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views';
+  wsStatus: 'active' | 'done' | 'all';
   viewUri: string | null;
   memoryMode: MemoryStudioMode;
   memoryQuery: string;
@@ -57,6 +58,7 @@ const INITIAL_NAV: NavEntry = {
   tab: 'now',
   wsSlug: null,
   wsMode: 'overview',
+  wsStatus: 'active',
   viewUri: null,
   memoryMode: 'map',
   memoryQuery: '',
@@ -85,17 +87,20 @@ const VALID_WS_MODES = new Set<NavEntry['wsMode']>([
   'assets',
   'views',
 ]);
+const VALID_WS_STATUSES = new Set<NavEntry['wsStatus']>(['active', 'done', 'all']);
 const VALID_MEM_MODES = new Set<NavEntry['memoryMode']>(['navigate', 'map', 'recent', 'locate']);
 
 function parseRouteFromSearch(search: string): NavEntry {
   const params = new URLSearchParams(search);
   const rawTab = params.get('tab') as TabId | null;
   const rawWsMode = params.get('wsMode') as NavEntry['wsMode'] | null;
+  const rawWsStatus = params.get('wsStatus') as NavEntry['wsStatus'] | null;
   const rawMemMode = params.get('memMode') as NavEntry['memoryMode'] | null;
   return {
     tab: rawTab && VALID_TABS.has(rawTab) ? rawTab : 'now',
     wsSlug: params.get('ws')?.trim() || null,
     wsMode: rawWsMode && VALID_WS_MODES.has(rawWsMode) ? rawWsMode : 'overview',
+    wsStatus: rawWsStatus && VALID_WS_STATUSES.has(rawWsStatus) ? rawWsStatus : 'active',
     viewUri: params.get('view')?.trim() || null,
     memoryMode: rawMemMode && VALID_MEM_MODES.has(rawMemMode) ? rawMemMode : 'map',
     memoryQuery: params.get('q')?.trim() || '',
@@ -131,6 +136,7 @@ function buildRouteUrl(entry: NavEntry, space: string, scope: string): string {
   if (entry.tab === 'workstreams') {
     if (entry.wsSlug) params.set('ws', entry.wsSlug);
     if (entry.wsMode !== 'overview') params.set('wsMode', entry.wsMode);
+    if (entry.wsStatus !== 'active') params.set('wsStatus', entry.wsStatus);
   }
   if (entry.tab === 'views' && entry.viewUri) {
     params.set('view', entry.viewUri);
@@ -651,7 +657,19 @@ export function App() {
               key={activeSpace}
               status={status}
               refreshTick={refreshTick}
-              onNavigateTab={(t) => pushNav({ tab: t as TabId, inspectorKey: null })}
+              onNavigateTab={(t) =>
+                pushNav(
+                  t === 'workstreams'
+                    ? {
+                        tab: 'workstreams',
+                        wsSlug: null,
+                        wsMode: 'overview',
+                        wsStatus: 'all',
+                        inspectorKey: null,
+                      }
+                    : { tab: t as TabId, inspectorKey: null }
+                )
+              }
               onOpenDailyDate={(date) =>
                 pushNav({ tab: 'daily', dailyDate: date, inspectorKey: null })
               }
@@ -679,8 +697,10 @@ export function App() {
             key={activeSpace}
             initialSlug={route.wsSlug}
             initialMode={route.wsMode}
+            initialStatusFilter={route.wsStatus}
             refreshTick={refreshTick}
             onSelectWorkstream={(slug, mode) => replaceNav({ wsSlug: slug, wsMode: mode })}
+            onStatusFilterChange={(wsStatus) => replaceNav({ wsStatus })}
             onOpenMemory={(key) => pushNav({ inspectorKey: key })}
             onOpenAsset={(assetId) => pushNav({ tab: 'assets', assetId, inspectorKey: null })}
           />

@@ -7619,8 +7619,13 @@ pub async fn handle_hook(
             }
             let data_nudge = drain_data_discovery_nudge(&state, &input.session_id);
             let unlinked_view_nudge = drain_unlinked_dataset_view_nudge(&state, &input.session_id);
-            let reminder = if !input.suppress_stop_nudge {
-                let mut chunks = Vec::new();
+            let live_cfg = state.store.live_config();
+            let stop_nudge = live_cfg.hooks.stop_nudge;
+            let mut chunks = Vec::new();
+            if !input.suppress_stop_nudge
+                && stop_nudge != kernel_core::config::StopNudgeMode::Off
+            {
+                let strict_all = stop_nudge == kernel_core::config::StopNudgeMode::All;
                 if touched > 0 {
                     if (touched as i64) > last_reminded {
                         let _ = state
@@ -7638,7 +7643,7 @@ pub async fn handle_hook(
                             ));
                         }
                     }
-                } else if exploration >= 5 {
+                } else if strict_all && exploration >= 5 {
                     let _ = state.store.clear_session_touches(&input.session_id);
                     chunks.push(format!(
                         "[{}] Ran {} exploration/diagnostic command(s) without file edits (session: `{}`). Capture reusable findings via `chaosfold learning capture` or `chaosfold memory upsert <key> --scope-id personal --parent <router_key>`, or run `chaosfold session ack --session-id {}` if nothing needs saving.",
@@ -7659,7 +7664,7 @@ pub async fn handle_hook(
                         input.session_id,
                         input.session_id
                     ));
-                } else {
+                } else if strict_all {
                     let deep_chat_ready = (chat_turns >= 3 && chat_chars >= 2500)
                         || (chat_turns >= 2 && chat_chars >= 4000)
                         || (!recalled_conceptual.is_empty()
@@ -7683,12 +7688,16 @@ pub async fn handle_hook(
                 if let Some(vn) = unlinked_view_nudge {
                     chunks.push(vn);
                 }
-                if chunks.is_empty() {
+            }
+            if chunks.is_empty() {
+                let allow_desktop_nudge = !input.suppress_stop_nudge
+                    && stop_nudge == kernel_core::config::StopNudgeMode::All;
+                let runners = crate::auto_dream::resolve_configured_headless_runners(
+                    &live_cfg.dream,
+                );
+                if !runners.is_empty() || allow_desktop_nudge {
                     let scope_filter =
                         build_scope_filter(&resolved_scope, state.store.config().scope_mode, None);
-                    let runners = crate::auto_dream::resolve_configured_headless_runners(
-                        &state.store.live_config().dream,
-                    );
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     match crate::auto_dream::evaluate_auto_dream_ladder(
                         &state,
@@ -7714,13 +7723,11 @@ pub async fn handle_hook(
                         crate::auto_dream::AutoDreamDecision::Noop(_) => {}
                     }
                 }
-                if chunks.is_empty() {
-                    None
-                } else {
-                    Some(chunks.join("\n"))
-                }
-            } else {
+            }
+            let reminder = if chunks.is_empty() {
                 None
+            } else {
+                Some(chunks.join("\n"))
             };
             Json(HookDaemonDecision {
                 inject_context: None,

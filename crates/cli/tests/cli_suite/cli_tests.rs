@@ -571,6 +571,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
             "--home",
             home_str,
             "install",
+            "--json",
             "--project",
             proj_all.path().to_str().unwrap(),
         ])
@@ -614,6 +615,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
                 "--home",
                 home_str,
                 "install",
+                "--json",
                 "--project",
                 proj.path().to_str().unwrap(),
                 flag,
@@ -653,6 +655,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
             "--home",
             home_str,
             "install",
+            "--json",
             "--project",
             proj_custom_bin.path().to_str().unwrap(),
             "--antigravity",
@@ -672,6 +675,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
             "--home",
             home_str,
             "install",
+            "--json",
             "--out-dir",
             out_all.path().to_str().unwrap(),
         ])
@@ -703,7 +707,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
         ("--cursor", "cursor"),
     ] {
         let out = Command::new(cli_bin())
-            .args(["--home", home_str, "install", flag])
+            .args(["--home", home_str, "install", "--json", flag])
             .env("HOME", fake_user_home.path())
             .output()
             .unwrap();
@@ -753,7 +757,7 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     fs::create_dir_all(home.path().join("integrations/codex")).unwrap();
     fs::write(home.path().join("integrations/codex/hooks.json"), "{}").unwrap();
     let inst_all = Command::new(cli_bin())
-        .args(["--home", home_str, "install"])
+        .args(["--home", home_str, "install", "--json"])
         .env("HOME", all_home.path())
         .output()
         .unwrap();
@@ -761,12 +765,78 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     assert!(all_home.path().join(".codex/hooks.json").exists());
     assert!(all_home.path().join(".cursor/hooks.json").exists());
 
+    // 5b. Default human-readable summary (no --json): plain when piped, ANSI green/yellow under CLICOLOR_FORCE,
+    //     suppressed under NO_COLOR, and no Next steps block for hosts without notices
+    let inst_human = Command::new(cli_bin())
+        .args([
+            "--home",
+            home_str,
+            "install",
+            "--claude",
+            "--codex",
+            "--cursor",
+            "--antigravity",
+        ])
+        .env("HOME", all_home.path())
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("FORCE_COLOR")
+        .env_remove("NO_COLOR")
+        .output()
+        .unwrap();
+    assert!(inst_human.status.success());
+    let human_out = String::from_utf8_lossy(&inst_human.stdout);
+    let human_err = String::from_utf8_lossy(&inst_human.stderr);
+    assert!(!human_out.trim_start().starts_with('{'));
+    assert!(human_out.contains("✓ Installed Chaosfold hooks"));
+    assert!(human_out.contains("✓ Claude Code"));
+    assert!(human_out.contains("✓ Codex"));
+    assert!(human_out.contains("✓ Cursor"));
+    assert!(human_out.contains("✓ Antigravity"));
+    assert!(human_out.contains("! Next steps:"));
+    assert!(human_out.contains("Settings -> Hooks"));
+    assert!(human_out.contains("start a new conversation"));
+    assert!(!human_out.contains("\x1b["));
+    assert!(human_err.trim().is_empty());
+
+    let inst_color = Command::new(cli_bin())
+        .args(["--home", home_str, "install", "--codex"])
+        .env("HOME", all_home.path())
+        .env("CLICOLOR_FORCE", "1")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    assert!(inst_color.status.success());
+    let color_out = String::from_utf8_lossy(&inst_color.stdout);
+    assert!(color_out.contains("\x1b[1;32m✓\x1b[0m"));
+    assert!(color_out.contains("\x1b[1;33m! Next steps:\x1b[0m"));
+    assert!(color_out.contains("\x1b[33m"));
+
+    let inst_nocolor = Command::new(cli_bin())
+        .args(["--home", home_str, "install", "--claude"])
+        .env("HOME", all_home.path())
+        .env("CLICOLOR_FORCE", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(inst_nocolor.status.success());
+    let nocolor_out = String::from_utf8_lossy(&inst_nocolor.stdout);
+    assert!(!nocolor_out.contains("\x1b["));
+    assert!(!nocolor_out.contains("! Next steps:"));
+
     // Verify `--cursor-ssh-probe` toggle on `chaosfold install --cursor` (defaults to false, can be enabled & disabled)
     let v_all: Value = serde_json::from_slice(&inst_all.stdout).unwrap();
     assert_eq!(v_all["cursor"]["cursor_ssh_probe"], false);
 
     let inst_probe_on = Command::new(cli_bin())
-        .args(["--home", home_str, "install", "--cursor", "--cursor-ssh-probe"])
+        .args([
+            "--home",
+            home_str,
+            "install",
+            "--json",
+            "--cursor",
+            "--cursor-ssh-probe",
+        ])
         .env("HOME", all_home.path())
         .output()
         .unwrap();
@@ -778,7 +848,14 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
         .cursor_ssh_probe);
 
     let inst_probe_off = Command::new(cli_bin())
-        .args(["--home", home_str, "install", "--cursor", "--cursor-ssh-probe=false"])
+        .args([
+            "--home",
+            home_str,
+            "install",
+            "--json",
+            "--cursor",
+            "--cursor-ssh-probe=false",
+        ])
         .env("HOME", all_home.path())
         .output()
         .unwrap();
@@ -1000,6 +1077,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1020,6 +1098,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1046,6 +1125,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
                 scope: None,
                 bin: None,
                 out_dir: Some(file_home.clone()),
+                json: false,
             },
         })
         .await
@@ -1070,6 +1150,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1092,6 +1173,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1114,6 +1196,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1136,6 +1219,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             scope: None,
             bin: None,
             out_dir: None,
+            json: false,
         },
     })
     .await
@@ -1593,6 +1677,7 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
                 bin: Some("/opt/bin/chaosfold".into()),
                 write_agents_md: false,
                 out_dir: Some(cur_bundle_out.path().to_path_buf()),
+                json: false,
             },
         })
         .await
@@ -1615,6 +1700,7 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
                 bin: Some("/opt/bin/chaosfold".into()),
                 write_agents_md: false,
                 out_dir: Some(cur_bundle_out.path().to_path_buf()),
+                json: true,
             },
         })
         .await
@@ -1637,6 +1723,7 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
                 bin: Some("/opt/bin/chaosfold".into()),
                 write_agents_md: false,
                 out_dir: None,
+                json: false,
             },
         })
         .await

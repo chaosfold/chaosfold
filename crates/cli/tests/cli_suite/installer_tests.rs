@@ -774,7 +774,7 @@ fn global_install_via_subprocess_uses_temp_home_and_handles_unset_home() {
     let bin_parent = std::path::Path::new(bin).parent().unwrap();
     let canonical_bin = fs::canonicalize(bin).unwrap();
     let out = Command::new(bin)
-        .args(["--home", cf_home.path().to_str().unwrap(), "install"])
+        .args(["--home", cf_home.path().to_str().unwrap(), "install", "--json"])
         .env("HOME", fake_home.path())
         .env("PATH", bin_parent)
         .env_remove("CODEX_HOME")
@@ -1123,4 +1123,55 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
         fs::read_to_string(codex_nontbl.join(".codex/config.toml")).unwrap(),
         bad_toml
     );
+}
+
+#[test]
+fn install_summary_formatting_and_ansi_color_resolution() {
+    use kernel_cli::installer::{
+        format_install_summary, resolve_ansi_color, InstallSummaryEntry,
+    };
+
+    // Truth table for resolve_ansi_color
+    assert!(resolve_ansi_color(true, false, false, false));
+    assert!(!resolve_ansi_color(false, false, false, false));
+    assert!(resolve_ansi_color(false, false, true, false));
+    assert!(!resolve_ansi_color(true, true, true, false));
+    assert!(!resolve_ansi_color(true, false, true, true));
+
+    // Singular "1 file", plural "4 files", no file_count, and header without bin
+    let no_bin_entries = vec![
+        InstallSummaryEntry {
+            host: "Codex",
+            target: "/tmp/bundle".into(),
+            file_count: None,
+            bin: None,
+            notice: Some("Restart Codex Desktop".into()),
+        },
+        InstallSummaryEntry {
+            host: "Claude Code",
+            target: "/tmp/claude".into(),
+            file_count: Some(1),
+            bin: None,
+            notice: None,
+        },
+    ];
+    let plain_nobin = format_install_summary(&no_bin_entries, false);
+    assert!(plain_nobin.starts_with("✓ Installed Chaosfold hooks\n"));
+    assert!(plain_nobin.contains("/tmp/claude (1 file)"));
+    assert!(plain_nobin.contains("! Next steps:\n  • Restart Codex Desktop"));
+    assert!(!plain_nobin.contains("\x1b["));
+
+    // Colorized with bin + plural files + no notices
+    let with_bin_entries = vec![InstallSummaryEntry {
+        host: "Cursor",
+        target: "/tmp/cursor".into(),
+        file_count: Some(4),
+        bin: Some("/usr/local/bin/chaosfold".into()),
+        notice: None,
+    }];
+    let colored = format_install_summary(&with_bin_entries, true);
+    assert!(colored.contains("\x1b[1;32m✓\x1b[0m"));
+    assert!(colored.contains("(/usr/local/bin/chaosfold)"));
+    assert!(colored.contains("/tmp/cursor (4 files)"));
+    assert!(!colored.contains("! Next steps:"));
 }

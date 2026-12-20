@@ -1171,7 +1171,42 @@ try {
     '0-open-todo Smoke Retire Workstream marks Done in 1 click without prompt'
   );
 
-  await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Timeline').click()`);
+  // Regression gate: inline Todo cards must NOT show raw tod_* ID pills, and "View all N ->" must open Workstreams with Status: All
+  await waitFor(
+    () => cdp.eval(`(() => {
+      const todoSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Todo & Blocker List'))?.closest('section');
+      return !!todoSec && !/\\btod_[0-9A-Z]+\\b/.test(todoSec.innerText);
+    })()`),
+    5000,
+    'Inline Todo cards hide raw tod_* ID pills'
+  );
+  await cdp.eval(`(() => {
+    const btn = Array.from(document.querySelectorAll('button')).find(b => /^View all \\d+/.test(b.innerText.trim()));
+    if (!btn) throw new Error('View all button not found');
+    btn.click();
+  })()`);
+  await waitFor(
+    () => cdp.eval(`(() => {
+      const sel = document.querySelector('select[aria-label="Filter workstreams by status"]');
+      return !!sel && sel.value === 'all' && window.location.search.includes('wsStatus=all') && document.body.innerText.includes('Smoke Retire Workstream');
+    })()`),
+    6000,
+    'View all N button opens Workstreams with Status: All showing completed workstreams too'
+  );
+  await cdp.eval(`window.history.back()`);
+  await waitFor(
+    () => cdp.eval(`(() => {
+      const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+      return !!wsSec && document.body.innerText.includes('Today / Now') && Array.from(wsSec.querySelectorAll('button')).some(b => b.innerText.trim() === 'Timeline');
+    })()`),
+    6000,
+    'Return to Now with hydrated workstream cards after View all regression check'
+  );
+
+  await cdp.eval(`(() => {
+    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+    Array.from(wsSec.querySelectorAll('button')).find(b => b.innerText.trim() === 'Timeline').click();
+  })()`);
   await waitFor(
     () => cdp.eval(`document.body.innerText.includes('SQL workbench live verified') && window.location.search === '?tab=workstreams&ws=cf-core-server'`),
     6000,

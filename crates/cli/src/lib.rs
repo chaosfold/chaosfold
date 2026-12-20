@@ -330,6 +330,9 @@ pub enum Commands {
         write_agents_md: bool,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        /// Output machine-readable JSON instead of the human-readable summary
+        #[arg(long)]
+        json: bool,
     },
     /// Cleanly remove only Chaosfold entries from global user configs or a target project (--project <dir>)
     Uninstall {
@@ -3088,8 +3091,10 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             bin,
             write_agents_md,
             out_dir,
+            json,
         } => {
             let mut results = serde_json::Map::new();
+            let mut summary_entries = Vec::new();
             let all = !claude && !codex && !antigravity && !cursor;
             if let Some(probe_enabled) = cursor_ssh_probe {
                 let mut cfg = Config::load_or_default(&home);
@@ -3098,6 +3103,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             }
             if let Some(project_dir) = project {
                 std::fs::create_dir_all(&project_dir)?;
+                let target_display = project_dir.display().to_string();
                 let opts = installer::ProjectInstallOptions {
                     scope_override: scope,
                     bin_override: bin,
@@ -3105,18 +3111,46 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                 };
                 if claude || all {
                     let res = installer::install_claude_project(&project_dir, &opts)?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Claude Code (project)",
+                        target: target_display.clone(),
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: res.notice.clone(),
+                    });
                     results.insert("claude_project".into(), json!(res));
                 }
                 if antigravity || all {
                     let res = installer::install_antigravity_project(&project_dir, &opts)?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Antigravity (project)",
+                        target: target_display.clone(),
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: res.notice.clone(),
+                    });
                     results.insert("antigravity_project".into(), json!(res));
                 }
                 if codex || all {
                     let res = installer::install_codex_project(&project_dir, &opts)?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Codex (project)",
+                        target: target_display.clone(),
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: res.notice.clone(),
+                    });
                     results.insert("codex_project".into(), json!(res));
                 }
                 if cursor || all {
                     let res = installer::install_cursor_project(&project_dir, &opts)?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Cursor (project)",
+                        target: target_display,
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: res.notice.clone(),
+                    });
                     results.insert("cursor_project".into(), json!(res));
                 }
             } else {
@@ -3127,6 +3161,13 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         scope.as_deref(),
                         bin.as_deref(),
                     )?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Claude Code",
+                        target: res.claude_dir.display().to_string(),
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: None,
+                    });
                     results.insert("claude".into(), json!(res));
                 }
                 if antigravity || all {
@@ -3138,12 +3179,26 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         scope.as_deref(),
                         bin.as_deref(),
                     )?;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Antigravity",
+                        target: res.plugin_dir.display().to_string(),
+                        file_count: None,
+                        bin: Some(res.bin.clone()),
+                        notice: Some(res.notice.clone()),
+                    });
                     results.insert("antigravity".into(), json!(res));
                 }
                 if codex || all {
                     if let Some(d) = out_dir.as_ref() {
                         let out_codex = d.join("codex");
                         let p = installer::write_codex_bundle_with(&out_codex, scope.as_deref(), bin.as_deref())?;
+                        summary_entries.push(installer::InstallSummaryEntry {
+                            host: "Codex",
+                            target: p.display().to_string(),
+                            file_count: None,
+                            bin: None,
+                            notice: Some(installer::CODEX_DESKTOP_HOOKS_NOTICE.to_string()),
+                        });
                         results.insert(
                             "codex".into(),
                             json!({
@@ -3153,6 +3208,13 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         );
                     } else {
                         let res = installer::install_codex_global_with(None, scope.as_deref(), bin.as_deref())?;
+                        summary_entries.push(installer::InstallSummaryEntry {
+                            host: "Codex",
+                            target: res.codex_dir.display().to_string(),
+                            file_count: Some(res.written.len()),
+                            bin: Some(res.bin.clone()),
+                            notice: Some(res.notice.clone()),
+                        });
                         results.insert("codex".into(), json!(res));
                     }
                 }
@@ -3164,6 +3226,13 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         bin.as_deref(),
                     )?;
                     let eff_probe = Config::load_or_default(&home).transcripts.cursor_ssh_probe;
+                    summary_entries.push(installer::InstallSummaryEntry {
+                        host: "Cursor",
+                        target: res.cursor_dir.display().to_string(),
+                        file_count: Some(res.written.len()),
+                        bin: Some(res.bin.clone()),
+                        notice: None,
+                    });
                     let mut val = json!(res);
                     val.as_object_mut()
                         .expect("cursor install json object")
@@ -3171,19 +3240,21 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                     results.insert("cursor".into(), val);
                 }
             }
-            print_stdout_line(&serde_json::to_string_pretty(&results)?);
-            if antigravity || all {
-                print_stderr_line(&format!(
-                    "[{}] {}",
-                    kernel_core::branding::APP_NAME,
-                    installer::ANTIGRAVITY_INSTALL_NOTICE
-                ));
-            }
-            if codex || all {
-                print_stderr_line(&format!(
-                    "[{}] {}",
-                    kernel_core::branding::APP_NAME,
-                    installer::CODEX_DESKTOP_HOOKS_NOTICE
+            if json {
+                print_stdout_line(&serde_json::to_string_pretty(&results)?);
+                for entry in &summary_entries {
+                    if let Some(notice) = &entry.notice {
+                        print_stderr_line(&format!(
+                            "[{}] {}",
+                            kernel_core::branding::APP_NAME,
+                            notice
+                        ));
+                    }
+                }
+            } else {
+                print_stdout_line(&installer::format_install_summary(
+                    &summary_entries,
+                    installer::stdout_supports_color(),
                 ));
             }
         }

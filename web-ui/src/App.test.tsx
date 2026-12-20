@@ -64,6 +64,7 @@ vi.mock('./components/NowDashboard', () => ({
       <span data-testid="now-tick">{refreshTick}</span>
       <span data-testid="now-home">{status?.home ?? 'no-status'}</span>
       <button onClick={() => onNavigateTab('inbox')}>now-go-inbox</button>
+      <button onClick={() => onNavigateTab('workstreams')}>now-view-all-ws</button>
       <button onClick={() => onOpenDailyDate?.('2026-01-29')}>now-open-daily-date</button>
       <button onClick={() => onOpenWorkstream('ws-default')}>now-open-ws-default</button>
       <button onClick={() => onOpenWorkstream('ws-canvas', 'canvas')}>now-open-ws-canvas</button>
@@ -101,26 +102,33 @@ vi.mock('./components/WorkstreamsView', () => ({
   WorkstreamsView: ({
     initialSlug,
     initialMode,
+    initialStatusFilter = 'active',
     refreshTick,
     onSelectWorkstream,
+    onStatusFilterChange,
     onOpenMemory,
     onOpenAsset,
   }: {
     initialSlug: string | null;
     initialMode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views';
+    initialStatusFilter?: 'active' | 'done' | 'all';
     refreshTick: number;
     onSelectWorkstream?: (
       slug: string,
       mode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views'
     ) => void;
+    onStatusFilterChange?: (status: 'active' | 'done' | 'all') => void;
     onOpenMemory: (key: string) => void;
     onOpenAsset?: (assetId: string) => void;
   }) => (
     <div data-testid="workstreams-view">
       <span data-testid="ws-slug">{initialSlug ?? 'none'}</span>
       <span data-testid="ws-mode">{initialMode}</span>
+      <span data-testid="ws-status">{initialStatusFilter}</span>
       <span data-testid="ws-tick">{refreshTick}</span>
       <button onClick={() => onSelectWorkstream?.('ws-picked', 'canvas')}>ws-select-picked</button>
+      <button onClick={() => onStatusFilterChange?.('done')}>ws-status-done</button>
+      <button onClick={() => onStatusFilterChange?.('active')}>ws-status-active</button>
       <button onClick={() => onOpenMemory('mem.from.ws')}>ws-open-mem</button>
       <button onClick={() => onOpenAsset?.('ast_from_ws')}>ws-open-asset</button>
     </div>
@@ -639,6 +647,17 @@ describe('App', () => {
     expect(screen.getByTestId('daily-view')).toBeInTheDocument();
     expect(screen.getByTestId('daily-init-date')).toHaveTextContent('2026-01-29');
     fireEvent.click(screen.getByRole('button', { name: 'Now' }));
+    fireEvent.click(screen.getByText('now-view-all-ws'));
+    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('all');
+    expect(window.location.search).toBe('?tab=workstreams&wsStatus=all');
+    fireEvent.click(screen.getByText('ws-status-done'));
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('done');
+    expect(window.location.search).toBe('?tab=workstreams&wsStatus=done');
+    fireEvent.click(screen.getByText('ws-status-active'));
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('active');
+    expect(window.location.search).toBe('?tab=workstreams');
+    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
     fireEvent.click(screen.getByText('now-go-inbox'));
     expect(screen.getByTestId('inbox-evals-view')).toBeInTheDocument();
 
@@ -1009,12 +1028,13 @@ describe('App', () => {
     window.history.replaceState(
       { navDepth: 3 },
       '',
-      '/?tab=workstreams&ws=ws-reloaded&wsMode=refs&scope=personal&inspect=mem.reload'
+      '/?tab=workstreams&ws=ws-reloaded&wsMode=refs&wsStatus=all&scope=personal&inspect=mem.reload'
     );
     const r1 = render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
     });
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('all');
     expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-reloaded');
     expect(screen.getByTestId('ws-mode')).toHaveTextContent('refs');
     expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.reload');
@@ -1059,8 +1079,8 @@ describe('App', () => {
     expect(screen.getByTestId('assets-init-id')).toHaveTextContent('ast_reloaded');
     rAssets.unmount();
 
-    // 4. Reload with unknown tab/wsMode/memMode falls back safely to defaults
-    window.history.replaceState({}, '', '/?tab=invalid&wsMode=invalid&memMode=invalid');
+    // 4. Reload with unknown tab/wsMode/wsStatus/memMode falls back safely to defaults
+    window.history.replaceState({}, '', '/?tab=invalid&wsMode=invalid&wsStatus=invalid&memMode=invalid');
     const r3 = render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();

@@ -31,7 +31,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, formatShortDate, formatUpdatedMeta } from '../lib/api';
-import { copyTextToClipboard, matchesTodoSearch } from '../lib/searchSuggestions';
+import { matchesTodoSearch } from '../lib/searchSuggestions';
 import {
   groupTodosByWorkstream,
   sortTodos,
@@ -211,7 +211,6 @@ export function NowDashboard({
   const [todoGroupMode, setTodoGroupMode] = useState<TodoGroupMode>('flat');
   const [collapsedTodoGroups, setCollapsedTodoGroups] = useState<Record<string, boolean>>({});
   const [todoSearch, setTodoSearch] = useState('');
-  const [copiedTodoId, setCopiedTodoId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<'all' | 'timeline' | 'learning' | 'memory'>('all');
 
   const [newTodoTitle, setNewTodoTitle] = useState('');
@@ -1142,18 +1141,6 @@ export function NowDashboard({
                             <Clock className="h-3 w-3" />
                             Updated {formatUpdatedMeta(t.updated_at).short}
                           </span>
-                          <button
-                            type="button"
-                            aria-label={`Copy todo ID ${t.id}`}
-                            title="Click to copy todo ID"
-                            onClick={() => {
-                              copyTextToClipboard(t.id);
-                              setCopiedTodoId(t.id);
-                            }}
-                            className="font-mono-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] hover:text-indigo-600"
-                          >
-                            {copiedTodoId === t.id ? `${t.id} · copied` : t.id}
-                          </button>
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-0.5">

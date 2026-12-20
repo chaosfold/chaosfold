@@ -22,7 +22,7 @@ Chaosfold gives Claude Code, Codex, Cursor, and Antigravity shared long-term mem
   </a>
 </p>
 <p align="center">
-  <sub>Click to watch the 60-second 1080p 60fps product demo on <a href="https://chaosfold.dev/demo">chaosfold.dev/demo</a> — Claude Code → Antigravity handoff in 5 words, 134-node Constellation, and 4-phase Dreaming.</sub>
+  <sub>Click to watch the 60-second 1080p 60fps product demo on <a href="https://chaosfold.dev/demo">chaosfold.dev/demo</a> — Codex → Antigravity handoff in 5 words, 134-node Constellation, and 4-phase Dreaming.</sub>
 </p>
 
 ---
@@ -128,6 +128,7 @@ chaosfold ui --open
 ### Default Privacy & Local-First Behavior
 - **100% local by default**: Everything stays under `~/.chaosfold`; Control Plane sync and Data Plane remote uploads are disabled out of the box (`mode = "local"`).
 - **Local transcript archive**: Installed hooks archive local session transcripts into `~/.chaosfold` for `/chaosfold-dream` offline consolidation; exclude any path via `[transcripts].exclude_paths` or disable via `enabled = false` in `~/.chaosfold/config.toml`.
+- **Quiet Stop hooks by default**: Casual Q&A stays silent while background transcript archiving and edit/retraction guards stay active (`[hooks] stop_nudge = "edits_only"` by default in `~/.chaosfold/config.toml`; set `"all"` for strict discussion nudges or `"off"` to silence all reminders).
 - **Automatic secret & `<private>` scrubbing**: Common credential tokens and `<private>...</private>` spans are stripped before persisting memories, todos, notes, and transcripts.
 - **Selective purge**: Delete any archived session anytime via `chaosfold purge-transcript <session_id>` or the Workbench UI.
 - **Clean uninstall**: Remove all host hooks, rules, and skills without touching third-party config via `chaosfold uninstall --claude --codex --cursor --antigravity`.

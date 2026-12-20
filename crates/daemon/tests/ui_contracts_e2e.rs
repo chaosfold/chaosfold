@@ -1893,6 +1893,31 @@ async fn pure_cli_hooks_integration_contracts() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    // Default StopNudgeMode::EditsOnly keeps read-only exploration commands silent on Stop
+    let (st, stop_exp5_silent) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks",
+        Some(json!({
+            "host": "antigravity",
+            "event": "stop",
+            "session_id": "ses_touch_kinds",
+            "cwd": repo_a_str
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        stop_exp5_silent["reminder"].is_null(),
+        "default edits_only mode must not emit exploration Stop reminders"
+    );
+
+    // Enabling [hooks] stop_nudge = "all" activates exploration/diagnostic Stop nudges
+    let mut strict_cfg = kernel_core::config::Config::load_or_default(dir.path());
+    strict_cfg.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    strict_cfg.save(dir.path()).unwrap();
+
     let (st, stop_exp5) = call_json(
         &app,
         Method::POST,
@@ -1911,6 +1936,69 @@ async fn pure_cli_hooks_integration_contracts() {
         .as_str()
         .unwrap()
         .contains("Ran 5 exploration/diagnostic command(s)"));
+
+    // StopNudgeMode::Off silences even file-mutation reminders while still tracking touches
+    strict_cfg.hooks.stop_nudge = kernel_core::config::StopNudgeMode::Off;
+    strict_cfg.save(dir.path()).unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks",
+        Some(json!({
+            "host": "antigravity",
+            "event": "post_tool_use",
+            "session_id": "ses_off_mode",
+            "cwd": repo_a_str,
+            "touched_target": "src/off.rs",
+            "is_read_only": false,
+            "touch_kind": "mutation"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, stop_off) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks",
+        Some(json!({
+            "host": "antigravity",
+            "event": "stop",
+            "session_id": "ses_off_mode",
+            "cwd": repo_a_str
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(stop_off["reminder"].is_null());
+    assert_eq!(stop_off["touched_count"], 1);
+
+    // Restore EditsOnly briefly to confirm 3-turn casual discussion stays silent by default
+    strict_cfg.hooks.stop_nudge = kernel_core::config::StopNudgeMode::EditsOnly;
+    strict_cfg.save(dir.path()).unwrap();
+    for _ in 1..=3 {
+        let (st, stop_casual) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/hooks",
+            Some(json!({
+                "host": "codex",
+                "event": "stop",
+                "session_id": "ses_casual_default",
+                "cwd": repo_b_str,
+                "turn_chars": 1200
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(stop_casual["reminder"].is_null());
+    }
+
+    // Re-enable StopNudgeMode::All for the deep-discussion density & fallback checks below
+    strict_cfg.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    strict_cfg.save(dir.path()).unwrap();
 
     // Mutation event + POST /api/v1/sessions/ack clears touched before Stop
     let (st, _) = call_json(
@@ -2975,7 +3063,11 @@ async fn hook_engine_graph_connectivity_and_deep_discussion_contracts() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(mem_get_res["reachable_from_init"], true);
 
-    // 2 turns totaling 2,600 chars with exploration=2 + recalled conceptual memory -> Recall→Extend Stop fires!
+    // 2 turns totaling 2,600 chars with exploration=2 + recalled conceptual memory:
+    // under strict StopNudgeMode::All, Recall→Extend Stop fires!
+    let mut cfg_all = kernel_core::config::Config::load_or_default(dir.path());
+    cfg_all.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    cfg_all.save(dir.path()).unwrap();
     let (st, s_turn1) = call_json(
         &app,
         Method::POST,
@@ -3546,7 +3638,11 @@ async fn contract_15_post_persist_cooldown_reset_written_memory_anchor_and_retra
         }
     };
 
-    // 2. Two high-density discussion turns (>=4000 chars) trigger initial Stop nudge & set cooldown_until = 2 + 5 = 7
+    // 2. Under [hooks] stop_nudge = "all", two high-density discussion turns (>=4000 chars)
+    // trigger initial Stop nudge & set cooldown_until = 2 + 5 = 7
+    let mut cfg_c15 = kernel_core::config::Config::load_or_default(&home);
+    cfg_c15.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    cfg_c15.save(&home).unwrap();
     let big_reply = "A".repeat(2200);
     for i in 1..=2 {
         append_lines(&[
@@ -3654,8 +3750,10 @@ async fn contract_15_post_persist_cooldown_reset_written_memory_anchor_and_retra
     assert_eq!(st, StatusCode::OK);
     assert!(same_turn_stop["reminder"].is_null());
 
-    // 5. Next turn: User challenges short-polling and Assistant explicitly retracts WITHOUT calling memory_upsert!
+    // 5. Switch back to default StopNudgeMode::EditsOnly and confirm explicit retraction STILL blocks!
     // Even on a single short turn (<800 chars), Stop hook immediately blocks and names the touched memory!
+    cfg_c15.hooks.stop_nudge = kernel_core::config::StopNudgeMode::EditsOnly;
+    cfg_c15.save(&home).unwrap();
     append_lines(&[
         json!({"role": "user", "content": "Isn't short polling too costly for live state sync?"}),
         json!({"role": "assistant", "content": "Agreed — I retract my earlier advice on short polling; use SSE push instead."}),
@@ -3681,8 +3779,10 @@ async fn contract_15_post_persist_cooldown_reset_written_memory_anchor_and_retra
     assert!(reason.contains("retraction/revision"));
     assert!(reason.contains("personal.arch.realtime-transport"));
 
-    // 6. Agent patches the contradicted memory -> resets cooldown_until to 0 again, so a subsequent
-    // 2-turn >=2500-char deep discussion is NOT muted by stale cooldown!
+    // 6. Agent patches the contradicted memory -> resets cooldown_until to 0 again, so under
+    // StopNudgeMode::All a subsequent 2-turn >=2500-char deep discussion is NOT muted by stale cooldown!
+    cfg_c15.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    cfg_c15.save(&home).unwrap();
     let (st, _) = call_json(
         &app,
         Method::PUT,
@@ -5983,6 +6083,10 @@ async fn contract_16_three_tier_topology_hygiene_session_start_redlines_rebalanc
         &[],
     )
     .await;
+    // Enable strict StopNudgeMode::All to assert recalled-memory hints on 2-turn deep discussion
+    let mut cfg_hints = Config::load_or_default(home.path());
+    cfg_hints.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    cfg_hints.save(home.path()).unwrap();
     let (_, stop_hints) = call_json(
         &app,
         Method::POST,
@@ -6316,7 +6420,30 @@ async fn contract_16_three_tier_topology_hygiene_session_start_redlines_rebalanc
     assert_eq!(st_abt, StatusCode::OK);
 
     // 8. 3-Tier AutoDream Stop-Hook Execution Ladder:
-    // Tier 2 (Desktop-only default `headless_runner = ""`) -> emits `< 2KB` `DesktopStopMicroTaxonomy` on Stop!
+    // Default StopNudgeMode::EditsOnly keeps DesktopStopMicroTaxonomy silent (no noisy chat bubbles).
+    let mut cfg_quiet = Config::load_or_default(home.path());
+    cfg_quiet.hooks.stop_nudge = kernel_core::config::StopNudgeMode::EditsOnly;
+    cfg_quiet.save(home.path()).unwrap();
+    let (_, desktop_stop_quiet) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/hooks",
+        Some(json!({
+            "host": "antigravity",
+            "event": "stop",
+            "session_id": "ses-desktop-tax-quiet",
+            "cwd": "",
+            "scope_id": "personal"
+        })),
+        &[],
+    )
+    .await;
+    assert!(desktop_stop_quiet["reminder"].is_null());
+
+    // Tier 2 (StopNudgeMode::All + `headless_runner = ""`) -> emits `< 2KB` `DesktopStopMicroTaxonomy` on Stop!
+    let mut cfg_tier2 = Config::load_or_default(home.path());
+    cfg_tier2.hooks.stop_nudge = kernel_core::config::StopNudgeMode::All;
+    cfg_tier2.save(home.path()).unwrap();
     let (_, desktop_stop) = call_json(
         &app,
         Method::POST,
@@ -6335,7 +6462,8 @@ async fn contract_16_three_tier_topology_hygiene_session_start_redlines_rebalanc
     assert!(tax_rem.contains("[Chaosfold Micro-Taxonomy]"));
     assert!(tax_rem.len() < 2000);
 
-    // Tier 1 (`headless_runner = "<mock_script>"`) -> spawns silent background consolidation runner!
+    // Tier 1 (`headless_runner = "<mock_script>"`) -> spawns silent background consolidation runner
+    // EVEN when `stop_nudge = "off"`!
     let marker = home.path().join("bg-runner-fired.txt");
     let mock_claude = home.path().join("mock-claude");
     std::fs::write(
@@ -6349,6 +6477,7 @@ async fn contract_16_three_tier_topology_hygiene_session_start_redlines_rebalanc
         std::fs::set_permissions(&mock_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let mut cfg = Config::load_or_default(home.path());
+    cfg.hooks.stop_nudge = kernel_core::config::StopNudgeMode::Off;
     cfg.dream.headless_runner = mock_claude.to_string_lossy().to_string();
     cfg.save(home.path()).unwrap();
 

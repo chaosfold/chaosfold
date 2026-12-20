@@ -449,6 +449,29 @@ pub struct SpaceConfig {
     pub data_plane: DataPlaneConfig,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StopNudgeMode {
+    /// Default: silence casual discussion, read-only exploration, and desktop micro-taxonomy
+    /// bubbles; only nudge on unpersisted file edits, explicit memory retractions, or unlinked
+    /// datasets/views. Background transcript ingest, citation flush, and headless auto-dream
+    /// always remain active.
+    #[default]
+    EditsOnly,
+    /// Strict mode: enable all Stop Hook nudges including exploration, deep chat, and desktop
+    /// micro-taxonomy reminders.
+    All,
+    /// Fully silent Stop Hook: never emit blocking chat reminders (background transcript ingest,
+    /// citation flush, and headless auto-dream still run normally).
+    Off,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub stop_nudge: StopNudgeMode,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_http_port")]
@@ -469,6 +492,8 @@ pub struct Config {
     pub max_cache_gb: u64,
     #[serde(default)]
     pub mounts: BTreeMap<String, MountConfig>,
+    #[serde(default)]
+    pub hooks: HooksConfig,
     #[serde(default)]
     pub transcripts: TranscriptsConfig,
     #[serde(default)]
@@ -517,6 +542,7 @@ impl Default for Config {
             wal_seal_idle_secs: default_wal_seal_idle_secs(),
             max_cache_gb: default_max_cache_gb(),
             mounts: BTreeMap::new(),
+            hooks: HooksConfig::default(),
             transcripts: TranscriptsConfig::default(),
             dream: DreamConfig::default(),
             scope_mode: ScopeMode::default(),
@@ -556,6 +582,7 @@ impl Config {
             wal_seal_idle_secs: self.wal_seal_idle_secs,
             max_cache_gb: self.max_cache_gb,
             mounts: sp.mounts,
+            hooks: self.hooks.clone(),
             transcripts: self.transcripts.clone(),
             dream: self.dream.clone(),
             scope_mode: sp.scope_mode.unwrap_or(self.scope_mode),
@@ -848,6 +875,7 @@ pub(crate) mod tests {
         assert_eq!(def.wal_seal_idle_secs, 300);
         assert_eq!(def.max_cache_gb, 20);
         assert!(def.mounts.is_empty());
+        assert_eq!(def.hooks.stop_nudge, StopNudgeMode::EditsOnly);
 
         let base = std::env::temp_dir().join(format!("cf-cfg-test-{}", crate::models::new_ulid()));
         std::fs::create_dir_all(&base).unwrap();
@@ -870,6 +898,8 @@ pub(crate) mod tests {
 backend = "s3"
 bucket = "bkt"
 
+[hooks]
+
 [transcripts]
 
 [dream]
@@ -884,6 +914,7 @@ bucket = "bkt"
         assert_eq!(loaded.http_port, DEFAULT_HTTP_PORT);
         assert_eq!(loaded.mounts["data"].access_mode, "read_only");
         assert_eq!(loaded.mounts["data"].bucket, "bkt");
+        assert_eq!(loaded.hooks.stop_nudge, StopNudgeMode::EditsOnly);
         assert!(loaded.transcripts.enabled);
         assert_eq!(loaded.transcripts.max_turn_chars, 32_768);
         assert_eq!(loaded.dream.nudge_min_sessions, 5);
@@ -922,13 +953,19 @@ bucket = "bkt"
         to_save.sync.encryption = SyncEncryptionMode::XChaCha20Poly1305;
         to_save.sync.git.url = "https://github.com/example/memory-sync.git".into();
         to_save.data_plane.transcript_encryption = TranscriptEncryptionMode::XChaCha20Poly1305;
+        to_save.hooks.stop_nudge = StopNudgeMode::All;
         to_save.save(&base).unwrap();
         let reloaded = Config::load_or_default(&base);
         assert!(reloaded.sync.enabled);
         assert_eq!(reloaded.sync.backend, "git");
         assert_eq!(reloaded.sync.encryption, SyncEncryptionMode::XChaCha20Poly1305);
         assert_eq!(reloaded.data_plane.transcript_encryption, TranscriptEncryptionMode::XChaCha20Poly1305);
+        assert_eq!(reloaded.hooks.stop_nudge, StopNudgeMode::All);
         assert_eq!(reloaded.sync.git.url, "https://github.com/example/memory-sync.git");
+
+        to_save.hooks.stop_nudge = StopNudgeMode::Off;
+        to_save.save(&base).unwrap();
+        assert_eq!(Config::load_or_default(&base).hooks.stop_nudge, StopNudgeMode::Off);
 
         let _ = std::fs::remove_dir_all(&base);
         restore_env("HOSTNAME", prev_host);
@@ -1237,6 +1274,11 @@ bucket = "bkt"
         assert_eq!(
             cfg.effective_for_space("corp").allowed_hosts,
             cfg.allowed_hosts
+        );
+        cfg.hooks.stop_nudge = StopNudgeMode::Off;
+        assert_eq!(
+            cfg.effective_for_space("corp").hooks.stop_nudge,
+            StopNudgeMode::Off
         );
     }
 }

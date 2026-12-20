@@ -32,7 +32,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, ApiError, formatBytes, formatShortDate, formatUpdatedMeta } from '../lib/api';
-import { copyTextToClipboard, matchesTodoSearch } from '../lib/searchSuggestions';
+import { matchesTodoSearch } from '../lib/searchSuggestions';
 import { sortTodos, todoPriorityBadgeClass, type TodoSortMode } from '../lib/todoSort';
 import {
   buildSidebarWorkstreamGroups,
@@ -84,11 +84,13 @@ import {
 interface WorkstreamsViewProps {
   initialSlug?: string | null;
   initialMode?: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views';
+  initialStatusFilter?: 'active' | 'done' | 'all';
   refreshTick: number;
   onSelectWorkstream?: (
     slug: string,
     mode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views'
   ) => void;
+  onStatusFilterChange?: (status: 'active' | 'done' | 'all') => void;
   onOpenMemory: (key: string) => void;
   onOpenAsset?: (assetId: string) => void;
 }
@@ -251,8 +253,10 @@ function buildUnifiedTimeline(
 export function WorkstreamsView({
   initialSlug,
   initialMode = 'overview',
+  initialStatusFilter = 'active',
   refreshTick,
   onSelectWorkstream,
+  onStatusFilterChange,
   onOpenMemory,
   onOpenAsset,
 }: WorkstreamsViewProps) {
@@ -260,7 +264,9 @@ export function WorkstreamsView({
   onSelectWsRef.current = onSelectWorkstream;
   const [list, setList] = useState<WorkstreamSummary[]>([]);
   const [search, setSearch] = useState('');
-  const [wsStatusFilter, setWsStatusFilter] = useState<'active' | 'done' | 'all'>('active');
+  const [wsStatusFilter, setWsStatusFilter] = useState<'active' | 'done' | 'all'>(
+    initialStatusFilter
+  );
   const [sortBy, setSortBy] = useState<'recent' | 'refs'>('recent');
   const [selectedSlug, setSelectedSlug] = useState<string | null>(initialSlug ?? null);
   const [tab, setTab] = useState<'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views'>(
@@ -334,7 +340,6 @@ export function WorkstreamsView({
   const [wsTodoFilter, setWsTodoFilter] = useState<'open' | 'blocked' | 'done' | 'all'>('open');
   const [wsTodoSort, setWsTodoSort] = useState<TodoSortMode>('recent');
   const [wsTodoSearch, setWsTodoSearch] = useState('');
-  const [copiedTodoId, setCopiedTodoId] = useState<string | null>(null);
 
   const [modalTodo, setModalTodo] = useState<{ id: string; mode: TodoModalMode } | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState<boolean>(() => Boolean(initialSlug));
@@ -440,6 +445,10 @@ export function WorkstreamsView({
       setTab(initialMode);
     }
   }, [initialSlug, initialMode]);
+
+  useEffect(() => {
+    setWsStatusFilter(initialStatusFilter);
+  }, [initialStatusFilter]);
 
   useEffect(() => {
     if (selectedSlug) {
@@ -839,7 +848,11 @@ export function WorkstreamsView({
           <select
             aria-label="Filter workstreams by status"
             value={wsStatusFilter}
-            onChange={(e) => setWsStatusFilter(e.target.value as 'active' | 'done' | 'all')}
+            onChange={(e) => {
+              const next = e.target.value as 'active' | 'done' | 'all';
+              setWsStatusFilter(next);
+              onStatusFilterChange?.(next);
+            }}
             className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px]"
           >
             <option value="active">Status: Active</option>
@@ -2080,18 +2093,6 @@ export function WorkstreamsView({
                                     <Clock className="h-2.5 w-2.5 shrink-0" />
                                     Updated {formatUpdatedMeta(t.updated_at).short}
                                   </span>
-                                  <button
-                                    type="button"
-                                    aria-label={`Copy todo ID ${t.id}`}
-                                    title="Click to copy todo ID"
-                                    onClick={() => {
-                                      copyTextToClipboard(t.id);
-                                      setCopiedTodoId(t.id);
-                                    }}
-                                    className="font-mono-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] hover:text-indigo-600"
-                                  >
-                                    {copiedTodoId === t.id ? `${t.id} · copied` : t.id}
-                                  </button>
                                 </div>
                               </div>
                               <div className="flex shrink-0 items-center gap-1">

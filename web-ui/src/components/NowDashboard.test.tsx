@@ -1261,7 +1261,7 @@ describe('NowDashboard (Execution Cockpit)', () => {
     ).toBeTruthy();
   });
 
-  it('filters todos by exact tod_* ID and copies ID while preserving filter across SSE refreshTick', async () => {
+  it('filters todos by exact tod_* ID without cluttering cards with raw IDs and preserves filter across SSE refreshTick', async () => {
     const targetTodo = makeTodo({
       id: 'tod_01DEMO00000000000000000001',
       title: 'checkout_api BatchFetch parallel read',
@@ -1273,8 +1273,6 @@ describe('NowDashboard (Execution Cockpit)', () => {
       workstream_id: null,
     });
     listTodosSpy.mockResolvedValue({ todos: [targetTodo, otherTodo] });
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
 
     const { rerender } = render(
       <NowDashboard
@@ -1290,16 +1288,13 @@ describe('NowDashboard (Execution Cockpit)', () => {
       expect(screen.getByText('checkout_api BatchFetch parallel read')).toBeInTheDocument();
     });
 
+    // Raw tod_* IDs are intentionally hidden from compact inline cards
+    expect(screen.queryByText('tod_01DEMO00000000000000000001')).not.toBeInTheDocument();
+
     const filterInput = screen.getByLabelText('Filter todos');
     fireEvent.change(filterInput, { target: { value: 'tod_01DEMO00000000000000000001' } });
     expect(screen.getByText('checkout_api BatchFetch parallel read')).toBeInTheDocument();
     expect(screen.queryByText('Rotate staging TLS certs')).not.toBeInTheDocument();
-
-    // Click ID badge copies exact ID
-    const copyBtn = screen.getByLabelText('Copy todo ID tod_01DEMO00000000000000000001');
-    fireEvent.click(copyBtn);
-    expect(writeText).toHaveBeenCalledWith('tod_01DEMO00000000000000000001');
-    expect(copyBtn).toHaveTextContent('tod_01DEMO00000000000000000001 · copied');
 
     // Live SSE refreshTick preserves active todo filter
     rerender(
@@ -1316,7 +1311,6 @@ describe('NowDashboard (Execution Cockpit)', () => {
     });
     expect(filterInput).toHaveValue('tod_01DEMO00000000000000000001');
     expect(screen.queryByText('Rotate staging TLS certs')).not.toBeInTheDocument();
-    vi.unstubAllGlobals();
   });
 
   it('toggles between Flat (default) and By Stream collapsible todo grouping and preserves state across SSE refreshTick', async () => {

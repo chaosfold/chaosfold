@@ -2122,10 +2122,10 @@ describe('WorkstreamsView', () => {
     expect(screen.getAllByText('Retired Done')[0].closest('aside')).not.toHaveClass('hidden');
   });
 
-  it('filters workstream todos by tod_* ID, copies ID, preserves filter across SSE, and resets on workstream switch', async () => {
+  it('filters workstream todos by tod_* ID without cluttering cards with raw IDs, respects initialStatusFilter, preserves filter across SSE, and resets on workstream switch', async () => {
     const wsList = [
       makeSummary({ id: 'ws-a', slug: 'alpha', title: 'Alpha Stream' }),
-      makeSummary({ id: 'ws-b', slug: 'beta', title: 'Beta Stream' }),
+      makeSummary({ id: 'ws-b', slug: 'beta', title: 'Beta Stream', status: 'completed' }),
     ];
     vi.spyOn(api, 'listWorkstreams').mockResolvedValue({ workstreams: wsList });
     vi.spyOn(api, 'graphOverview').mockResolvedValue({
@@ -2182,31 +2182,52 @@ describe('WorkstreamsView', () => {
       learnings_total: 0,
       timeline: [],
     }));
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const onStatusFilterChange = vi.fn();
 
-    const { rerender } = render(<WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    const { rerender } = render(
+      <WorkstreamsView
+        initialStatusFilter="all"
+        onStatusFilterChange={onStatusFilterChange}
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+      />
+    );
 
     await waitFor(() => {
       expect(screen.getByText('checkout_api BatchFetch read')).toBeInTheDocument();
     });
+    expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('all');
+    expect(screen.getByText('Beta Stream')).toBeInTheDocument();
+    expect(screen.queryByText('tod_01DEMO00000000000000000001')).not.toBeInTheDocument();
 
     const input = screen.getByLabelText('Filter workstream todos');
     fireEvent.change(input, { target: { value: 'tod_01DEMO00000000000000000001' } });
     expect(screen.getByText('checkout_api BatchFetch read')).toBeInTheDocument();
     expect(screen.queryByText('Secondary cleanup task')).not.toBeInTheDocument();
 
-    const copyBtn = screen.getByLabelText('Copy todo ID tod_01DEMO00000000000000000001');
-    fireEvent.click(copyBtn);
-    expect(writeText).toHaveBeenCalledWith('tod_01DEMO00000000000000000001');
-    expect(copyBtn).toHaveTextContent('tod_01DEMO00000000000000000001 · copied');
-
-    // Live SSE refreshTick preserves workstream todo filter
-    rerender(<WorkstreamsView refreshTick={1} onOpenMemory={vi.fn()} />);
+    // Live SSE refreshTick preserves both workstream status filter and todo filter
+    rerender(
+      <WorkstreamsView
+        initialStatusFilter="all"
+        onStatusFilterChange={onStatusFilterChange}
+        refreshTick={1}
+        onOpenMemory={vi.fn()}
+      />
+    );
     await waitFor(() => {
       expect(detailSpy).toHaveBeenCalledTimes(2);
     });
     expect(input).toHaveValue('tod_01DEMO00000000000000000001');
+    expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('all');
+
+    // Explicit status change propagates to parent callback
+    fireEvent.change(screen.getByLabelText('Filter workstreams by status'), {
+      target: { value: 'done' },
+    });
+    expect(onStatusFilterChange).toHaveBeenCalledWith('done');
+    fireEvent.change(screen.getByLabelText('Filter workstreams by status'), {
+      target: { value: 'all' },
+    });
 
     // Explicit workstream switch resets todo filter
     fireEvent.click(screen.getByText('Beta Stream').closest('button')!);
@@ -2214,7 +2235,6 @@ describe('WorkstreamsView', () => {
       expect(detailSpy).toHaveBeenCalledWith('beta');
       expect(screen.getByLabelText('Filter workstream todos')).toHaveValue('');
     });
-    vi.unstubAllGlobals();
   });
 
   it('reloads workstream sidebar when creating or reopening a todo auto-reopens a closed workstream', async () => {

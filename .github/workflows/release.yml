@@ -23,7 +23,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
@@ -39,6 +39,8 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -115,12 +117,24 @@ jobs:
           }
           trap cleanup EXIT
 
-          # 1. Verify archive checksum and extract shipped binary
+          # 1. Verify archive checksum, extract shipped binary, and verify target architecture
           (cd dist-out && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "chaosfold-${TARGET}.tar.xz.sha256"; else shasum -a 256 -c "chaosfold-${TARGET}.tar.xz.sha256"; fi)
           mkdir -p "${SMOKE_DIR}/extract"
           tar -xf "$ARCHIVE" -C "${SMOKE_DIR}/extract"
           SMOKE_BIN="${SMOKE_DIR}/extract/chaosfold"
           test -x "$SMOKE_BIN"
+          file "$SMOKE_BIN"
+          RUN_SH=(sh)
+          if [ "$(uname -s)" = "Darwin" ] && [ "$TARGET" = "x86_64-apple-darwin" ]; then
+            file "$SMOKE_BIN" | grep -q 'x86_64'
+            if [ "$(uname -m)" = "arm64" ]; then
+              if ! arch -x86_64 uname -m 2>/dev/null | grep -q 'x86_64'; then
+                softwareupdate --install-rosetta --agree-to-license
+              fi
+              arch -x86_64 uname -m | grep -q 'x86_64'
+              RUN_SH=(arch -x86_64 sh)
+            fi
+          fi
 
           # 2. Verify dynamic library cleanliness (no accidental runner/brew/OpenSSL/SQLite dynamic deps)
           if [ "$(uname -s)" = "Darwin" ]; then
@@ -189,8 +203,8 @@ jobs:
             done
           fi
 
-          # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh on macOS)
-          sh -n scripts/install.sh
+          # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh/Rosetta x86_64 on macOS)
+          "${RUN_SH[@]}" -n scripts/install.sh
           mkdir -p "${SMOKE_DIR}/srv/releases/latest/download"
           cp "$ARCHIVE" "$SHA_FILE" "${SMOKE_DIR}/srv/releases/latest/download/"
           HTTP_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -203,7 +217,7 @@ jobs:
           CHAOSFOLD_RELEASE_BASE_URL="http://127.0.0.1:${HTTP_PORT}" \
           CHAOSFOLD_INSTALL_DIR="${SMOKE_DIR}/installed-bin" \
           CHAOSFOLD_HOME="${SMOKE_DIR}/install-home" \
-            sh scripts/install.sh
+            "${RUN_SH[@]}" scripts/install.sh
           "${SMOKE_DIR}/installed-bin/chaosfold" --version
           echo "All packaged binary & installer smoke checks passed for ${TARGET}!"
 
@@ -325,11 +339,13 @@ jobs:
               bin.install "chaosfold"
             end
 
-            service do
-              run [opt_bin/"chaosfold", "serve"]
-              keep_alive true
-              log_path var/"log/chaosfold.log"
-              error_log_path var/"log/chaosfold.log"
+            def caveats
+              <<~EOS
+                Connect your coding agents:
+                  chaosfold install --claude --codex --cursor --antigravity
+                Or try a disposable Workbench with zero system changes:
+                  chaosfold demo
+              EOS
             end
 
             test do
