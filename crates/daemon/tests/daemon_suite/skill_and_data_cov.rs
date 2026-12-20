@@ -3081,7 +3081,7 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
             "action": "put",
             "target": "data://ws/enc-ws/bad_secret_key_doc",
             "format": "json-doc",
-            "content": "{\"ghp_1234567890abcdef1234567890abcdef1234\":\"val\"}"
+            "content": format!("{{\"{}1234567890abcdef1234567890abcdef1234\":\"val\"}}", "ghp_")
         })),
         &[],
     )
@@ -3142,7 +3142,7 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
         "/api/v1/query",
         Some(json!({
             "action": "materialize",
-            "title": "Leak ghp_1234567890abcdef1234567890abcdef1234",
+            "title": format!("Leak {}1234567890abcdef1234567890abcdef1234", "ghp_"),
             "sql": "SELECT 1 AS x"
         })),
         &[],

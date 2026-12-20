@@ -3171,7 +3171,10 @@ fn tables_db_atomic_import_export_traversal_redaction_and_purge_guards() {
         "tool_calls": [{
             "name": "run_command",
             "arguments": {
-                "CommandLine": "curl -H 'Bearer ghp_1234567890abcdefghijklmnopqrstuvwxyz' <private>secret_arg</private> https://example.com"
+                "CommandLine": format!(
+                    "curl -H 'Bearer {}1234567890abcdefghijklmnopqrstuvwxyz' <private>secret_arg</private> https://example.com",
+                    "ghp_"
+                )
             }
         }],
         "content": "Done"

@@ -1145,14 +1145,14 @@ fn install_summary_formatting_and_ansi_color_resolution() {
             target: "/tmp/bundle".into(),
             file_count: None,
             bin: None,
-            notice: Some("Restart Codex Desktop".into()),
+            notices: vec!["Restart Codex Desktop".into()],
         },
         InstallSummaryEntry {
             host: "Claude Code",
             target: "/tmp/claude".into(),
             file_count: Some(1),
             bin: None,
-            notice: None,
+            notices: Vec::new(),
         },
     ];
     let plain_nobin = format_install_summary(&no_bin_entries, false);
@@ -1167,7 +1167,7 @@ fn install_summary_formatting_and_ansi_color_resolution() {
         target: "/tmp/cursor".into(),
         file_count: Some(4),
         bin: Some("/usr/local/bin/chaosfold".into()),
-        notice: None,
+        notices: Vec::new(),
     }];
     let colored = format_install_summary(&with_bin_entries, true);
     assert!(colored.contains("\x1b[1;32m✓\x1b[0m"));
@@ -1283,4 +1283,180 @@ fn homebrew_stable_bin_resolution_and_noop_unchanged_hook_writes() {
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
         .collect();
     assert!(conflict_tmp.is_empty());
+}
+
+#[test]
+fn codex_config_preserves_desktop_hook_trust_state_and_emits_custom_env_gui_notices() {
+    use kernel_cli::installer::{
+        custom_host_dir_gui_notice, install_codex_global_with, uninstall_codex_global,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Fresh install writes clean `[features] # chaosfold` without `# chaosfold:start/end` markers
+    //    so Codex Desktop's `toml_edit` can never insert `[hooks.state.*]` inside a marker range.
+    let fresh = tmp.path().join("codex-fresh");
+    install_codex_global_with(Some(&fresh), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let fresh_cfg = fs::read_to_string(fresh.join("config.toml")).unwrap();
+    assert!(!fresh_cfg.contains("# chaosfold:start"));
+    assert!(!fresh_cfg.contains("# chaosfold:end"));
+    assert!(fresh_cfg.contains("[features] # chaosfold"));
+    assert!(fresh_cfg.contains("hooks = true # chaosfold"));
+
+    // User adds another feature key under `[features] # chaosfold` -> uninstall keeps `[features]` + user key!
+    fs::write(
+        fresh.join("config.toml"),
+        format!("{}multi_agent = true\n", fresh_cfg),
+    )
+    .unwrap();
+    uninstall_codex_global(Some(&fresh)).unwrap();
+    let kept_user_feat = fs::read_to_string(fresh.join("config.toml")).unwrap();
+    assert!(kept_user_feat.contains("[features] # chaosfold"));
+    assert!(kept_user_feat.contains("multi_agent = true"));
+    assert!(!kept_user_feat.contains("hooks = true # chaosfold"));
+
+    // 2. Regression: Codex Desktop inserted `[hooks.state."..."]` INSIDE legacy
+    //    `# chaosfold:start` .. `# chaosfold:end` markers -> reinstall MUST NOT touch config.toml
+    //    and uninstall MUST preserve all `[hooks.state."..."]` trust tables!
+    let desktop = tmp.path().join("codex-desktop-trust");
+    fs::create_dir_all(&desktop).unwrap();
+    let desktop_cfg_before = "\
+model = \"gpt-5\"
+
+# chaosfold:start
+[features]
+hooks = true
+
+[hooks.state.\"/Users/demo/.codex/hooks.json:session_start:0:0\"]
+trusted_hash = \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+
+[hooks.state.\"/Users/demo/.codex/hooks.json:stop:0:0\"]
+trusted_hash = \"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
+# chaosfold:end
+";
+    fs::write(desktop.join("config.toml"), desktop_cfg_before).unwrap();
+    install_codex_global_with(Some(&desktop), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let desktop_cfg_after_install = fs::read_to_string(desktop.join("config.toml")).unwrap();
+    assert_eq!(
+        desktop_cfg_after_install, desktop_cfg_before,
+        "reinstall must leave config.toml untouched when features.hooks = true and no legacy MCP exists"
+    );
+
+    uninstall_codex_global(Some(&desktop)).unwrap();
+    let desktop_cfg_after_un = fs::read_to_string(desktop.join("config.toml")).unwrap();
+    let parsed_un: toml::Value = toml::from_str(&desktop_cfg_after_un).unwrap();
+    assert_eq!(parsed_un["model"].as_str(), Some("gpt-5"));
+    assert!(parsed_un.get("features").is_none());
+    assert!(parsed_un["hooks"]["state"].as_table().unwrap().len() == 2);
+    assert!(!desktop_cfg_after_un.contains("# chaosfold:start"));
+    assert!(!desktop_cfg_after_un.contains("# chaosfold:end"));
+
+    // Leading-blank-line cleanup (when legacy block starts at top of config.toml) +
+    // trailing-blank-line cleanup (when `[features] # chaosfold` sits at bottom after blank line) +
+    // prefix-only AGENTS.md strip on uninstall.
+    let lead_dir = tmp.path().join("codex-leading-blank");
+    fs::create_dir_all(&lead_dir).unwrap();
+    fs::write(
+        lead_dir.join("config.toml"),
+        "# chaosfold:start\n[features]\nhooks = true\n\n[hooks.state.\"/Users/demo/.codex/hooks.json:stop:0:0\"]\ntrusted_hash = \"sha256:dddd\"\n# chaosfold:end\n",
+    )
+    .unwrap();
+    uninstall_codex_global(Some(&lead_dir)).unwrap();
+    let lead_after = fs::read_to_string(lead_dir.join("config.toml")).unwrap();
+    assert!(lead_after.starts_with("[hooks.state."));
+
+    let trail_dir = tmp.path().join("codex-trailing-blank");
+    fs::create_dir_all(&trail_dir).unwrap();
+    fs::write(trail_dir.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+    fs::write(trail_dir.join("AGENTS.md"), "# Prefix Only\n").unwrap();
+    install_codex_global_with(Some(&trail_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    uninstall_codex_global(Some(&trail_dir)).unwrap();
+    assert_eq!(
+        fs::read_to_string(trail_dir.join("config.toml")).unwrap(),
+        "model = \"gpt-5\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(trail_dir.join("AGENTS.md")).unwrap(),
+        "# Prefix Only\n"
+    );
+
+    // Reversed HTML comment markers in AGENTS.md -> strip_marked_block leaves file untouched
+    let rev_agents = format!("<!-- {0}:end -->\n# Keep\n<!-- {0}:start -->\n", PLUGIN_NAME);
+    fs::write(trail_dir.join("AGENTS.md"), &rev_agents).unwrap();
+    uninstall_codex_global(Some(&trail_dir)).unwrap();
+    assert_eq!(
+        fs::read_to_string(trail_dir.join("AGENTS.md")).unwrap(),
+        rev_agents
+    );
+
+    // 3. Legacy `[mcp_servers.chaosfold]` + `[hooks.state.*]` inside `# chaosfold:start..end`:
+    //    strips ONLY `[mcp_servers.chaosfold]` while keeping `[hooks.state.*]` and enabling hooks!
+    let legacy = tmp.path().join("codex-legacy-mcp");
+    fs::create_dir_all(&legacy).unwrap();
+    let legacy_cfg = "\
+model = \"gpt-5\"
+
+# chaosfold:start
+[mcp_servers.chaosfold]
+command = \"chaosfold\"
+args = [\"mcp\"]
+
+[hooks.state.\"/Users/demo/.codex/hooks.json:stop:0:0\"]
+trusted_hash = \"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"
+# chaosfold:end
+";
+    fs::write(legacy.join("config.toml"), legacy_cfg).unwrap();
+    install_codex_global_with(Some(&legacy), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let legacy_after = fs::read_to_string(legacy.join("config.toml")).unwrap();
+    let parsed_leg: toml::Value = toml::from_str(&legacy_after).unwrap();
+    assert!(parsed_leg.get("mcp_servers").is_none());
+    assert_eq!(parsed_leg["features"]["hooks"].as_bool(), Some(true));
+    assert!(parsed_leg["hooks"]["state"].as_table().unwrap().len() == 1);
+
+    // 4. `custom_host_dir_gui_notice` + end-to-end CLI notice for custom CLAUDE_CONFIG_DIR / CODEX_HOME / CURSOR_CONFIG_DIR
+    let fake_home = tmp.path().join("fake-home");
+    let def_codex = fake_home.join(".codex");
+    let def_claude = fake_home.join(".claude");
+    let def_cursor = fake_home.join(".cursor");
+    let custom_codex = tmp.path().join("custom-codex");
+    let custom_claude = tmp.path().join("custom-claude");
+    let custom_cursor = tmp.path().join("custom-cursor");
+    // When default dir does not exist yet or matches installed_dir -> None
+    assert_eq!(
+        custom_host_dir_gui_notice("Codex", "CODEX_HOME", "--codex", &def_codex, &def_codex),
+        None
+    );
+    assert_eq!(
+        custom_host_dir_gui_notice("Codex", "CODEX_HOME", "--codex", &custom_codex, &def_codex),
+        None
+    );
+    // Once default dirs exist -> CLI emits GUI notice under `! Next steps:`
+    fs::create_dir_all(&def_codex).unwrap();
+    fs::create_dir_all(&def_claude).unwrap();
+    fs::create_dir_all(&def_cursor).unwrap();
+    let cf_home = tmp.path().join("cf-home");
+    let out = Command::new(env!("CARGO_BIN_EXE_chaosfold"))
+        .args([
+            "--home",
+            cf_home.to_str().unwrap(),
+            "install",
+            "--claude",
+            "--codex",
+            "--cursor",
+        ])
+        .env("HOME", &fake_home)
+        .env("CLAUDE_CONFIG_DIR", &custom_claude)
+        .env("CODEX_HOME", &custom_codex)
+        .env("CURSOR_CONFIG_DIR", &custom_cursor)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("CLAUDE_CONFIG_DIR"));
+    assert!(stdout.contains("CODEX_HOME"));
+    assert!(stdout.contains("CURSOR_CONFIG_DIR"));
 }

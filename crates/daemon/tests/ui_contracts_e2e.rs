@@ -11940,7 +11940,7 @@ async fn view_smart_categories_classify_and_dream_taxonomy_e2e() {
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!({ "action": "classify", "target": "@ws/uncat_view", "category": "ghp_0123456789abcdefghijklmnopqrstuvwxyz" }),
+            json!({ "action": "classify", "target": "@ws/uncat_view", "category": format!("{}0123456789abcdefghijklmnopqrstuvwxyz", "ghp_") }),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {

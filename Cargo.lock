@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-daemon"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-data"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-hooks"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "kernel-core",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-search"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-sync"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-uds"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "bytes",

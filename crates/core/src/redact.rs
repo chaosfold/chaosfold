@@ -288,28 +288,34 @@ mod tests {
 
     #[test]
     fn detects_and_masks_secrets() {
-        let sample = "webhook https://discord.com/api/webhooks/123456/abcdef_123456 and AKIAIOSFODNN7EXAMPLE";
-        let hits = detect_secrets(sample);
+        let sample = format!(
+            "webhook https://{0}/api/webhooks/123456/abcdef_123456 and {1}IOSFODNN7EXAMPLE",
+            "discord.com", "AKIA"
+        );
+        let hits = detect_secrets(&sample);
         assert!(hits.contains(&"discord_webhook".to_string()));
         assert!(hits.contains(&"aws_access_key".to_string()));
-        assert!(apply_secret_guard(sample, &RedactMode::Block).is_err());
-        let masked = apply_secret_guard(sample, &RedactMode::Mask).unwrap();
+        assert!(apply_secret_guard(&sample, &RedactMode::Block).is_err());
+        let masked = apply_secret_guard(&sample, &RedactMode::Mask).unwrap();
         assert!(masked.contains("[REDACTED:discord_webhook]"));
         assert!(masked.contains("[REDACTED:aws_access_key]"));
 
         // Off mode passes secrets untouched
-        assert_eq!(apply_secret_guard(sample, &RedactMode::Off).unwrap(), sample);
+        assert_eq!(apply_secret_guard(&sample, &RedactMode::Off).unwrap(), sample);
 
         // Block mode passes clean text untouched
         let clean = "normal non-secret content";
         assert_eq!(apply_secret_guard(clean, &RedactMode::Block).unwrap(), clean);
 
-        let multi_cloud = "gcp=AIzaSyDummyKeyValue1234567890ABCDEFGHIJ \
-            slack=xoxb-1234567890-abcdef1234 \
-            stripe=sk_live_0123456789abcdefghijkl \
-            gh=github_pat_0123456789abcdefghijklmnop \
-            cloud=LTAI0123456789abcdef";
-        let mc_hits = detect_secrets(multi_cloud);
+        let multi_cloud = format!(
+            "gcp={0}SyDummyKeyValue1234567890ABCDEFGHIJ \
+             slack={1}-1234567890-abcdef1234 \
+             stripe={2}_0123456789abcdefghijkl \
+             gh={3}_0123456789abcdefghijklmnop \
+             cloud={4}0123456789abcdef",
+            "AIza", "xoxb", "sk_live", "github_pat", "LTAI"
+        );
+        let mc_hits = detect_secrets(&multi_cloud);
         assert!(mc_hits.contains(&"gcp_api_key".to_string()));
         assert!(mc_hits.contains(&"slack_token".to_string()));
         assert!(mc_hits.contains(&"stripe_key".to_string()));

@@ -3116,7 +3116,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         target: target_display.clone(),
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: res.notice.clone(),
+                        notices: res.notice.iter().cloned().collect(),
                     });
                     results.insert("claude_project".into(), json!(res));
                 }
@@ -3127,7 +3127,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         target: target_display.clone(),
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: res.notice.clone(),
+                        notices: res.notice.iter().cloned().collect(),
                     });
                     results.insert("antigravity_project".into(), json!(res));
                 }
@@ -3138,7 +3138,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         target: target_display.clone(),
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: res.notice.clone(),
+                        notices: res.notice.iter().cloned().collect(),
                     });
                     results.insert("codex_project".into(), json!(res));
                 }
@@ -3149,7 +3149,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         target: target_display,
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: res.notice.clone(),
+                        notices: res.notice.iter().cloned().collect(),
                     });
                     results.insert("cursor_project".into(), json!(res));
                 }
@@ -3161,12 +3161,24 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         scope.as_deref(),
                         bin.as_deref(),
                     )?;
+                    let mut notices = Vec::new();
+                    if out_dir.is_none() {
+                        if let Some(n) = installer::custom_global_host_gui_notice(
+                            "Claude Code",
+                            "CLAUDE_CONFIG_DIR",
+                            "--claude",
+                            ".claude",
+                            &res.claude_dir,
+                        ) {
+                            notices.push(n);
+                        }
+                    }
                     summary_entries.push(installer::InstallSummaryEntry {
                         host: "Claude Code",
                         target: res.claude_dir.display().to_string(),
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: None,
+                        notices,
                     });
                     results.insert("claude".into(), json!(res));
                 }
@@ -3184,7 +3196,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         target: res.plugin_dir.display().to_string(),
                         file_count: None,
                         bin: Some(res.bin.clone()),
-                        notice: Some(res.notice.clone()),
+                        notices: vec![res.notice.clone()],
                     });
                     results.insert("antigravity".into(), json!(res));
                 }
@@ -3197,7 +3209,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                             target: p.display().to_string(),
                             file_count: None,
                             bin: None,
-                            notice: Some(installer::CODEX_DESKTOP_HOOKS_NOTICE.to_string()),
+                            notices: vec![installer::CODEX_DESKTOP_HOOKS_NOTICE.to_string()],
                         });
                         results.insert(
                             "codex".into(),
@@ -3208,12 +3220,22 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         );
                     } else {
                         let res = installer::install_codex_global_with(None, scope.as_deref(), bin.as_deref())?;
+                        let mut notices = vec![res.notice.clone()];
+                        if let Some(n) = installer::custom_global_host_gui_notice(
+                            "Codex",
+                            "CODEX_HOME",
+                            "--codex",
+                            ".codex",
+                            &res.codex_dir,
+                        ) {
+                            notices.push(n);
+                        }
                         summary_entries.push(installer::InstallSummaryEntry {
                             host: "Codex",
                             target: res.codex_dir.display().to_string(),
                             file_count: Some(res.written.len()),
                             bin: Some(res.bin.clone()),
-                            notice: Some(res.notice.clone()),
+                            notices,
                         });
                         results.insert("codex".into(), json!(res));
                     }
@@ -3226,12 +3248,24 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
                         bin.as_deref(),
                     )?;
                     let eff_probe = Config::load_or_default(&home).transcripts.cursor_ssh_probe;
+                    let mut notices = Vec::new();
+                    if out_dir.is_none() {
+                        if let Some(n) = installer::custom_global_host_gui_notice(
+                            "Cursor",
+                            "CURSOR_CONFIG_DIR",
+                            "--cursor",
+                            ".cursor",
+                            &res.cursor_dir,
+                        ) {
+                            notices.push(n);
+                        }
+                    }
                     summary_entries.push(installer::InstallSummaryEntry {
                         host: "Cursor",
                         target: res.cursor_dir.display().to_string(),
                         file_count: Some(res.written.len()),
                         bin: Some(res.bin.clone()),
-                        notice: None,
+                        notices,
                     });
                     let mut val = json!(res);
                     val.as_object_mut()
@@ -3243,7 +3277,7 @@ pub async fn run_cli(cli: Cli) -> Result<i32> {
             if json {
                 print_stdout_line(&serde_json::to_string_pretty(&results)?);
                 for entry in &summary_entries {
-                    if let Some(notice) = &entry.notice {
+                    for notice in &entry.notices {
                         print_stderr_line(&format!(
                             "[{}] {}",
                             kernel_core::branding::APP_NAME,
