@@ -1,0 +1,19 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security vulnerabilities privately to **security@chaosfold.dev**.
+Do **not** open a public GitHub issue for suspected security flaws, credential leaks, or authentication bypasses.
+
+Please include:
+- A clear description of the vulnerability and its impact.
+- Minimal reproduction steps using synthetic data (never include real tokens, `cfg1_` / `cfge1_` config bundles, pairing URLs, or private transcripts).
+- Your OS, architecture, and `chaosfold --version` output.
+
+## Security Model & Defaults
+
+Chaosfold is designed as a **local-first** memory and data workbench:
+- **Loopback by default**: The HTTP Workbench binds strictly to `127.0.0.1` (default port `23653`) and requires an `HttpOnly` session cookie (`wb_auth`) or bearer token from `~/.chaosfold/run/auth.token` (mode `0600`), plus Origin/CSRF validation on state-mutating endpoints.
+- **Zero cloud uploads by default**: Control Plane sync and Data Plane remote uploads are disabled out of the box (`mode = "local"`). Opt-in remote sync supports fail-closed XChaCha20-Poly1305 end-to-end encryption (`sync.key` / passphrase KDF).
+- **Secret & Private-Tag Guard**: Chaosfold scans writes for common credential patterns and strips `<private>...</private>` blocks before persisting memories, todos, workstream refs, daily notes, and local transcripts.
+- **Read-Only Analytical SQL**: Dynamic Views restrict DataFusion queries to read-only `SELECT` / `WITH` statements over declared dataset inputs, blocking DDL/DML and arbitrary filesystem readers.

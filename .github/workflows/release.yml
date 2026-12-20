@@ -1,0 +1,353 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Build Embedded Web UI
+        working-directory: web-ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Reproducible Single Binary
+        env:
+          KERNEL_REQUIRE_EMBEDDED_UI: "1"
+          CHAOSFOLD_BUILD_GIT_SHA: ${{ github.sha }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          export CHAOSFOLD_BUILD_GIT_SHA="$SHORT_SHA"
+          export RUSTFLAGS="--remap-path-prefix=${HOME}=/home/builder --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target "${{ matrix.target }}" -p kernel-cli --bin chaosfold
+
+      - name: Package Clean Archive & SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          BIN="target/${TARGET}/release/chaosfold"
+          STAGE="dist-stage/pkg"
+          mkdir -p "$STAGE" dist-out
+          cp "$BIN" "${STAGE}/chaosfold"
+          chmod 0755 "${STAGE}/chaosfold"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            strip -x "${STAGE}/chaosfold" || true
+            codesign -s - -f "${STAGE}/chaosfold"
+            COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname "" --gname "" -C "$STAGE" -cJf "dist-out/chaosfold-${TARGET}.tar.xz" chaosfold
+            shasum -a 256 "dist-out/chaosfold-${TARGET}.tar.xz" | awk '{print $1 "  chaosfold-'"${TARGET}"'.tar.xz"}' > "dist-out/chaosfold-${TARGET}.tar.xz.sha256"
+          else
+            strip --strip-unneeded "${STAGE}/chaosfold" || true
+            tar --owner=0 --group=0 --numeric-owner -C "$STAGE" -cJf "dist-out/chaosfold-${TARGET}.tar.xz" chaosfold
+            sha256sum "dist-out/chaosfold-${TARGET}.tar.xz" | awk '{print $1 "  chaosfold-'"${TARGET}"'.tar.xz"}' > "dist-out/chaosfold-${TARGET}.tar.xz.sha256"
+          fi
+          # Verify no runner home or workspace paths leaked into final binary (direct byte scan avoids pipefail/SIGPIPE false negatives)
+          python3 - "${STAGE}/chaosfold" <<'PY'
+          import os, sys
+          data = open(sys.argv[1], "rb").read()
+          for env_key in ("HOME", "GITHUB_WORKSPACE"):
+              val = os.environ.get(env_key, "")
+              if not val:
+                  raise SystemExit(f"ERROR: {env_key} environment variable is empty during binary leak check")
+              if val.encode("utf-8") in data:
+                  raise SystemExit(f"ERROR: Found builder {env_key} path bytes in release binary!")
+          PY
+
+      - name: Smoke-Test Packaged Binary, Dynamic Libs & Installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="dist-out/chaosfold-${TARGET}.tar.xz"
+          SHA_FILE="${ARCHIVE}.sha256"
+          SMOKE_DIR="$(mktemp -d)"
+          HTTP_PID=""
+          cleanup() {
+            if [ -n "${HTTP_PID:-}" ]; then
+              kill "$HTTP_PID" 2>/dev/null || true
+            fi
+            if [ -f "${SMOKE_DIR}/cf-home/run/daemon.pid" ]; then
+              kill -TERM "$(cat "${SMOKE_DIR}/cf-home/run/daemon.pid")" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+
+          # 1. Verify archive checksum and extract shipped binary
+          (cd dist-out && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "chaosfold-${TARGET}.tar.xz.sha256"; else shasum -a 256 -c "chaosfold-${TARGET}.tar.xz.sha256"; fi)
+          mkdir -p "${SMOKE_DIR}/extract"
+          tar -xf "$ARCHIVE" -C "${SMOKE_DIR}/extract"
+          SMOKE_BIN="${SMOKE_DIR}/extract/chaosfold"
+          test -x "$SMOKE_BIN"
+
+          # 2. Verify dynamic library cleanliness (no accidental runner/brew/OpenSSL/SQLite dynamic deps)
+          if [ "$(uname -s)" = "Darwin" ]; then
+            otool -L "$SMOKE_BIN"
+            python3 - "$SMOKE_BIN" <<'PY'
+          import subprocess, sys
+          out = subprocess.check_output(["otool", "-L", sys.argv[1]], text=True)
+          for line in out.splitlines()[1:]:
+              dep = line.strip().split(" ", 1)[0]
+              if not dep:
+                  continue
+              if not (dep.startswith("/usr/lib/") or dep.startswith("/System/Library/Frameworks/")):
+                  raise SystemExit(f"ERROR: Unexpected macOS dynamic dependency: {dep}")
+          print("macOS dynamic library check passed.")
+          PY
+          else
+            ldd "$SMOKE_BIN"
+            python3 - "$SMOKE_BIN" <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["ldd", sys.argv[1]], text=True)
+          allowed = re.compile(r"^(linux-vdso|ld-linux|libc\.so|libm\.so|libpthread\.so|libdl\.so|librt\.so|libgcc_s\.so)")
+          for line in out.splitlines():
+              s = line.strip()
+              if not s:
+                  continue
+              lib = s.split("=>", 1)[0].strip().split(" ", 1)[0].rsplit("/", 1)[-1]
+              if not allowed.match(lib):
+                  raise SystemExit(f"ERROR: Unexpected Linux dynamic dependency: {s}")
+          print("Linux dynamic library check passed.")
+          PY
+          fi
+
+          # 3. Verify real CLI, UDS lazy auto-spawn, Workstream/Todo write, doctor, and embedded Web UI on :23653
+          export CHAOSFOLD_HOME="${SMOKE_DIR}/cf-home"
+          VER="$("$SMOKE_BIN" --version)"
+          echo "Packaged version: ${VER}"
+          case "$VER" in
+            chaosfold\ *) ;;
+            *) echo "ERROR: unexpected --version output: $VER" >&2; exit 1 ;;
+          esac
+
+          "$SMOKE_BIN" ws status >/dev/null
+          WS_ID="$("$SMOKE_BIN" ws create smoke-check --title "Smoke Check" --goal "Verify packaged binary" | python3 -c 'import json,sys; print(json.load(sys.stdin)["workstream"]["id"])')"
+          test -n "$WS_ID"
+          "$SMOKE_BIN" todo create --workstream "$WS_ID" "Verify packaged todo" >/dev/null
+          "$SMOKE_BIN" doctor >/dev/null
+
+          # Verify HTTP Workbench shell + security headers + Bearer API
+          curl -fsS http://127.0.0.1:23653/healthz | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok", d'
+          UI_HDR="${SMOKE_DIR}/ui.headers"
+          UI_HTML="${SMOKE_DIR}/ui.html"
+          curl -fsS -D "$UI_HDR" http://127.0.0.1:23653/ -o "$UI_HTML"
+          grep -qi '^x-content-type-options: *nosniff' "$UI_HDR"
+          grep -qi '^x-frame-options: *DENY' "$UI_HDR"
+          grep -q 'id="root"' "$UI_HTML"
+          AUTH_TOK="$(tr -d '[:space:]' < "${CHAOSFOLD_HOME}/run/auth.token")"
+          curl -fsS -H "Authorization: Bearer ${AUTH_TOK}" http://127.0.0.1:23653/api/v1/status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("http_port")==23653, d'
+
+          # Gracefully stop smoke daemon before testing install.sh
+          if [ -f "${CHAOSFOLD_HOME}/run/daemon.pid" ]; then
+            DPID="$(cat "${CHAOSFOLD_HOME}/run/daemon.pid")"
+            kill -TERM "$DPID" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              kill -0 "$DPID" 2>/dev/null || break
+              sleep 0.3
+            done
+          fi
+
+          # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh on macOS)
+          sh -n scripts/install.sh
+          mkdir -p "${SMOKE_DIR}/srv/releases/latest/download"
+          cp "$ARCHIVE" "$SHA_FILE" "${SMOKE_DIR}/srv/releases/latest/download/"
+          HTTP_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+          python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "${SMOKE_DIR}/srv" >/dev/null 2>&1 &
+          HTTP_PID=$!
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS "http://127.0.0.1:${HTTP_PORT}/releases/latest/download/chaosfold-${TARGET}.tar.xz.sha256" >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          CHAOSFOLD_RELEASE_BASE_URL="http://127.0.0.1:${HTTP_PORT}" \
+          CHAOSFOLD_INSTALL_DIR="${SMOKE_DIR}/installed-bin" \
+          CHAOSFOLD_HOME="${SMOKE_DIR}/install-home" \
+            sh scripts/install.sh
+          "${SMOKE_DIR}/installed-bin/chaosfold" --version
+          echo "All packaged binary & installer smoke checks passed for ${TARGET}!"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist-out/*
+
+  publish:
+    name: Publish GitHub Release & Homebrew Tap
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download All Target Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Assemble latest.json & install.sh
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          cp scripts/install.sh artifacts/install.sh
+          python3 - "$TAG" "$VERSION" "$SHORT_SHA" <<'PY'
+          import datetime, json, os, sys
+          tag, version, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          targets = {}
+          for t in [
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "x86_64-unknown-linux-gnu",
+              "aarch64-unknown-linux-gnu",
+          ]:
+              asset = f"chaosfold-{t}.tar.xz"
+              asset_path = os.path.join("artifacts", asset)
+              sha_path = asset_path + ".sha256"
+              if not os.path.isfile(asset_path) or not os.path.isfile(sha_path):
+                  raise SystemExit(f"Missing release artifact for {t}")
+              digest = open(sha_path, "r", encoding="utf-8").read().split()[0].lower()
+              targets[t] = {
+                  "asset": asset,
+                  "sha256": digest,
+                  "size": os.path.getsize(asset_path),
+              }
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "git_sha": sha,
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "targets": targets,
+          }
+          with open("artifacts/latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+
+      - name: Publish Immutable Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --title "Chaosfold ${GITHUB_REF_NAME}" \
+            --generate-notes
+
+      - name: Update Homebrew Tap Formula
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap update."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          SHA_MAC_ARM="$(awk '{print $1}' artifacts/chaosfold-aarch64-apple-darwin.tar.xz.sha256)"
+          SHA_MAC_X64="$(awk '{print $1}' artifacts/chaosfold-x86_64-apple-darwin.tar.xz.sha256)"
+          SHA_LIN_ARM="$(awk '{print $1}' artifacts/chaosfold-aarch64-unknown-linux-gnu.tar.xz.sha256)"
+          SHA_LIN_X64="$(awk '{print $1}' artifacts/chaosfold-x86_64-unknown-linux-gnu.tar.xz.sha256)"
+
+          git clone "https://github.com/chaosfold/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/chaosfold.rb <<EOF
+          class Chaosfold < Formula
+            desc "Local-first long-term memory, workstreams, and live workbench for AI agents"
+            homepage "https://chaosfold.dev"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-aarch64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-x86_64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-aarch64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-x86_64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "chaosfold"
+            end
+
+            service do
+              run [opt_bin/"chaosfold", "serve"]
+              keep_alive true
+              log_path var/"log/chaosfold.log"
+              error_log_path var/"log/chaosfold.log"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/chaosfold --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/chaosfold.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chaosfold ${VERSION}"
+            AUTH_HEADER="$(printf 'x-access-token:%s' "${TAP_TOKEN}" | base64 | tr -d '\n')"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_HEADER}" \
+              git push origin HEAD:main
+            unset AUTH_HEADER
+          fi

@@ -1,0 +1,8 @@
+/target
+/web-ui/node_modules
+/web-ui/dist
+/web-ui/coverage
+*.tsbuildinfo
+**/*.rs.bk
+*.swp
+.DS_Store

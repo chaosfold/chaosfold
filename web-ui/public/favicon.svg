@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" fill="none">
+  <defs>
+    <linearGradient id="cf-facet-top" x1="13" y1="6" x2="107" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="cf-facet-left" x1="13" y1="33" x2="60" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="cf-facet-bottom" x1="60" y1="114" x2="107" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#312E81" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+  </defs>
+  <polygon points="60,6 107,33 60,60 13,33" fill="url(#cf-facet-top)" />
+  <polygon points="13,33 60,60 60,114 13,87" fill="url(#cf-facet-left)" />
+  <polygon points="60,60 107,87 60,114" fill="url(#cf-facet-bottom)" />
+  <path d="M14.5,33.9 L60,60 L105.5,33.9" stroke="rgba(255,255,255,0.78)" stroke-width="2.6" stroke-linejoin="round" />
+  <path d="M60,60 L60,112.5" stroke="rgba(255,255,255,0.52)" stroke-width="2.2" />
+  <circle cx="60" cy="60" r="4.6" fill="#FFFFFF" />
+</svg>

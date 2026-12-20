@@ -1,0 +1,5 @@
+{"service":"api-gateway","owner_team":"team-alpha","batch_id":"batch-01","p99_ms":42.5,"requests":18400,"error_rate":0.002}
+{"service":"auth-edge","owner_team":"team-alpha","batch_id":"batch-01","p99_ms":18.2,"requests":24100,"error_rate":0.001}
+{"service":"search-index","owner_team":"ops-core","batch_id":"batch-01","p99_ms":148.0,"requests":9600,"error_rate":0.014}
+{"service":"cache-proxy","owner_team":"ops-core","batch_id":"batch-01","p99_ms":4.1,"requests":61200,"error_rate":0.0005}
+{"service":"billing-worker","owner_team":"platform-eng","batch_id":"batch-01","p99_ms":91.4,"requests":5300,"error_rate":0.003}

@@ -1,0 +1,17 @@
+{
+  "org": "demo-lab",
+  "teams": ["team-alpha", "ops-core", "platform-eng"],
+  "workstreams": ["api-latency", "cache-rollout", "schema-migration"],
+  "datasets": [
+    "data://shared/ops/service_metrics",
+    "data://shared/ops/service_catalog",
+    "data://ws/api-latency/rollout_summary"
+  ],
+  "utc_timestamps": [
+    "2026-01-15T10:00:00Z",
+    "2026-01-16T14:30:00Z"
+  ],
+  "timezone_offsets_minutes": [0, 120, -300, 330],
+  "domains": ["example.com", "git.example.com", "metrics.example.invalid"],
+  "unicode_samples": ["αβ-テスト-한글", "café-naïve", "🚀-ops"]
+}

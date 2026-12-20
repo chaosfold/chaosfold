@@ -1,0 +1,13 @@
+mod activation_tests;
+mod apply_tests;
+mod daily_tests;
+mod export_tests;
+mod graph_tests;
+mod oplog_tests;
+mod replica_tests;
+mod snapshot_tests;
+mod store_tests;
+mod tables_db_tests;
+mod tokenizer_tests;
+mod transcript_tests;
+mod vault_tests;

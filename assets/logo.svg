@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" fill="none">
+  <defs>
+    <clipPath id="cf-squircle">
+      <rect width="120" height="120" rx="26" />
+    </clipPath>
+    <linearGradient id="cf-bg" x1="0" y1="0" x2="120" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171B2E" />
+      <stop offset="100%" stop-color="#090B12" />
+    </linearGradient>
+    <linearGradient id="cf-facet-top" x1="26" y1="20" x2="94" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="cf-facet-left" x1="26" y1="40" x2="60" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="cf-facet-bottom" x1="60" y1="100" x2="94" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#312E81" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#cf-squircle)">
+    <rect width="120" height="120" fill="url(#cf-bg)" />
+    <path d="M0 60 L60 0 L120 60" stroke="rgba(255,255,255,0.06)" stroke-width="1.2" />
+    <polygon points="60,20 94,40 60,60 26,40" fill="url(#cf-facet-top)" />
+    <polygon points="26,40 60,60 60,100 26,80" fill="url(#cf-facet-left)" />
+    <polygon points="60,60 94,80 60,100" fill="url(#cf-facet-bottom)" />
+    <path d="M26,40 L60,60 L94,40" stroke="rgba(255,255,255,0.68)" stroke-width="1.8" stroke-linejoin="round" />
+    <path d="M60,60 L60,100" stroke="rgba(255,255,255,0.42)" stroke-width="1.5" />
+    <circle cx="60" cy="60" r="3.2" fill="#FFFFFF" />
+  </g>
+  <rect x="1" y="1" width="118" height="118" rx="25" stroke="rgba(255,255,255,0.14)" stroke-width="2" />
+</svg>

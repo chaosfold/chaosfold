@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Canonical Fixture, Generic Hygiene & Installer Shell Check
+        run: |
+          node scripts/check-fixtures.mjs
+          sh -n scripts/install.sh
+
+      - name: Web UI 100% V8 Coverage & Production Build
+        working-directory: web-ui
+        run: |
+          npm ci
+          npm run test:cov
+          npm run build
+
+      - name: Rust Workspace Tests
+        env:
+          KERNEL_REQUIRE_EMBEDDED_UI: "1"
+        run: cargo test --workspace

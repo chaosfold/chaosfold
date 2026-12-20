@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a reproducible bug in Chaosfold CLI, daemon, or Workbench UI
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy Reminder:** Never paste `cfg1_`/`cfge1_` config bundles, `auth.token`, remote pairing URLs, raw private transcripts, or screenshots containing real secrets or work paths.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps (synthetic data)
+      description: Minimal commands using `chaosfold demo` or a clean `CHAOSFOLD_HOME=/tmp/cf-repro`.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Environment
+      placeholder: "macOS 15 arm64, chaosfold 0.1.0 (abc1234)"
+    validations:
+      required: true
+  - type: checkboxes
+    id: sanitized
+    attributes:
+      label: Privacy Check
+      options:
+        - label: I confirmed no secrets, tokens, config bundles, or private paths are included.
+          required: true

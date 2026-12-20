@@ -1,0 +1,39 @@
+{
+  "schema_v": 1,
+  "mount": "nav",
+  "category": "Operations/Reliability",
+  "title": "Service Latency & SLO Monitor",
+  "inputs": {
+    "metrics": "data://shared/ops/service_metrics"
+  },
+  "queries": {
+    "summary": {
+      "sql": "SELECT service, owner_team, p99_ms, requests FROM metrics ORDER BY p99_ms DESC"
+    }
+  },
+  "blocks": [
+    {
+      "id": "latency_bar",
+      "type": "chart",
+      "title": "P99 Latency by Service",
+      "query": "summary",
+      "chart_type": "bar",
+      "x_field": "service",
+      "y_field": "p99_ms"
+    },
+    {
+      "id": "service_table",
+      "type": "data_table",
+      "title": "Service Metrics Detail",
+      "query": "summary",
+      "row_key": "service",
+      "default_collapsed": true,
+      "columns": [
+        { "key": "service", "label": "Service", "format": "mono" },
+        { "key": "owner_team", "label": "Team" },
+        { "key": "p99_ms", "label": "P99 (ms)", "format": "number:1" },
+        { "key": "requests", "label": "Requests", "format": "number:0" }
+      ]
+    }
+  ]
+}

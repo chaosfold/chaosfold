@@ -1,0 +1,315 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="1200" height="700" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A0E19" />
+      <stop offset="100%" stop-color="#0F1526" />
+    </linearGradient>
+    <linearGradient id="core-bg" x1="36" y1="218" x2="1164" y2="506" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#11182B" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="flow-indigo-sky" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="flow-sky-emerald" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1E293B" opacity="0.65" />
+    </pattern>
+
+    <!-- Crisp Arrow Markers -->
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#818CF8" />
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#38BDF8" />
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#34D399" />
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#FBBF24" />
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 8.5 5 L 0 8.8 z" fill="#94A3B8" />
+    </marker>
+
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="1199" height="699" rx="20" fill="url(#bg)" stroke="#1E293B" />
+  <rect x="1" y="1" width="1198" height="698" rx="20" fill="url(#dots)" />
+
+  <!-- ==================== HEADER ==================== -->
+  <rect x="36" y="22" width="32" height="32" rx="8" fill="url(#brand)" />
+  <polygon points="52,28 61,33 52,38 43,33" fill="#E0F2FE" />
+  <polygon points="43,34 52,39 52,48 43,43" fill="#C7D2FE" />
+  <polygon points="61,34 61,43 52,48 52,39" fill="#818CF8" />
+  <text x="80" y="37" class="f" font-size="17" font-weight="700" fill="#F8FAFC">Chaosfold Architecture</text>
+  <text x="80" y="54" class="f" font-size="11.5" fill="#94A3B8">Long-Term Agent Memory, Workstreams &amp; Live Workbench · Single Rust Binary</text>
+
+  <!-- Header Badges -->
+  <rect x="760" y="25" width="114" height="26" rx="13" fill="#172554" stroke="#2563EB" stroke-opacity="0.55" />
+  <text x="817" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#93C5FD">~2ms UDS IPC</text>
+  <rect x="884" y="25" width="124" height="26" rx="13" fill="#1E1B4B" stroke="#6366F1" stroke-opacity="0.55" />
+  <text x="946" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#C7D2FE">Zero Vector DB</text>
+  <rect x="1018" y="25" width="146" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-opacity="0.55" />
+  <text x="1091" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#6EE7B7">100% Local Default</text>
+
+  <!-- ==================== TOP BAND: DUAL ACTORS ==================== -->
+  <!-- Left Actor: AI Coding Agents -->
+  <rect x="36" y="76" width="548" height="90" rx="14" fill="#111827" stroke="#334155" />
+  <text x="54" y="99" class="f" font-size="11" font-weight="700" letter-spacing="0.08em" fill="#93C5FD">AI CODING AGENTS</text>
+  <rect x="444" y="85" width="124" height="20" rx="10" fill="#1E293B" stroke="#334155" />
+  <text x="506" y="99" text-anchor="middle" class="mono" font-size="10" fill="#CBD5E1">CLI + Hooks</text>
+
+  <g>
+    <rect x="54" y="114" width="122" height="36" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4" />
+    <circle cx="70" cy="132" r="4" fill="#38BDF8" />
+    <text x="82" y="136" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Claude Code</text>
+
+    <rect x="186" y="114" width="114" height="36" rx="9" fill="#0F172A" stroke="#34D399" stroke-opacity="0.4" />
+    <circle cx="202" cy="132" r="4" fill="#34D399" />
+    <text x="214" y="136" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Codex CLI</text>
+
+    <rect x="310" y="114" width="110" height="36" rx="9" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.4" />
+    <circle cx="326" cy="132" r="4" fill="#A78BFA" />
+    <text x="338" y="136" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Cursor</text>
+
+    <rect x="430" y="114" width="138" height="36" rx="9" fill="#0F172A" stroke="#FBBF24" stroke-opacity="0.4" />
+    <circle cx="446" cy="132" r="4" fill="#FBBF24" />
+    <text x="458" y="136" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Antigravity</text>
+  </g>
+
+  <!-- Right Actor: Human Operator · Live Workbench -->
+  <rect x="616" y="76" width="548" height="90" rx="14" fill="#111827" stroke="#10B981" stroke-opacity="0.45" />
+  <text x="634" y="99" class="f" font-size="11" font-weight="700" letter-spacing="0.08em" fill="#6EE7B7">HUMAN OPERATOR · LIVE WORKBENCH</text>
+  <rect x="978" y="85" width="170" height="20" rx="10" fill="#064E3B" stroke="#10B981" stroke-opacity="0.5" />
+  <text x="1063" y="99" text-anchor="middle" class="mono" font-size="10" fill="#A7F3D0">Embedded SPA · :23653 SSE</text>
+
+  <g>
+    <rect x="634" y="114" width="122" height="36" rx="9" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.4" />
+    <text x="695" y="136" text-anchor="middle" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Workstreams</text>
+
+    <rect x="766" y="114" width="124" height="36" rx="9" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.4" />
+    <text x="828" y="136" text-anchor="middle" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Constellation</text>
+
+    <rect x="900" y="114" width="120" height="36" rx="9" fill="#0F172A" stroke="#34D399" stroke-opacity="0.4" />
+    <text x="960" y="136" text-anchor="middle" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Visual Views</text>
+
+    <rect x="1030" y="114" width="118" height="36" rx="9" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.4" />
+    <text x="1089" y="136" text-anchor="middle" class="f" font-size="12" font-weight="600" fill="#F1F5F9">Tailscale UI</text>
+  </g>
+
+  <!-- ==================== MIDDLE BAND: SINGLE RUST BINARY CORE ==================== -->
+  <rect x="36" y="218" width="1128" height="288" rx="16" fill="url(#core-bg)" stroke="#6366F1" stroke-opacity="0.45" stroke-width="1.4" />
+  <text x="56" y="241" class="f" font-size="11.5" font-weight="700" letter-spacing="0.08em" fill="#A5B4FC">SINGLE RUST BINARY  ·  CHAOSFOLD DAEMON</text>
+  <text x="1144" y="241" text-anchor="end" class="mono" font-size="10.5" fill="#64748B">Memory &amp; Workstreams Core · Optional Zero-Token Analytics</text>
+
+  <!-- ==================== TOP <-> CORE ARROWS ==================== -->
+  <!-- Arrow 1: AI Agents <-> Control Plane -->
+  <path d="M 260 171 L 260 213" stroke="#818CF8" stroke-width="2" marker-start="url(#arr-indigo)" marker-end="url(#arr-indigo)" />
+  <rect x="110" y="180" width="136" height="24" rx="12" fill="#1E1B4B" stroke="#6366F1" stroke-opacity="0.65" />
+  <text x="178" y="196" text-anchor="middle" class="f" font-size="10.5" font-weight="600" fill="#E0E7FF">① Recall &amp; Log</text>
+
+  <!-- Feedback Arrow: Human Workbench -.-> Control Plane -->
+  <path d="M 636 167 C 636 196, 412 184, 412 213" stroke="#FBBF24" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#arr-amber)" />
+  <rect x="444" y="179" width="152" height="24" rx="12" fill="#2A1F0D" stroke="#F59E0B" stroke-opacity="0.6" />
+  <text x="520" y="195" text-anchor="middle" class="f" font-size="10.5" font-weight="600" fill="#FDE68A">Cautions &amp; Edits</text>
+
+  <!-- Arrow 3A: Control Plane (Workstreams / Graph) -> Human Workbench -->
+  <path d="M 672 217 L 672 171" stroke="#34D399" stroke-width="2" marker-end="url(#arr-emerald)" />
+  <rect x="684" y="180" width="156" height="24" rx="12" fill="#064E3B" stroke="#10B981" stroke-opacity="0.65" />
+  <text x="762" y="196" text-anchor="middle" class="f" font-size="10.5" font-weight="600" fill="#A7F3D0">③ Live SSE State</text>
+
+  <!-- Arrow 3B: Data & Views -> Human Workbench -->
+  <path d="M 978 217 L 978 171" stroke="#34D399" stroke-width="2" marker-end="url(#arr-emerald)" />
+  <rect x="990" y="180" width="128" height="24" rx="12" fill="#064E3B" stroke="#10B981" stroke-opacity="0.65" />
+  <text x="1054" y="196" text-anchor="middle" class="f" font-size="10.5" font-weight="600" fill="#A7F3D0">Visual Views</text>
+
+  <!-- ==================== HERO LEFT (65%): CONTROL PLANE · MEMORY & WORKFLOW CORE ==================== -->
+  <rect x="56" y="256" width="678" height="234" rx="14" fill="#0E1526" stroke="#6366F1" stroke-opacity="0.6" stroke-width="1.3" />
+  <rect x="72" y="268" width="24" height="20" rx="6" fill="#312E81" />
+  <text x="84" y="282" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#C7D2FE">1</text>
+  <text x="106" y="283" class="f" font-size="14" font-weight="700" fill="#E0E7FF">Control Plane  ·  Memory &amp; Workflow Core</text>
+  <rect x="602" y="268" width="116" height="20" rx="10" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.45" />
+  <text x="660" y="282" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#C7D2FE">Core Agent Hub</text>
+
+  <!-- PILLAR A (Long-Term Memory): x=72..386, w=314 -->
+  <rect x="72" y="298" width="314" height="178" rx="11" fill="#131B31" stroke="#4F46E5" stroke-opacity="0.4" />
+  <text x="86" y="317" class="f" font-size="10" font-weight="700" letter-spacing="0.08em" fill="#A5B4FC">LONG-TERM MEMORY</text>
+
+  <!-- Tile A1: Memory Graph (Hero tile with mini constellation) -->
+  <rect x="84" y="326" width="290" height="72" rx="9" fill="#19233E" stroke="#6366F1" stroke-opacity="0.48" />
+  <text x="98" y="350" class="f" font-size="13" font-weight="700" fill="#F8FAFC">Memory Graph</text>
+  <text x="98" y="370" class="mono" font-size="10" fill="#94A3B8">Routers · Typed Edges</text>
+  <text x="98" y="386" class="mono" font-size="9.5" fill="#818CF8">Activation Decay · White-Box</text>
+  <!-- Mini Constellation Graphic -->
+  <g transform="translate(292, 336)">
+    <line x1="26" y1="26" x2="8" y2="12" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2" />
+    <line x1="26" y1="26" x2="54" y2="10" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2" />
+    <line x1="26" y1="26" x2="58" y2="38" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2" />
+    <line x1="26" y1="26" x2="12" y2="44" stroke="#818CF8" stroke-opacity="0.65" stroke-width="1.2" />
+    <line x1="54" y1="10" x2="58" y2="38" stroke="#94A3B8" stroke-opacity="0.45" stroke-width="1" />
+    <circle cx="26" cy="26" r="6" fill="#34D399" stroke="#ECFDF5" stroke-width="1.2" />
+    <circle cx="8" cy="12" r="4" fill="#818CF8" />
+    <circle cx="54" cy="10" r="4.5" fill="#FBBF24" />
+    <circle cx="58" cy="38" r="4" fill="#38BDF8" />
+    <circle cx="12" cy="44" r="3.5" fill="#A78BFA" />
+  </g>
+
+  <!-- Tile A2 (Left): 4-Phase Dreaming -->
+  <rect x="84" y="406" width="140" height="58" rx="9" fill="#1C1936" stroke="#A78BFA" stroke-opacity="0.45" />
+  <path d="M 101 419 L 103 424 L 108 426 L 103 428 L 101 433 L 99 428 L 94 426 L 99 424 Z" fill="#C4B5FD" />
+  <text x="115" y="430" class="f" font-size="11.5" font-weight="700" fill="#F3E8FF">Dreaming</text>
+  <text x="96" y="451" class="mono" font-size="9.5" fill="#C4B5FD">4-Phase Consolidate</text>
+
+  <!-- Tile A3 (Right): Learnings & Evals -->
+  <rect x="234" y="406" width="140" height="58" rx="9" fill="#172138" stroke="#818CF8" stroke-opacity="0.4" />
+  <circle cx="250" cy="426" r="6" stroke="#34D399" stroke-width="1.5" />
+  <path d="M 247 426 L 249.5 428.5 L 253.5 423.5" stroke="#34D399" stroke-width="1.5" fill="none" />
+  <text x="263" y="430" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">Learn &amp; Evals</text>
+  <text x="246" y="451" class="mono" font-size="9.5" fill="#94A3B8">Traces · Guardrails</text>
+
+  <!-- PILLAR B (Agent Workstreams): x=404..718, w=314 -->
+  <rect x="404" y="298" width="314" height="178" rx="11" fill="#131B31" stroke="#4F46E5" stroke-opacity="0.4" />
+  <text x="418" y="317" class="f" font-size="10" font-weight="700" letter-spacing="0.08em" fill="#6EE7B7">WORKFLOW &amp; CONTINUITY</text>
+
+  <!-- Tile B1: Workstreams & Wave DAGs (Hero tile with mini 3-wave DAG) -->
+  <rect x="416" y="326" width="290" height="72" rx="9" fill="#19233E" stroke="#10B981" stroke-opacity="0.45" />
+  <text x="430" y="350" class="f" font-size="13" font-weight="700" fill="#F8FAFC">Workstreams &amp; DAGs</text>
+  <text x="430" y="370" class="mono" font-size="10" fill="#94A3B8">Pinned Cautions · Todos</text>
+  <text x="430" y="386" class="mono" font-size="9.5" fill="#6EE7B7">Multi-Agent Wave Handoff</text>
+  <!-- Mini 3-Wave DAG Graphic -->
+  <g transform="translate(616, 338)">
+    <rect x="0" y="2" width="18" height="12" rx="3" fill="#064E3B" stroke="#34D399" stroke-width="1.2" />
+    <rect x="0" y="28" width="18" height="12" rx="3" fill="#064E3B" stroke="#34D399" stroke-width="1.2" />
+    <rect x="30" y="15" width="18" height="12" rx="3" fill="#1E1B4B" stroke="#818CF8" stroke-width="1.2" />
+    <rect x="60" y="15" width="18" height="12" rx="3" fill="#2A1F0D" stroke="#FBBF24" stroke-width="1.2" />
+    <path d="M 18 8 C 24 8, 24 21, 30 21" stroke="#34D399" stroke-width="1.3" fill="none" />
+    <path d="M 18 34 C 24 34, 24 21, 30 21" stroke="#34D399" stroke-width="1.3" fill="none" />
+    <line x1="48" y1="21" x2="60" y2="21" stroke="#818CF8" stroke-width="1.3" />
+  </g>
+
+  <!-- Tile B2 (Left): Daily Log & Refs -->
+  <rect x="416" y="406" width="140" height="58" rx="9" fill="#172138" stroke="#64748B" stroke-opacity="0.45" />
+  <rect x="428" y="419" width="13" height="13" rx="2.5" stroke="#93C5FD" stroke-width="1.3" />
+  <line x1="428" y1="423.5" x2="441" y2="423.5" stroke="#93C5FD" stroke-width="1.2" />
+  <text x="448" y="430" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">Daily &amp; Refs</text>
+  <text x="428" y="451" class="mono" font-size="9.5" fill="#94A3B8">Episodic · Docs</text>
+
+  <!-- Tile B3 (Right): Catalog & Skills (Bridge to Data & Views!) -->
+  <rect x="566" y="406" width="140" height="58" rx="9" fill="#13263E" stroke="#38BDF8" stroke-opacity="0.58" />
+  <rect x="577" y="419" width="14" height="12" rx="2.5" stroke="#38BDF8" stroke-width="1.3" />
+  <line x1="577" y1="423.5" x2="591" y2="423.5" stroke="#38BDF8" stroke-width="1.1" />
+  <line x1="582.5" y1="423.5" x2="582.5" y2="431" stroke="#38BDF8" stroke-width="1.1" />
+  <text x="598" y="430" class="f" font-size="11.5" font-weight="700" fill="#E0F2FE">Catalog &amp; Skills</text>
+  <text x="577" y="451" class="mono" font-size="9.5" fill="#7DD3FC">Schemas · Recipes</text>
+
+  <!-- ==================== BRIDGE ARROW 2: CONTROL PLANE -> DATA & VIEWS ==================== -->
+  <path d="M 734 374 L 807 374" stroke="url(#flow-indigo-sky)" stroke-width="2.2" marker-end="url(#arr-sky)" />
+  <rect x="740" y="330" width="66" height="36" rx="8" fill="#172554" stroke="#38BDF8" stroke-opacity="0.55" />
+  <text x="773" y="346" text-anchor="middle" class="f" font-size="10" font-weight="700" fill="#BAE6FD">② Guides</text>
+  <text x="773" y="359" text-anchor="middle" class="mono" font-size="9" fill="#7DD3FC">Data Ops</text>
+
+  <!-- ==================== RIGHT COMPANION (33%): DATA & VIEWS PIPELINE ==================== -->
+  <rect x="812" y="256" width="332" height="234" rx="14" fill="#0E1526" stroke="#0EA5E9" stroke-opacity="0.5" />
+  <rect x="826" y="268" width="24" height="20" rx="6" fill="#0C4A6E" />
+  <text x="838" y="282" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#BAE6FD">2</text>
+  <text x="860" y="283" class="f" font-size="13.5" font-weight="700" fill="#BAE6FD">Data &amp; Views</text>
+  <rect x="1030" y="268" width="100" height="20" rx="10" fill="#0F263B" stroke="#38BDF8" stroke-opacity="0.4" />
+  <text x="1080" y="282" text-anchor="middle" class="mono" font-size="9.5" fill="#7DD3FC">Zero-Token</text>
+
+  <!-- Top Card inside Right Column: Data Plane -->
+  <rect x="826" y="298" width="304" height="70" rx="10" fill="#132238" stroke="#38BDF8" stroke-opacity="0.45" />
+  <text x="840" y="319" class="f" font-size="12.5" font-weight="700" fill="#F1F5F9">Data Plane</text>
+  <text x="1116" y="319" text-anchor="end" class="mono" font-size="9.5" fill="#7DD3FC">Versioned Analytics</text>
+  <!-- 3 Compact Chips -->
+  <rect x="840" y="331" width="90" height="26" rx="7" fill="#0D192B" stroke="#38BDF8" stroke-opacity="0.35" />
+  <text x="885" y="348" text-anchor="middle" class="mono" font-size="9.5" fill="#BAE6FD">ZSTD Parquet</text>
+  <rect x="938" y="331" width="88" height="26" rx="7" fill="#0D192B" stroke="#60A5FA" stroke-opacity="0.35" />
+  <text x="982" y="348" text-anchor="middle" class="mono" font-size="9.5" fill="#93C5FD">DataFusion</text>
+  <rect x="1034" y="331" width="82" height="26" rx="7" fill="#0D192B" stroke="#64748B" stroke-opacity="0.45" />
+  <text x="1075" y="348" text-anchor="middle" class="mono" font-size="9.5" fill="#CBD5E1">Zero-Copy</text>
+
+  <!-- Internal Linkage Arrow: Data Plane -> Dynamic Views -->
+  <path d="M 978 368 L 978 399" stroke="url(#flow-sky-emerald)" stroke-width="2" marker-end="url(#arr-emerald)" />
+  <rect x="990" y="373" width="122" height="21" rx="10" fill="#064E3B" stroke="#10B981" stroke-opacity="0.55" />
+  <text x="1051" y="387" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#A7F3D0">SQL + Assertions</text>
+
+  <!-- Bottom Card inside Right Column: Dynamic Views -->
+  <rect x="826" y="403" width="304" height="73" rx="10" fill="#0E2424" stroke="#10B981" stroke-opacity="0.45" />
+  <text x="840" y="424" class="f" font-size="12.5" font-weight="700" fill="#A7F3D0">Dynamic Views</text>
+  <rect x="1008" y="411" width="52" height="18" rx="9" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.45" />
+  <text x="1034" y="423" text-anchor="middle" class="mono" font-size="9" fill="#C7D2FE">view_v1</text>
+  <rect x="1066" y="411" width="50" height="18" rx="9" fill="#065F46" stroke="#34D399" stroke-opacity="0.7" />
+  <text x="1091" y="423" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#6EE7B7">PASS</text>
+  <!-- Compact Sparkline Visual -->
+  <line x1="840" y1="441" x2="1116" y2="441" stroke="#F43F5E" stroke-opacity="0.5" stroke-dasharray="3 3" />
+  <polyline points="840,464 880,458 920,452 960,449 1000,446 1040,444 1080,443 1116,442" stroke="#818CF8" stroke-width="2" fill="none" />
+  <polyline points="840,470 880,469 920,468 960,467 1000,467 1040,466 1080,466 1116,466" stroke="#34D399" stroke-width="1.8" fill="none" />
+  <circle cx="920" cy="452" r="2.6" fill="#818CF8" />
+  <circle cx="1000" cy="446" r="2.6" fill="#818CF8" />
+  <circle cx="1116" cy="442" r="2.8" fill="#818CF8" />
+
+  <!-- ==================== CORE -> BOTTOM SYNC ARROWS ==================== -->
+  <!-- Arrow 4: Control Plane (x=395) -> OpLog + Snapshots (x=395) -->
+  <path d="M 395 490 L 395 546" stroke="#A78BFA" stroke-width="2" marker-end="url(#arr-indigo)" />
+  <rect x="408" y="512" width="144" height="22" rx="11" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.55" />
+  <text x="480" y="527" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#C7D2FE">④ State Replication</text>
+
+  <!-- Arrow 5: Data & Views (x=978) -> Parquet Blobs (x=978) -->
+  <path d="M 978 490 L 978 546" stroke="#38BDF8" stroke-width="2" marker-end="url(#arr-sky)" />
+  <rect x="990" y="512" width="114" height="22" rx="11" fill="#0C4A6E" stroke="#38BDF8" stroke-opacity="0.55" />
+  <text x="1047" y="527" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#BAE6FD">⑤ Blob Sync</text>
+
+  <!-- ==================== BOTTOM BAND: MULTI-MACHINE SYNC & ENCRYPTED BACKUP ==================== -->
+  <rect x="36" y="551" width="1128" height="120" rx="16" fill="#0D1322" stroke="#334155" />
+  <text x="56" y="575" class="f" font-size="11" font-weight="700" letter-spacing="0.08em" fill="#CBD5E1">MULTI-MACHINE SYNC &amp; ENCRYPTED BACKUP</text>
+  <rect x="978" y="560" width="166" height="20" rx="10" fill="#1E293B" stroke="#475569" />
+  <text x="1061" y="574" text-anchor="middle" class="mono" font-size="9.5" fill="#CBD5E1">~/.chaosfold · Sync Opt-In</text>
+
+  <!-- Bottom-Left (65%, aligned 1:1 with Control Plane x=56..734): SQLite <- OpLog+Snapshots -> E2EE Git/S3 -->
+  <rect x="56" y="590" width="678" height="65" rx="11" fill="#131B2E" stroke="#818CF8" stroke-opacity="0.4" />
+  <!-- Left Chip: Local Rebuildable SQLite -->
+  <rect x="72" y="602" width="178" height="41" rx="8" fill="#0F172A" stroke="#475569" />
+  <text x="161" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="600" fill="#F1F5F9">SQLite Index Cache</text>
+  <text x="161" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#94A3B8">Rebuildable · doctor</text>
+
+  <path d="M 294 622 L 256 622" stroke="#94A3B8" stroke-width="1.7" marker-end="url(#arr-slate)" />
+
+  <!-- Center Chip: OpLog + Snapshots (x=298..492, center=395) -->
+  <rect x="298" y="602" width="194" height="41" rx="8" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.65" />
+  <text x="395" y="619" text-anchor="middle" class="f" font-size="12" font-weight="700" fill="#E0E7FF">OpLog + Snapshots</text>
+  <text x="395" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#A5B4FC">Append-Only ZSTD</text>
+
+  <path d="M 492 622 L 530 622" stroke="#34D399" stroke-width="1.7" marker-end="url(#arr-emerald)" />
+
+  <!-- Right Chip: E2EE Git / OpenDAL -->
+  <rect x="536" y="602" width="182" height="41" rx="8" fill="#064E3B" stroke="#10B981" stroke-opacity="0.55" />
+  <text x="627" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#A7F3D0">E2EE Git / OpenDAL</text>
+  <text x="627" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#6EE7B7">XChaCha20 Multi-Host</text>
+
+  <!-- Bottom-Right (33%, aligned 1:1 with Data & Views x=812..1144): Parquet Blobs -> S3 / OpenDAL -->
+  <rect x="812" y="590" width="332" height="65" rx="11" fill="#131B2E" stroke="#38BDF8" stroke-opacity="0.4" />
+  <rect x="826" y="602" width="142" height="41" rx="8" fill="#0C4A6E" stroke="#38BDF8" stroke-opacity="0.55" />
+  <text x="897" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#E0F2FE">Parquet Blobs</text>
+  <text x="897" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#7DD3FC">BLAKE3 · ZSTD</text>
+
+  <path d="M 968 622 L 990 622" stroke="#38BDF8" stroke-width="1.7" marker-end="url(#arr-sky)" />
+
+  <rect x="994" y="602" width="136" height="41" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45" />
+  <text x="1062" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">S3 / OpenDAL</text>
+  <text x="1062" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#93C5FD">Opt-In Backup</text>
+</svg>

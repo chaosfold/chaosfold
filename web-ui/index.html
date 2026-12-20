@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=3" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png?v=3" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <meta name="theme-color" content="#0F121D" />
+    <title>Chaosfold — Local-First Agent Memory & Spatial Workbench</title>
+    <style>
+      #cf-boot-splash {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 24px;
+        box-sizing: border-box;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: #475569;
+        background: #f8fafc;
+        text-align: center;
+      }
+      #cf-boot-title {
+        font-size: 15px;
+        font-weight: 600;
+        color: #0f172a;
+      }
+      #cf-boot-msg {
+        font-size: 13px;
+        max-width: 360px;
+        line-height: 1.5;
+      }
+      #cf-boot-btn {
+        display: none;
+        margin-top: 4px;
+        padding: 8px 16px;
+        border-radius: 8px;
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #0f172a;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      @media (prefers-color-scheme: dark) {
+        #cf-boot-splash {
+          background: #0f121d;
+          color: #94a3b8;
+        }
+        #cf-boot-title {
+          color: #f8fafc;
+        }
+        #cf-boot-btn {
+          background: #1e293b;
+          border-color: #334155;
+          color: #f8fafc;
+        }
+      }
+    </style>
+    <script>
+      (function () {
+        var KEY = 'cf_boot_reload_at';
+        function isUnmounted() {
+          return document.readyState === 'loading' || !!document.getElementById('cf-boot-splash');
+        }
+        function reloadFresh() {
+          try {
+            var u = new URL(window.location.href);
+            u.searchParams.set('_cb', String(Date.now()));
+            window.location.replace(u.toString());
+          } catch (_) {
+            window.location.reload();
+          }
+        }
+        function showFallback(msg) {
+          function apply() {
+            var m = document.getElementById('cf-boot-msg');
+            var b = document.getElementById('cf-boot-btn');
+            if (m) m.textContent = msg;
+            if (b) {
+              b.style.display = 'inline-block';
+              b.onclick = reloadFresh;
+            }
+          }
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', apply, { once: true });
+          } else {
+            apply();
+          }
+        }
+        function handleAssetFailure() {
+          if (!isUnmounted()) return;
+          var now = Date.now();
+          var last = 0;
+          try {
+            last = Number(sessionStorage.getItem(KEY) || '0');
+          } catch (_) {}
+          if (!last || now - last > 15000) {
+            try {
+              sessionStorage.setItem(KEY, String(now));
+            } catch (_) {}
+            reloadFresh();
+            return;
+          }
+          showFallback(
+            'Unable to load application assets. The server may have updated or the connection dropped.'
+          );
+        }
+        window.addEventListener(
+          'error',
+          function (e) {
+            var t = e && e.target;
+            if (!t || (t.tagName !== 'SCRIPT' && t.tagName !== 'LINK')) return;
+            var url = t.src || t.href || '';
+            if (url.indexOf('/assets/') !== -1) handleAssetFailure();
+          },
+          true
+        );
+        window.addEventListener('pageshow', function (e) {
+          if (e && e.persisted && document.getElementById('cf-boot-splash')) {
+            handleAssetFailure();
+          }
+        });
+        window.setTimeout(function () {
+          if (document.getElementById('cf-boot-splash')) {
+            showFallback(
+              'Still loading application assets. If your network stalled or this tab cached an older build, tap Reload.'
+            );
+          }
+        }, 15000);
+      })();
+    </script>
+  </head>
+  <body class="antialiased selection:bg-indigo-500/20 selection:text-indigo-900 dark:selection:text-indigo-100">
+    <div id="root">
+      <div id="cf-boot-splash">
+        <div id="cf-boot-title">Loading Chaosfold Workbench…</div>
+        <div id="cf-boot-msg">Connecting and loading application assets.</div>
+        <button id="cf-boot-btn" type="button">Reload</button>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

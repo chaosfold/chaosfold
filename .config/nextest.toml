@@ -1,0 +1,23 @@
+# Cargo Nextest workspace configuration
+# Lightweight crates (core/store/search/sync/hooks/uds/data) run across all CPU cores.
+# Heavy DataFusion/subprocess suites (kernel-daemon + kernel-cli, ~450MB instrumented binaries)
+# share one bounded group; kernel-cli subprocess tests reserve 2 slots each to prevent
+# simultaneous multi-hundred-MB child daemon boot storms.
+
+[test-groups]
+heavy-daemon = { max-threads = 4 }
+
+[profile.default]
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+failure-output = "immediate-final"
+
+[[profile.default.overrides]]
+filter = 'package(kernel-cli)'
+test-group = 'heavy-daemon'
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = 'package(kernel-daemon)'
+test-group = 'heavy-daemon'
