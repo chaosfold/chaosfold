@@ -10,7 +10,7 @@ use kernel_core::config::{Config, CredentialsFile, MountCredentials, SyncConfig,
 use kernel_core::models::now_utc_rfc3339;
 use kernel_core::ops::OpPayload;
 use kernel_store::{CompactionDeferredDueToGapsError, OpLogManager, SnapshotManager, Store};
-use kernel_sync::crypto::{generate_key_bytes, write_key_file, SyncCipher};
+use kernel_sync::crypto::{generate_key_bytes, write_key_file};
 use kernel_sync::opendal_remote::OpenDalControlPlaneRemote;
 use kernel_sync::transport::{
     CompactionPushOutcome, ControlPlaneRemote, PendingUpload, PushOutcome, RemoteSegmentEntry,
@@ -30,7 +30,11 @@ pub(crate) fn make_s3_sync_cfg(endpoint: &str, root: &str, encryption: SyncEncry
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = encryption;
-    cfg.key_file = key_file.into();
+    cfg.key_file = if key_file.is_empty() {
+        "sync.key".into()
+    } else {
+        key_file.into()
+    };
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "s3".into();
     cfg.opendal.bucket = "test-bkt".into();
@@ -42,6 +46,9 @@ pub(crate) fn make_s3_sync_cfg(endpoint: &str, root: &str, encryption: SyncEncry
 
 pub(crate) fn write_s3_home_config(home: &Path, sync_cfg: &SyncConfig) -> Result<()> {
     fs::create_dir_all(home)?;
+    if sync_cfg.key_file == "sync.key" {
+        ensure_test_sync_key(home);
+    }
     let mut full_cfg = Config::default();
     full_cfg.sync = sync_cfg.clone();
     fs::write(home.join("config.toml"), toml::to_string_pretty(&full_cfg)?)?;
@@ -63,7 +70,8 @@ fn make_fs_single_writer_cfg(remote_root: &Path) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg.key_file = shared_test_key_path(remote_root);
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = remote_root.to_string_lossy().to_string();
@@ -130,16 +138,22 @@ fn f01_gap_segment_recall_trace_defers_compaction_and_repairs_without_duplicate_
     store_a.seal_wal()?;
 
     // Manually seed a broken legacy remote containing ONLY A/2 (simulating a missing A/1 hole!)
+    let cipher = test_sync_cipher();
     let a_segs = OpLogManager::list_sealed_segments(store_a.store_dir())?;
     assert_eq!(a_segs.len(), 2);
     let remote_rep_dir = remote_root.join("ops").join(&rep_a);
     fs::create_dir_all(&remote_rep_dir)?;
-    fs::copy(&a_segs[1].path, remote_rep_dir.join(&a_segs[1].filename))?;
+    let a2_rname = cipher.remote_filename(&a_segs[1].filename);
+    let a2_enc = cipher.encode_segment(
+        &format!("ops/{}/{}", rep_a, a_segs[1].filename),
+        &fs::read(&a_segs[1].path)?,
+    )?;
+    fs::write(remote_rep_dir.join(&a2_rname), a2_enc)?;
     fs::create_dir_all(remote_root.join("meta"))?;
     let remote_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: cipher.name().into(),
+        key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: None,
         manifest_epoch: 1,
         created_at: "2026-02-10T10:00:00Z".into(),
@@ -243,36 +257,35 @@ fn f03_same_replica_same_seq_different_hash_preserves_both_ops_and_blocks_compac
     // Simulate a true concurrent same-(rep,seq) fork already landed on remote before either peer pulls
     // (e.g., two clones uploading concurrently to object storage), so third-party peer C AND peer A
     // both observe the fork on disk, preserve both X and Y, and defer compaction via FrontierState.
+    let cipher = test_sync_cipher();
     let remote_rep_dir = remote_root.join("ops").join(&shared_rep_id);
     fs::create_dir_all(&remote_rep_dir)?;
-    fs::copy(&b_seg, remote_rep_dir.join(b_seg.file_name().unwrap()))?;
+    let b_fname = b_seg.file_name().unwrap().to_str().unwrap();
+    let b_rname = cipher.remote_filename(b_fname);
+    let b_enc = cipher.encode_segment(&format!("ops/{shared_rep_id}/{b_fname}"), &fs::read(&b_seg)?)?;
+    fs::write(remote_rep_dir.join(&b_rname), b_enc)?;
 
     // Before ingesting remote variant A onto B, simulate unabsorbed same-(rep,seq) disk fork:
     // FrontierState MUST report `has_forks()` and defer compaction until both variants are absorbed!
     let remote_a_seg = fs::read_dir(&remote_rep_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .find(|p| p.file_name() != b_seg.file_name())
+        .find(|p| p.file_name().and_then(|s| s.to_str()) != Some(b_rname.as_str()))
         .expect("remote variant A");
-    fs::copy(
-        &remote_a_seg,
-        store_b
-            .store_dir()
-            .join("ops")
-            .join(&shared_rep_id)
-            .join(remote_a_seg.file_name().unwrap()),
-    )?;
+    let a_rname = remote_a_seg.file_name().unwrap().to_str().unwrap();
+    let a_local_fname = cipher.local_filename(a_rname).expect("encrypted segment name");
+    let a_plain = cipher.decode_segment(&format!("ops/{shared_rep_id}/{a_local_fname}"), &fs::read(&remote_a_seg)?)?;
+    let local_a_copy = store_b
+        .store_dir()
+        .join("ops")
+        .join(&shared_rep_id)
+        .join(a_local_fname);
+    fs::write(&local_a_copy, a_plain)?;
     let f_unabsorbed = store_b.frontier_state()?;
     assert!(f_unabsorbed.has_forks());
     assert!(f_unabsorbed.forked_seqs.get(&shared_rep_id).unwrap().contains(&1));
     assert_eq!(f_unabsorbed.verified_contiguous.get(&shared_rep_id), None);
-    fs::remove_file(
-        store_b
-            .store_dir()
-            .join("ops")
-            .join(&shared_rep_id)
-            .join(remote_a_seg.file_name().unwrap()),
-    )?;
+    fs::remove_file(&local_a_copy)?;
 
     let eng_b = SyncEngine::new(store_b.clone(), cfg.clone());
     let rb = eng_b.sync_once(false)?;
@@ -559,7 +572,7 @@ fn f05_snapshot_first_publish_never_exposes_gap_across_sync_compact_and_nff_retr
 fn g01_g02_paused_post_cas_gc_cannot_delete_newer_epoch_and_same_epoch_race_is_isolated() -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "cp", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "cp", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("s3_a");
     let home_b = tmp.path().join("s3_b");
@@ -750,7 +763,7 @@ fn g03_empty_bucket_different_keys_concurrent_first_publish_never_corrupts_winne
 fn g04_legacy_protocol_and_epoch0_remote_fails_closed() -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "mig", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "mig", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("mig_a");
     write_s3_home_config(&home_a, &cfg)?;
@@ -813,7 +826,7 @@ fn g04_legacy_protocol_and_epoch0_remote_fails_closed() -> Result<()> {
 fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not_found() -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "g05", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "g05", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("g05_a");
     let home_c = tmp.path().join("g05_c");
@@ -860,7 +873,7 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     let snap1 = store_a.latest_local_snapshot()?.unwrap();
     let refs_chunk = snap1.chunks.iter().find(|c| c.kind == "refs").unwrap().clone();
     let refs_remote_key = format!(
-        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst",
+        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst.enc",
         refs_chunk.remote_epoch, refs_chunk.origin_snapshot_id, refs_chunk.blake3_hash
     );
 
@@ -883,7 +896,7 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     let snap2 = store_a.latest_local_snapshot()?.unwrap();
     let refs2 = snap2.chunks.iter().find(|c| c.kind == "refs").unwrap().clone();
     let refs2_remote_key = format!(
-        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst",
+        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst.enc",
         refs2.remote_epoch, refs2.origin_snapshot_id, refs2.blake3_hash
     );
     {
@@ -914,7 +927,7 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     //    corrupt when invoking `compact_once` (never restore it beforehand!). Compactor MUST
     //    regenerate a valid local chunk from SQLite and publish a healthy Epoch 4!
     let refs3_remote_key = format!(
-        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst",
+        "g05/snapshots/chunks/e{}-{}-{}.chunk.zst.enc",
         refs3.remote_epoch, refs3.origin_snapshot_id, refs3.blake3_hash
     );
     assert!(srv.state.lock().unwrap().objects.remove(&refs3_remote_key).is_some());
@@ -945,10 +958,11 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     write_s3_home_config(&home_r, &cfg)?;
     let store_r = Arc::new(Store::open(&home_r)?);
     let live_remote = OpenDalControlPlaneRemote::from_store(&store_r, &cfg)?;
+    let cipher = test_sync_cipher();
     let stale_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: cipher.name().into(),
+        key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: Some("snap-already-gcd".into()),
         manifest_epoch: 1,
         created_at: now_utc_rfc3339(),
@@ -1004,6 +1018,5 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     assert!(r_rep.snapshot_bootstrapped);
     assert!(store_r.get_memory("g05.two")?.is_some());
     assert_eq!(store_r.list_workstream_refs("ws_g05")?.len(), 1);
-    let _ = SyncCipher::None;
     Ok(())
 }

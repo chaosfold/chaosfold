@@ -18,7 +18,7 @@ fn p1_01_normal_remote_tail_preserves_causal_identity_during_unpublished_local_s
 -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r6-p1-01", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r6-p1-01", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("dev_a");
     let home_b = tmp.path().join("dev_b");
@@ -129,7 +129,7 @@ fn p1_01_normal_remote_tail_preserves_causal_identity_during_unpublished_local_s
 fn p1_02_gapped_forked_tail_preserves_contiguous_frontier_and_recovers_on_gap_fill() -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r6-p1-02", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r6-p1-02", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_r = tmp.path().join("dev_r");
     let home_clone = tmp.path().join("dev_r_clone");

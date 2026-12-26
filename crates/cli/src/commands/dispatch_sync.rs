@@ -8,7 +8,7 @@ use kernel_core::branding::DEFAULT_SPACE_ID;
 use kernel_core::config::{Config, SyncConfig, SyncEncryptionMode};
 use kernel_core::space::ResolvedSpace;
 use kernel_sync::crypto::{
-    derive_key_from_passphrase, generate_key_bytes, key_fingerprint, resolve_key_path,
+    derive_key_from_passphrase, generate_key_bytes, key_fingerprint, load_key, resolve_key_path,
     write_key_file, SYNC_KEY_ENV,
 };
 use kernel_sync::{SyncEngine, SyncStatus};
@@ -20,7 +20,6 @@ struct SyncInitGitArgs {
     git: String,
     branch: String,
     interval: u64,
-    encrypt: bool,
     no_initial_sync: bool,
 }
 
@@ -32,7 +31,6 @@ struct SyncInitOpendalArgs {
     endpoint: String,
     root: String,
     interval: u64,
-    encrypt: bool,
     key_file: Option<String>,
     no_initial_sync: bool,
 }
@@ -49,16 +47,16 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
 async fn run_sync(ctx: &CliCtx, action: SyncAction) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     match action {
-        SyncAction::Init { git, branch, interval, encrypt, no_initial_sync } => {
-            let args = SyncInitGitArgs { git, branch, interval, encrypt, no_initial_sync };
+        SyncAction::Init { git, branch, interval, encrypt: _, no_initial_sync } => {
+            let args = SyncInitGitArgs { git, branch, interval, no_initial_sync };
             run_sync_init_git(ctx, &resolved_ns, args).await
         }
         SyncAction::InitOpendal {
-            mount, provider, bucket, region, endpoint, root, interval, encrypt, key_file,
+            mount, provider, bucket, region, endpoint, root, interval, encrypt: _, key_file,
             no_initial_sync,
         } => {
             let args = SyncInitOpendalArgs {
-                mount, provider, bucket, region, endpoint, root, interval, encrypt, key_file,
+                mount, provider, bucket, region, endpoint, root, interval, key_file,
                 no_initial_sync,
             };
             run_sync_init_opendal(ctx, &resolved_ns, args).await
@@ -85,28 +83,26 @@ fn target_sync_mut<'a>(cfg: &'a mut Config, space: &str) -> &'a mut SyncConfig {
     }
 }
 
-fn configure_sync_encryption(
-    target_sync: &mut SyncConfig,
-    memory_dir: &Path,
-    encrypt: bool,
-) -> Result<bool> {
-    let mut key_generated = false;
-    if encrypt {
-        target_sync.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+fn require_sync_encryption_key(target_sync: &mut SyncConfig, memory_dir: &Path) -> Result<String> {
+    target_sync.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    let key = load_key(memory_dir, target_sync).map_err(|err| {
         let key_path = resolve_key_path(memory_dir, &target_sync.key_file);
-        let env_has_key = !std::env::var(SYNC_KEY_ENV)
-            .unwrap_or_default()
-            .trim()
-            .is_empty();
-        if !key_path.exists() && !env_has_key {
-            let key = generate_key_bytes();
-            write_key_file(&key_path, &key, false)?;
-            key_generated = true;
-        }
-    } else {
-        target_sync.encryption = SyncEncryptionMode::None;
-    }
-    Ok(key_generated)
+        anyhow::anyhow!(
+            "Control Plane remote sync requires a valid XChaCha20-Poly1305 encryption key at {} (or in {}).\n\
+             Cause: {err:#}\n\
+             If {env} is set, verify it contains a Base64-encoded 32-byte key (or unset it to use the key file).\n\
+             Otherwise, ask the user to create and back up a sync key first:\n  \
+             1) Passphrase-derived key (recommended for multi-device recovery):\n     \
+                chaosfold sync keygen --passphrase \"<strong-passphrase>\"\n  \
+             2) Random 32-byte key file (must back up sync.key to a password manager):\n     \
+                chaosfold sync keygen\n\
+             Then re-run `chaosfold sync init` / `chaosfold sync init-opendal`.",
+            key_path.display(),
+            SYNC_KEY_ENV,
+            env = SYNC_KEY_ENV,
+        )
+    })?;
+    Ok(key_fingerprint(&key))
 }
 
 async fn run_sync_init_git(
@@ -121,8 +117,7 @@ async fn run_sync_init_git(
     target_sync.interval_secs = args.interval;
     target_sync.git.url = args.git;
     target_sync.git.branch = args.branch;
-    let key_generated =
-        configure_sync_encryption(target_sync, &resolved_ns.memory_dir, args.encrypt)?;
+    let fp = require_sync_encryption_key(target_sync, &resolved_ns.memory_dir)?;
     let summary_sync = target_sync.clone();
     cfg.save(&ctx.home)?;
 
@@ -140,7 +135,7 @@ async fn run_sync_init_git(
         "branch": summary_sync.git.branch,
         "interval_secs": summary_sync.interval_secs,
         "encryption": summary_sync.encryption.as_str(),
-        "key_generated": key_generated,
+        "key_fingerprint": fp,
         "sync": report,
     }))
 }
@@ -164,8 +159,7 @@ async fn run_sync_init_opendal(
     if let Some(kf) = args.key_file.filter(|s| !s.trim().is_empty()) {
         target_sync.key_file = kf;
     }
-    let key_generated =
-        configure_sync_encryption(target_sync, &resolved_ns.memory_dir, args.encrypt)?;
+    let fp = require_sync_encryption_key(target_sync, &resolved_ns.memory_dir)?;
     let summary_sync = target_sync.clone();
     cfg.save(&ctx.home)?;
 
@@ -185,7 +179,7 @@ async fn run_sync_init_opendal(
         "interval_secs": summary_sync.interval_secs,
         "encryption": summary_sync.encryption.as_str(),
         "key_file": summary_sync.key_file,
-        "key_generated": key_generated,
+        "key_fingerprint": fp,
         "sync": report,
     }))
 }
@@ -222,12 +216,18 @@ fn run_sync_keygen(
         None => generate_key_bytes(),
     };
     write_key_file(&key_path, &key, force)?;
+    let backup_warning = if derived_from_passphrase {
+        "Remember or store your passphrase safely — losing it prevents decrypting remote sync backups on a new machine."
+    } else {
+        "Back up sync.key to a password manager now (or use `chaosfold config export --passphrase \"<passphrase>\"`) — losing it prevents decrypting remote sync backups."
+    };
     print_pretty_json(&json!({
         "ok": true,
         "space": resolved_ns.space,
         "key_file": key_path.to_string_lossy(),
         "fingerprint": key_fingerprint(&key),
         "derived_from_passphrase": derived_from_passphrase,
+        "backup_warning": backup_warning,
     }))
 }
 

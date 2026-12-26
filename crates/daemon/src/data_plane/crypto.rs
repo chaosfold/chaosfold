@@ -41,8 +41,12 @@ pub(super) fn resolve_table_sync_key(store: &Store, cfg: &Config) -> Result<Opti
 }
 
 pub(super) fn todo_image_wants_encryption(cfg: &Config) -> bool {
+    let sync_backend = cfg.sync.backend.trim();
     cfg.data_plane.todo_image_encryption == TranscriptEncryptionMode::XChaCha20Poly1305
-        || cfg.sync.encryption == SyncEncryptionMode::XChaCha20Poly1305
+        || (cfg.sync.enabled
+            && !sync_backend.is_empty()
+            && !sync_backend.eq_ignore_ascii_case("none")
+            && cfg.sync.encryption == SyncEncryptionMode::XChaCha20Poly1305)
         || cfg.data_plane.encrypt_tables
         || cfg.data_plane.transcript_encryption == TranscriptEncryptionMode::XChaCha20Poly1305
 }

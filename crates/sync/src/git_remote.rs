@@ -1,6 +1,8 @@
 use crate::transport::{
-    validate_segment_component, CompactionPushOutcome, ControlPlaneRemote, PendingUpload,
-    PushOutcome, RemoteSegmentEntry, SnapshotUpload, SyncManifest, SyncRemoteError,
+    validate_encrypted_manifest, validate_encrypted_segment_upload,
+    validate_encrypted_snapshot_upload, validate_segment_component, CompactionPushOutcome,
+    ControlPlaneRemote, PendingUpload, PushOutcome, RemoteSegmentEntry, SnapshotUpload,
+    SyncManifest, SyncRemoteError,
 };
 use anyhow::{anyhow, Context, Result};
 use kernel_core::config::GitSyncConfig;
@@ -9,7 +11,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn sync_mirror_readme() -> String {
     format!(
@@ -53,70 +56,124 @@ impl GitControlPlaneRemote {
         &self.mirror_dir
     }
 
+    /// Validates that a raw child PID maps to a strictly isolated positive PGID
+    /// distinct from init (`1`) and the caller's own process group (`caller_pgrp`),
+    /// making accidental `killpg(0, ..)` or `kill(-1, ..)` impossible by construction.
+    #[cfg(unix)]
+    fn validated_child_pgid(child_pid: u32, caller_pgrp: libc::pid_t) -> Option<libc::pid_t> {
+        let pgid = libc::pid_t::try_from(child_pid).ok()?;
+        if pgid <= 1 || pgid == caller_pgrp {
+            return None;
+        }
+        Some(pgid)
+    }
+
     fn kill_child_tree(child: &mut std::process::Child) {
         #[cfg(unix)]
         {
-            let pgid = format!("-{}", child.id());
-            let _ = Command::new("kill").args(["-KILL", &pgid]).status();
+            // SAFETY: `getpgrp()` takes no pointers and cannot fail; `killpg(pgid, SIGKILL)`
+            // targets only a verified positive child PGID (`pgid > 1 && pgid != caller_pgrp`)
+            // created via `CommandExt::process_group(0)` while `child` is still unreaped
+            // (kernel-pinned PID/PGID) — never invoking external `/bin/kill` (whose procps-ng
+            // 3.3.17 getopt parser on Ubuntu 22.04 misparses `-KILL -<pid>` without `--`).
+            let caller_pgrp = unsafe { libc::getpgrp() };
+            if let Some(pgid) = Self::validated_child_pgid(child.id(), caller_pgrp) {
+                unsafe {
+                    let _ = libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
         }
         let _ = child.kill();
         let _ = child.wait();
     }
 
-    fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<Output> {
-        let Some(ref rx) = self.shutdown else {
-            return Ok(Command::new("git")
-                .current_dir(cwd)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args(args)
-                .output()?);
-        };
+    fn spawn_pipe_reader(mut pipe: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe.take() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+
+    fn try_collect_pipe(rx: &mpsc::Receiver<Vec<u8>>, slot: &mut Option<Vec<u8>>) {
+        if slot.is_some() {
+            return;
+        }
+        match rx.try_recv() {
+            Ok(buf) => *slot = Some(buf),
+            Err(mpsc::TryRecvError::Disconnected) => *slot = Some(Vec::new()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn drain_pipe_before_deadline(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> bool {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(remaining).is_ok()
+    }
+
+    fn run_command_with_shutdown(
+        mut cmd: Command,
+        rx: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Output> {
         if *rx.borrow() {
             return Err(anyhow!("sync cancelled by daemon shutdown"));
         }
-        let mut cmd = Command::new("git");
-        cmd.current_dir(cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
         let mut child = cmd.spawn()?;
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let out_t = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stdout_pipe.take() {
-                let _ = p.read_to_end(&mut buf);
+        let out_rx = Self::spawn_pipe_reader(child.stdout.take());
+        let err_rx = Self::spawn_pipe_reader(child.stderr.take());
+        let mut out_buf: Option<Vec<u8>> = None;
+        let mut err_buf: Option<Vec<u8>> = None;
+        loop {
+            Self::try_collect_pipe(&out_rx, &mut out_buf);
+            Self::try_collect_pipe(&err_rx, &mut err_buf);
+            // Keep `child` unreaped until BOTH pipes reach EOF. Even if `child` exits while a
+            // descendant still holds a pipe open, the unreaped zombie pins `child.id()` and its
+            // PGID in the kernel so `kill_child_tree` can NEVER signal a recycled PGID.
+            if out_buf.is_some() && err_buf.is_some() {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Output {
+                        status,
+                        stdout: out_buf.unwrap_or_default(),
+                        stderr: err_buf.unwrap_or_default(),
+                    });
+                }
             }
-            buf
-        });
-        let err_t = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stderr_pipe.take() {
-                let _ = p.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let status = loop {
             if *rx.borrow() {
                 Self::kill_child_tree(&mut child);
+                // Bounded drain: exits in <1ms when killpg terminates all pipe holders, yet never
+                // hangs daemon shutdown if a detached `setsid()` helper keeps a pipe FD open.
+                let deadline = Instant::now() + Duration::from_millis(500);
+                if out_buf.is_none() {
+                    let _ = Self::drain_pipe_before_deadline(&out_rx, deadline);
+                }
+                if err_buf.is_none() {
+                    let _ = Self::drain_pipe_before_deadline(&err_rx, deadline);
+                }
                 return Err(anyhow!("sync cancelled by daemon shutdown"));
             }
-            if let Some(st) = child.try_wait()? {
-                break st;
-            }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<Output> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(args);
+        let Some(ref rx) = self.shutdown else {
+            return Ok(cmd.output()?);
         };
-        Ok(Output {
-            status,
-            stdout: out_t.join().unwrap_or_default(),
-            stderr: err_t.join().unwrap_or_default(),
-        })
+        Self::run_command_with_shutdown(cmd, rx)
     }
 
     fn run_git_checked(&self, cwd: &Path, args: &[&str]) -> Result<String> {
@@ -399,7 +456,11 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
         uploads: &[PendingUpload],
         commit_message: &str,
     ) -> Result<PushOutcome> {
+        validate_encrypted_manifest(manifest)?;
         let max_bytes = self.cfg.max_segment_mb.max(1) * 1024 * 1024;
+        for upload in uploads {
+            validate_encrypted_segment_upload(upload, max_bytes, self.cfg.max_segment_mb)?;
+        }
         let manifest_path = self.mirror_dir.join("meta").join("manifest.json");
         let manifest_exists = manifest_path.exists();
         if manifest_exists && uploads.is_empty() {
@@ -417,24 +478,6 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
         }
 
         for upload in uploads {
-            validate_segment_component(&upload.replica_id)?;
-            validate_segment_component(&upload.remote_filename)?;
-            if !(upload.remote_filename.ends_with(".seg.zst")
-                || upload.remote_filename.ends_with(".seg.zst.enc"))
-            {
-                return Err(anyhow!(
-                    "refusing to push non-segment file to Git mirror: {}",
-                    upload.remote_filename
-                ));
-            }
-            if upload.bytes.len() as u64 > max_bytes {
-                return Err(anyhow!(
-                    "segment {} ({} bytes) exceeds sync.git.max_segment_mb ({} MB)",
-                    upload.remote_filename,
-                    upload.bytes.len(),
-                    self.cfg.max_segment_mb
-                ));
-            }
             let target_dir = self.mirror_dir.join("ops").join(&upload.replica_id);
             let target_path = target_dir.join(&upload.remote_filename);
             kernel_core::atomic_fs::atomic_write_bytes(&target_path, &upload.bytes)?;
@@ -527,19 +570,9 @@ impl GitControlPlaneRemote {
         manifest: &SyncManifest,
         snapshot: &SnapshotUpload,
     ) -> Result<()> {
+        validate_encrypted_manifest(manifest)?;
         let max_bytes = self.cfg.max_segment_mb.max(1) * 1024 * 1024;
-        validate_segment_component(&snapshot.remote_manifest_filename)?;
-        for (fname, bytes) in &snapshot.chunks {
-            validate_segment_component(fname)?;
-            if bytes.len() as u64 > max_bytes {
-                return Err(anyhow!(
-                    "snapshot chunk {} ({} bytes) exceeds sync.git.max_segment_mb ({} MB)",
-                    fname,
-                    bytes.len(),
-                    self.cfg.max_segment_mb
-                ));
-            }
-        }
+        validate_encrypted_snapshot_upload(snapshot, max_bytes, self.cfg.max_segment_mb)?;
 
         let meta_dir = self.mirror_dir.join("meta");
         let manifests_dir = self.mirror_dir.join("snapshots").join("manifests");
@@ -611,5 +644,100 @@ impl GitControlPlaneRemote {
             }
         }
         Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GitControlPlaneRemote;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    #[test]
+    fn validated_child_pgid_rejects_unsafe_and_caller_groups() {
+        assert_eq!(GitControlPlaneRemote::validated_child_pgid(0, 500), None);
+        assert_eq!(GitControlPlaneRemote::validated_child_pgid(1, 500), None);
+        assert_eq!(GitControlPlaneRemote::validated_child_pgid(500, 500), None);
+        assert_eq!(
+            GitControlPlaneRemote::validated_child_pgid(u32::MAX, 500),
+            None
+        );
+        assert_eq!(
+            GitControlPlaneRemote::validated_child_pgid(10_234, 500),
+            Some(10_234)
+        );
+    }
+
+    #[test]
+    fn drain_pipe_before_deadline_returns_promptly_and_bounds_stuck_pipes() {
+        let (tx_ready, rx_ready) = mpsc::sync_channel(1);
+        tx_ready.send(b"done".to_vec()).unwrap();
+        assert!(GitControlPlaneRemote::drain_pipe_before_deadline(
+            &rx_ready,
+            Instant::now() + Duration::from_millis(200)
+        ));
+
+        let (_tx_stuck, rx_stuck) = mpsc::sync_channel::<Vec<u8>>(1);
+        let t0 = Instant::now();
+        assert!(!GitControlPlaneRemote::drain_pipe_before_deadline(
+            &rx_stuck,
+            Instant::now() + Duration::from_millis(30)
+        ));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        // Disconnected pipe channel settles cleanly to empty buffer
+        let (tx_drop, rx_drop) = mpsc::sync_channel::<Vec<u8>>(1);
+        drop(tx_drop);
+        let mut slot = None;
+        GitControlPlaneRemote::try_collect_pipe(&rx_drop, &mut slot);
+        assert_eq!(slot, Some(Vec::new()));
+        // Already-collected slot is a no-op
+        GitControlPlaneRemote::try_collect_pipe(&rx_drop, &mut slot);
+        assert_eq!(slot, Some(Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_lingering_pipe_holder_while_exited_child_pgid_is_pinned() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let marker_path = marker.path().to_path_buf();
+        std::fs::remove_file(&marker_path).unwrap();
+
+        // Direct child exits immediately (`exit 0`) after spawning a background descendant
+        // that keeps stdout open (stderr closed). While stdout remains open, `child` stays
+        // unreaped so its PGID is kernel-pinned until shutdown kills the entire group!
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!(
+                "(sleep 15) 2>/dev/null & echo ready > \"{}\"; exit 0",
+                marker_path.display()
+            ),
+        ]);
+        let wait_marker = marker_path.clone();
+        let signaler = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if wait_marker.exists() {
+                    // Let direct `sh` exit into zombie state before triggering shutdown
+                    std::thread::sleep(Duration::from_millis(40));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = tx.send(true);
+        });
+        let t0 = Instant::now();
+        let err = GitControlPlaneRemote::run_command_with_shutdown(cmd, &rx)
+            .expect_err("shutdown must cancel even after direct child exited with pipe holder alive");
+        let elapsed = t0.elapsed();
+        let _ = signaler.join();
+        let _ = std::fs::remove_file(&marker_path);
+        assert!(err.to_string().contains("cancelled by daemon shutdown"));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "post-exit pipe holder shutdown took too long: {elapsed:?}"
+        );
     }
 }

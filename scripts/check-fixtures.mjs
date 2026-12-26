@@ -201,7 +201,7 @@ function listTargetFiles(allFiles) {
 
 function readTargetBuffer(rel) {
   if (stagedOnly) {
-    return execFileSync('git', ['show', `:${rel}`], { cwd: ROOT });
+    return execFileSync('git', ['show', `:${rel}`], { cwd: ROOT, maxBuffer: 32 * 1024 * 1024 });
   }
   const abs = path.join(ROOT, rel);
   if (!fs.existsSync(abs)) return null;
@@ -281,7 +281,11 @@ function validatePngMetadata(allFiles) {
 
 function readTargetContent(rel) {
   if (stagedOnly) {
-    return execFileSync('git', ['show', `:${rel}`], { cwd: ROOT, encoding: 'utf8' });
+    return execFileSync('git', ['show', `:${rel}`], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    });
   }
   const abs = path.join(ROOT, rel);
   if (!fs.existsSync(abs)) return null;

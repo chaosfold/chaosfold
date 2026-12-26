@@ -12,7 +12,7 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 | :--- | :--- | :--- |
 | `config.toml` | Non-secret daemon, hook, transcript, dream, sync, mount, and space configuration | Machine-local (portable via `chaosfold config export`) |
 | `credentials.toml` | Secret keys (`chmod 0600`) for object mounts and private release mirrors | Machine-local only — never written to OpLog or synced to Git |
-| `sync.key` | 32-byte `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (share via `chaosfold config export --passphrase` or `sync keygen --passphrase`) |
+| `sync.key` | Base64-encoded 32-byte `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (share via `chaosfold config export --passphrase "<passphrase>"` or `chaosfold sync keygen --passphrase "<passphrase>"`) |
 | `store/` | Append-only ZSTD OpLog segments & baseline snapshots (authoritative Control Plane state) | Replicated when `[sync]` is enabled |
 | `cache/index.db` | Derived SQLite + FTS5 index | Disposable — 100% rebuildable from `store/` (`chaosfold doctor`) |
 | `cache/skills/` | Materialized portable domain skill bundles (`skill://...`) | Disposable local cache |
@@ -76,14 +76,14 @@ Control Plane replication (OpLog segments and baseline snapshots):
 | `enabled` | `false` | Master switch for background Control Plane sync. |
 | `backend` | `"none"` | `"none"`, `"git"`, or `"opendal"`. |
 | `interval_secs` | `60` | Background sync reconciliation cadence in seconds. |
-| `encryption` | `"none"` | `"none"` or `"xchacha20poly1305"` (client-side authenticated encryption before upload). |
-| `key_file` | `"sync.key"` | Path to the 32-byte key file (relative to home dir or absolute; generated via `chaosfold sync keygen`). |
+| `encryption` | `"xchacha20poly1305"` | Mandatory client-side authenticated encryption (`XChaCha20-Poly1305`) for all remote Control Plane sync (`"none"` is rejected fail-closed). Requires a Base64-encoded 32-byte key created via `chaosfold sync keygen --passphrase "<passphrase>"` or `chaosfold sync keygen` (or supplied via `CHAOSFOLD_SYNC_KEY`). |
+| `key_file` | `"sync.key"` | Path to the Base64-encoded 32-byte key file (resolved relative to `CHAOSFOLD_HOME`, or relative to `memory_dir` for a named `[spaces.<id>]`, or absolute; overridden by `CHAOSFOLD_SYNC_KEY` when set and non-empty). |
 | `compact_min_segments` | `200` | Minimum sealed OpLog segments before auto-compaction into a snapshot. |
 | `compact_min_interval_secs` | `86400` | Minimum interval (seconds) between automatic compactions. |
 | `compact_gc_grace_secs` | `600` | Grace period before pruning superseded remote segments after compaction. |
 | `compact_retention_days` | `90` | Retention window (days) for historical segments. |
 | `pull_concurrency` | `16` | Parallel download concurrency during remote pulls. |
-| `git.{url,branch,author_name,author_email,max_segment_mb}` | `""`, `"main"`, `"Chaosfold Sync"`, `"sync@chaosfold.local"`, `10` | Private Git mirror settings when `backend = "git"`. Configured cleanly via `chaosfold sync init --git <url> --encrypt`. |
+| `git.{url,branch,author_name,author_email,max_segment_mb}` | `""`, `"main"`, `"Chaosfold Sync"`, `"sync@chaosfold.local"`, `10` | Private Git mirror settings when `backend = "git"`. Configured via `chaosfold sync keygen --passphrase ...` followed by `chaosfold sync init --git <url>`. |
 | `opendal.{mount_name,provider,bucket,region,endpoint,root,mount_sentinel,access_key_id_env,secret_access_key_env,virtual_host_style,disable_write_with_if_match,single_writer}` | `""` / `false` | Gitless object-storage or synced-folder sync (`provider`: `"s3"`, `"r2"`, or `"fs"`, including local Dropbox / Google Drive / iCloud Drive folders marked offline-available). Can reference a named `[mounts.<name>]` via `mount_name` or specify inline fields. Set `single_writer = true` only when permitting remote compaction from a single primary writer on a non-CAS backend (such as `fs`). Configured via `chaosfold sync init-opendal`. |
 
 ### `[data_plane]`
@@ -100,7 +100,7 @@ Versioned Parquet datasets, crystallized tables, and optional encrypted cold tra
 | `sync_tables` | `true` | Sync versioned Parquet datasets & crystallized tables when `mode = "opendal"`. |
 | `encrypt_tables` | `false` | Encrypt synced Parquet tables with `sync.key` (`XChaCha20-Poly1305`). |
 | `sync_todo_images` | `false` | Sync committed Todo image attachments to the Data Plane when `mode = "opendal"`. |
-| `todo_image_encryption` | `"unset"` | Explicit-consent guardrail for Todo attachments: `"unset"` blocks plaintext upload unless encryption is already active (`sync.encryption`, `encrypt_tables`, or `transcript_encryption`), or you explicitly set `"xchacha20poly1305"` / `"none"`. |
+| `todo_image_encryption` | `"unset"` | Explicit-consent guardrail for Todo attachments: `"unset"` blocks plaintext upload unless encryption is already active (enabled Control Plane sync, `encrypt_tables`, or `transcript_encryption`), or you explicitly set `"xchacha20poly1305"` / `"none"`. |
 | `max_cache_gb` | `20` | L3 local hydration cache cap in GiB (minimum effective value: 1 GiB). |
 
 ### `[mounts.<name>]`
@@ -172,7 +172,7 @@ endpoint = "https://r2.example.com"
 | `CHAOSFOLD_SPACE` | Forces the active storage space ID (precedence: `--space` -> `CHAOSFOLD_SPACE` -> `git_remotes` -> `paths` -> `default`). |
 | `CHAOSFOLD_SCOPE` | Forces the logical project scope ID (precedence: `--scope` -> `CHAOSFOLD_SCOPE` -> Git remote -> local path). |
 | `CHAOSFOLD_SESSION_ID` | Default session ID when `--session-id` is omitted (also checks host variables such as `ANTIGRAVITY_CONVERSATION_ID` and `CLAUDE_SESSION_ID`). |
-| `CHAOSFOLD_SYNC_KEY` | Alternative 32-byte encryption key source for sync/Data Plane operations. |
+| `CHAOSFOLD_SYNC_KEY` | Base64-encoded 32-byte encryption key for sync/Data Plane operations; takes precedence over `sync.key_file` when set and non-empty (must be present in the daemon process environment if used instead of `sync.key`). |
 | `CHAOSFOLD_UI_DIR` | Overrides the embedded Workbench UI assets with a local `web-ui/dist` directory during development. |
 | `CHAOSFOLD_DAEMON_START_TIMEOUT_MS` | Override auto-spawn daemon readiness timeout (default: `120000` ms). |
 | `CHAOSFOLD_RELEASE_REPO` | Overrides `release_repo` for `chaosfold update`. |

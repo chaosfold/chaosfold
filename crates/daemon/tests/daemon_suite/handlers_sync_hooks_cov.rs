@@ -43,6 +43,12 @@ async fn sync_endpoints_and_background_loop_cov() {
     cfg.sync.interval_secs = 1;
     cfg.sync.git.url = bare.to_string_lossy().to_string();
     cfg.save(&home).unwrap();
+    kernel_sync::crypto::write_key_file(
+        &home.join("sync.key"),
+        &kernel_sync::crypto::generate_key_bytes(),
+        true,
+    )
+    .unwrap();
 
     store
         .commit_ops(

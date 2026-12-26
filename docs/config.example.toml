@@ -93,8 +93,8 @@ exclude_paths = []
 # enabled = false
 # backend = "none"                # "none" | "git" | "opendal"
 # interval_secs = 60
-# encryption = "none"             # "none" | "xchacha20poly1305"
-# key_file = "sync.key"           # chmod 0600; create via `chaosfold sync keygen`
+# encryption = "xchacha20poly1305" # Mandatory E2EE ("none" is rejected fail-closed)
+# key_file = "sync.key"           # chmod 0600; run `chaosfold sync keygen --passphrase ...` first
 # compact_min_segments = 200
 # compact_min_interval_secs = 86400
 # compact_gc_grace_secs = 600
@@ -159,7 +159,7 @@ exclude_paths = []
 # Optional: Physically Isolated Storage Spaces ([spaces.<id>])
 # Named spaces keep separate OpLog, SQLite, Parquet tables, mounts, and sync.
 # They NEVER inherit top-level [mounts.*], [sync], [data_plane], or credentials.
-# Create via CLI: `chaosfold space init team-alpha --git-remote git.example.com/team-alpha`
+# Create via CLI: `chaosfold space init team_alpha --git-remote git.example.com/team-alpha`
 # ---------------------------------------------------------------------------
 # [spaces.team_alpha]
 # label = "Team Alpha"

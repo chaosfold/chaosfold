@@ -38,7 +38,47 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
         0
     );
 
-    // 2. Offline init with --no-initial-sync and --encrypt (auto-generates sync.key)
+    // 2. Offline init WITHOUT an encryption key MUST fail closed without writing config.toml or sync.key
+    let missing_key_err = run_cli(Cli {
+        home: Some(home.path().to_path_buf()),
+        space: None,
+        session_id: None,
+        command: Commands::Sync {
+            action: SyncAction::Init {
+                git: bare_url.clone(),
+                branch: "main".into(),
+                interval: 60,
+                encrypt: false,
+                no_initial_sync: true,
+            },
+        },
+    })
+    .await
+    .unwrap_err();
+    let missing_err_str = missing_key_err.to_string();
+    assert!(missing_err_str.contains("requires a valid XChaCha20-Poly1305 encryption key"));
+    assert!(missing_err_str.contains("Cause:"));
+    assert!(!home.path().join("sync.key").exists());
+    assert!(!home.path().join("config.toml").exists());
+
+    // 2b. Explicit keygen creates chmod 0600 sync.key, after which sync init succeeds with E2EE enforced
+    assert_eq!(
+        run_cli(Cli {
+            home: Some(home.path().to_path_buf()),
+            space: None,
+            session_id: None,
+            command: Commands::Sync {
+                action: SyncAction::Keygen {
+                    force: false,
+                    passphrase: None,
+                },
+            },
+        })
+        .await
+        .unwrap(),
+        0
+    );
+    assert!(home.path().join("sync.key").exists());
     assert_eq!(
         run_cli(Cli {
             home: Some(home.path().to_path_buf()),
@@ -58,9 +98,8 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
         .unwrap(),
         0
     );
-    assert!(home.path().join("sync.key").exists());
 
-    // 2b. Re-running init --encrypt with existing sync.key preserves it without regenerating
+    // 2c. Re-running init preserves existing sync.key without regenerating
     assert_eq!(
         run_cli(Cli {
             home: Some(home.path().to_path_buf()),
@@ -71,7 +110,7 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
                     git: bare_url.clone(),
                     branch: "main".into(),
                     interval: 60,
-                    encrypt: true,
+                    encrypt: false,
                     no_initial_sync: true,
                 },
             },
@@ -115,7 +154,7 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
         0
     );
 
-    // 4. Re-init unencrypted + run immediate offline initial sync
+    // 4. Re-init without --encrypt flag STILL enforces E2EE + runs immediate offline initial sync
     assert_eq!(
         run_cli(Cli {
             home: Some(home.path().to_path_buf()),
@@ -134,6 +173,11 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
         .await
         .unwrap(),
         0
+    );
+    let saved_cfg = kernel_core::config::Config::load_strict(home.path()).unwrap();
+    assert_eq!(
+        saved_cfg.sync.encryption,
+        kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305
     );
 
     // 5. Offline `chaosfold sync now`

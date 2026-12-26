@@ -22,7 +22,7 @@ fn r7_oracle_p0_01_precached_fork_segment_absorbed_survives_immediate_gc_and_col
 -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r7-p0-01", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r7-p0-01", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("clone_a");
     let home_b = tmp.path().join("clone_b");
@@ -99,7 +99,7 @@ fn r7_oracle_p1_01_no_snapshot_single_batch_same_seq_fork_preserves_both_and_com
 -> Result<()> {
     let srv = ConcurrentMockS3::start()?;
     let tmp = tempfile::tempdir()?;
-    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r7-p1-01", SyncEncryptionMode::None, "");
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r7-p1-01", SyncEncryptionMode::XChaCha20Poly1305, "");
 
     let home_a = tmp.path().join("clone_a");
     let home_b = tmp.path().join("clone_b");

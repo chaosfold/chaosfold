@@ -100,11 +100,11 @@ fn two_macs_bare_git_convergence_conflicts_and_noop_short_circuit() {
     assert_eq!(status_a.last_remote_head, r1.remote_head);
     assert!(status_a.last_sync_at.is_some());
 
-    // Verify HARD BOUNDARY: bare repo has ONLY README.md, meta/manifest.json, ops/<repA>/*.seg.zst
+    // Verify HARD BOUNDARY: bare repo has ONLY README.md, meta/manifest.json, ops/<repA>/*.seg.zst.enc
     let files = git_ls_tree(&bare, "main");
     assert!(files.iter().any(|f| f == "README.md"));
     assert!(files.iter().any(|f| f == "meta/manifest.json"));
-    assert!(files.iter().any(|f| f.starts_with("ops/") && f.ends_with(".seg.zst")));
+    assert!(files.iter().any(|f| f.starts_with("ops/") && f.ends_with(".seg.zst.enc")));
     assert!(!files.iter().any(|f| f.contains("blobs") || f.contains("transcripts")));
 
     // Step 0 short-circuit when neither local nor remote changed
@@ -243,6 +243,7 @@ fn encrypted_xchacha20_two_macs_and_key_mismatch_guards() {
 
     let mut cfg_enc = git_sync_cfg(&bare);
     cfg_enc.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg_enc.key_file = "sync.key".into();
 
     upsert_memory(
         &store_a,
@@ -260,11 +261,12 @@ fn encrypted_xchacha20_two_macs_and_key_mismatch_guards() {
     let files = git_ls_tree(&bare, "main");
     assert!(files.iter().any(|f| f.ends_with(".seg.zst.enc")));
 
-    // Mac B configured as unencrypted must fail closed on cipher mismatch
-    let cfg_plain = git_sync_cfg(&bare);
+    // Mac B configured as unencrypted must fail closed immediately (plaintext sync forbidden)
+    let mut cfg_plain = cfg_enc.clone();
+    cfg_plain.encryption = SyncEncryptionMode::None;
     let eng_b_plain = SyncEngine::new(store_b.clone(), cfg_plain);
     let err_plain = eng_b_plain.sync_once(false).unwrap_err().to_string();
-    assert!(err_plain.contains("does not match local config"));
+    assert!(err_plain.contains("plaintext Control Plane remote sync"));
 
     // Mac B with wrong key must fail closed on key fingerprint mismatch
     let wrong_key = generate_key_bytes();
@@ -390,24 +392,57 @@ fn real_git_non_fast_forward_push_and_guardrails() {
     assert!(remote_a.fetch_and_reset().unwrap().is_none());
     assert!(remote_b.fetch_and_reset().unwrap().is_none());
 
+    let mut enc_a = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_a.extend_from_slice(b"seg-a");
+    let mut enc_b = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_b.extend_from_slice(b"seg-b");
     let manifest = SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: "xchacha20poly1305".into(),
+        key_fingerprint: Some("test-fp".into()),
         latest_snapshot: None,
         manifest_epoch: 0,
         created_at: "2026-01-01T00:00:00Z".into(),
     };
     let seg_a = PendingUpload {
         replica_id: "rep_a".into(),
-        remote_filename: "000001-0123456789abcdef.seg.zst".into(),
-        bytes: b"seg-a".to_vec(),
+        remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+        bytes: enc_a.clone(),
     };
     let seg_b = PendingUpload {
         replica_id: "rep_b".into(),
-        remote_filename: "000001-fedcba9876543210.seg.zst".into(),
-        bytes: b"seg-b".to_vec(),
+        remote_filename: "000001-fedcba9876543210.seg.zst.enc".into(),
+        bytes: enc_b,
     };
+
+    // Transport-layer defense-in-depth rejects plaintext manifest, `.seg.zst` filename, or non-KENC01 wire bytes
+    let mut plain_manifest = manifest.clone();
+    plain_manifest.cipher = "none".into();
+    assert!(remote_a
+        .push_segments(&plain_manifest, std::slice::from_ref(&seg_a), "plain-m")
+        .is_err());
+    assert!(remote_a
+        .push_segments(
+            &manifest,
+            &[PendingUpload {
+                replica_id: "rep_a".into(),
+                remote_filename: "000001-0123456789abcdef.seg.zst".into(),
+                bytes: enc_a.clone(),
+            }],
+            "plain-ext"
+        )
+        .is_err());
+    assert!(remote_a
+        .push_segments(
+            &manifest,
+            &[PendingUpload {
+                replica_id: "rep_a".into(),
+                remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+                bytes: b"not-encrypted".to_vec(),
+            }],
+            "plain-bytes"
+        )
+        .is_err());
 
     // A pushes first -> succeeds
     let out_a = remote_a
@@ -445,10 +480,12 @@ fn real_git_non_fast_forward_push_and_guardrails() {
     let mut tiny_cfg = cfg.git.clone();
     tiny_cfg.max_segment_mb = 1;
     let tiny_remote = GitControlPlaneRemote::new(&home_a, tiny_cfg).unwrap();
+    let mut huge_bytes = vec![0u8; 1024 * 1024 + 10];
+    huge_bytes[..8].copy_from_slice(kernel_core::protocol::ENC_MAGIC);
     let huge = PendingUpload {
         replica_id: "rep_a".into(),
-        remote_filename: "000002-0123456789abcdef.seg.zst".into(),
-        bytes: vec![0u8; 1024 * 1024 + 10],
+        remote_filename: "000002-0123456789abcdef.seg.zst.enc".into(),
+        bytes: huge_bytes,
     };
     assert!(tiny_remote.push_segments(&manifest, &[huge], "huge").is_err());
 
@@ -469,8 +506,8 @@ fn real_git_non_fast_forward_push_and_guardrails() {
     // Push with identical already-committed segment hits status.is_empty() -> NothingToPush
     let seg_a_dup = PendingUpload {
         replica_id: "rep_a".into(),
-        remote_filename: "000001-0123456789abcdef.seg.zst".into(),
-        bytes: b"seg-a".to_vec(),
+        remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+        bytes: enc_a,
     };
     assert_eq!(
         remote_a

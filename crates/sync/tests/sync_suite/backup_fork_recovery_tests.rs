@@ -1,4 +1,4 @@
-use crate::sync_harness::upsert_memory;
+use crate::sync_harness::{shared_test_key_path, upsert_memory};
 use anyhow::Result;
 use kernel_core::config::{SyncConfig, SyncEncryptionMode};
 use kernel_store::Store;
@@ -26,7 +26,8 @@ fn make_fs_sync_cfg(remote_root: &Path) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg.key_file = shared_test_key_path(remote_root);
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = remote_root.to_string_lossy().to_string();
     cfg.opendal.single_writer = true;

@@ -29,7 +29,7 @@ impl Store {
         if sids.is_empty() {
             return Ok(());
         }
-        let g = self.graph();
+        let g = self.graph_with_writer_locked(&ws);
         for sid in sids {
             let mut st = load_session_graph_state(&ws.conn, &sid)?.unwrap_or_default();
             for k in read_keys {
@@ -63,7 +63,7 @@ impl Store {
         if sids.is_empty() {
             return Ok(());
         }
-        let g = self.graph();
+        let g = self.graph_with_writer_locked(&ws);
         let Some(node) = g.nodes_by_key.get(written_key) else {
             return Ok(());
         };
@@ -112,7 +112,7 @@ impl Store {
             return Ok(None);
         };
 
-        let g = self.graph();
+        let g = self.graph_with_writer_locked(&ws);
         let mut mentioned_keys: BTreeSet<String> = BTreeSet::new();
         let mut lines: Vec<String> = Vec::new();
 
@@ -388,6 +388,86 @@ fn format_capped_delta_list(items: &[String], max_items: usize) -> String {
         format!("{} (+{} more)", shown.join(", "), items.len() - max_items)
     } else {
         shown.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn session_delta_methods_do_not_deadlock_when_graph_is_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .commit_ops(
+                ActorRef::default(),
+                Some("personal"),
+                vec![OpPayload::MemoryUpsert {
+                    id: "mem_sd_dirty".into(),
+                    key: "demo.session-delta-dirty".into(),
+                    name: "session-delta-dirty".into(),
+                    title: "Session Delta Dirty".into(),
+                    layer: "detailed".into(),
+                    status: "active".into(),
+                    is_init: true,
+                    freshness_profile: "conceptual".into(),
+                    description: "Verifies writer-locked graph refresh never self-deadlocks".into(),
+                    body: "Body".into(),
+                    base_op_id: String::new(),
+                    causality: None,
+                    pattern_key: String::new(),
+                    component: String::new(),
+                    kind: "knowledge".into(),
+                    stage: String::new(),
+                    actionability: "reference".into(),
+                    recurrence_count: 1,
+                    last_updated_at: "2026-02-12T10:00:00Z".into(),
+                    last_confirmed_at: None,
+                    verification_status: "verified".into(),
+                    provenance: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+
+        let sid = "sess_dirty_deadlock";
+        store
+            .init_session_graph_watermark(sid, "2026-02-12T08:00:00Z")
+            .unwrap();
+
+        // 1. record_session_graph_reads with graph_dirty == true must self-heal without deadlocking
+        store.graph.store(Arc::new(MemoryGraph::default()));
+        store.graph_dirty.store(true, Ordering::Release);
+        store
+            .record_session_graph_reads(
+                Some(sid),
+                None,
+                &["demo.session-delta-dirty".to_string()],
+                &[],
+            )
+            .unwrap();
+        assert!(!store.graph_dirty.load(Ordering::Acquire));
+
+        // 2. record_session_graph_self_write with graph_dirty == true must self-heal without deadlocking
+        store.graph.store(Arc::new(MemoryGraph::default()));
+        store.graph_dirty.store(true, Ordering::Release);
+        store
+            .record_session_graph_self_write(Some(sid), None, "demo.session-delta-dirty")
+            .unwrap();
+        assert!(!store.graph_dirty.load(Ordering::Acquire));
+
+        // 3. take_session_graph_delta_nudge with graph_dirty == true must self-heal without deadlocking
+        store.graph.store(Arc::new(MemoryGraph::default()));
+        store.graph_dirty.store(true, Ordering::Release);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-02-12T10:30:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let nudge = store
+            .take_session_graph_delta_nudge(sid, &ScopeFilter::All, now)
+            .unwrap();
+        assert!(nudge.is_none());
+        assert!(!store.graph_dirty.load(Ordering::Acquire));
     }
 }
 

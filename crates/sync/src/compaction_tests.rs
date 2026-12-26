@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn select_segments_for_remote_gc_covers_cipher_seq_frontier_and_grace_window() {
-    let cipher = SyncCipher::None;
+    let cipher = SyncCipher::XChaCha20Poly1305([7u8; 32]);
     let now_ms = Utc::now().timestamp_millis();
     let mut frontier = BTreeMap::new();
     frontier.insert("rep_a".to_string(), 5);
@@ -29,46 +29,46 @@ fn select_segments_for_remote_gc_covers_cipher_seq_frontier_and_grace_window() {
 
     let entries = vec![
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000001-0123456789abcdef.seg.zst.enc".into(),
+            rel_path: "ops/rep_a/00000001-0123456789abcdef.seg.zst".into(),
             replica_id: "rep_a".into(),
-            filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
+            filename: "00000001-0123456789abcdef.seg.zst".into(),
             modified_ms: Some(now_ms - 900_000),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/notaseq.seg.zst".into(),
+            rel_path: "ops/rep_a/notaseq.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "notaseq.seg.zst".into(),
+            filename: "notaseq.seg.zst.enc".into(),
             modified_ms: Some(now_ms - 900_000),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000006-0123456789abcdef.seg.zst".into(),
+            rel_path: "ops/rep_a/00000006-0123456789abcdef.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000006-0123456789abcdef.seg.zst".into(),
+            filename: "00000006-0123456789abcdef.seg.zst.enc".into(),
             modified_ms: Some(now_ms - 900_000),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000004-0123456789abcdef.seg.zst".into(),
+            rel_path: "ops/rep_a/00000004-0123456789abcdef.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000004-0123456789abcdef.seg.zst".into(),
+            filename: "00000004-0123456789abcdef.seg.zst.enc".into(),
             modified_ms: Some(now_ms),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000003-0123456789abcdef.seg.zst".into(),
+            rel_path: "ops/rep_a/00000003-0123456789abcdef.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000003-0123456789abcdef.seg.zst".into(),
+            filename: "00000003-0123456789abcdef.seg.zst.enc".into(),
             modified_ms: Some(now_ms - 900_000),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000002-0123456789abcdef.seg.zst".into(),
+            rel_path: "ops/rep_a/00000002-0123456789abcdef.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000002-0123456789abcdef.seg.zst".into(),
+            filename: "00000002-0123456789abcdef.seg.zst.enc".into(),
             modified_ms: None,
         },
     ];
 
     let gc = select_segments_for_remote_gc(&entries, &cipher, &snap, 600);
     // Unknown-age (`modified_ms: None`) entries MUST be retained when `grace_secs > 0` (`P2-14C`).
-    let expected = vec!["ops/rep_a/00000003-0123456789abcdef.seg.zst".to_string()];
+    let expected = vec!["ops/rep_a/00000003-0123456789abcdef.seg.zst.enc".to_string()];
     assert_eq!(gc, expected);
     let gc_now = select_segments_for_remote_gc(&entries, &cipher, &snap, 0);
     assert_eq!(gc_now.len(), 3);
@@ -77,15 +77,15 @@ fn select_segments_for_remote_gc_covers_cipher_seq_frontier_and_grace_window() {
     // MUST NEVER be selected for remote GC even when `seq <= covered_seq` and `grace_secs == 0`.
     let colliding = vec![
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000001-aaaaaaaaaaaaaaaa.seg.zst".into(),
+            rel_path: "ops/rep_a/00000001-aaaaaaaaaaaaaaaa.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000001-aaaaaaaaaaaaaaaa.seg.zst".into(),
+            filename: "00000001-aaaaaaaaaaaaaaaa.seg.zst.enc".into(),
             modified_ms: Some(now_ms - 900_000),
         },
         RemoteSegmentEntry {
-            rel_path: "ops/rep_a/00000001-bbbbbbbbbbbbbbbb.seg.zst".into(),
+            rel_path: "ops/rep_a/00000001-bbbbbbbbbbbbbbbb.seg.zst.enc".into(),
             replica_id: "rep_a".into(),
-            filename: "00000001-bbbbbbbbbbbbbbbb.seg.zst".into(),
+            filename: "00000001-bbbbbbbbbbbbbbbb.seg.zst.enc".into(),
             modified_ms: Some(now_ms - 900_000),
         },
     ];
@@ -94,9 +94,9 @@ fn select_segments_for_remote_gc_covers_cipher_seq_frontier_and_grace_window() {
     // R12-P0-02: Even when `00000001-aaaa` has ALREADY been deleted from remote, a late lone
     // fork `00000001-bbbb` NOT present in `covered_segment_names` MUST NEVER be GC'd!
     let late_lone_fork = vec![RemoteSegmentEntry {
-        rel_path: "ops/rep_a/00000001-bbbbbbbbbbbbbbbb.seg.zst".into(),
+        rel_path: "ops/rep_a/00000001-bbbbbbbbbbbbbbbb.seg.zst.enc".into(),
         replica_id: "rep_a".into(),
-        filename: "00000001-bbbbbbbbbbbbbbbb.seg.zst".into(),
+        filename: "00000001-bbbbbbbbbbbbbbbb.seg.zst.enc".into(),
         modified_ms: Some(now_ms - 900_000),
     }];
     assert!(select_segments_for_remote_gc(&late_lone_fork, &cipher, &snap, 0).is_empty());

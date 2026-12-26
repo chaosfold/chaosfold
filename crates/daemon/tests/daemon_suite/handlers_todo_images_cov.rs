@@ -275,6 +275,12 @@ async fn todo_image_upload_serve_preserve_and_error_paths() {
     auto_sync_cfg.sync.compact_min_segments = 1;
     auto_sync_cfg.sync.compact_min_interval_secs = 0;
     auto_sync_cfg.save(state.store.global_home()).unwrap();
+    kernel_sync::crypto::write_key_file(
+        &state.store.global_home().join("sync.key"),
+        &kernel_sync::crypto::generate_key_bytes(),
+        true,
+    )
+    .unwrap();
     let (st_auto_sync, auto_sync_v) = call_json(
         &app,
         Method::POST,

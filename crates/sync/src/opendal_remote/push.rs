@@ -1,7 +1,8 @@
 use super::{compute_remote_head, OpenDalControlPlaneRemote};
 use crate::crypto::{parse_remote_chunk_epoch, parse_remote_snapshot_manifest_epoch};
 use crate::transport::{
-    validate_segment_component, CompactionPushOutcome, ControlPlaneRemote, PendingUpload,
+    validate_encrypted_manifest, validate_encrypted_segment_upload,
+    validate_encrypted_snapshot_upload, CompactionPushOutcome, ControlPlaneRemote, PendingUpload,
     PushOutcome, RemoteSegmentEntry, SnapshotUpload, SyncManifest,
 };
 use anyhow::{anyhow, Context, Result};
@@ -83,27 +84,15 @@ async fn execute_compaction_writes(
 }
 
 impl OpenDalControlPlaneRemote {
-    fn validate_pending_uploads(&self, uploads: &[PendingUpload]) -> Result<()> {
+    fn validate_pending_uploads(
+        &self,
+        manifest: &SyncManifest,
+        uploads: &[PendingUpload],
+    ) -> Result<()> {
+        validate_encrypted_manifest(manifest)?;
         let max_bytes = self.max_segment_mb * 1024 * 1024;
         for upload in uploads {
-            validate_segment_component(&upload.replica_id)?;
-            validate_segment_component(&upload.remote_filename)?;
-            if !(upload.remote_filename.ends_with(".seg.zst")
-                || upload.remote_filename.ends_with(".seg.zst.enc"))
-            {
-                return Err(anyhow!(
-                    "refusing to push non-segment file '{}'",
-                    upload.remote_filename
-                ));
-            }
-            if upload.bytes.len() as u64 > max_bytes {
-                return Err(anyhow!(
-                    "segment '{}' ({} bytes) exceeds max_segment_mb limit ({} MB)",
-                    upload.remote_filename,
-                    upload.bytes.len(),
-                    self.max_segment_mb
-                ));
-            }
+            validate_encrypted_segment_upload(upload, max_bytes, self.max_segment_mb)?;
         }
         Ok(())
     }
@@ -142,7 +131,7 @@ impl OpenDalControlPlaneRemote {
         manifest: &SyncManifest,
         uploads: &[PendingUpload],
     ) -> Result<PushOutcome> {
-        self.validate_pending_uploads(uploads)?;
+        self.validate_pending_uploads(manifest, uploads)?;
         let Some(manifest_exists) = self.check_manifest_precondition_for_segment_push(uploads)?
         else {
             return Ok(PushOutcome::NonFastForward);
@@ -213,22 +202,13 @@ impl OpenDalControlPlaneRemote {
 
     fn validate_compaction_inputs(
         &self,
+        manifest: &SyncManifest,
         snapshot: &SnapshotUpload,
         delete_segment_rel_paths: &[String],
     ) -> Result<()> {
+        validate_encrypted_manifest(manifest)?;
         let max_bytes = self.max_segment_mb * 1024 * 1024;
-        validate_segment_component(&snapshot.remote_manifest_filename)?;
-        for (fname, bytes) in &snapshot.chunks {
-            validate_segment_component(fname)?;
-            if bytes.len() as u64 > max_bytes {
-                return Err(anyhow!(
-                    "snapshot chunk '{}' ({} bytes) exceeds max_segment_mb limit ({} MB)",
-                    fname,
-                    bytes.len(),
-                    self.max_segment_mb
-                ));
-            }
-        }
+        validate_encrypted_snapshot_upload(snapshot, max_bytes, self.max_segment_mb)?;
         for rel in delete_segment_rel_paths {
             Self::validate_ops_rel_path(rel)?;
         }
@@ -317,7 +297,7 @@ impl OpenDalControlPlaneRemote {
         if expected_head != live_head.as_deref() {
             return Ok(CompactionPushOutcome::NonFastForward);
         }
-        self.validate_compaction_inputs(snapshot, delete_segment_rel_paths)?;
+        self.validate_compaction_inputs(manifest, snapshot, delete_segment_rel_paths)?;
         let plan = self.build_compaction_write_plan(
             manifest,
             snapshot,
@@ -378,8 +358,8 @@ mod tests {
         let remote = make_fs_remote(tmp.path())?;
         let m1 = SyncManifest {
             protocol_v: crate::transport::SYNC_PROTOCOL_VERSION,
-            cipher: "none".into(),
-            key_fingerprint: None,
+            cipher: "xchacha20poly1305".into(),
+            key_fingerprint: Some("test-fp".into()),
             latest_snapshot: Some("snap_01".into()),
             manifest_epoch: 1,
             created_at: "2026-01-01T00:00:00Z".into(),
@@ -389,10 +369,12 @@ mod tests {
         let manifest_path = meta_dir.join("manifest.json");
         std::fs::write(&manifest_path, serde_json::to_vec_pretty(&m1)?)?;
 
+        let mut enc_bytes = kernel_core::protocol::ENC_MAGIC.to_vec();
+        enc_bytes.extend_from_slice(b"seg-bytes");
         let upload = PendingUpload {
             replica_id: "rep-demo".into(),
-            remote_filename: "00000001-aaaaaaaaaaaaaaaa.seg.zst".into(),
-            bytes: b"seg-bytes".to_vec(),
+            remote_filename: "00000001-aaaaaaaaaaaaaaaa.seg.zst.enc".into(),
+            bytes: enc_bytes,
         };
 
         // Case 1: uncached client sees pre-existing remote manifest -> NonFastForward.

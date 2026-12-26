@@ -5,7 +5,9 @@
 //! orderings (`HLC(Y) > HLC(X)` and `HLC(X) > HLC(Y)`).
 
 use crate::mock_s3_server::ConcurrentMockS3;
-use crate::sync_harness::{copy_dir_recursive, test_actor, upsert_memory};
+use crate::sync_harness::{
+    copy_dir_recursive, ensure_test_sync_key, test_actor, test_sync_cipher, upsert_memory,
+};
 use anyhow::Result;
 use kernel_core::config::{Config, CredentialsFile, MountCredentials, SyncConfig, SyncEncryptionMode};
 use kernel_core::models::now_utc_rfc3339;
@@ -23,7 +25,7 @@ fn make_s3_sync_cfg(endpoint: &str, root: &str) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "s3".into();
     cfg.opendal.bucket = "test-bkt".into();
@@ -35,6 +37,7 @@ fn make_s3_sync_cfg(endpoint: &str, root: &str) -> SyncConfig {
 
 fn write_s3_home_config(home: &Path, sync_cfg: &SyncConfig) -> Result<()> {
     fs::create_dir_all(home)?;
+    ensure_test_sync_key(home);
     let mut full_cfg = Config::default();
     full_cfg.sync = sync_cfg.clone();
     fs::write(home.join("config.toml"), toml::to_string_pretty(&full_cfg)?)?;
@@ -391,10 +394,12 @@ fn p0_01_cross_snapshot_multi_segment_delayed_backup_fork_preserves_both_bodies_
     let seg_4b = store_b.seal_wal()?.expect("seal R/4:b");
 
     // T4: Delayed uploads `R/2:b` and `R/3:b` land on S3 AFTER S1 (exact Codex P0-01 scenario!).
+    let cipher = test_sync_cipher();
     let inject_seg = |seg_path: &Path| -> Result<()> {
         let fname = seg_path.file_name().unwrap().to_str().unwrap();
-        let key = format!("{root}/ops/{orig_rep}/{fname}");
-        let bytes = fs::read(seg_path)?;
+        let rname = cipher.remote_filename(fname);
+        let key = format!("{root}/ops/{orig_rep}/{rname}");
+        let bytes = cipher.encode_segment(&format!("ops/{orig_rep}/{fname}"), &fs::read(seg_path)?)?;
         let (lm_http, lm_iso) = crate::mock_s3_server::http_now();
         let mut st = s3.state.lock().unwrap();
         st.etag_seq += 1;
@@ -468,9 +473,11 @@ fn p2_03_compaction_non_fast_forward_retry_preserves_pull_stats() -> Result<()> 
     let store_b = Arc::new(Store::open(&home_b)?);
     let rep_b = store_b.replica().replica_id;
     upsert_memory(&store_b, "mem_b1", "demo.b1", "B1", "Beta concurrent body", None);
+    let cipher = test_sync_cipher();
     let seg_b_path = store_b.seal_wal()?.expect("seal B segment");
     let seg_b_fname = seg_b_path.file_name().unwrap().to_str().unwrap().to_string();
-    let seg_b_bytes = fs::read(&seg_b_path)?;
+    let seg_b_rname = cipher.remote_filename(&seg_b_fname);
+    let seg_b_bytes = cipher.encode_segment(&format!("ops/{rep_b}/{seg_b_fname}"), &fs::read(&seg_b_path)?)?;
 
     // First sync A without auto-compact so baseline manifest exists (epoch 1)
     let mut cfg_init = cfg.clone();
@@ -480,7 +487,7 @@ fn p2_03_compaction_non_fast_forward_retry_preserves_pull_stats() -> Result<()> 
     // Install one-shot race hook: right when A uploads its compaction snapshot manifest, inject B's
     // segment AND bump remote `meta/manifest.json` ETag/epoch so A's compaction CAS returns 412!
     let manifest_key = format!("{root}/meta/manifest.json");
-    let seg_b_key = format!("{root}/ops/{rep_b}/{seg_b_fname}");
+    let seg_b_key = format!("{root}/ops/{rep_b}/{seg_b_rname}");
     s3.state.lock().unwrap().race_on_snap_manifest_put = Some(Box::new(move |objects, etag_seq| {
         let (lm_http, lm_iso) = crate::mock_s3_server::http_now();
         *etag_seq += 1;

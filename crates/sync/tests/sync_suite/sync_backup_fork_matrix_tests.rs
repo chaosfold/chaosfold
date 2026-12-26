@@ -5,7 +5,9 @@
 //! - P1-08: OpenDAL concurrent first-init cipher/key validation race.
 
 use crate::mock_s3_server::ConcurrentMockS3;
-use crate::sync_harness::{copy_dir_recursive, upsert_memory};
+use crate::sync_harness::{
+    copy_dir_recursive, ensure_test_sync_key, shared_test_key_path, test_sync_cipher, upsert_memory,
+};
 use anyhow::Result;
 use kernel_core::config::{Config, CredentialsFile, MountCredentials, SyncConfig, SyncEncryptionMode};
 use kernel_store::Store;
@@ -24,7 +26,8 @@ fn make_fs_sync_cfg(root: &Path) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg.key_file = shared_test_key_path(root);
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = root.to_string_lossy().to_string();
@@ -49,6 +52,9 @@ fn make_s3_sync_cfg(endpoint: &str, root: &str, enc: SyncEncryptionMode) -> Sync
 
 fn write_s3_home_config(home: &Path, sync_cfg: &SyncConfig) -> Result<()> {
     fs::create_dir_all(home)?;
+    if sync_cfg.key_file == "sync.key" {
+        ensure_test_sync_key(home);
+    }
     let mut full_cfg = Config::default();
     full_cfg.sync = sync_cfg.clone();
     fs::write(home.join("config.toml"), toml::to_string_pretty(&full_cfg)?)?;
@@ -75,7 +81,7 @@ fn p0_01_matrix_backup_fork_remote_segments_only_and_local_compact() -> Result<(
     // Case 1 (seq == remote) & Case 2 (seq > remote) against a CAS S3 remote that has ONLY segments (no snapshot).
     for (case_name, extra_seg) in [("eq_seq", false), ("gt_seq", true)] {
         let root = format!("p0-01-{case_name}");
-        let cfg = make_s3_sync_cfg(&endpoint, &root, SyncEncryptionMode::None);
+        let cfg = make_s3_sync_cfg(&endpoint, &root, SyncEncryptionMode::XChaCha20Poly1305);
         let home_a = tmp.path().join(format!("{case_name}_a"));
         let backup = tmp.path().join(format!("{case_name}_backup"));
         let home_restored = tmp.path().join(format!("{case_name}_restored"));
@@ -329,13 +335,14 @@ fn p1_08_opendal_concurrent_first_init_rejects_mismatched_cipher() -> Result<()>
     let root = "p1-08-first-init";
 
     let cfg_enc = make_s3_sync_cfg(&endpoint, root, SyncEncryptionMode::XChaCha20Poly1305);
-    let cfg_plain = make_s3_sync_cfg(&endpoint, root, SyncEncryptionMode::None);
+    let cfg_other = make_s3_sync_cfg(&endpoint, root, SyncEncryptionMode::XChaCha20Poly1305);
 
     let home_a = tmp.path().join("dev_a");
     let home_b = tmp.path().join("dev_b");
     write_s3_home_config(&home_a, &cfg_enc)?;
-    write_s3_home_config(&home_b, &cfg_plain)?;
+    write_s3_home_config(&home_b, &cfg_other)?;
     write_key_file(&home_a.join("sync.key"), &generate_key_bytes(), true)?;
+    write_key_file(&home_b.join("sync.key"), &generate_key_bytes(), true)?;
 
     let store_a = Arc::new(Store::open(&home_a)?);
     let store_b = Arc::new(Store::open(&home_b)?);
@@ -344,14 +351,15 @@ fn p1_08_opendal_concurrent_first_init_rejects_mismatched_cipher() -> Result<()>
     store_b.seal_wal()?;
 
     // Device B fetches empty remote first (`cached_manifest == None`).
-    let remote_b = OpenDalControlPlaneRemote::from_store(&store_b, &cfg_plain)?;
+    let remote_b = OpenDalControlPlaneRemote::from_store(&store_b, &cfg_other)?;
     assert!(remote_b.fetch_and_reset()?.is_none());
     assert!(remote_b.read_manifest()?.is_none());
 
     // Device A wins first-init with encryption enabled.
     SyncEngine::new(store_a.clone(), cfg_enc.clone()).sync_once(false)?;
 
-    // Device B's stale push attempt MUST return NonFastForward without writing any plaintext segment!
+    // Transport rejects plaintext manifest / unencrypted upload outright, AND Device B's stale
+    // encrypted push attempt MUST return NonFastForward without writing any segment!
     let plain_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
         cipher: "none".into(),
@@ -360,19 +368,46 @@ fn p1_08_opendal_concurrent_first_init_rejects_mismatched_cipher() -> Result<()>
         manifest_epoch: 1,
         created_at: "2026-02-10T00:00:00Z".into(),
     };
-    let bogus_upload = PendingUpload {
-        replica_id: store_b.replica().replica_id,
+    let bogus_plain = PendingUpload {
+        replica_id: store_b.replica().replica_id.clone(),
         remote_filename: "00000001-0123456789abcdef.seg.zst".into(),
         bytes: b"plaintext-bytes".to_vec(),
     };
-    let outcome = remote_b.push_segments(&plain_manifest, &[bogus_upload], "race")?;
+    assert!(remote_b
+        .push_segments(&plain_manifest, &[bogus_plain], "plain-race")
+        .is_err());
+
+    let other_manifest = SyncManifest {
+        protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        cipher: "xchacha20poly1305".into(),
+        key_fingerprint: Some("other-device-fp".into()),
+        latest_snapshot: None,
+        manifest_epoch: 1,
+        created_at: "2026-02-10T00:00:00Z".into(),
+    };
+    let mut enc_bogus_bytes = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_bogus_bytes.extend_from_slice(b"ciphertext-bytes");
+    let bogus_upload = PendingUpload {
+        replica_id: store_b.replica().replica_id,
+        remote_filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
+        bytes: enc_bogus_bytes,
+    };
+    let outcome = remote_b.push_segments(&other_manifest, &[bogus_upload], "race")?;
     assert!(matches!(outcome, PushOutcome::NonFastForward));
 
-    // Verify zero plaintext `.seg.zst` objects landed on remote, and full sync fails closed on cipher mismatch.
-    let err = SyncEngine::new(store_b.clone(), cfg_plain)
+    // Verify zero plaintext `.seg.zst` objects landed on remote, and full sync fails closed on key mismatch
+    // AND rejects plaintext encryption mode fail-closed.
+    let err = SyncEngine::new(store_b.clone(), cfg_other)
         .sync_once(false)
         .unwrap_err();
-    assert!(err.to_string().contains("does not match local config"));
+    assert!(err.to_string().contains("key fingerprint mismatch"));
+    let cfg_plain = make_s3_sync_cfg(&endpoint, root, SyncEncryptionMode::None);
+    let plain_err = SyncEngine::new(store_b.clone(), cfg_plain)
+        .sync_once(false)
+        .unwrap_err();
+    assert!(plain_err
+        .to_string()
+        .contains("plaintext Control Plane remote sync"));
     let remote_a = OpenDalControlPlaneRemote::from_store(&store_a, &cfg_enc)?;
     let segs = remote_a.list_segments()?;
     assert!(segs.iter().all(|s| s.filename.ends_with(".seg.zst.enc")));
@@ -403,16 +438,17 @@ fn p1_09_and_p2_09_colliding_same_seq_fork_pull_and_key_fingerprint_noop_invalid
     eng_a.compact_with_remote(&remote_a, false)?;
 
     // Forked clone writes colliding (rep_a, seq=1) with hash H2 and injects it directly onto remote.
+    let cipher = test_sync_cipher();
     let store_clone = Arc::new(Store::open(&dev_clone)?);
     upsert_memory(&store_clone, "m_h2", "p109.h2", "H2", "From late fork H2", None);
     let seg_h2 = store_clone.seal_wal()?.expect("sealed H2");
     let rep_a = store_a.replica().replica_id;
-    let remote_h2 = remote_root
-        .join("ops")
-        .join(&rep_a)
-        .join(seg_h2.file_name().unwrap());
+    let h2_fname = seg_h2.file_name().unwrap().to_str().unwrap();
+    let h2_rname = cipher.remote_filename(h2_fname);
+    let h2_enc = cipher.encode_segment(&format!("ops/{rep_a}/{h2_fname}"), &fs::read(&seg_h2)?)?;
+    let remote_h2 = remote_root.join("ops").join(&rep_a).join(&h2_rname);
     fs::create_dir_all(remote_h2.parent().unwrap())?;
-    fs::copy(&seg_h2, &remote_h2)?;
+    fs::write(&remote_h2, h2_enc)?;
 
     // Peer C already synced the snapshot BEFORE H2 arrived, then syncs again after H2 lands:
     let store_c = Arc::new(Store::open(&dev_c)?);

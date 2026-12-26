@@ -3,7 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http::{Method, StatusCode};
 use kernel_core::config::{
-    Config, DataPlaneConfig, MountConfig, SyncEncryptionMode, TranscriptEncryptionMode,
+    Config, DataPlaneConfig, MountConfig, TranscriptEncryptionMode,
 };
 use kernel_daemon::data_plane::{sync_data_plane, DataPlaneSyncRequest};
 use kernel_daemon::router::build_router;
@@ -34,7 +34,6 @@ fn count_files_recursively(root: &Path) -> usize {
 
 fn configure_fs_data_plane(home: &Path, dp_root: &Path, sync_tables: bool, encrypt_tables: bool) {
     let mut cfg = Config::default();
-    cfg.sync.encryption = SyncEncryptionMode::None;
     cfg.mounts.insert(
         "local_dp".into(),
         MountConfig {

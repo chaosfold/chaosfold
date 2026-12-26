@@ -20,6 +20,7 @@ fn partial_segment_batch_failure_retry_and_corrupt_cached_chunk_recovery() -> Re
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
+    cfg.key_file = shared_test_key_path(&bucket_dir);
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = bucket_dir.to_string_lossy().to_string();
     cfg.opendal.single_writer = true;
@@ -37,7 +38,7 @@ fn partial_segment_batch_failure_retry_and_corrupt_cached_chunk_recovery() -> Re
 
     let mut remote_segs: Vec<std::path::PathBuf> = fs::read_dir(bucket_dir.join("ops").join(&rep_a))?
         .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("zst"))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("enc"))
         .collect();
     remote_segs.sort();
     assert_eq!(remote_segs.len(), 2);
@@ -52,7 +53,7 @@ fn partial_segment_batch_failure_retry_and_corrupt_cached_chunk_recovery() -> Re
     let store_b = Arc::new(Store::open(&home_b)?);
     let eng_b = SyncEngine::new(store_b.clone(), cfg.clone());
     let first_err = eng_b.sync_once(false).unwrap_err();
-    assert!(first_err.to_string().contains("BLAKE3 integrity check"));
+    assert!(first_err.to_string().contains("invalid header magic"));
     assert!(kernel_store::OpLogManager::list_sealed_segments(store_b.store_dir())?.is_empty());
 
     // Repair remote segment 2 -> retry succeeds with BOTH memories and clean doctor
@@ -69,7 +70,8 @@ fn partial_segment_batch_failure_retry_and_corrupt_cached_chunk_recovery() -> Re
     let store_c = Arc::new(Store::open(&home_c)?);
     let c_rep_a_dir = store_c.store_dir().join("ops").join(&rep_a);
     fs::create_dir_all(&c_rep_a_dir)?;
-    fs::copy(&remote_segs[0], c_rep_a_dir.join(remote_segs[0].file_name().unwrap()))?;
+    let local_a_segs = kernel_store::OpLogManager::list_sealed_segments(store_a.store_dir())?;
+    fs::copy(&local_a_segs[0].path, c_rep_a_dir.join(&local_a_segs[0].filename))?;
     let eng_c = SyncEngine::new(store_c.clone(), cfg.clone());
     let c_sync = eng_c.sync_once(false)?;
     assert_eq!(c_sync.pulled_segments, 2);
@@ -120,6 +122,7 @@ fn local_compacted_snapshot_reconciles_empty_and_divergent_remotes() -> Result<(
     let mut cfg_empty = SyncConfig::default();
     cfg_empty.enabled = true;
     cfg_empty.backend = "opendal".into();
+    cfg_empty.key_file = shared_test_key_path(&empty_bucket);
     cfg_empty.opendal.provider = "fs".into();
     cfg_empty.opendal.root = empty_bucket.to_string_lossy().to_string();
     cfg_empty.opendal.single_writer = true;
@@ -158,6 +161,7 @@ fn local_compacted_snapshot_reconciles_empty_and_divergent_remotes() -> Result<(
     let mut cfg_div = SyncConfig::default();
     cfg_div.enabled = true;
     cfg_div.backend = "opendal".into();
+    cfg_div.key_file = shared_test_key_path(&div_bucket);
     cfg_div.opendal.provider = "fs".into();
     cfg_div.opendal.root = div_bucket.to_string_lossy().to_string();
     cfg_div.opendal.single_writer = true;
@@ -233,6 +237,7 @@ fn sync_cursor_never_acknowledges_segment_sealed_mid_push() -> Result<()> {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
+    cfg.key_file = shared_test_key_path(&bucket);
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = bucket.to_string_lossy().to_string();
 
@@ -362,6 +367,7 @@ fn multi_machine_compaction_skips_zombie_reupload_local_only_publishes_and_opend
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
+    cfg.key_file = shared_test_key_path(&bucket);
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = bucket.to_string_lossy().to_string();
     cfg.opendal.single_writer = true;

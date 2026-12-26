@@ -23,7 +23,7 @@ fn make_s3_cfg(endpoint: &str, root: &str) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
     cfg.compact_min_segments = 0;
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "s3".into();
@@ -36,6 +36,7 @@ fn make_s3_cfg(endpoint: &str, root: &str) -> SyncConfig {
 
 fn write_home_cfg(home: &Path, sync_cfg: &SyncConfig) -> Result<()> {
     fs::create_dir_all(home)?;
+    ensure_test_sync_key(home);
     let mut full = Config::default();
     full.sync = sync_cfg.clone();
     full.save(home)?;
@@ -108,12 +109,18 @@ fn r12_p0_02_late_same_replica_fork_never_skipped_or_gcd_and_converges() -> Resu
     // Phase 3: Simulate B's stalled/late PUT of `R/1:b` landing directly on S3 AFTER `R/1:a` was GC'd,
     // AND B's local cursor already recording `R/1:b` as previously synced!
     {
+        let cipher = test_sync_cipher();
+        let rname = cipher.remote_filename(&seg_b.filename);
+        let enc_bytes = cipher.encode_segment(
+            &format!("ops/{}/{}", seg_b.replica_id, seg_b.filename),
+            &fs::read(&seg_b.path)?,
+        )?;
         let mut st = srv.state.lock().unwrap();
         let (lm_http, lm_iso) = http_now();
         st.objects.insert(
-            format!("p002/ops/{}/{}", seg_b.replica_id, seg_b.filename),
+            format!("p002/ops/{}/{}", seg_b.replica_id, rname),
             MockObj {
-                bytes: fs::read(&seg_b.path)?,
+                bytes: enc_bytes,
                 etag: "\"etag-late-b\"".into(),
                 last_modified_http: lm_http,
                 last_modified_iso: lm_iso,
@@ -261,12 +268,18 @@ fn r13_p1_02_fork_no_double_activation_on_verified_v3_snapshot() -> Result<()> {
     eng_a_keep.compact_once(false, false)?;
 
     {
+        let cipher = test_sync_cipher();
+        let rname = cipher.remote_filename(&seg_b.filename);
+        let enc_bytes = cipher.encode_segment(
+            &format!("ops/{}/{}", seg_b.replica_id, seg_b.filename),
+            &fs::read(&seg_b.path)?,
+        )?;
         let mut st = srv.state.lock().unwrap();
         let (lm_http, lm_iso) = http_now();
         st.objects.insert(
-            format!("r13p102/ops/{}/{}", seg_b.replica_id, seg_b.filename),
+            format!("r13p102/ops/{}/{}", seg_b.replica_id, rname),
             MockObj {
-                bytes: fs::read(&seg_b.path)?,
+                bytes: enc_bytes,
                 etag: "\"etag-fork-b\"".into(),
                 last_modified_http: lm_http,
                 last_modified_iso: lm_iso,

@@ -11,8 +11,11 @@ pub(crate) fn default_max_cache_gb() -> u64 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncEncryptionMode {
-    #[default]
+    /// Disallowed legacy plaintext value; rejected fail-closed by `SyncCipher::from_config`
+    /// so hand-editing `encryption = "none"` never transmits plaintext Control Plane data
+    /// and never silently resets unrelated settings via `Config::load_or_default`.
     None,
+    #[default]
     #[serde(rename = "xchacha20poly1305", alias = "xchacha20-poly1305")]
     XChaCha20Poly1305,
 }
@@ -213,7 +216,7 @@ impl Default for SyncConfig {
             enabled: false,
             backend: default_sync_backend(),
             interval_secs: default_sync_interval_secs(),
-            encryption: SyncEncryptionMode::None,
+            encryption: SyncEncryptionMode::XChaCha20Poly1305,
             key_file: default_sync_key_file(),
             compact_min_segments: default_compact_min_segments(),
             compact_min_interval_secs: default_compact_min_interval_secs(),

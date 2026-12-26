@@ -27,6 +27,8 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
 
     let home = tmp.path().join("local");
     let store = Arc::new(Store::open(&home).unwrap());
+    ensure_test_sync_key(&home);
+    let cipher = test_sync_cipher();
     upsert_memory(&store, "m_local", "local.key", "Local", "From local", None);
 
     let cfg = SyncConfig {
@@ -37,6 +39,10 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
     let engine = SyncEngine::new(store.clone(), cfg);
 
     // 1) Simulate NonFastForward once while peer lands a concurrent segment -> retry succeeds & pulls peer!
+    let peer_remote_name = cipher.remote_filename(&peer_seg_name);
+    let peer_enc_bytes = cipher
+        .encode_segment(&format!("ops/{}/{}", peer_rep, peer_seg_name), &peer_seg_bytes)
+        .unwrap();
     let mock_retry = MockRemote {
         url: "mock://repo".into(),
         branch: "main".into(),
@@ -47,11 +53,11 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         inject_on_nff: RefCell::new(Some((
             RemoteSegmentEntry {
                 replica_id: peer_rep.clone(),
-                filename: peer_seg_name.clone(),
-                rel_path: format!("ops/{}/{}", peer_rep, peer_seg_name),
+                filename: peer_remote_name.clone(),
+                rel_path: format!("ops/{}/{}", peer_rep, peer_remote_name),
                 modified_ms: None,
             },
-            peer_seg_bytes.clone(),
+            peer_enc_bytes,
         ))),
     };
     let report = engine.sync_with_remote(&mock_retry, false).unwrap();
@@ -84,8 +90,8 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         head: RefCell::new(Some("h1".into())),
         manifest: RefCell::new(Some(SyncManifest {
             protocol_v: 99,
-            cipher: "none".into(),
-            key_fingerprint: None,
+            cipher: cipher.name().into(),
+            key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,
             manifest_epoch: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
@@ -109,11 +115,11 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         segments: RefCell::new(vec![(
             RemoteSegmentEntry {
                 replica_id: "rep_x".into(),
-                filename: "000001-0123456789abcdef.seg.zst.enc".into(),
-                rel_path: "ops/rep_x/000001-0123456789abcdef.seg.zst.enc".into(),
+                filename: "000001-0123456789abcdef.seg.zst".into(),
+                rel_path: "ops/rep_x/000001-0123456789abcdef.seg.zst".into(),
                 modified_ms: None,
             },
-            b"enc".to_vec(),
+            b"plain".to_vec(),
         )]),
         fail_nff_times: RefCell::new(0),
         inject_on_nff: RefCell::new(None),
@@ -133,8 +139,8 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         segments: RefCell::new(vec![(
             RemoteSegmentEntry {
                 replica_id: "rep_x".into(),
-                filename: "badname.seg.zst".into(),
-                rel_path: "ops/rep_x/badname.seg.zst".into(),
+                filename: "badname.seg.zst.enc".into(),
+                rel_path: "ops/rep_x/badname.seg.zst.enc".into(),
                 modified_ms: None,
             },
             b"data".to_vec(),
@@ -149,6 +155,9 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         .contains("missing sequence prefix"));
 
     // 6) Remote segment failing BLAKE3 integrity check rejected
+    let tampered_enc = cipher
+        .encode_segment("ops/rep_x/000001-0123456789abcdef.seg.zst", b"corrupted bytes")
+        .unwrap();
     let mock_tampered = MockRemote {
         url: "mock://repo".into(),
         branch: "main".into(),
@@ -157,11 +166,11 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         segments: RefCell::new(vec![(
             RemoteSegmentEntry {
                 replica_id: "rep_x".into(),
-                filename: "000001-0123456789abcdef.seg.zst".into(),
-                rel_path: "ops/rep_x/000001-0123456789abcdef.seg.zst".into(),
+                filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+                rel_path: "ops/rep_x/000001-0123456789abcdef.seg.zst.enc".into(),
                 modified_ms: None,
             },
-            b"corrupted bytes".to_vec(),
+            tampered_enc,
         )]),
         fail_nff_times: RefCell::new(0),
         inject_on_nff: RefCell::new(None),
@@ -317,13 +326,15 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
     let mut tiny_limit_cfg = sync_cfg.clone();
     tiny_limit_cfg.git.max_segment_mb = 1;
     let tiny_remote = OpenDalControlPlaneRemote::from_store(&store_a, &tiny_limit_cfg)?;
+    let mut huge_enc = vec![0u8; 2 * 1024 * 1024];
+    huge_enc[..8].copy_from_slice(kernel_core::protocol::ENC_MAGIC);
     assert!(tiny_remote
         .push_segments(
             &dummy_manifest,
             &[PendingUpload {
                 replica_id: "rep_x".into(),
                 remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
-                bytes: vec![0u8; 2 * 1024 * 1024],
+                bytes: huge_enc,
             }],
             "msg",
         )
@@ -350,13 +361,15 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
     let unwritable_remote = OpenDalControlPlaneRemote::from_store(&store_a, &unwritable_cfg)?;
     let _ = unwritable_remote.fetch_and_reset()?;
     fs::write(unwritable_bucket.join("ops"), b"file-blocks-ops-dir")?;
+    let mut unwritable_enc = kernel_core::protocol::ENC_MAGIC.to_vec();
+    unwritable_enc.extend_from_slice(&[1, 2, 3]);
     assert!(unwritable_remote
         .push_segments(
             &dummy_manifest,
             &[PendingUpload {
                 replica_id: "rep_x".into(),
                 remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
-                bytes: vec![1, 2, 3],
+                bytes: unwritable_enc,
             }],
             "push",
         )
@@ -461,6 +474,7 @@ fn wave2e_sync_engine_and_opendal_shutdown_cancellation() -> Result<()> {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
+    cfg.key_file = shared_test_key_path(&remote_dir);
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = remote_dir.to_string_lossy().to_string();
 

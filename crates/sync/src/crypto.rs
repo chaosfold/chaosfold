@@ -16,14 +16,15 @@ const TAG_LEN: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncCipher {
-    None,
     XChaCha20Poly1305([u8; 32]),
 }
 
 impl SyncCipher {
     pub fn from_config(home: &Path, cfg: &SyncConfig) -> Result<Self> {
         match cfg.encryption {
-            SyncEncryptionMode::None => Ok(Self::None),
+            SyncEncryptionMode::None => Err(anyhow!(
+                "plaintext Control Plane remote sync (encryption = \"none\") is not permitted; use encryption = \"xchacha20poly1305\" and create a key via `chaosfold sync keygen --passphrase <passphrase>` (or `chaosfold sync keygen`)"
+            )),
             SyncEncryptionMode::XChaCha20Poly1305 => {
                 let key = load_key(home, cfg)?;
                 Ok(Self::XChaCha20Poly1305(key))
@@ -32,10 +33,7 @@ impl SyncCipher {
     }
 
     pub fn mode(&self) -> SyncEncryptionMode {
-        match self {
-            Self::None => SyncEncryptionMode::None,
-            Self::XChaCha20Poly1305(_) => SyncEncryptionMode::XChaCha20Poly1305,
-        }
+        SyncEncryptionMode::XChaCha20Poly1305
     }
 
     pub fn name(&self) -> &'static str {
@@ -43,32 +41,18 @@ impl SyncCipher {
     }
 
     pub fn key_fingerprint(&self) -> Option<String> {
-        match self {
-            Self::None => None,
-            Self::XChaCha20Poly1305(key) => Some(key_fingerprint(key)),
-        }
+        let Self::XChaCha20Poly1305(key) = self;
+        Some(key_fingerprint(key))
     }
 
     pub fn remote_filename(&self, local_seg_name: &str) -> String {
-        match self {
-            Self::None => local_seg_name.to_string(),
-            Self::XChaCha20Poly1305(_) => format!("{}.enc", local_seg_name),
-        }
+        format!("{}.enc", local_seg_name)
     }
 
     pub fn local_filename<'a>(&self, remote_name: &'a str) -> Option<&'a str> {
-        match self {
-            Self::None => {
-                if remote_name.ends_with(".seg.zst") {
-                    Some(remote_name)
-                } else {
-                    None
-                }
-            }
-            Self::XChaCha20Poly1305(_) => remote_name
-                .strip_suffix(".enc")
-                .filter(|s| s.ends_with(".seg.zst")),
-        }
+        remote_name
+            .strip_suffix(".enc")
+            .filter(|s| s.ends_with(".seg.zst"))
     }
 
     pub fn plain_snapshot_manifest_name(&self, epoch: u64, snapshot_id: &str) -> Result<String> {
@@ -84,10 +68,7 @@ impl SyncCipher {
 
     pub fn remote_snapshot_manifest_name(&self, epoch: u64, snapshot_id: &str) -> Result<String> {
         let plain = self.plain_snapshot_manifest_name(epoch, snapshot_id)?;
-        Ok(match self {
-            Self::None => plain,
-            Self::XChaCha20Poly1305(_) => format!("{}.enc", plain),
-        })
+        Ok(format!("{}.enc", plain))
     }
 
     pub fn plain_chunk_name(
@@ -114,24 +95,17 @@ impl SyncCipher {
         blake3_hash: &str,
     ) -> Result<String> {
         let plain = self.plain_chunk_name(epoch, origin_snapshot_id, blake3_hash)?;
-        Ok(match self {
-            Self::None => plain,
-            Self::XChaCha20Poly1305(_) => format!("{}.enc", plain),
-        })
+        Ok(format!("{}.enc", plain))
     }
 
     pub fn encode_segment(&self, aad: &str, plain_zst: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::None => Ok(plain_zst.to_vec()),
-            Self::XChaCha20Poly1305(key) => encrypt_segment(key, aad, plain_zst),
-        }
+        let Self::XChaCha20Poly1305(key) = self;
+        encrypt_segment(key, aad, plain_zst)
     }
 
     pub fn decode_segment(&self, aad: &str, wire_bytes: &[u8]) -> Result<Vec<u8>> {
-        match self {
-            Self::None => Ok(wire_bytes.to_vec()),
-            Self::XChaCha20Poly1305(key) => decrypt_segment(key, aad, wire_bytes),
-        }
+        let Self::XChaCha20Poly1305(key) = self;
+        decrypt_segment(key, aad, wire_bytes)
     }
 }
 
@@ -286,69 +260,39 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn cipher_none_and_xchacha_roundtrip_and_tamper_guards() {
+    fn cipher_mandatory_xchacha_roundtrip_and_tamper_guards() {
         let _g = ENV_LOCK.lock().unwrap();
         let prev = std::env::var(SYNC_KEY_ENV).ok();
         std::env::remove_var(SYNC_KEY_ENV);
 
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = SyncConfig::default();
+        assert_eq!(cfg.encryption, SyncEncryptionMode::XChaCha20Poly1305);
 
-        // None mode
-        let none = SyncCipher::from_config(dir.path(), &cfg).unwrap();
-        assert_eq!(none.mode(), SyncEncryptionMode::None);
-        assert_eq!(none.name(), "none");
-        assert_eq!(none.key_fingerprint(), None);
-        assert_eq!(none.remote_filename("000001-0123456789abcdef.seg.zst"), "000001-0123456789abcdef.seg.zst");
-        assert_eq!(none.local_filename("000001-0123456789abcdef.seg.zst"), Some("000001-0123456789abcdef.seg.zst"));
-        assert_eq!(none.local_filename("000001-0123456789abcdef.seg.zst.enc"), None);
-        let h64 = "a".repeat(64);
-        assert!(none.plain_snapshot_manifest_name(0, "snap-1").is_err());
-        assert!(none.remote_snapshot_manifest_name(1, "").is_err());
-        assert_eq!(
-            none.remote_snapshot_manifest_name(3, "snap-1").unwrap(),
-            "e3-snap-1.json"
-        );
-        assert!(none.plain_chunk_name(0, "snap-1", &h64).is_err());
-        assert!(none.remote_chunk_name(1, "", &h64).is_err());
-        assert!(none.remote_chunk_name(1, "snap-1", "").is_err());
-        assert_eq!(
-            none.remote_chunk_name(3, "snap-1", &h64).unwrap(),
-            format!("e3-snap-1-{}.chunk.zst", h64)
-        );
-        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json"), Some(3));
-        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json.enc"), Some(3));
-        assert_eq!(parse_remote_snapshot_manifest_epoch("snap-1.json"), None);
-        assert_eq!(parse_remote_snapshot_manifest_epoch("e0-snap-1.json"), None);
-        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-.json"), None);
-        assert_eq!(parse_remote_snapshot_manifest_epoch("ex-snap.json"), None);
-        assert_eq!(parse_remote_snapshot_manifest_epoch(".json"), None);
-        assert_eq!(parse_remote_snapshot_manifest_epoch("bad.txt"), None);
-        assert_eq!(
-            parse_remote_chunk_epoch(&format!("e7-snap-1-{}.chunk.zst.enc", h64)),
-            Some(7)
-        );
-        assert_eq!(parse_remote_chunk_epoch(&format!("{}.chunk.zst", h64)), None);
-        assert_eq!(parse_remote_chunk_epoch(".chunk.zst"), None);
-        assert_eq!(parse_remote_chunk_epoch("bad.txt"), None);
-        let raw = b"plain zst bytes";
-        assert_eq!(none.encode_segment("ops/r/s", raw).unwrap(), raw);
-        assert_eq!(none.decode_segment("ops/r/s", raw).unwrap(), raw);
+        // Plaintext mode MUST fail closed even if hand-edited in config.toml
+        cfg.encryption = SyncEncryptionMode::None;
+        let none_err = SyncCipher::from_config(dir.path(), &cfg).unwrap_err();
+        assert!(none_err
+            .to_string()
+            .contains("plaintext Control Plane remote sync"));
+
+        // Missing key file fails cleanly in default mandatory E2EE mode
+        cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+        assert!(SyncCipher::from_config(dir.path(), &cfg).is_err());
 
         // Key generation, save, overwrite protection, absolute & relative path
         let key = generate_key_bytes();
         let rel_path = resolve_key_path(dir.path(), &cfg.key_file);
         assert_eq!(rel_path, dir.path().join("sync.key"));
-        assert_eq!(resolve_key_path(dir.path(), "/tmp/abs.key"), PathBuf::from("/tmp/abs.key"));
+        assert_eq!(
+            resolve_key_path(dir.path(), "/tmp/abs.key"),
+            PathBuf::from("/tmp/abs.key")
+        );
         let home_env = std::env::var("HOME").unwrap();
         assert_eq!(
             resolve_key_path(dir.path(), "~/.chaosfold/sync.key"),
             PathBuf::from(home_env).join(".chaosfold/sync.key")
         );
-
-        // Missing key file fails cleanly
-        cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-        assert!(SyncCipher::from_config(dir.path(), &cfg).is_err());
 
         write_key_file(&rel_path, &key, false).unwrap();
         assert!(write_key_file(&rel_path, &key, false).is_err());
@@ -367,14 +311,37 @@ mod tests {
             Some("000001-0123456789abcdef.seg.zst")
         );
         assert_eq!(enc.local_filename("000001-0123456789abcdef.seg.zst"), None);
+        let h64 = "a".repeat(64);
+        assert!(enc.plain_snapshot_manifest_name(0, "snap-1").is_err());
+        assert!(enc.remote_snapshot_manifest_name(1, "").is_err());
         assert_eq!(
             enc.remote_snapshot_manifest_name(4, "snap-1").unwrap(),
             "e4-snap-1.json.enc"
         );
+        assert!(enc.plain_chunk_name(0, "snap-1", &h64).is_err());
+        assert!(enc.remote_chunk_name(1, "", &h64).is_err());
+        assert!(enc.remote_chunk_name(1, "snap-1", "").is_err());
         assert_eq!(
             enc.remote_chunk_name(4, "snap-1", &h64).unwrap(),
             format!("e4-snap-1-{}.chunk.zst.enc", h64)
         );
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json"), Some(3));
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json.enc"), Some(3));
+        assert_eq!(parse_remote_snapshot_manifest_epoch("snap-1.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e0-snap-1.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("ex-snap.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch(".json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("bad.txt"), None);
+        assert_eq!(
+            parse_remote_chunk_epoch(&format!("e7-snap-1-{}.chunk.zst.enc", h64)),
+            Some(7)
+        );
+        assert_eq!(parse_remote_chunk_epoch(&format!("{}.chunk.zst", h64)), None);
+        assert_eq!(parse_remote_chunk_epoch(".chunk.zst"), None);
+        assert_eq!(parse_remote_chunk_epoch("bad.txt"), None);
+
+        let raw = b"plain zst bytes";
 
         let ct = enc.encode_segment("ops/rep_1/000001-0123456789abcdef.seg.zst", raw).unwrap();
         assert_ne!(ct, raw);

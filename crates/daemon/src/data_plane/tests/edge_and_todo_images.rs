@@ -379,6 +379,8 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
         let home_e2 = tempdir().unwrap();
         let mk_enc_img_cfg = || {
             let mut cfg = Config::default();
+            cfg.sync.enabled = true;
+            cfg.sync.backend = "opendal".into();
             cfg.sync.encryption = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305;
             cfg.mounts
                 .insert("enc_m".into(), mk_mount("fs", "enc-bucket", "", ""));

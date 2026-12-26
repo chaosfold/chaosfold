@@ -60,8 +60,8 @@
   <text x="80" y="54" class="f" font-size="11.5" fill="#94A3B8">Long-Term Agent Memory, Workstreams &amp; Live Workbench · Single Rust Binary</text>
 
   <!-- Header Badges -->
-  <rect x="760" y="25" width="114" height="26" rx="13" fill="#172554" stroke="#2563EB" stroke-opacity="0.55" />
-  <text x="817" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#93C5FD">~2ms UDS IPC</text>
+  <rect x="756" y="25" width="118" height="26" rx="13" fill="#172554" stroke="#2563EB" stroke-opacity="0.55" />
+  <text x="815" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#93C5FD">Local UDS IPC</text>
   <rect x="884" y="25" width="124" height="26" rx="13" fill="#1E1B4B" stroke="#6366F1" stroke-opacity="0.55" />
   <text x="946" y="42" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#C7D2FE">Zero Vector DB</text>
   <rect x="1018" y="25" width="146" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-opacity="0.55" />
@@ -169,27 +169,28 @@
     <circle cx="12" cy="44" r="3.5" fill="#A78BFA" />
   </g>
 
-  <!-- Tile A2 (Left): 4-Phase Dreaming -->
+  <!-- Tile A2 (Left): Multi-Space & Scopes -->
   <rect x="84" y="406" width="140" height="58" rx="9" fill="#1C1936" stroke="#A78BFA" stroke-opacity="0.45" />
-  <path d="M 101 419 L 103 424 L 108 426 L 103 428 L 101 433 L 99 428 L 94 426 L 99 424 Z" fill="#C4B5FD" />
-  <text x="115" y="430" class="f" font-size="11.5" font-weight="700" fill="#F3E8FF">Dreaming</text>
-  <text x="96" y="451" class="mono" font-size="9.5" fill="#C4B5FD">4-Phase Consolidate</text>
+  <rect x="95" y="419" width="12" height="12" rx="3" stroke="#C4B5FD" stroke-width="1.4" />
+  <circle cx="101" cy="425" r="2.2" fill="#C4B5FD" />
+  <text x="115" y="430" class="f" font-size="11.5" font-weight="700" fill="#F3E8FF">Multi-Space</text>
+  <text x="96" y="451" class="mono" font-size="9.5" fill="#C4B5FD">Project · Personal</text>
 
-  <!-- Tile A3 (Right): Learnings & Evals -->
+  <!-- Tile A3 (Right): Learnings & Guardrails -->
   <rect x="234" y="406" width="140" height="58" rx="9" fill="#172138" stroke="#818CF8" stroke-opacity="0.4" />
   <circle cx="250" cy="426" r="6" stroke="#34D399" stroke-width="1.5" />
   <path d="M 247 426 L 249.5 428.5 L 253.5 423.5" stroke="#34D399" stroke-width="1.5" fill="none" />
-  <text x="263" y="430" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">Learn &amp; Evals</text>
-  <text x="246" y="451" class="mono" font-size="9.5" fill="#94A3B8">Traces · Guardrails</text>
+  <text x="263" y="430" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">Learnings</text>
+  <text x="246" y="451" class="mono" font-size="9.5" fill="#94A3B8">Mistakes · Guardrails</text>
 
   <!-- PILLAR B (Agent Workstreams): x=404..718, w=314 -->
   <rect x="404" y="298" width="314" height="178" rx="11" fill="#131B31" stroke="#4F46E5" stroke-opacity="0.4" />
   <text x="418" y="317" class="f" font-size="10" font-weight="700" letter-spacing="0.08em" fill="#6EE7B7">WORKFLOW &amp; CONTINUITY</text>
 
-  <!-- Tile B1: Workstreams & Wave DAGs (Hero tile with mini 3-wave DAG) -->
+  <!-- Tile B1: Workstreams & Swimlane (Hero tile with mini 3-wave DAG) -->
   <rect x="416" y="326" width="290" height="72" rx="9" fill="#19233E" stroke="#10B981" stroke-opacity="0.45" />
-  <text x="430" y="350" class="f" font-size="13" font-weight="700" fill="#F8FAFC">Workstreams &amp; DAGs</text>
-  <text x="430" y="370" class="mono" font-size="10" fill="#94A3B8">Pinned Cautions · Todos</text>
+  <text x="430" y="350" class="f" font-size="13" font-weight="700" fill="#F8FAFC">Workstreams &amp; Swimlane</text>
+  <text x="430" y="370" class="mono" font-size="10" fill="#94A3B8">Cautions · DAGs · Todos</text>
   <text x="430" y="386" class="mono" font-size="9.5" fill="#6EE7B7">Multi-Agent Wave Handoff</text>
   <!-- Mini 3-Wave DAG Graphic -->
   <g transform="translate(616, 338)">
@@ -296,12 +297,12 @@
 
   <path d="M 492 622 L 530 622" stroke="#34D399" stroke-width="1.7" marker-end="url(#arr-emerald)" />
 
-  <!-- Right Chip: E2EE Git / OpenDAL -->
+  <!-- Right Chip: E2EE Git / Drive / S3 -->
   <rect x="536" y="602" width="182" height="41" rx="8" fill="#064E3B" stroke="#10B981" stroke-opacity="0.55" />
-  <text x="627" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#A7F3D0">E2EE Git / OpenDAL</text>
+  <text x="627" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#A7F3D0">E2EE Git · Drive · S3</text>
   <text x="627" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#6EE7B7">XChaCha20 Multi-Host</text>
 
-  <!-- Bottom-Right (33%, aligned 1:1 with Data & Views x=812..1144): Parquet Blobs -> S3 / OpenDAL -->
+  <!-- Bottom-Right (33%, aligned 1:1 with Data & Views x=812..1144): Parquet Blobs -> S3 / R2 / Drive -->
   <rect x="812" y="590" width="332" height="65" rx="11" fill="#131B2E" stroke="#38BDF8" stroke-opacity="0.4" />
   <rect x="826" y="602" width="142" height="41" rx="8" fill="#0C4A6E" stroke="#38BDF8" stroke-opacity="0.55" />
   <text x="897" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#E0F2FE">Parquet Blobs</text>
@@ -310,6 +311,6 @@
   <path d="M 968 622 L 990 622" stroke="#38BDF8" stroke-width="1.7" marker-end="url(#arr-sky)" />
 
   <rect x="994" y="602" width="136" height="41" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45" />
-  <text x="1062" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">S3 / OpenDAL</text>
+  <text x="1062" y="619" text-anchor="middle" class="f" font-size="11.5" font-weight="700" fill="#F1F5F9">S3 / R2 / Drive</text>
   <text x="1062" y="635" text-anchor="middle" class="mono" font-size="9.5" fill="#93C5FD">Opt-In Backup</text>
 </svg>

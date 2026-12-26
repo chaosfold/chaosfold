@@ -15,7 +15,7 @@ fn make_s3_cfg(endpoint: &str, root: &str) -> SyncConfig {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "s3".into();
     cfg.opendal.bucket = "test-bkt".into();
@@ -27,6 +27,7 @@ fn make_s3_cfg(endpoint: &str, root: &str) -> SyncConfig {
 
 fn write_home_cfg(home: &Path, sync_cfg: &SyncConfig) -> Result<()> {
     fs::create_dir_all(home)?;
+    ensure_test_sync_key(home);
     let mut full = Config::default();
     full.sync = sync_cfg.clone();
     full.save(home)?;
@@ -73,16 +74,23 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
     assert_eq!(segs.len(), 3);
 
     // 1. Seed a legacy protocol_v = 2 remote manifest -> sync MUST fail closed immediately.
-    let seq2_remote_key = format!("p101/ops/{}/{}", rep_a, segs[1].filename);
+    let cipher = test_sync_cipher();
+    let seq2_rname = cipher.remote_filename(&segs[1].filename);
+    let seq2_remote_key = format!("p101/ops/{}/{}", rep_a, seq2_rname);
     {
         let mut st = srv.state.lock().unwrap();
         let (lm_http, lm_iso) = http_now();
         for seg in [&segs[0], &segs[2]] {
-            let key = format!("p101/ops/{}/{}", seg.replica_id, seg.filename);
+            let rname = cipher.remote_filename(&seg.filename);
+            let key = format!("p101/ops/{}/{}", seg.replica_id, rname);
+            let enc_bytes = cipher.encode_segment(
+                &format!("ops/{}/{}", seg.replica_id, seg.filename),
+                &fs::read(&seg.path)?,
+            )?;
             st.objects.insert(
                 key,
                 MockObj {
-                    bytes: fs::read(&seg.path)?,
+                    bytes: enc_bytes,
                     etag: "\"etag-seg\"".into(),
                     last_modified_http: lm_http.clone(),
                     last_modified_iso: lm_iso.clone(),
@@ -91,8 +99,8 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
         }
         let legacy_top = SyncManifest {
             protocol_v: 2,
-            cipher: "none".into(),
-            key_fingerprint: None,
+            cipher: cipher.name().into(),
+            key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,
             manifest_epoch: 0,
             created_at: now_utc_rfc3339(),
@@ -124,8 +132,8 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
         let (lm_http, lm_iso) = http_now();
         let v2_top = SyncManifest {
             protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-            cipher: "none".into(),
-            key_fingerprint: None,
+            cipher: cipher.name().into(),
+            key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,
             manifest_epoch: 1,
             created_at: now_utc_rfc3339(),
@@ -150,10 +158,14 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
     {
         let mut st = srv.state.lock().unwrap();
         let (lm_http, lm_iso) = http_now();
+        let seq2_enc = cipher.encode_segment(
+            &format!("ops/{}/{}", rep_a, segs[1].filename),
+            &fs::read(&segs[1].path)?,
+        )?;
         st.objects.insert(
             seq2_remote_key,
             MockObj {
-                bytes: fs::read(&segs[1].path)?,
+                bytes: seq2_enc,
                 etag: "\"etag-seg2\"".into(),
                 last_modified_http: lm_http,
                 last_modified_iso: lm_iso,

@@ -42,6 +42,7 @@ fn opendal_fs_hardening_atomic_writes_tmp_filtering_and_mountpoint_guards() -> R
     // 2. Atomic writes via .tmp + strict .tmp/ filtering in list_entries_recursive / list_segments / list_snapshot_chunks
     let home = tmp.path().join("home-fs");
     let store = Arc::new(Store::open(&home)?);
+    ensure_test_sync_key(&home);
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
@@ -96,7 +97,8 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg.key_file = shared_test_key_path(&home_a);
     cfg.compact_gc_grace_secs = 3600;
     cfg.opendal.provider = "s3".into();
     cfg.opendal.bucket = "test-bkt".into();
@@ -129,21 +131,24 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     let remote = OpenDalControlPlaneRemote::from_configs(&full_cfg, &creds, &cfg)?;
 
     // 1. Initial push_segments If-None-Match race -> returns NonFastForward (0 segments pushed)
+    let cipher = test_sync_cipher();
     state.lock().unwrap().race_on_manifest_create = true;
     let init_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: cipher.name().into(),
+        key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: None,
         manifest_epoch: 1,
         created_at: now_utc_rfc3339(),
     };
+    let mut enc_seg_bytes = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_seg_bytes.extend_from_slice(b"seg-bytes");
     let race_seg_out = remote.push_segments(
         &init_manifest,
         &[PendingUpload {
             replica_id: "rep_a".into(),
-            remote_filename: "000001-0123456789abcdef.seg.zst".into(),
-            bytes: b"seg-bytes".to_vec(),
+            remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+            bytes: enc_seg_bytes,
         }],
         "init",
     )?;
@@ -152,7 +157,7 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
         .lock()
         .unwrap()
         .objects
-        .contains_key("cp/ops/rep_a/000001-0123456789abcdef.seg.zst"));
+        .contains_key("cp/ops/rep_a/000001-0123456789abcdef.seg.zst.enc"));
     assert!(state
         .lock()
         .unwrap()
@@ -166,12 +171,16 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
 
     // 2. Initial push_compaction If-None-Match race (another replica creates manifest before Step 3) -> NonFastForward & ZERO deletions!
     state.lock().unwrap().race_on_manifest_create = true;
+    let mut enc_snap_bytes = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_snap_bytes.extend_from_slice(b"{}");
+    let mut enc_chunk_bytes = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_chunk_bytes.extend_from_slice(b"chunk-init");
     let snap_init = SnapshotUpload {
         snapshot_id: "snap-init".into(),
-        remote_manifest_filename: "e1-snap-init.json".into(),
-        manifest_bytes: b"{}".to_vec(),
-        chunks: vec![("e1-snap-init-cinit.chunk.zst".into(), b"chunk-init".to_vec())],
-        active_remote_chunk_filenames: vec!["e1-snap-init-cinit.chunk.zst".into()],
+        remote_manifest_filename: "e1-snap-init.json.enc".into(),
+        manifest_bytes: enc_snap_bytes,
+        chunks: vec![("e1-snap-init-cinit.chunk.zst.enc".into(), enc_chunk_bytes)],
+        active_remote_chunk_filenames: vec!["e1-snap-init-cinit.chunk.zst.enc".into()],
         gc_grace_secs: 0,
         gc_max_epoch: None,
     };
@@ -191,7 +200,7 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     let comp1 = eng_a.compact_once(false, false)?;
     assert!(!comp1.local_only);
     assert_eq!(comp1.push_retries, 0);
-    let snap1_manifest_key = format!("cp/snapshots/manifests/e1-{}.json", comp1.snapshot_id);
+    let snap1_manifest_key = format!("cp/snapshots/manifests/e1-{}.json.enc", comp1.snapshot_id);
     assert!(state.lock().unwrap().objects.contains_key(&snap1_manifest_key));
 
     // 3. Concurrent compaction race on meta/manifest.json via If-Match!
@@ -199,13 +208,15 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     // Step 3 MUST get HTTP 412 -> ErrorKind::ConditionNotMatch -> NonFastForward WITHOUT deleting the concurrent replica's snapshot/chunks,
     // and SyncEngine MUST automatically retry (push_retries == 1) and succeed on attempt 2!
     upsert_memory(&store_a, "m_s3_2", "s3.cas.2", "CAS Two", "Second body", None);
-    let peer_snap_key = "cp/snapshots/manifests/e1-snap-peer-winner.json".to_string();
-    let peer_chunk_key = "cp/snapshots/chunks/e1-snap-peer-winner-peerchunk.chunk.zst".to_string();
+    let peer_snap_key = "cp/snapshots/manifests/e1-snap-peer-winner.json.enc".to_string();
+    let peer_chunk_key = "cp/snapshots/chunks/e1-snap-peer-winner-peerchunk.chunk.zst.enc".to_string();
     {
         let mut st = state.lock().unwrap();
         let peer_sk = peer_snap_key.clone();
         let peer_ck = peer_chunk_key.clone();
         let snap1_id = comp1.snapshot_id.clone();
+        let peer_cipher_name = cipher.name().to_string();
+        let peer_key_fp = cipher.key_fingerprint();
         st.race_on_snap_manifest_put = Some(Box::new(move |objs, seq| {
             let (lm_http, lm_iso) = http_now();
             // Simulate concurrent replica switching meta/manifest.json to a new ETag while keeping a valid readable snapshot
@@ -213,8 +224,8 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
             let new_etag = format!("\"etag-peer-{}\"", *seq);
             let peer_manifest = SyncManifest {
                 protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-                cipher: "none".into(),
-                key_fingerprint: None,
+                cipher: peer_cipher_name,
+                key_fingerprint: peer_key_fp,
                 latest_snapshot: Some(snap1_id),
                 manifest_epoch: 1,
                 created_at: now_utc_rfc3339(),
@@ -340,7 +351,8 @@ fn opendal_fs_non_cas_skips_remote_gc_even_with_prune_now() -> Result<()> {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.encryption = SyncEncryptionMode::None;
+    cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+    cfg.key_file = shared_test_key_path(&remote_root);
     cfg.compact_gc_grace_secs = 1;
     cfg.opendal.provider = "fs".into();
     cfg.opendal.root = remote_root.to_string_lossy().to_string();

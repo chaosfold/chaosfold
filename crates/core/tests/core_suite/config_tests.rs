@@ -74,7 +74,8 @@ bucket = "bkt"
     assert!(!loaded.sync.enabled);
     assert_eq!(loaded.sync.backend, "none");
     assert_eq!(loaded.sync.interval_secs, 60);
-    assert_eq!(loaded.sync.encryption.as_str(), "none");
+    assert_eq!(loaded.sync.encryption.as_str(), "xchacha20poly1305");
+    assert_eq!(SyncEncryptionMode::None.as_str(), "none");
     assert_eq!(SyncEncryptionMode::XChaCha20Poly1305.as_str(), "xchacha20poly1305");
     assert_eq!(loaded.sync.key_file, "sync.key");
     assert_eq!(loaded.sync.compact_min_segments, 200);

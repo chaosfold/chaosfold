@@ -189,7 +189,7 @@ async fn p2_02_sync_now_and_scheduled_sync_surface_data_plane_errors() {
     cfg.sync = SyncConfig {
         enabled: true,
         backend: "opendal".into(),
-        encryption: SyncEncryptionMode::None,
+        encryption: SyncEncryptionMode::XChaCha20Poly1305,
         ..Default::default()
     };
     cfg.sync.opendal.provider = "fs".into();
@@ -203,6 +203,12 @@ async fn p2_02_sync_now_and_scheduled_sync_surface_data_plane_errors() {
         ..Default::default()
     };
     cfg.save(home.path()).unwrap();
+    write_key_file(
+        &resolve_key_path(home.path(), "sync.key"),
+        &generate_key_bytes(),
+        true,
+    )
+    .unwrap();
 
     let store = Arc::new(Store::open(home.path()).unwrap());
     let state = AppState::new(store.clone(), 0).unwrap();

@@ -289,11 +289,13 @@ fn opendal_encrypted_chunked_snapshot_compaction_bootstrap_and_diff_upload() -> 
     };
     let _ = od_remote.push_compaction(idemp_head.as_deref(), &dummy_m, &idemp_snap, &[], "idemp")?;
 
+    let mut enc_dummy = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_dummy.extend_from_slice(&[1, 2, 3]);
     let dummy_snap = SnapshotUpload {
         snapshot_id: "snap-1".into(),
         remote_manifest_filename: "snap-1.json.enc".into(),
-        manifest_bytes: vec![1, 2, 3],
-        chunks: vec![("c1.chunk.zst.enc".into(), vec![1, 2])],
+        manifest_bytes: enc_dummy.clone(),
+        chunks: vec![("c1.chunk.zst.enc".into(), enc_dummy.clone())],
         active_remote_chunk_filenames: vec!["c1.chunk.zst.enc".into()],
         gc_grace_secs: 0,
         gc_max_epoch: Some(0),
@@ -315,11 +317,13 @@ fn opendal_encrypted_chunked_snapshot_compaction_bootstrap_and_diff_upload() -> 
     let mut tiny_od_cfg = cfg.clone();
     tiny_od_cfg.git.max_segment_mb = 1;
     let tiny_od = OpenDalControlPlaneRemote::from_store(&store_c, &tiny_od_cfg)?;
+    let mut huge_enc = vec![0u8; 2 * 1024 * 1024];
+    huge_enc[..8].copy_from_slice(kernel_core::protocol::ENC_MAGIC);
     let huge_snap = SnapshotUpload {
         snapshot_id: "snap-huge".into(),
         remote_manifest_filename: "snap-huge.json.enc".into(),
-        manifest_bytes: vec![1],
-        chunks: vec![("huge.chunk.zst.enc".into(), vec![0u8; 2 * 1024 * 1024])],
+        manifest_bytes: enc_dummy,
+        chunks: vec![("huge.chunk.zst.enc".into(), huge_enc)],
         active_remote_chunk_filenames: vec![],
         gc_grace_secs: 0,
         gc_max_epoch: Some(0),

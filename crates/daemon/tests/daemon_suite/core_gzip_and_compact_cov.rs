@@ -453,6 +453,12 @@ async fn scheduled_local_compact_backoff_remote_compact_and_space_extractor() {
     ok_remote_cfg.sync.opendal.root = remote_root.to_string_lossy().to_string();
     ok_remote_cfg.sync.opendal.single_writer = true;
     ok_remote_cfg.save(tmp.path()).unwrap();
+    kernel_sync::crypto::write_key_file(
+        &tmp.path().join("sync.key"),
+        &kernel_sync::crypto::generate_key_bytes(),
+        true,
+    )
+    .unwrap();
     let comp_rep = app.trigger_compact(false, true).await.unwrap();
     assert!(comp_rep.remote_head.is_some());
     assert_eq!(app.sync.snapshot(&store).last_remote_head, comp_rep.remote_head);

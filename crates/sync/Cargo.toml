@@ -21,6 +21,9 @@ toml.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 zstd.workspace = true

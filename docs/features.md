@@ -115,15 +115,16 @@ Agents discover the skill automatically when working in that topic and load it o
 
 ## 6. Optional Encrypted Multi-Device Sync
 
-Chaosfold is 100% local by default. If you work across multiple personal machines (for example, a laptop and a desktop or remote dev box), you can opt in to end-to-end encrypted sync over a **private Git repo**, a **synced cloud folder** (Dropbox, Google Drive Desktop, iCloud Drive, or Syncthing), or **S3 / R2**.
+Chaosfold is 100% local by default. If you work across multiple personal machines (for example, a laptop and a desktop or remote dev box), you can opt in to **mandatory end-to-end encrypted (`XChaCha20-Poly1305`)** sync over a **private Git repo**, a **synced cloud folder** (Dropbox, Google Drive Desktop, iCloud Drive, or Syncthing), or **S3 / R2**.
+
+> **Encryption key required before enabling sync**: Remote Control Plane sync never uploads plaintext data payloads (only minimal sync coordination metadata such as `meta/manifest.json` and the Git mirror `README.md` are readable)—even if you forget a flag or an agent runs `sync init` for you. Create and back up your key first using either a memorable passphrase (`chaosfold sync keygen --passphrase "<strong-passphrase>"`, recommended for multi-device recovery) or a random 32-byte key file (`chaosfold sync keygen`, back up `sync.key` to a password manager).
 
 ### Option A: Private Git Sync (Recommended Free Default)
 
 ```bash
-chaosfold sync keygen
+chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
 chaosfold sync init \
-  --git https://git.example.com/demo-lab/chaosfold-sync.git \
-  --encrypt
+  --git https://git.example.com/demo-lab/chaosfold-sync.git
 chaosfold sync status
 ```
 
@@ -132,11 +133,10 @@ chaosfold sync status
 Point Chaosfold's filesystem sync backend at any folder synced by your desktop cloud drive client:
 
 ```bash
-chaosfold sync keygen
+chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
 chaosfold sync init-opendal \
   --provider fs \
-  --root ~/Dropbox/chaosfold-sync \
-  --encrypt
+  --root ~/Dropbox/chaosfold-sync
 chaosfold sync status
 ```
 
@@ -146,13 +146,34 @@ chaosfold sync status
 
 ### Option C: S3 / R2 Sync
 
-```bash
-chaosfold sync keygen
-chaosfold sync init-opendal \
-  --provider r2 --bucket demo-lab-memory \
-  --region auto --endpoint https://r2.example.com \
-  --root control-plane --encrypt
+Define a named bucket mount in `~/.chaosfold/config.toml` and store its access keys in `~/.chaosfold/credentials.toml` (`chmod 0600` — hot-reloaded live by the running daemon and included when exporting to a second device via `chaosfold config export`; see [configuration.md](configuration.md)):
+
+```toml
+# ~/.chaosfold/config.toml
+[mounts.demo_r2]
+backend = "r2"
+bucket = "demo-lab-memory"
+region = "auto"
+endpoint = "https://r2.example.com"
+access_mode = "read_write"
 ```
+
+```toml
+# ~/.chaosfold/credentials.toml (chmod 0600)
+[mounts.demo_r2]
+access_key_id = "<your-access-key-id>"
+secret_access_key = "<your-secret-access-key>"
+```
+
+Then create your encryption key and bind Control Plane sync to that mount:
+
+```bash
+chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
+chaosfold sync init-opendal --mount demo_r2 --root control-plane
+chaosfold sync status
+```
+
+*(Alternatively, you can pass `--provider s3|r2 --bucket ...` directly with `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` set in the daemon's environment—note that shell-local `export`s are not inherited by an already-running background daemon.)*
 
 ### Setting Up a Second Device
 

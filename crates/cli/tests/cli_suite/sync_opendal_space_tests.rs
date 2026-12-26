@@ -11,7 +11,49 @@ async fn cli_sync_init_opendal_default_and_named_namespace_lifecycle() {
     std::fs::create_dir_all(&bucket_def).unwrap();
     std::fs::create_dir_all(&bucket_ns).unwrap();
 
-    // 1. Default namespace: unencrypted init-opendal with immediate initial sync
+    // 1. Default namespace: init-opendal without sync.key MUST fail closed; after keygen, E2EE sync succeeds
+    let missing_err = run_cli(Cli {
+        home: Some(home.clone()),
+        space: None,
+        session_id: None,
+        command: Commands::Sync {
+            action: kernel_cli::SyncAction::InitOpendal {
+                mount: String::new(),
+                provider: "fs".into(),
+                bucket: String::new(),
+                region: String::new(),
+                endpoint: String::new(),
+                root: bucket_def.to_string_lossy().to_string(),
+                interval: 45,
+                encrypt: false,
+                key_file: None,
+                no_initial_sync: false,
+            },
+        },
+    })
+    .await
+    .unwrap_err();
+    let missing_err_str = missing_err.to_string();
+    assert!(missing_err_str.contains("requires a valid XChaCha20-Poly1305 encryption key"));
+    assert!(missing_err_str.contains("Cause:"));
+    assert!(!bucket_def.join("meta/manifest.json").exists());
+
+    assert_eq!(
+        run_cli(Cli {
+            home: Some(home.clone()),
+            space: None,
+            session_id: None,
+            command: Commands::Sync {
+                action: kernel_cli::SyncAction::Keygen {
+                    force: false,
+                    passphrase: Some("default-space-pw".into()),
+                },
+            },
+        })
+        .await
+        .unwrap(),
+        0
+    );
     assert_eq!(
         run_cli(Cli {
             home: Some(home.clone()),
@@ -38,7 +80,7 @@ async fn cli_sync_init_opendal_default_and_named_namespace_lifecycle() {
     );
     assert!(bucket_def.join("meta/manifest.json").is_file());
 
-    // 2. Named namespace: encrypted init-opendal auto-generating key, then reusing shared key
+    // 2. Named namespace: explicit keygen then encrypted init-opendal, then reusing shared key
     let ns_dir = tmp.path().join("corp-ns");
     assert_eq!(
         run_cli(Cli {
@@ -56,6 +98,22 @@ async fn cli_sync_init_opendal_default_and_named_namespace_lifecycle() {
                     paths: vec![],
                     label: Some("Corp Work".into()),
                     priority: 0,
+                },
+            },
+        })
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        run_cli(Cli {
+            home: Some(home.clone()),
+            space: Some("corp-work".into()),
+            session_id: None,
+            command: Commands::Sync {
+                action: kernel_cli::SyncAction::Keygen {
+                    force: false,
+                    passphrase: None,
                 },
             },
         })

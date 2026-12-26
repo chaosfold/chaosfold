@@ -379,6 +379,22 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
             space: Some("corp".into()),
             session_id: None,
             command: Commands::Sync {
+                action: kernel_cli::SyncAction::Keygen {
+                    force: false,
+                    passphrase: None,
+                },
+            },
+        })
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        run_cli(Cli {
+            home: Some(home.clone()),
+            space: Some("corp".into()),
+            session_id: None,
+            command: Commands::Sync {
                 action: kernel_cli::SyncAction::Init {
                     git: "https://git.example.com/me/sync.git".into(),
                     branch: "main".into(),

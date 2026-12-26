@@ -36,13 +36,40 @@ pub(crate) fn git_ls_tree(bare_repo: &Path, branch: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn test_sync_cipher() -> kernel_sync::crypto::SyncCipher {
+    kernel_sync::crypto::SyncCipher::XChaCha20Poly1305([0x42u8; 32])
+}
+
+pub(crate) fn ensure_test_sync_key(home: &Path) -> [u8; 32] {
+    let key = [0x42u8; 32];
+    let p = home.join("sync.key");
+    if !p.exists() {
+        kernel_sync::crypto::write_key_file(&p, &key, true).unwrap();
+    }
+    key
+}
+
+pub(crate) fn shared_test_key_path(anchor: &Path) -> String {
+    let p = anchor.with_file_name(format!(
+        "{}.test-sync.key",
+        anchor
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shared")
+    ));
+    if !p.exists() {
+        kernel_sync::crypto::write_key_file(&p, &[0x42u8; 32], true).unwrap();
+    }
+    p.to_string_lossy().to_string()
+}
+
 pub(crate) fn git_sync_cfg(bare_repo: &Path) -> SyncConfig {
     SyncConfig {
         enabled: true,
         backend: "git".into(),
         interval_secs: 60,
-        encryption: SyncEncryptionMode::None,
-        key_file: "sync.key".into(),
+        encryption: SyncEncryptionMode::XChaCha20Poly1305,
+        key_file: shared_test_key_path(bare_repo),
         git: GitSyncConfig {
             url: bare_repo.to_string_lossy().to_string(),
             branch: "main".into(),

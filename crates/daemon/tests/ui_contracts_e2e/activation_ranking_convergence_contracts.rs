@@ -20,7 +20,7 @@ async fn memory_activation_piggyback_ranking_dream_and_two_replica_sync_converge
         cfg.sync = SyncConfig {
             enabled: true,
             backend: "opendal".into(),
-            encryption: SyncEncryptionMode::None,
+            encryption: SyncEncryptionMode::XChaCha20Poly1305,
             opendal: OpenDalSyncConfig {
                 provider: "fs".into(),
                 root: cp_bucket.to_string_lossy().to_string(),
@@ -37,6 +37,9 @@ async fn memory_activation_piggyback_ranking_dream_and_two_replica_sync_converge
     std::fs::create_dir_all(&home_b).unwrap();
     make_sync_cfg().save(&home_a).unwrap();
     make_sync_cfg().save(&home_b).unwrap();
+    let sync_key = kernel_sync::crypto::generate_key_bytes();
+    kernel_sync::crypto::write_key_file(&home_a.join("sync.key"), &sync_key, true).unwrap();
+    kernel_sync::crypto::write_key_file(&home_b.join("sync.key"), &sync_key, true).unwrap();
 
     let store_a = Arc::new(Store::open(&home_a).unwrap());
     let state_a = AppState::new(store_a.clone(), 0).unwrap();

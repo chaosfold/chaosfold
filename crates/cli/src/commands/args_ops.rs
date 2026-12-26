@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub enum SyncAction {
-    /// Configure Private Git Control Plane sync and run an initial sync
+    /// Configure Private Git Control Plane sync (always XChaCha20-Poly1305 encrypted; run `sync keygen` first)
     Init {
         /// Private Git repository URL (HTTPS or SSH)
         #[arg(long)]
@@ -14,14 +14,14 @@ pub enum SyncAction {
         /// Background change-check interval in seconds (default: 60)
         #[arg(long, default_value_t = 60)]
         interval: u64,
-        /// Enable optional XChaCha20-Poly1305 client-side encryption (default: off)
-        #[arg(long)]
+        /// Deprecated compatibility flag (XChaCha20-Poly1305 encryption is always enforced)
+        #[arg(long, hide = true)]
         encrypt: bool,
         /// Write config.toml without running an immediate sync
         #[arg(long)]
         no_initial_sync: bool,
     },
-    /// Configure gitless Object-Storage (S3-compatible / R2 / FS) Control Plane sync via OpenDAL
+    /// Configure gitless Object-Storage / Cloud-Folder Control Plane sync (always XChaCha20-Poly1305 encrypted; run `sync keygen` first)
     InitOpendal {
         /// Optional mount name in [mounts.<name>] / credentials.toml
         #[arg(long, default_value = "")]
@@ -44,8 +44,8 @@ pub enum SyncAction {
         /// Background change-check interval in seconds (default: 60)
         #[arg(long, default_value_t = 60)]
         interval: u64,
-        /// Enable XChaCha20-Poly1305 client-side encryption
-        #[arg(long)]
+        /// Deprecated compatibility flag (XChaCha20-Poly1305 encryption is always enforced)
+        #[arg(long, hide = true)]
         encrypt: bool,
         /// Optional sync key file path (supports ~/... or absolute path to share a key across spaces)
         #[arg(long)]

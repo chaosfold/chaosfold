@@ -125,6 +125,8 @@ async fn cross_replica_todo_image_data_plane_push_and_on_demand_hydration_withou
 
     let mk_cfg = || {
         let mut cfg = Config::default();
+        cfg.sync.enabled = true;
+        cfg.sync.backend = "opendal".into();
         cfg.sync.encryption = SyncEncryptionMode::XChaCha20Poly1305;
         cfg.mounts.insert(
             "s3_mock".into(),

@@ -97,6 +97,88 @@ pub fn validate_segment_component(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Transport-layer defense-in-depth: Control Plane remote writes must only ever publish
+/// XChaCha20-Poly1305 manifests and `KENC01\0\0`-framed encrypted objects.
+pub fn validate_encrypted_manifest(manifest: &SyncManifest) -> Result<()> {
+    let required = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305.as_str();
+    if manifest.cipher != required {
+        return Err(anyhow!(
+            "refusing to publish remote sync manifest with cipher {:?} (mandatory cipher is {:?})",
+            manifest.cipher,
+            required
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_encrypted_segment_upload(
+    upload: &PendingUpload,
+    max_bytes: u64,
+    max_segment_mb: u64,
+) -> Result<()> {
+    validate_segment_component(&upload.replica_id)?;
+    validate_segment_component(&upload.remote_filename)?;
+    if !upload.remote_filename.ends_with(".seg.zst.enc") {
+        return Err(anyhow!(
+            "refusing to push non-encrypted or non-segment file '{}'",
+            upload.remote_filename
+        ));
+    }
+    if !upload.bytes.starts_with(kernel_core::protocol::ENC_MAGIC) {
+        return Err(anyhow!(
+            "refusing to push unencrypted segment payload '{}'",
+            upload.remote_filename
+        ));
+    }
+    if upload.bytes.len() as u64 > max_bytes {
+        return Err(anyhow!(
+            "segment '{}' ({} bytes) exceeds max_segment_mb limit ({} MB)",
+            upload.remote_filename,
+            upload.bytes.len(),
+            max_segment_mb
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_encrypted_snapshot_upload(
+    snapshot: &SnapshotUpload,
+    max_bytes: u64,
+    max_segment_mb: u64,
+) -> Result<()> {
+    validate_segment_component(&snapshot.remote_manifest_filename)?;
+    if !snapshot.remote_manifest_filename.ends_with(".json.enc")
+        || !snapshot
+            .manifest_bytes
+            .starts_with(kernel_core::protocol::ENC_MAGIC)
+    {
+        return Err(anyhow!(
+            "refusing to push unencrypted snapshot manifest '{}'",
+            snapshot.remote_manifest_filename
+        ));
+    }
+    for (fname, bytes) in &snapshot.chunks {
+        validate_segment_component(fname)?;
+        if !fname.ends_with(".chunk.zst.enc")
+            || !bytes.starts_with(kernel_core::protocol::ENC_MAGIC)
+        {
+            return Err(anyhow!(
+                "refusing to push unencrypted snapshot chunk '{}'",
+                fname
+            ));
+        }
+        if bytes.len() as u64 > max_bytes {
+            return Err(anyhow!(
+                "snapshot chunk '{}' ({} bytes) exceeds max_segment_mb limit ({} MB)",
+                fname,
+                bytes.len(),
+                max_segment_mb
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub trait ControlPlaneRemote {
     fn remote_url(&self) -> &str;
     fn branch(&self) -> &str;
@@ -148,5 +230,76 @@ mod tests {
         assert!(is_remote_not_found(&nf));
         assert!(nf.to_string().contains("remote object not found"));
         assert!(!is_remote_not_found(&anyhow!("other error")));
+
+        let enc_manifest = SyncManifest {
+            protocol_v: SYNC_PROTOCOL_VERSION,
+            cipher: "xchacha20poly1305".into(),
+            key_fingerprint: Some("fp".into()),
+            latest_snapshot: None,
+            manifest_epoch: 1,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        assert!(validate_encrypted_manifest(&enc_manifest).is_ok());
+        let mut plain_manifest = enc_manifest;
+        plain_manifest.cipher = "none".into();
+        assert!(validate_encrypted_manifest(&plain_manifest).is_err());
+
+        let mut enc_wire = kernel_core::protocol::ENC_MAGIC.to_vec();
+        enc_wire.extend_from_slice(b"ciphertext");
+        let ok_seg = PendingUpload {
+            replica_id: "rep_1".into(),
+            remote_filename: "000001-0123456789abcdef.seg.zst.enc".into(),
+            bytes: enc_wire.clone(),
+        };
+        assert!(validate_encrypted_segment_upload(&ok_seg, 1024, 1).is_ok());
+        assert!(validate_encrypted_segment_upload(
+            &PendingUpload {
+                remote_filename: "000001-0123456789abcdef.seg.zst".into(),
+                ..ok_seg.clone()
+            },
+            1024,
+            1
+        )
+        .is_err());
+        assert!(validate_encrypted_segment_upload(
+            &PendingUpload {
+                bytes: b"plaintext".to_vec(),
+                ..ok_seg.clone()
+            },
+            1024,
+            1
+        )
+        .is_err());
+        assert!(validate_encrypted_segment_upload(&ok_seg, 4, 1).is_err());
+
+        let ok_snap = SnapshotUpload {
+            snapshot_id: "snap-1".into(),
+            remote_manifest_filename: "e1-snap-1.json.enc".into(),
+            manifest_bytes: enc_wire.clone(),
+            chunks: vec![("e1-snap-1-abc.chunk.zst.enc".into(), enc_wire.clone())],
+            active_remote_chunk_filenames: vec!["e1-snap-1-abc.chunk.zst.enc".into()],
+            gc_grace_secs: 0,
+            gc_max_epoch: Some(0),
+        };
+        assert!(validate_encrypted_snapshot_upload(&ok_snap, 1024, 1).is_ok());
+        assert!(validate_encrypted_snapshot_upload(
+            &SnapshotUpload {
+                remote_manifest_filename: "e1-snap-1.json".into(),
+                ..ok_snap.clone()
+            },
+            1024,
+            1
+        )
+        .is_err());
+        assert!(validate_encrypted_snapshot_upload(
+            &SnapshotUpload {
+                chunks: vec![("e1-snap-1-abc.chunk.zst".into(), enc_wire)],
+                ..ok_snap.clone()
+            },
+            1024,
+            1
+        )
+        .is_err());
+        assert!(validate_encrypted_snapshot_upload(&ok_snap, 4, 1).is_err());
     }
 }

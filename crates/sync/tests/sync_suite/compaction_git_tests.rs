@@ -103,12 +103,14 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     assert!(!git_remote_a.list_snapshot_chunks()?.is_empty());
 
     let cur_m = git_remote_a.read_manifest()?.unwrap();
+    let mut enc_dummy = kernel_core::protocol::ENC_MAGIC.to_vec();
+    enc_dummy.extend_from_slice(b"{}");
     let snap_up = SnapshotUpload {
         snapshot_id: "snap-cas".into(),
-        remote_manifest_filename: "snap-cas.json".into(),
-        manifest_bytes: b"{}".to_vec(),
-        chunks: vec![("c.chunk.zst".into(), b"z".to_vec())],
-        active_remote_chunk_filenames: vec!["c.chunk.zst".into()],
+        remote_manifest_filename: "snap-cas.json.enc".into(),
+        manifest_bytes: enc_dummy.clone(),
+        chunks: vec![("c.chunk.zst.enc".into(), enc_dummy.clone())],
+        active_remote_chunk_filenames: vec!["c.chunk.zst.enc".into()],
         gc_grace_secs: 0,
         gc_max_epoch: Some(0),
     };
@@ -123,11 +125,13 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     let mut tiny_git = cfg.git.clone();
     tiny_git.max_segment_mb = 1;
     let tiny_git_remote = GitControlPlaneRemote::new(&home_a, tiny_git)?;
+    let mut huge_chunk = vec![0u8; 2 * 1024 * 1024];
+    huge_chunk[..8].copy_from_slice(kernel_core::protocol::ENC_MAGIC);
     let huge_snap = SnapshotUpload {
         snapshot_id: "snap-huge".into(),
-        remote_manifest_filename: "snap-huge.json".into(),
-        manifest_bytes: b"{}".to_vec(),
-        chunks: vec![("huge.chunk.zst".into(), vec![0u8; 2 * 1024 * 1024])],
+        remote_manifest_filename: "snap-huge.json.enc".into(),
+        manifest_bytes: enc_dummy,
+        chunks: vec![("huge.chunk.zst.enc".into(), huge_chunk)],
         active_remote_chunk_filenames: vec![],
         gc_grace_secs: 0,
         gc_max_epoch: Some(0),
@@ -207,10 +211,11 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         fn read_segments_batch(&self, rels: &[String], _c: usize) -> Result<Vec<Vec<u8>>> {
             if let Some(snap_id) = self.read_seg_not_found_switch.borrow_mut().take() {
                 if !snap_id.is_empty() {
+                    let edge_c = test_sync_cipher();
                     *self.manifest.borrow_mut() = Some(SyncManifest {
                         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-                        cipher: "none".into(),
-                        key_fingerprint: None,
+                        cipher: edge_c.name().into(),
+                        key_fingerprint: edge_c.key_fingerprint(),
                         latest_snapshot: Some(snap_id),
                         manifest_epoch: 1,
                         created_at: "2026-01-21T00:00:00Z".into(),
@@ -257,10 +262,11 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
                 let out = q.remove(0);
                 if matches!(out, PushOutcome::NonFastForward) {
                     if let Some(snap_id) = self.read_seg_not_found_switch.borrow_mut().take() {
+                        let edge_c = test_sync_cipher();
                         *self.manifest.borrow_mut() = Some(SyncManifest {
                             protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-                            cipher: "none".into(),
-                            key_fingerprint: None,
+                            cipher: edge_c.name().into(),
+                            key_fingerprint: edge_c.key_fingerprint(),
                             latest_snapshot: Some(snap_id),
                             manifest_epoch: 1,
                             created_at: "2026-01-21T00:00:00Z".into(),
@@ -294,8 +300,10 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         }
     }
 
+    let edge_cipher = test_sync_cipher();
     let edge_home = tmp.path().join("edge_store");
     let edge_store = Arc::new(Store::open(&edge_home)?);
+    ensure_test_sync_key(&edge_home);
     upsert_memory(&edge_store, "me1", "edge.k1", "Edge", "Body", None);
     let mut edge_cfg = SyncConfig::default();
     edge_cfg.enabled = true;
@@ -308,11 +316,11 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         head: RefCell::new(Some("h0".into())),
         manifest: RefCell::new(None),
         segments: RefCell::new(vec![
-            // Cipher mismatch entry (.enc when cipher is none) -> line 956
+            // Cipher mismatch entry (plaintext .seg.zst when cipher is xchacha20poly1305)
             RemoteSegmentEntry {
-                rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst.enc".into(),
+                rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst".into(),
                 replica_id: "rep_x".into(),
-                filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
+                filename: "00000001-0123456789abcdef.seg.zst".into(),
                 modified_ms: Some(now_ms),
             },
         ]),
@@ -354,10 +362,11 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .split_once('/')
         .map(|(r, f)| (r.to_string(), f.to_string()))
         .expect("rep/fname");
+    let covered_edge_rname = edge_cipher.remote_filename(&covered_edge_fname);
     *edge_remote.segments.borrow_mut() = vec![RemoteSegmentEntry {
-        rel_path: format!("ops/{}/{}", rep_id_edge, covered_edge_fname),
+        rel_path: format!("ops/{}/{}", rep_id_edge, covered_edge_rname),
         replica_id: rep_id_edge.clone(),
-        filename: covered_edge_fname.clone(),
+        filename: covered_edge_rname.clone(),
         modified_ms: Some(now_ms),
     }];
     *edge_remote.push_seg_outcomes.borrow_mut() = vec![PushOutcome::NothingToPush];
@@ -369,6 +378,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     // Unified sync push exhausted retries
     let exhaust_home = tmp.path().join("edge_exhaust");
     let exhaust_store = Arc::new(Store::open(&exhaust_home)?);
+    ensure_test_sync_key(&exhaust_home);
     upsert_memory(&exhaust_store, "mx1", "ex.k1", "Ex", "Body", None);
     let mut exhaust_cfg = SyncConfig::default();
     exhaust_cfg.enabled = true;
@@ -383,54 +393,21 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .to_string();
     assert!(exhaust_err.contains("remote push rejected after"));
 
-    // GC filter branches during compaction (956 cipher mismatch, 959 non-seq, 963 seq > covered, 967-969 grace window)
+    // Cipher mismatch entry during pull -> fails closed
     *edge_remote.push_seg_outcomes.borrow_mut() = vec![PushOutcome::NothingToPush];
-    *edge_remote.segments.borrow_mut() = vec![
-        RemoteSegmentEntry {
-            rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst.enc".into(),
-            replica_id: "rep_x".into(),
-            filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
-            modified_ms: Some(now_ms),
-        },
-        RemoteSegmentEntry {
-            rel_path: "ops/rep_x/notaseq.seg.zst".into(),
-            replica_id: "rep_x".into(),
-            filename: "notaseq.seg.zst".into(),
-            modified_ms: Some(now_ms),
-        },
-        RemoteSegmentEntry {
-            rel_path: "ops/rep_other/00000099-0123456789abcdef.seg.zst".into(),
-            replica_id: "rep_other".into(),
-            filename: "00000099-0123456789abcdef.seg.zst".into(),
-            modified_ms: Some(now_ms),
-        },
-        RemoteSegmentEntry {
-            rel_path: format!(
-                "ops/{}/00000001-0123456789abcdef.seg.zst",
-                edge_store.replica().replica_id
-            ),
-            replica_id: edge_store.replica().replica_id,
-            filename: "00000001-0123456789abcdef.seg.zst".into(),
-            modified_ms: Some(now_ms),
-        },
-    ];
-    // Run execute_remote_compaction via compact_with_remote when segments list is empty during pull, or test select_segments_for_remote_gc via compact_with_remote after clearing segments for pull:
-    // Note: compact_with_remote calls pull_or_bootstrap first, which validates segment filenames; so test GC filter on valid segments first, and malformed segment error separately!
-    *edge_remote.segments.borrow_mut() = vec![
-        RemoteSegmentEntry {
-            rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst.enc".into(),
-            replica_id: "rep_x".into(),
-            filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
-            modified_ms: Some(now_ms),
-        },
-    ];
+    *edge_remote.segments.borrow_mut() = vec![RemoteSegmentEntry {
+        rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst".into(),
+        replica_id: "rep_x".into(),
+        filename: "00000001-0123456789abcdef.seg.zst".into(),
+        modified_ms: Some(now_ms),
+    }];
     assert!(exhaust_eng.sync_with_remote(&edge_remote, true).is_err());
 
     // Malformed segment name without seq/hash -> covers 814-819
     *edge_remote.segments.borrow_mut() = vec![RemoteSegmentEntry {
-        rel_path: "ops/rep_x/badname.seg.zst".into(),
+        rel_path: "ops/rep_x/badname.seg.zst.enc".into(),
         replica_id: "rep_x".into(),
-        filename: "badname.seg.zst".into(),
+        filename: "badname.seg.zst.enc".into(),
         modified_ms: Some(now_ms),
     }];
     assert!(exhaust_eng.sync_with_remote(&edge_remote, true).is_err());
@@ -438,34 +415,50 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     // In-flight GC NotFound fallback:
     // Case A: refreshed manifest still has no snapshot -> propagates Err (covers 690-692, 703, 705)
     *edge_remote.segments.borrow_mut() = vec![RemoteSegmentEntry {
-        rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst".into(),
+        rel_path: "ops/rep_x/00000001-0123456789abcdef.seg.zst.enc".into(),
         replica_id: "rep_x".into(),
-        filename: "00000001-0123456789abcdef.seg.zst".into(),
+        filename: "00000001-0123456789abcdef.seg.zst.enc".into(),
         modified_ms: Some(now_ms),
     }];
     *edge_remote.read_seg_not_found_switch.borrow_mut() = Some(String::new());
     assert!(exhaust_eng.sync_with_remote(&edge_remote, true).is_err());
 
     // Case B: refreshed manifest switches to valid_snap_id (and covered segment is skipped!) -> succeeds via snapshot bootstrap (and hits cached chunk skip!)
-    let snap_m_bytes = edge_remote
+    let snap_m_plain_name = edge_cipher.plain_snapshot_manifest_name(1, &valid_snap_id)?;
+    let snap_m_rname = edge_cipher.remote_snapshot_manifest_name(1, &valid_snap_id)?;
+    let snap_m_wire = edge_remote
         .snap_manifests
         .borrow()
-        .get(&format!("e1-{}.json", valid_snap_id))
+        .get(&snap_m_rname)
         .unwrap()
         .clone();
+    let snap_m_bytes = edge_cipher.decode_segment(
+        &format!("snapshots/manifests/{snap_m_plain_name}"),
+        &snap_m_wire,
+    )?;
     let parsed_snap: kernel_store::SnapshotManifest = serde_json::from_slice(&snap_m_bytes)?;
     // Pre-cache first chunk in exhaust_store so bootstrap hits `!chunk_path.exists() == false`!
     let first_ch = &parsed_snap.chunks[0];
-    let first_ch_rname = format!(
-        "e{}-{}-{}.chunk.zst",
-        first_ch.remote_epoch, first_ch.origin_snapshot_id, first_ch.blake3_hash
-    );
-    let first_ch_bytes = edge_remote
+    let first_ch_plain_name = edge_cipher.plain_chunk_name(
+        first_ch.remote_epoch,
+        &first_ch.origin_snapshot_id,
+        &first_ch.blake3_hash,
+    )?;
+    let first_ch_rname = edge_cipher.remote_chunk_name(
+        first_ch.remote_epoch,
+        &first_ch.origin_snapshot_id,
+        &first_ch.blake3_hash,
+    )?;
+    let first_ch_wire = edge_remote
         .snap_chunks
         .borrow()
         .get(&first_ch_rname)
         .unwrap()
         .clone();
+    let first_ch_bytes = edge_cipher.decode_segment(
+        &format!("snapshots/chunks/{first_ch_plain_name}"),
+        &first_ch_wire,
+    )?;
     fs::create_dir_all(kernel_store::SnapshotManager::chunks_dir(
         exhaust_store.store_dir(),
     ))?;
@@ -475,9 +468,9 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     )?;
     // Segment on remote is covered by valid_snap_id -> hits exact content-addressed skip!
     *edge_remote.segments.borrow_mut() = vec![RemoteSegmentEntry {
-        rel_path: format!("ops/{}/{}", rep_id_edge, covered_edge_fname),
+        rel_path: format!("ops/{}/{}", rep_id_edge, covered_edge_rname),
         replica_id: rep_id_edge,
-        filename: covered_edge_fname,
+        filename: covered_edge_rname,
         modified_ms: Some(now_ms),
     }];
     *edge_remote.manifest.borrow_mut() = None;
@@ -489,6 +482,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     // Push NFF retry where concurrent peer compacted (covers 298: `retry_pull.snapshot_id.is_some()`)
     let nff_snap_home = tmp.path().join("edge_nff_snap");
     let nff_snap_store = Arc::new(Store::open(&nff_snap_home)?);
+    ensure_test_sync_key(&nff_snap_home);
     upsert_memory(&nff_snap_store, "mn1", "nff.k1", "NFF", "Body", None);
     let mut nff_cfg = SyncConfig::default();
     nff_cfg.enabled = true;
@@ -507,6 +501,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     // Snapshot manifest integrity checks: id mismatch (640-644), future format_v (647-651), chunk BLAKE3 mismatch (747-751)
     let guard_home = tmp.path().join("edge_guard");
     let guard_store = Arc::new(Store::open(&guard_home)?);
+    ensure_test_sync_key(&guard_home);
     let mut guard_cfg = SyncConfig::default();
     guard_cfg.enabled = true;
     guard_cfg.backend = "git".into();
@@ -514,14 +509,18 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
 
     let mut wrong_id_snap = parsed_snap.clone();
     wrong_id_snap.snapshot_id = "different-id".into();
-    edge_remote.snap_manifests.borrow_mut().insert(
-        "e1-snap-mismatch.json".into(),
-        serde_json::to_vec(&wrong_id_snap)?,
-    );
+    let wrong_id_wire = edge_cipher.encode_segment(
+        "snapshots/manifests/e1-snap-mismatch.json",
+        &serde_json::to_vec(&wrong_id_snap)?,
+    )?;
+    edge_remote
+        .snap_manifests
+        .borrow_mut()
+        .insert("e1-snap-mismatch.json.enc".into(), wrong_id_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: edge_cipher.name().into(),
+        key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some("snap-mismatch".into()),
         manifest_epoch: 1,
         created_at: "2026-01-21T00:00:00Z".into(),
@@ -535,14 +534,18 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
     let mut future_snap = parsed_snap.clone();
     future_snap.snapshot_id = "snap-v99".into();
     future_snap.format_v = 99;
+    let future_wire = edge_cipher.encode_segment(
+        "snapshots/manifests/e1-snap-v99.json",
+        &serde_json::to_vec(&future_snap)?,
+    )?;
     edge_remote
         .snap_manifests
         .borrow_mut()
-        .insert("e1-snap-v99.json".into(), serde_json::to_vec(&future_snap)?);
+        .insert("e1-snap-v99.json.enc".into(), future_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: edge_cipher.name().into(),
+        key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some("snap-v99".into()),
         manifest_epoch: 1,
         created_at: "2026-01-21T00:00:00Z".into(),
@@ -553,15 +556,19 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .to_string()
         .contains("unsupported snapshot format_v"));
 
-    // Tamper remote chunk bytes -> chunk BLAKE3 check fails closed
+    // Encrypt wrong plaintext under valid key -> AEAD succeeds, chunk BLAKE3 check fails closed
+    let tampered_chunk_wire = edge_cipher.encode_segment(
+        &format!("snapshots/chunks/{first_ch_plain_name}"),
+        b"tampered-chunk",
+    )?;
     edge_remote
         .snap_chunks
         .borrow_mut()
-        .insert(first_ch_rname, b"tampered-chunk".to_vec());
+        .insert(first_ch_rname, tampered_chunk_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
-        cipher: "none".into(),
-        key_fingerprint: None,
+        cipher: edge_cipher.name().into(),
+        key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some(valid_snap_id),
         manifest_epoch: 1,
         created_at: "2026-01-21T00:00:00Z".into(),
