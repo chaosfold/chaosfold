@@ -33,6 +33,6 @@ All external Rust crates in `Cargo.lock` are permissively licensed (`MIT`, `Apac
 - **License Text**: https://www.unicode.org/license.txt
 - **Copyright**: Copyright © 1991–2026 Unicode, Inc. All rights reserved.
 
-### `webpki-roots` (v1.0.9)
+### `webpki-roots` (v1.0.12)
 - **License**: `CDLA-Permissive-2.0` (derived from the Mozilla NSS Root CA Certificate List).
 - **Upstream**: https://github.com/rustls/webpki-roots

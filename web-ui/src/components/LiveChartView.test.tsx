@@ -15,9 +15,9 @@ import {
   resolvePointTone,
   resolveRefLines,
   resolveRegions,
-} from './chartHelpers';
+} from './chartTransforms';
 
-describe('LiveChartView, chartHelpers & parseUiSpec', () => {
+describe('LiveChartView, chartTransforms & parseUiSpec', () => {
   it('parses valid and invalid declarative ui_spec JSON cleanly', () => {
     expect(
       parseUiSpec(
@@ -100,7 +100,7 @@ describe('LiveChartView, chartHelpers & parseUiSpec', () => {
     expect(parseUiSpec(JSON.stringify({ sql: 'SELECT 1', x_field: 1, y_field: 2 }))).toBeNull();
   });
 
-  it('covers pure chartHelpers branches cleanly', () => {
+  it('covers pure chartTransforms branches cleanly', () => {
     expect(parseToneValue('slate')).toBe('slate');
     expect(parseToneValue('indigo')).toBe('indigo');
     expect(parseToneValue('emerald')).toBe('emerald');

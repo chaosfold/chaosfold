@@ -1,240 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { DailyView } from './DailyView';
-import { api, ApiError } from '../lib/api';
-import type { DailyDetailResponse, DailyListResponse } from '../types';
-
-function makeListResp(overrides: Partial<DailyListResponse> = {}): DailyListResponse {
-  return {
-    from_date: '2025-12-20',
-    to_date: '2026-01-18',
-    tz_offset_minutes: 120,
-    days: [
-      {
-        date: '2026-01-18',
-        weekday: 'Sun',
-        headline: 'Removed MCP & shipped Daily',
-        has_note: true,
-        total_events: 5,
-        imported_events: 0,
-        session_count: 2,
-        counts: { timeline: 2, session: 2, memory: 1 },
-        workstreams: ['cf-core-server'],
-      },
-      {
-        date: '2026-01-14',
-        weekday: 'Wed',
-        headline: '',
-        has_note: false,
-        total_events: 2,
-        imported_events: 3,
-        session_count: 1,
-        counts: { workstream_ref: 1, session: 1 },
-        workstreams: ['cache-overhaul'],
-      },
-    ],
-    ...overrides,
-  };
-}
-
-function makeDetailResp(overrides: Partial<DailyDetailResponse> = {}): DailyDetailResponse {
-  return {
-    from_date: '2026-01-18',
-    to_date: '2026-01-18',
-    weekday: 'Sun',
-    tz_offset_minutes: -300,
-    note: {
-      date: '2026-01-18',
-      scope_id: 'personal',
-      headline: 'Removed MCP & shipped Daily',
-      summary: 'Pure CLI-First architecture complete.',
-      user_notes: 'Reviewed roadmap over coffee.',
-      highlights: ['Deleted crates/mcp'],
-      tags: ['architecture', 'daily'],
-      revision: 'rev1',
-      updated_at: '2026-01-18T12:00:00Z',
-    },
-    total_events: 4,
-    imported_events_hidden: 2,
-    counts: { timeline: 1, workstream_ref: 1, memory: 1, custom_kind: 1 },
-    workstream_groups: [
-      {
-        workstream_id: 'ws_1',
-        workstream_slug: 'cf-core-server',
-        workstream_title: 'Chaosfold Server',
-        scope_id: 'personal',
-        item_count: 2,
-        items: [
-          {
-            id: 'tml_1',
-            source_type: 'timeline',
-            kind: 'milestone',
-            timestamp: '2026-01-18T12:00:00Z',
-            local_date: '2026-01-18',
-            local_time: '20:00',
-            title: 'Shipped Daily Episodic Log',
-            summary: 'Full end-to-end support',
-            entity_ref: 'tml_1',
-            workstream_id: 'ws_1',
-            workstream_slug: 'cf-core-server',
-            scope_id: 'personal',
-            status: 'recorded',
-            is_imported: false,
-          },
-          {
-            id: 'ref_1',
-            source_type: 'workstream_ref',
-            kind: 'reference',
-            timestamp: '2026-01-18T11:30:00Z',
-            local_date: '2026-01-18',
-            local_time: '19:30',
-            title: 'daily-design.md',
-            summary: 'Architecture note',
-            entity_ref: 'ref_1',
-            workstream_id: 'ws_1',
-            workstream_slug: 'cf-core-server',
-            scope_id: 'personal',
-            status: 'saved',
-            is_imported: false,
-          },
-        ],
-      },
-      {
-        workstream_id: 'ws_2',
-        workstream_slug: 'single-item-ws',
-        workstream_title: 'Single Item WS',
-        scope_id: 'personal',
-        item_count: 1,
-        items: [
-          {
-            id: 'custom_1',
-            source_type: 'custom_kind',
-            kind: 'misc',
-            timestamp: '2026-01-18T11:00:00Z',
-            local_date: '2026-01-18',
-            local_time: '19:00',
-            title: 'Custom unmapped item',
-            summary: '',
-            entity_ref: 'custom_1',
-            workstream_id: 'ws_2',
-            workstream_slug: '',
-            scope_id: 'personal',
-            status: 'ok',
-            is_imported: true,
-          },
-        ],
-      },
-    ],
-    unassigned_items: [],
-    sessions: [
-      {
-        session_id: 'conv_1',
-        host: 'antigravity',
-        scope_id: 'personal',
-        cwd: '/workspace/Chaosfold',
-        repo_root: '/workspace/Chaosfold',
-        workstream_id: 'ws_1',
-        workstream_slug: 'cf-core-server',
-        turn_count: 8,
-        user_turn_count: 4,
-        signal_count: 2,
-        total_chars: 6400,
-        deep_discussion: true,
-        first_turn_index: 10,
-        last_turn_index: 11,
-        first_ts: '2026-01-18T10:00:00Z',
-        last_ts: '2026-01-18T12:00:00Z',
-        local_time: '20:00',
-        preview: 'Should Chaosfold add a daily episodic log?',
-        latest_preview: 'Render Markdown in Daily Inspect turns',
-      },
-      {
-        session_id: 'conv_no_preview',
-        host: 'codex',
-        scope_id: 'personal',
-        cwd: '/workspace/other',
-        repo_root: '/workspace/other',
-        workstream_id: null,
-        workstream_slug: '',
-        turn_count: 2,
-        user_turn_count: 0,
-        signal_count: 0,
-        deep_discussion: true,
-        first_ts: '2026-01-18T09:00:00Z',
-        last_ts: '2026-01-18T09:05:00Z',
-        local_time: '17:05',
-        preview: '',
-      },
-    ],
-    items: [
-      {
-        id: 'tml_1',
-        source_type: 'timeline',
-        kind: 'milestone',
-        timestamp: '2026-01-18T12:00:00Z',
-        local_date: '2026-01-18',
-        local_time: '20:00',
-        title: 'Shipped Daily Episodic Log',
-        summary: 'Full end-to-end support',
-        entity_ref: 'tml_1',
-        workstream_id: 'ws_1',
-        workstream_slug: 'cf-core-server',
-        scope_id: 'personal',
-        status: 'recorded',
-        is_imported: false,
-      },
-      {
-        id: 'ref_1',
-        source_type: 'workstream_ref',
-        kind: 'reference',
-        timestamp: '2026-01-18T11:30:00Z',
-        local_date: '2026-01-18',
-        local_time: '19:30',
-        title: 'daily-design.md',
-        summary: 'Architecture note',
-        entity_ref: 'ref_1',
-        workstream_id: 'ws_1',
-        workstream_slug: 'cf-core-server',
-        scope_id: 'personal',
-        status: 'saved',
-        is_imported: false,
-      },
-      {
-        id: 'mem_1',
-        source_type: 'memory',
-        kind: 'detailed',
-        timestamp: '2026-01-18T11:15:00Z',
-        local_date: '2026-01-18',
-        local_time: '19:15',
-        title: 'Pure CLI Architecture',
-        summary: 'Zero MCP overhead',
-        entity_ref: 'chaosfold.cli-first',
-        workstream_id: null,
-        workstream_slug: '',
-        scope_id: 'personal',
-        status: 'active',
-        is_imported: false,
-      },
-      {
-        id: 'custom_1',
-        source_type: 'custom_kind',
-        kind: 'misc',
-        timestamp: '2026-01-18T11:00:00Z',
-        local_date: '2026-01-18',
-        local_time: '19:00',
-        title: 'Custom unmapped item',
-        summary: '',
-        entity_ref: 'custom_1',
-        workstream_id: null,
-        workstream_slug: '',
-        scope_id: 'personal',
-        status: 'ok',
-        is_imported: true,
-      },
-    ],
-    ...overrides,
-  };
-}
+import { api } from '../lib/api';
+import { makeDetailResp, makeListResp } from '../test/nowDaily/dailyFixtures';
 
 describe('DailyView (Episodic Daily Log)', () => {
   beforeEach(() => {
@@ -362,7 +130,7 @@ describe('DailyView (Episodic Daily Log)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Shipped Daily Episodic Log' }));
     expect(onOpenWorkstream).toHaveBeenCalledWith('cf-core-server', 'overview');
 
-    // Expand & collapse archived session turns (card title shows latest prompt, defaults to newest-first plain text, toggles Markdown & Oldest first on demand, filters day bounds, second open hits cached turns!)
+    // Expand & collapse archived session turns
     expect(screen.getByText('Render Markdown in Daily Inspect turns')).toBeInTheDocument();
     expect(screen.queryByText('Should Chaosfold add a daily episodic log?')).not.toBeInTheDocument();
     expect(screen.queryByText(/Latest:/)).not.toBeInTheDocument();
@@ -372,7 +140,7 @@ describe('DailyView (Episodic Daily Log)', () => {
       expect(screen.getByText('Let us design Daily view')).toBeInTheDocument();
     });
     expect(sessionSpy).toHaveBeenCalledWith('conv_1', 10, 30);
-    // Default order is newest-first (#11 before #10) and plain text (no <h3> yet; raw markdown text visible)
+    // Default order is newest-first (#11 before #10) and plain text
     expect(
       screen
         .getByText('#11')
@@ -394,7 +162,7 @@ describe('DailyView (Episodic Daily Log)', () => {
     expect(mdBtn).toHaveAttribute('aria-pressed', 'false');
     expect(screen.queryByRole('heading', { level: 3, name: 'Phase Plan' })).not.toBeInTheDocument();
 
-    // Toggle Oldest first -> switches to chronological (#10 before #11); toggle back -> restores newest-first (#11 before #10)
+    // Toggle Oldest first -> switches to chronological (#10 before #11); toggle back -> restores newest-first
     const oldestBtn = screen.getByRole('button', { name: 'Oldest first' });
     expect(oldestBtn).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(oldestBtn);
@@ -416,7 +184,8 @@ describe('DailyView (Episodic Daily Log)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Hide turns/i }));
     fireEvent.click(screen.getAllByRole('button', { name: /Inspect turns/i })[0]);
     expect(sessionSpy).toHaveBeenCalledTimes(1);
-    // Expand second session without first_turn_index/last_turn_index and empty turns (covers fallback 0, unfiltered, & empty-slice branches)
+
+    // Expand second session without first_turn_index/last_turn_index and empty turns
     sessionSpy.mockResolvedValueOnce({
       session: {
         session_id: 'conv_no_preview',
@@ -439,7 +208,6 @@ describe('DailyView (Episodic Daily Log)', () => {
     await waitFor(() => {
       expect(sessionSpy).toHaveBeenCalledWith('conv_no_preview', 0, 30);
     });
-    // Collapse & re-expand second session -> hits cached slice when last_turn_index is undefined
     fireEvent.click(screen.getByRole('button', { name: /Hide turns/i }));
     fireEvent.click(screen.getAllByRole('button', { name: /Inspect turns/i })[1]);
     expect(sessionSpy).toHaveBeenCalledTimes(2);
@@ -462,9 +230,15 @@ describe('DailyView (Episodic Daily Log)', () => {
 
     // Edit & save Daily Note
     fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
-    fireEvent.change(screen.getByLabelText('Daily headline'), { target: { value: 'Updated Headline' } });
-    fireEvent.change(screen.getByLabelText('Daily summary'), { target: { value: 'Updated summary' } });
-    fireEvent.change(screen.getByLabelText('Personal journal notes'), { target: { value: 'Updated notes' } });
+    fireEvent.change(screen.getByLabelText('Daily headline'), {
+      target: { value: 'Updated Headline' },
+    });
+    fireEvent.change(screen.getByLabelText('Daily summary'), {
+      target: { value: 'Updated summary' },
+    });
+    fireEvent.change(screen.getByLabelText('Personal journal notes'), {
+      target: { value: 'Updated notes' },
+    });
     fireEvent.change(screen.getByLabelText('Daily tags'), { target: { value: 'a, b, ' } });
     fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
     await waitFor(() => {
@@ -634,433 +408,61 @@ describe('DailyView (Episodic Daily Log)', () => {
     });
   });
 
-  it('supports Load all turns (>500 chunked pagination), Selected day only toggle, and live turn cache refresh in day & full modes', async () => {
-    vi.spyOn(api, 'listDaily').mockResolvedValue(makeListResp());
-    const makeTurn = (idx: number, content: string, ts = '2026-01-18T10:00:00Z') => ({
-      turn_id: `turn_${idx}`,
-      session_id: 'conv_long',
-      workstream_id: 'ws_1',
-      host: 'antigravity',
-      turn_index: idx,
-      source_seq: idx,
-      role: idx % 2 === 0 ? 'user' : 'assistant',
-      phase: '',
-      timestamp: ts,
-      content,
-      tool_calls: [],
-      signal_tags: [],
-      redacted: false,
-      char_len: content.length,
-    });
-
-    const baseSession = {
-      session_id: 'conv_long',
-      host: 'antigravity',
-      scope_id: 'personal',
-      cwd: '/workspace/Chaosfold',
-      repo_root: '/workspace/Chaosfold',
-      workstream_id: 'ws_1',
-      workstream_slug: 'cf-core-server',
-      turn_count: 2,
-      session_turn_count: 505,
-      user_turn_count: 1,
-      signal_count: 1,
-      total_chars: 4200,
-      deep_discussion: true,
-      first_turn_index: 503,
-      last_turn_index: 504,
-      first_ts: '2026-01-18T08:00:00Z',
-      last_ts: '2026-01-18T10:00:00Z',
-      local_time: '18:00',
-      preview: 'Morning kickoff question',
-      latest_preview: 'Afternoon latest question',
-    };
-
-    const getDailySpy = vi.spyOn(api, 'getDaily').mockResolvedValue(
-      makeDetailResp({
-        sessions: [baseSession],
-      })
-    );
-
-    const sessionSpy = vi.spyOn(api, 'getTranscriptSession').mockImplementation(
-      async (_sid, fromTurn = 0, limit = 30) => {
-        if (fromTurn === 503 && limit === 30) {
-          return {
-            session: {
-              session_id: 'conv_long',
-              scope_id: 'personal',
-              host: 'antigravity',
-              cwd: '/workspace/Chaosfold',
-              repo_root: '/workspace/Chaosfold',
-              workstream_id: 'ws_1',
-              turn_count: 505,
-              user_turn_count: 250,
-              signal_count: 1,
-              dreamed_up_to_turn: -1,
-              first_ts: '2026-01-17T08:00:00Z',
-              last_ts: '2026-01-18T10:00:00Z',
-              purged: false,
+  it('reads live rangeDays instead of stale save closure when user switches range mid-save (P2-05)', async () => {
+    const listDailySpy = vi.spyOn(api, 'listDaily').mockImplementation(async (params) => {
+      if (params?.days === 90) {
+        return makeListResp({
+          days: [
+            {
+              ...makeListResp().days[0],
+              date: '2026-01-01',
+              weekday: 'Thu',
+              total_events: 9,
+              headline: 'Ninety-day marker',
             },
-            turns: [
-              makeTurn(503, 'Day turn #503'),
-              makeTurn(504, 'Day turn #504', 'raw-non-iso-stamp'),
-              makeTurn(505, 'Day turn #505'),
-              makeTurn(506, 'Day turn #506'),
-            ],
-          };
-        }
-        if (fromTurn === 0 && limit === 500) {
-          const batch = Array.from({ length: 500 }, (_, i) =>
-            makeTurn(i, i === 0 ? 'Historical opening turn #0' : `Turn #${i}`)
-          );
-          return {
-            session: {
-              session_id: 'conv_long',
-              scope_id: 'personal',
-              host: 'antigravity',
-              cwd: '/workspace/Chaosfold',
-              repo_root: '/workspace/Chaosfold',
-              workstream_id: 'ws_1',
-              turn_count: 507,
-              user_turn_count: 250,
-              signal_count: 1,
-              dreamed_up_to_turn: -1,
-              first_ts: '2026-01-17T08:00:00Z',
-              last_ts: '2026-01-18T11:00:00Z',
-              purged: false,
-            },
-            turns: batch,
-          };
-        }
-        const tailCount = limit === 7 ? 7 : 8;
-        const tailBatch = Array.from({ length: tailCount }, (_, i) =>
-          makeTurn(500 + i, `Tail turn #${500 + i}`)
-        );
-        return {
-          session: {
-            session_id: 'conv_long',
-            scope_id: 'personal',
-            host: 'antigravity',
-            cwd: '/workspace/Chaosfold',
-            repo_root: '/workspace/Chaosfold',
-            workstream_id: 'ws_1',
-            turn_count: 500 + tailCount,
-            user_turn_count: 250,
-            signal_count: 1,
-            dreamed_up_to_turn: -1,
-            first_ts: '2026-01-17T08:00:00Z',
-            last_ts: '2026-01-18T11:05:00Z',
-            purged: false,
-          },
-          turns: tailBatch,
-        };
+          ],
+        });
       }
+      return makeListResp();
+    });
+    vi.spyOn(api, 'getDaily').mockResolvedValue(makeDetailResp());
+
+    let resolveSave!: (v: { ok: boolean; note: NonNullable<ReturnType<typeof makeDetailResp>['note']> }) => void;
+    vi.spyOn(api, 'upsertDailyNote').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSave = resolve;
+        })
     );
 
-    const { rerender } = render(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={0}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('Afternoon latest question')).toBeInTheDocument();
-    });
-    expect(screen.queryByText('Morning kickoff question')).not.toBeInTheDocument();
-    expect(screen.getByText(/\(of 505 total\)/)).toBeInTheDocument();
-
-    // 1. Inspect turns -> loads selected day slice (#504 before #503) and preserves non-ISO raw timestamp fallback
-    fireEvent.click(screen.getByRole('button', { name: /Inspect turns/i }));
-    await waitFor(() => {
-      expect(screen.getByText('Day turn #503')).toBeInTheDocument();
-    });
-    expect(
-      screen
-        .getByText('#504')
-        .compareDocumentPosition(screen.getByText('#503')) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(screen.getByText('raw-non-iso-stamp')).toBeInTheDocument();
-    expect(screen.queryByText('Day turn #505')).not.toBeInTheDocument();
-
-    // 2. Live SSE bump in Day mode (last_turn_index grows 504 -> 505, and empty latest_preview falls back to preview) -> auto-refreshes slice without closing
-    getDailySpy.mockResolvedValueOnce(
-      makeDetailResp({
-        sessions: [
-          {
-            ...baseSession,
-            latest_preview: '',
-            turn_count: 3,
-            session_turn_count: 506,
-            last_turn_index: 505,
-          },
-        ],
-      })
-    );
-    rerender(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={1}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getByText('Day turn #505')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Morning kickoff question')).toBeInTheDocument();
-    expect(
-      screen
-        .getByText('#505')
-        .compareDocumentPosition(screen.getByText('#504')) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-
-    // 3. Collapse, grow last_turn_index to 506 while collapsed, then re-open -> refreshes stale day cache
-    fireEvent.click(screen.getByRole('button', { name: /Hide turns/i }));
-    getDailySpy.mockResolvedValueOnce(
-      makeDetailResp({
-        sessions: [{ ...baseSession, turn_count: 4, session_turn_count: 507, last_turn_index: 506 }],
-      })
-    );
-    rerender(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={2}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getByText(/\(of 507 total\)/)).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Inspect turns/i }));
-    await waitFor(() => {
-      expect(screen.getByText('Day turn #506')).toBeInTheDocument();
-    });
-
-    // 4. Click "Load all turns (507)" -> paginates in 2 chunks (0..499 and 500..506)
-    fireEvent.click(screen.getByRole('button', { name: 'Load all turns (507)' }));
-    await waitFor(() => {
-      expect(screen.getByText('Historical opening turn #0')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Showing all 507 session turn(s)')).toBeInTheDocument();
-    expect(sessionSpy).toHaveBeenCalledWith('conv_long', 0, 500);
-    expect(sessionSpy).toHaveBeenCalledWith('conv_long', 500, 7);
-
-    // 5. Toggle back to "Selected day only (4)" and re-toggle "Load all turns (507)" (hits warm fullSlice cache!)
-    fireEvent.click(screen.getByRole('button', { name: 'Selected day only (4)' }));
-    expect(screen.queryByText('Historical opening turn #0')).not.toBeInTheDocument();
-    const callsBeforeWarm = sessionSpy.mock.calls.length;
-    fireEvent.click(screen.getByRole('button', { name: 'Load all turns (507)' }));
-    expect(screen.getByText('Historical opening turn #0')).toBeInTheDocument();
-    expect(sessionSpy.mock.calls.length).toBe(callsBeforeWarm);
-
-    // 6. Live SSE bump while in All-turns mode (last_turn_index grows to 507, session_turn_count omitted) -> auto-refreshes full slice!
-    getDailySpy.mockResolvedValueOnce(
-      makeDetailResp({
-        sessions: [
-          { ...baseSession, turn_count: 5, session_turn_count: undefined, last_turn_index: 507 },
-        ],
-      })
-    );
-    rerender(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={3}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(
-      () => {
-        expect(screen.getByText('Tail turn #507')).toBeInTheDocument();
-      },
-      { timeout: 3000 }
-    );
-
-    // 7. Live SSE bump when expanded session disappears from detail -> safely no-ops
-    getDailySpy.mockResolvedValueOnce(makeDetailResp({ sessions: [] }));
-    rerender(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={4}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.queryByText('Archived Conversations')).not.toBeInTheDocument();
-    });
-  });
-
-  it('handles Daily Note 409 conflicts (preserving draft, Reload Latest, Overwrite), stale date switches, and delayed save isolation', async () => {
-    vi.spyOn(api, 'listDaily').mockResolvedValue(makeListResp());
-
-    const day1v1 = makeDetailResp({
-      from_date: '2026-01-18',
-      to_date: '2026-01-18',
-      note: {
-        date: '2026-01-18',
-        scope_id: 'personal',
-        headline: 'Day 1 v1',
-        summary: 'Summary v1',
-        user_notes: 'Notes v1',
-        highlights: [],
-        tags: ['t1'],
-        revision: 'drev_1',
-        updated_at: '2026-01-18T12:00:00Z',
-      },
-    });
-    const day1v2 = makeDetailResp({
-      from_date: '2026-01-18',
-      to_date: '2026-01-18',
-      note: {
-        date: '2026-01-18',
-        scope_id: 'personal',
-        headline: 'Day 1 Remote v2',
-        summary: 'Remote Summary v2',
-        user_notes: 'Remote Notes v2',
-        highlights: [],
-        tags: ['remote'],
-        revision: 'drev_2',
-        updated_at: '2026-01-18T13:00:00Z',
-      },
-    });
-    const day2Empty = makeDetailResp({
-      from_date: '2026-01-14',
-      to_date: '2026-01-14',
-      note: null,
-      total_events: 0,
-      items: [],
-      sessions: [],
-      workstream_groups: [],
-    });
-
-    let resolveStaleDay1!: (v: DailyDetailResponse) => void;
-    const getDailySpy = vi
-      .spyOn(api, 'getDaily')
-      .mockResolvedValueOnce(day1v1)
-      .mockResolvedValueOnce(day1v2)
-      .mockResolvedValueOnce(day1v2)
-      .mockImplementationOnce(
-        () =>
-          new Promise((res) => {
-            resolveStaleDay1 = res;
-          })
-      )
-      .mockResolvedValueOnce(day2Empty);
-
-    let resolveDelayedSave!: (v: { ok: boolean; note: NonNullable<DailyDetailResponse['note']> }) => void;
-    let rejectDelayedSave!: (e: unknown) => void;
-
-    const upsertSpy = vi
-      .spyOn(api, 'upsertDailyNote')
-      .mockRejectedValueOnce(new ApiError(409, 'Daily revision conflict'))
-      .mockRejectedValueOnce(new Error('Server unreachable'))
-      .mockRejectedValueOnce('raw daily error')
-      .mockResolvedValueOnce({ ok: true, note: day1v2.note! })
-      .mockImplementationOnce(
-        () =>
-          new Promise((res) => {
-            resolveDelayedSave = res;
-          })
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((_, rej) => {
-            rejectDelayedSave = rej;
-          })
-      );
-
-    render(
-      <DailyView
-        initialDate="2026-01-18"
-        refreshTick={0}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('Day 1 v1')).toBeInTheDocument();
-    });
-
-    // Edit note -> hit 409 -> draft preserved, Reload Latest & Overwrite shown
-    fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
-    fireEvent.change(screen.getByLabelText('Daily headline'), {
-      target: { value: 'My Unsaved Daily Draft' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/409 Conflict/i);
-      expect(getDailySpy).toHaveBeenCalledTimes(2);
-    });
-    expect(screen.getByLabelText('Daily headline')).toHaveValue('My Unsaved Daily Draft');
-
-    // Overwrite hits generic Error -> alert shows message, draft intact
-    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('Server unreachable');
-    });
-    expect(upsertSpy).toHaveBeenLastCalledWith(
-      '2026-01-18',
-      expect.objectContaining({ headline: 'My Unsaved Daily Draft', expected_revision: 'drev_2' })
-    );
-
-    // Non-Error rejection -> fallback message
-    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('Failed to save daily note');
-    });
-
-    // Reload Latest refreshes draft from remote v2 and clears conflict, then save succeeds
-    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
-    expect(screen.getByLabelText('Daily headline')).toHaveValue('Day 1 Remote v2');
-    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
+    render(<DailyView refreshTick={0} onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />);
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Edit Brief \/ Note/i })).toBeInTheDocument();
     });
 
-    // Start delayed save then click Cancel Edit before resolve -> does not clobber closed state
+    // Open editor at default 30-day range and start saving (in-flight)
     fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
+    fireEvent.change(screen.getByLabelText('Daily headline'), {
+      target: { value: 'Updated while switching range' },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Cancel Edit/i }));
-    resolveDelayedSave({ ok: true, note: day1v2.note! });
-    await Promise.resolve();
 
-    // Start delayed save then switch date while old day1 request is pending -> hides day1, discards stale day1 load & error!
-    fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
-    fireEvent.click(screen.getByText('2026-01-14').closest('button')!);
-    expect(screen.queryByText('Day 1 Remote v2')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Edit Brief \/ Note/i })).not.toBeInTheDocument();
-    rejectDelayedSave(new Error('Late save error'));
-    resolveStaleDay1(day1v1);
+    // While save is in-flight, switch range to 90d
+    fireEvent.click(screen.getByRole('button', { name: '90d' }));
     await waitFor(() => {
-      expect(screen.getByText(/No Daily Brief saved for 2026-01-14/)).toBeInTheDocument();
+      expect(screen.getByText('Ninety-day marker')).toBeInTheDocument();
     });
-    expect(screen.queryByText('Day 1 v1')).not.toBeInTheDocument();
-    expect(screen.queryByText('Late save error')).not.toBeInTheDocument();
+    listDailySpy.mockClear();
 
-    // Also test 409 + Overwrite with My Draft when remote note is still null (expected_revision === '')
-    getDailySpy.mockResolvedValueOnce(day2Empty);
-    upsertSpy
-      .mockRejectedValueOnce(new ApiError(409, 'Conflict on empty note'))
-      .mockResolvedValueOnce({ ok: true, note: day1v2.note! });
-    fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
-    fireEvent.change(screen.getByLabelText('Daily headline'), { target: { value: 'Fresh Day 2' } });
-    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).toBeInTheDocument();
+    // Now the in-flight save settles -> reloadAll MUST request days: 90 (NEVER stale days: 30)!
+    resolveSave({
+      ok: true,
+      note: { ...makeDetailResp().note!, revision: 'rev2' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
     await waitFor(() => {
-      expect(upsertSpy).toHaveBeenLastCalledWith(
-        '2026-01-14',
-        expect.objectContaining({ headline: 'Fresh Day 2', expected_revision: '' })
-      );
+      expect(listDailySpy).toHaveBeenCalledWith({ days: 90 });
     });
+    expect(listDailySpy).not.toHaveBeenCalledWith({ days: 30 });
+    expect(screen.getByText('Ninety-day marker')).toBeInTheDocument();
   });
 });

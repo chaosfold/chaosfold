@@ -101,10 +101,7 @@ fn decode_slot_to_target_path(target_home: &Path, cfg: &Config, slot: &str) -> R
         }
         return Ok(target_home.join(rel));
     }
-    if let Some(rest) = slot
-        .strip_prefix("space:")
-        .or_else(|| slot.strip_prefix("ns:"))
-    {
+    if let Some(rest) = slot.strip_prefix("space:") {
         let (sp_id, rel) = rest
             .split_once(':')
             .ok_or_else(|| anyhow!("invalid space key slot '{}' in bundle", slot))?;
@@ -125,16 +122,8 @@ fn decode_slot_to_target_path(target_home: &Path, cfg: &Config, slot: &str) -> R
 }
 
 fn write_atomic_text(path: &Path, content: &str, mode_600: bool) -> Result<()> {
-    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    let tmp = path.with_extension(format!("tmp-{}", ulid::Ulid::new()));
-    fs::write(&tmp, content)?;
-    #[cfg(unix)]
-    if mode_600 {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    kernel_core::atomic_fs::atomic_write_bytes_with_mode(path, content.as_bytes(), mode_600)
+        .map_err(Into::into)
 }
 
 /// Export `config.toml`, `credentials.toml`, and all referenced `sync.key` files from `home`
@@ -198,19 +187,7 @@ pub fn export_config_bundle(
         checksum_blake3,
     };
 
-    let json_bytes = serde_json::to_vec(&payload)?;
-    let compressed = zstd::encode_all(json_bytes.as_slice(), 9)?;
-
-    let (prefix, wire_bytes, encrypted) = match passphrase {
-        Some(pw) => {
-            let key = derive_key_from_passphrase(pw)?;
-            let ct = encrypt_segment(&key, BUNDLE_AAD, &compressed)?;
-            (ENCRYPTED_BUNDLE_PREFIX, ct, true)
-        }
-        None => (PLAIN_BUNDLE_PREFIX, compressed, false),
-    };
-
-    let bundle = format!("{}{}", prefix, URL_SAFE_NO_PAD.encode(&wire_bytes));
+    let (bundle, encrypted) = encode_bundle_wire(&payload, passphrase)?;
     let char_len = bundle.len();
     Ok(ExportBundleSummary {
         bundle,
@@ -221,14 +198,32 @@ pub fn export_config_bundle(
     })
 }
 
-/// Import a `cfg1_...`/`cfge1_...` bundle token into `target_home` without touching `replica.json`.
-pub fn import_config_bundle(
-    target_home: &Path,
+fn encode_bundle_wire(
+    payload: &ConfigBundlePayload,
+    passphrase: Option<&str>,
+) -> Result<(String, bool)> {
+    let json_bytes = serde_json::to_vec(payload)?;
+    let compressed = kernel_core::limits::zstd_encode_bounded(
+        json_bytes.as_slice(),
+        kernel_core::limits::MAX_DECOMPRESSED_CONFIG_BUNDLE_BYTES,
+        9,
+        "config bundle",
+    )?;
+    let (prefix, wire_bytes, encrypted) = match passphrase {
+        Some(pw) => {
+            let key = derive_key_from_passphrase(pw)?;
+            let ct = encrypt_segment(&key, BUNDLE_AAD, &compressed)?;
+            (ENCRYPTED_BUNDLE_PREFIX, ct, true)
+        }
+        None => (PLAIN_BUNDLE_PREFIX, compressed, false),
+    };
+    Ok((format!("{}{}", prefix, URL_SAFE_NO_PAD.encode(&wire_bytes)), encrypted))
+}
+
+fn decode_and_verify_bundle_payload(
     raw_token: &str,
     passphrase: Option<&str>,
-    force: bool,
-    device_label: Option<&str>,
-) -> Result<ImportBundleSummary> {
+) -> Result<(bool, ConfigBundlePayload)> {
     let token = raw_token.trim();
     let (encrypted, b64_body) = if let Some(rest) = token.strip_prefix(ENCRYPTED_BUNDLE_PREFIX) {
         (true, rest)
@@ -256,8 +251,12 @@ pub fn import_config_bundle(
         wire_bytes
     };
 
-    let json_bytes =
-        zstd::decode_all(compressed.as_slice()).context("decompress zstd config bundle")?;
+    let json_bytes = kernel_core::limits::zstd_decode_bounded(
+        compressed.as_slice(),
+        kernel_core::limits::MAX_DECOMPRESSED_CONFIG_BUNDLE_BYTES,
+        "config bundle",
+    )
+    .context("decompress zstd config bundle")?;
     let payload: ConfigBundlePayload =
         serde_json::from_slice(&json_bytes).context("parse config bundle JSON")?;
 
@@ -276,6 +275,45 @@ pub fn import_config_bundle(
     if payload.checksum_blake3 != expected_sum {
         return Err(anyhow!("config bundle BLAKE3 checksum mismatch"));
     }
+    Ok((encrypted, payload))
+}
+
+fn ensure_no_import_conflicts(
+    cfg_path: &Path,
+    cred_path: &Path,
+    has_credentials: bool,
+    decoded_keys: &[(PathBuf, [u8; 32])],
+) -> Result<()> {
+    let mut conflicts = Vec::new();
+    if cfg_path.exists() {
+        conflicts.push(cfg_path.display().to_string());
+    }
+    if has_credentials && cred_path.exists() {
+        conflicts.push(cred_path.display().to_string());
+    }
+    for (kp, _) in decoded_keys {
+        if kp.exists() {
+            conflicts.push(kp.display().to_string());
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(anyhow!(
+            "refusing to overwrite existing file(s) without --force: {}",
+            conflicts.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Import a `cfg1_...`/`cfge1_...` bundle token into `target_home` without touching `replica.json`.
+pub fn import_config_bundle(
+    target_home: &Path,
+    raw_token: &str,
+    passphrase: Option<&str>,
+    force: bool,
+    device_label: Option<&str>,
+) -> Result<ImportBundleSummary> {
+    let (encrypted, payload) = decode_and_verify_bundle_payload(raw_token, passphrase)?;
 
     let mut parsed_cfg: Config =
         toml::from_str(&payload.config_toml).context("parse bundled config.toml")?;
@@ -302,24 +340,12 @@ pub fn import_config_bundle(
     let cfg_path = target_home.join("config.toml");
     let cred_path = target_home.join("credentials.toml");
     if !force {
-        let mut conflicts = Vec::new();
-        if cfg_path.exists() {
-            conflicts.push(cfg_path.display().to_string());
-        }
-        if payload.credentials_toml.is_some() && cred_path.exists() {
-            conflicts.push(cred_path.display().to_string());
-        }
-        for (kp, _) in &decoded_keys {
-            if kp.exists() {
-                conflicts.push(kp.display().to_string());
-            }
-        }
-        if !conflicts.is_empty() {
-            return Err(anyhow!(
-                "refusing to overwrite existing file(s) without --force: {}",
-                conflicts.join(", ")
-            ));
-        }
+        ensure_no_import_conflicts(
+            &cfg_path,
+            &cred_path,
+            payload.credentials_toml.is_some(),
+            &decoded_keys,
+        )?;
     }
 
     fs::create_dir_all(target_home)?;
@@ -523,8 +549,8 @@ mod tests {
             .to_string()
             .contains("checksum"));
 
-        // Slot validation errors + legacy `ns:` compatibility
-        assert!(decode_slot_to_target_path(&dst_b, &cfg, "ns:corp:corp.key").is_ok());
+        // Slot validation errors (legacy `ns:` prefix is rejected in v2)
+        assert!(decode_slot_to_target_path(&dst_b, &cfg, "space:corp:corp.key").is_ok());
         for bad_slot in [
             "home:../escape",
             "home:/etc/passwd",
@@ -534,6 +560,7 @@ mod tests {
             "space:corp:/etc/passwd",
             "space:corp:\\escape",
             "space:unknown_sp:sync.key",
+            "ns:corp:corp.key",
             "ns:unknown_ns:sync.key",
             "ext:   ",
             "bogus:sync.key",

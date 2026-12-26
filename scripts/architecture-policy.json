@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "description": "Mechanical architectural boundary policy for Chaosfold storage foundation (L2 gate). Never weaken or add unjustified bypasses.",
+  "atomic_fs_rename": {
+    "scan_roots": [
+      "crates/core/src",
+      "crates/store/src",
+      "crates/sync/src"
+    ],
+    "allowed_files": {
+      "crates/core/src/atomic_fs.rs": "Single semantic authority for durable atomic file publishing (tmp + sync_all + rename + sync_parent_dir).",
+      "crates/store/src/store/open.rs": "SQLite projection DB swap followed by atomic_fs::sync_parent_dir.",
+      "crates/store/src/store/shadow_db.rs": "Shadow SQLite DB swap followed by atomic_fs::sync_parent_dir."
+    }
+  },
+  "daemon_unchecked_commit_ops": {
+    "scan_roots": [
+      "crates/daemon/src",
+      "crates/app/src"
+    ],
+    "allowed_files": {}
+  },
+  "raw_covered_frontier_reads": {
+    "scan_roots": [
+      "crates/store/src",
+      "crates/sync/src"
+    ],
+    "allowed_files": {
+      "crates/store/src/frontier.rs": "Single semantic authority computing verified frontier, monotonic retention dominance, and content-addressed is_segment_covered_by_manifest.",
+      "crates/store/src/snapshot/mod.rs": "Snapshot metadata serialization into meta_state.",
+      "crates/store/src/snapshot/write.rs": "SnapshotManifest construction from SnapshotFrontierSpec."
+    }
+  },
+  "webui_async_and_draft_guards": {
+    "hooks": {
+      "web-ui/src/components/assets/useAssetModals.ts": [
+        "useDraftSaveGuard",
+        "useLatestRequest",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/assets/useSqlStudio.ts": [
+        "useDraftSaveGuard",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/daily/useDailyNoteEditor.ts": [
+        "useDraftSaveGuard"
+      ],
+      "web-ui/src/components/inbox/useEvalsState.ts": [
+        "useDraftSaveGuard",
+        "useLatestRequest",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/inbox/useLearningsState.ts": [
+        "useDraftSaveGuard",
+        "useLatestRequest",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/inbox/useReflectionsState.ts": [
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/inbox/useTracesState.ts": [
+        "useLatestRequest",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/inbox/useTranscriptsState.ts": [
+        "useLatestRequest"
+      ],
+      "web-ui/src/components/memory/useMemoryInspector.ts": [
+        "useDraftSaveGuard"
+      ],
+      "web-ui/src/components/modals/useTodoDraftEditor.ts": [
+        "useDraftSaveGuard"
+      ],
+      "web-ui/src/components/now/TodoComposer.tsx": [
+        "useDraftSaveGuard",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/now/useNowDashboardData.ts": [
+        "useLatestRequest",
+        "getActiveSpace"
+      ],
+      "web-ui/src/components/workstreams/useWorkstreamUiState.ts": [
+        "useDraftSaveGuard",
+        "useLatestRequest",
+        "getActiveSpace"
+      ]
+    }
+  },
+  "architecture_docs": {
+    "files": [
+      "docs/architecture.md"
+    ]
+  }
+}

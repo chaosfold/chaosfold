@@ -1,0 +1,90 @@
+[
+  {
+    "id": "lrn_demo_redis_ttl",
+    "day_offset": 2,
+    "source_workstream_id": "ws_demo_checkout_v2",
+    "source_slug": "checkout-latency-v2",
+    "source_sections": "Wave 1 load test",
+    "learning_type": "correction",
+    "pattern_key": "redis_lock",
+    "summary": "Lowering Redis lock TTL to 4s caused split-brain reservations -> enforce >= 12s TTL with fencing tokens",
+    "details": "Observed concurrent checkout handlers acquiring the same SKU lock during a 4.5s GC pause in staging.",
+    "why_reusable": "Applies to every distributed inventory or reservation lock under latency tuning.",
+    "suggested_targets": [
+      "checkout.redis-lock-ttl"
+    ],
+    "related_files": [
+      "services/checkout/src/handler.rs"
+    ],
+    "see_also": "checkout.failover-split-brain",
+    "status": "promoted",
+    "promoted_memory_ids": [
+      "mem_demo_redis"
+    ]
+  },
+  {
+    "id": "lrn_demo_hmac_raw",
+    "day_offset": 2,
+    "source_workstream_id": "ws_demo_webhook_rel",
+    "source_slug": "payment-webhook-reliability",
+    "source_sections": "Security review",
+    "learning_type": "correction",
+    "pattern_key": "webhook_hmac",
+    "summary": "Validating HMAC after JSON deserialization broke whitespace parity -> verify raw request bytes first",
+    "details": "Merchant gateways sign raw wire bytes; re-serializing JSON alters key order and whitespace.",
+    "why_reusable": "Universal webhook security invariant across all inbound payment providers.",
+    "suggested_targets": [
+      "security.webhook-hmac-raw"
+    ],
+    "related_files": [
+      "services/webhooks/src/hmac.rs"
+    ],
+    "see_also": "security.webhook-replay-window",
+    "status": "promoted",
+    "promoted_memory_ids": [
+      "mem_demo_hmac"
+    ]
+  },
+  {
+    "id": "lrn_demo_pool_cap",
+    "day_offset": 1,
+    "source_workstream_id": "ws_demo_load_verify",
+    "source_slug": "checkout-load-verification",
+    "source_sections": "Soak profiling",
+    "learning_type": "correction",
+    "pattern_key": "pool_sizing",
+    "summary": "Raising Postgres pool above 32 connections degraded p99 by 38% -> cap per-pod pool at 24 with 400ms acquire timeout",
+    "details": "LWLock contention spiked sharply under 2x synthetic traffic when pool_max was set to 64.",
+    "why_reusable": "Prevents future latency regressions when tuning high-throughput write services.",
+    "suggested_targets": [
+      "checkout.pool-sizing-formula"
+    ],
+    "related_files": [
+      "services/checkout/src/ledger_batch.rs"
+    ],
+    "see_also": "checkout.backpressure-queue",
+    "status": "inbox",
+    "promoted_memory_ids": []
+  },
+  {
+    "id": "lrn_demo_dlq_dryrun",
+    "day_offset": 0,
+    "source_workstream_id": "ws_demo_webhook_rel",
+    "source_slug": "payment-webhook-reliability",
+    "source_sections": "DLQ replay CLI",
+    "learning_type": "insight",
+    "pattern_key": "dlq_replay",
+    "summary": "Default webhook DLQ replay CLI to --dry-run and require --confirm before dispatching live merchant callbacks",
+    "details": "Prevents accidental bulk callback storms during operator incident response.",
+    "why_reusable": "Standard safety guardrail for every operational replay CLI.",
+    "suggested_targets": [
+      "security.webhook-event-dedup"
+    ],
+    "related_files": [
+      "services/webhooks/src/retry_queue.rs"
+    ],
+    "see_also": "security.egress-ssrf-allowlist",
+    "status": "inbox",
+    "promoted_memory_ids": []
+  }
+]

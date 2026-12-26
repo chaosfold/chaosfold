@@ -1,0 +1,43 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/)
+# Audits Rust dependency advisories, SPDX licenses, and crate sources in CI.
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "warn"
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0194", reason = "Transitive quick-xml pinned by opendal 0.51 / reqsign 0.16; only parses S3/R2 XML from user-configured endpoints" },
+    { id = "RUSTSEC-2026-0195", reason = "Transitive quick-xml pinned by opendal 0.51 / reqsign 0.16; only parses S3/R2 XML from user-configured endpoints" },
+    { id = "RUSTSEC-2026-0459", reason = "Bundled SQLite via rusqlite 0.32; Chaosfold only opens user-local cache DBs inside ~/.chaosfold, never untrusted DB+WAL pairs (tracked for rusqlite 0.41 upgrade)" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (not a vulnerability); also transitively required by arrow/datafusion" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

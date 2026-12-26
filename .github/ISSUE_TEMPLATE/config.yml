@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/chaosfold/chaosfold/security/advisories/new
+    about: Report suspected security vulnerabilities or credential leaks privately (see SECURITY.md or email security@chaosfold.dev).
+  - name: Questions, Ideas & Discussions
+    url: https://github.com/chaosfold/chaosfold/discussions
+    about: Ask usage questions, share agent workflows, or discuss ideas outside of reproducible bug reports.

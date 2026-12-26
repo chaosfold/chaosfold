@@ -7,7 +7,7 @@ use tempfile::tempdir;
 fn make_op(op_id: &str, ms: i64, logical: u32, replica_id: &str) -> OpEnvelope {
     OpEnvelope {
         op_id: op_id.to_string(),
-        schema_v: 1,
+        schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
         hlc: Hlc::new(ms, logical, replica_id),
         replica_id: replica_id.to_string(),
         scope_id: "personal".to_string(),
@@ -177,7 +177,9 @@ fn oplog_error_paths_corrupt_hash_zstd_json_and_wal() {
 
     let dir7 = tempdir().unwrap();
     let mut mgr7 = OpLogManager::open(dir7.path(), "rep_x".into()).unwrap();
-    fs::create_dir_all(dir7.path().join("ops").join("current.wal")).unwrap();
+    let wal7 = dir7.path().join("ops").join("current.wal");
+    let _ = fs::remove_file(&wal7);
+    fs::create_dir_all(&wal7).unwrap();
     let op = make_op("op_err", 1, 0, "rep_x");
     assert!(mgr7.append(&op).is_err());
     assert!(mgr7.append_batch(&[op.clone()]).is_err());
@@ -204,8 +206,12 @@ fn oplog_error_paths_corrupt_hash_zstd_json_and_wal() {
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
         covered_frontier: cov.clone(),
+        covered_segment_names: ["rep_snap/000050-0000000000000000.seg.zst".to_string()]
+            .into_iter()
+            .collect(),
         chunks: Vec::new(),
         table_counts: std::collections::BTreeMap::new(),
+        retention: kernel_store::RetentionSummary::default(),
     };
     kernel_store::SnapshotManager::save_remote_snapshot_locally(dir9.path(), &snap_m, &[]).unwrap();
     mgr9.append(&make_op("op_after_snap", 5000, 0, "rep_snap")).unwrap();
@@ -216,24 +222,52 @@ fn oplog_error_paths_corrupt_hash_zstd_json_and_wal() {
         .to_string_lossy()
         .starts_with("000051-"));
 
-    // 8. prune_covered_segments_with_warnings & prune_covered_segments surface unlink errors cleanly
+    // 8. prune_covered_segments_for_manifest requires exact covered_segment_names and surfaces unlink errors cleanly
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let rep_dir = dir9.path().join("ops").join("rep_snap");
+        let seg_fname = seg_floor
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         cov.insert("rep_snap".to_string(), 60u64);
+        let uncovered_snap = kernel_store::SnapshotManifest {
+            snapshot_id: "snap-uncovered".into(),
+            format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            max_hlc: None,
+            covered_frontier: cov.clone(),
+            covered_segment_names: ["rep_snap/000050-0000000000000000.seg.zst".to_string()]
+                .into_iter()
+                .collect(),
+            chunks: vec![],
+            table_counts: std::collections::BTreeMap::new(),
+            retention: kernel_store::RetentionSummary::default(),
+        };
+        let (uncov_removed, uncov_warns) =
+            OpLogManager::prune_covered_segments_for_manifest(dir9.path(), &uncovered_snap)
+                .unwrap();
+        assert_eq!(uncov_removed, 0);
+        assert!(uncov_warns.is_empty());
+
+        let verified_snap = kernel_store::SnapshotManifest {
+            snapshot_id: "snap-verified".into(),
+            covered_segment_names: [format!("rep_snap/{seg_fname}")].into_iter().collect(),
+            ..uncovered_snap
+        };
         fs::set_permissions(&rep_dir, fs::Permissions::from_mode(0o555)).unwrap();
         let (removed, warns) =
-            OpLogManager::prune_covered_segments_with_warnings(dir9.path(), &cov).unwrap();
+            OpLogManager::prune_covered_segments_for_manifest(dir9.path(), &verified_snap).unwrap();
         assert_eq!(removed, 0);
         assert_eq!(warns.len(), 1);
         assert!(warns[0].contains("failed to remove covered segment"));
-        assert!(OpLogManager::prune_covered_segments(dir9.path(), &cov).is_err());
         fs::set_permissions(&rep_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            OpLogManager::prune_covered_segments(dir9.path(), &cov).unwrap(),
-            1
-        );
+        let (removed_ok, warns_ok) =
+            OpLogManager::prune_covered_segments_for_manifest(dir9.path(), &verified_snap).unwrap();
+        assert_eq!(removed_ok, 1);
+        assert!(warns_ok.is_empty());
     }
 }
 
@@ -248,7 +282,7 @@ fn oplog_recovers_torn_json_and_utf8_tails_while_rejecting_corrupt_committed_lin
     let op1 = make_op("op_torn_1", 1000, 0, "rep_torn");
     let op1_line = format!("{}\n", serde_json::to_string(&op1).unwrap());
     let mut raw = op1_line.as_bytes().to_vec();
-    raw.extend_from_slice(br#"{"op_id":"op_half","schema_v":1,"hlc":"#);
+    raw.extend_from_slice(br#"{"op_id":"op_half","schema_v":2,"hlc":"#);
     fs::write(&wal_path, &raw).unwrap();
 
     // Non-mutating reads recover op1 cleanly without failing and leave torn bytes untouched
@@ -310,4 +344,364 @@ fn oplog_recovers_torn_json_and_utf8_tails_while_rejecting_corrupt_committed_lin
     assert!(OpLogManager::read_wal_only(store_dir).is_err());
     assert!(OpLogManager::open(store_dir, "rep_torn".into()).is_err());
     assert!(mgr_empty_tail.seal_wal().is_err());
+}
+
+#[test]
+fn oplog_write_read_budget_symmetry_splits_large_batch_and_rejects_unsealable_op() {
+    use kernel_core::limits::{MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES, TARGET_RAW_OPLOG_SEGMENT_BYTES};
+    use kernel_core::ops::OpPayload;
+    use kernel_store::oplog::partition_oplog_jsonl_chunks;
+    use kernel_store::Store;
+
+    // 1. Unit partition boundaries: splits strictly at target_bytes and rejects single op > hard_max
+    let small_ops: Vec<OpEnvelope> = (0..3)
+        .map(|i| make_op(&format!("op_part_{}", i), 100 + i, 0, "rep_part"))
+        .collect();
+    let single_line_len = serde_json::to_string(&small_ops[0]).unwrap().len() + 1;
+    let exact_two = partition_oplog_jsonl_chunks(&small_ops, single_line_len * 2, single_line_len * 4).unwrap();
+    assert_eq!(exact_two.len(), 2);
+    assert_eq!(exact_two[0].1, "op_part_1");
+    assert_eq!(exact_two[1].1, "op_part_2");
+    assert!(partition_oplog_jsonl_chunks(&small_ops, single_line_len, single_line_len - 1).is_err());
+
+    // 2. End-to-end Store batch exceeding TARGET_RAW_OPLOG_SEGMENT_BYTES (50 x 400 KiB ~= 20 MiB > 16 MiB)
+    //    auto-seals into multiple <= 16 MiB segments, passes doctor_verify, and survives cache wipe!
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("config.toml"), "redact_mode = \"off\"\n").unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let big_details = "a".repeat(400 * 1024);
+    let batch: Vec<OpPayload> = (0..50)
+        .map(|i| OpPayload::TimelineAppend {
+            id: format!("tml_big_{:03}", i),
+            timestamp: format!("2026-01-01T00:{:02}:00Z", i),
+            workstream_id: None,
+            todo_id: None,
+            kind: "note".into(),
+            summary: format!("Bulk event {}", i),
+            details: big_details.clone(),
+            files: Vec::new(),
+            commit_sha: String::new(),
+            metadata: serde_json::json!({}),
+        })
+        .collect();
+    store
+        .commit_ops(
+            ActorRef { kind: "agent".into(), client: "test".into(), session_id: None },
+            Some("personal"),
+            batch,
+        )
+        .unwrap();
+    assert_eq!(store.wal_op_count(), 0, "batch > TARGET_RAW_OPLOG_SEGMENT_BYTES must auto-seal");
+    let segs = OpLogManager::list_sealed_segments(&tmp.path().join("store")).unwrap();
+    assert!(
+        segs.len() >= 2,
+        "expected >= 2 segments for ~20 MiB batch at {} B target, got {}",
+        TARGET_RAW_OPLOG_SEGMENT_BYTES,
+        segs.len()
+    );
+    let doc = store.doctor_verify().unwrap();
+    assert!(doc.ok, "doctor_verify failed after multi-segment seal: {:?}", doc);
+
+    // Wipe derived SQLite cache and reopen -> all 50 timeline events rebuild cleanly within 64 MiB read cap
+    drop(store);
+    fs::remove_file(tmp.path().join("cache").join("index.db")).unwrap();
+    let reopened = Store::open(tmp.path()).unwrap();
+    assert_eq!(reopened.list_timeline(None, 100, &kernel_core::scope::ScopeFilter::All).unwrap().len(), 50);
+
+    // 3. Single op exceeding MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES fails closed BEFORE WAL/SQLite commit
+    let oversized_body = "z".repeat(MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES + 1024);
+    let err = reopened
+        .commit_ops(
+            ActorRef { kind: "agent".into(), client: "test".into(), session_id: None },
+            Some("personal"),
+            vec![OpPayload::TimelineAppend {
+                id: "tml_oversized".into(),
+                timestamp: "2026-01-02T00:00:00Z".into(),
+                workstream_id: None,
+                todo_id: None,
+                kind: "note".into(),
+                summary: "Oversized".into(),
+                details: oversized_body,
+                files: Vec::new(),
+                commit_sha: String::new(),
+                metadata: serde_json::json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds hard segment limit"));
+    assert_eq!(reopened.wal_op_count(), 0);
+    assert_eq!(reopened.list_timeline(None, 100, &kernel_core::scope::ScopeFilter::All).unwrap().len(), 50);
+}
+
+#[test]
+fn physical_storage_writer_lock_blocks_cross_home_symlink_and_cross_process_writers() {
+    use kernel_store::{Store, StoreLayout};
+    use std::process::{Command, Stdio};
+
+    let root = tempdir().unwrap();
+    let home_a = root.path().join("home_a");
+    let home_b = root.path().join("home_b");
+    let shared_mem = root.path().join("shared_memory");
+    let data_a = root.path().join("data_a");
+    let data_b = root.path().join("data_b");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    fs::create_dir_all(&shared_mem).unwrap();
+
+    let inst_lock_path = home_a.join("run/daemon.instance.lock");
+    fs::create_dir_all(inst_lock_path.parent().unwrap()).unwrap();
+    let inst_lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&inst_lock_path)
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&inst_lock).unwrap();
+
+    let layout_a = StoreLayout {
+        space_id: "default".into(),
+        global_home: home_a.clone(),
+        memory_dir: shared_mem.clone(),
+        data_dir: data_a,
+        run_dir: home_a.join("run"),
+        credentials_file: None,
+    };
+    let store_a = Store::open_with_layout(layout_a)
+        .unwrap()
+        .with_instance_lock(inst_lock);
+
+    // 1. Distinct global_home pointing at the SAME physical memory_dir MUST fail closed
+    let layout_b = StoreLayout {
+        space_id: "default".into(),
+        global_home: home_b.clone(),
+        memory_dir: shared_mem.clone(),
+        data_dir: data_b.clone(),
+        run_dir: home_b.join("run"),
+        credentials_file: None,
+    };
+    let err_b = Store::open_with_layout(layout_b)
+        .err()
+        .expect("second writer on same memory_dir must fail");
+    assert!(
+        err_b.to_string().contains("storage_writer_locked"),
+        "expected storage_writer_locked, got: {err_b}"
+    );
+
+    // 2. Symlink alias pointing to the SAME physical memory_dir MUST also fail closed
+    #[cfg(unix)]
+    {
+        let alias = root.path().join("mem_alias");
+        std::os::unix::fs::symlink(&shared_mem, &alias).unwrap();
+        let alias_layout = StoreLayout {
+            space_id: "default".into(),
+            global_home: home_b.clone(),
+            memory_dir: alias,
+            data_dir: data_b.clone(),
+            run_dir: home_b.join("run"),
+            credentials_file: None,
+        };
+        let err_alias = Store::open_with_layout(alias_layout)
+            .err()
+            .expect("symlink alias writer must fail");
+        assert!(
+            err_alias.to_string().contains("storage_writer_locked"),
+            "expected storage_writer_locked for symlink alias, got: {err_alias}"
+        );
+
+        // 3. Real cross-process contention: external process cannot flock while store_a is live
+        let lock_file = shared_mem.join("store.writer.lock");
+        let probe = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys; f=open(sys.argv[1],'r+'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)",
+                lock_file.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(status) = probe {
+            assert!(!status.success(), "child process must NOT acquire flock while Store is live");
+        }
+    }
+
+    // 4. Dropping store_a releases both storage lock AND instance lock cleanly (without unlinking lock file)
+    drop(store_a);
+    assert!(shared_mem.join("store.writer.lock").exists());
+    let inst_check = fs::OpenOptions::new().read(true).write(true).open(&inst_lock_path).unwrap();
+    fs2::FileExt::try_lock_exclusive(&inst_check).expect("instance lock must be released on drop");
+    drop(inst_check);
+
+    // 5. Real cross-process holder blocks Store::open_with_layout until child exits
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let lock_file = shared_mem.join("store.writer.lock");
+        let spawn = Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                "import fcntl, sys; f=open(sys.argv[1],'r+'); fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB); print('HELD', flush=True); sys.stdin.readline()",
+                lock_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn();
+        if let Ok(mut child) = spawn {
+            let mut line = String::new();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "HELD");
+
+            let layout_c = StoreLayout {
+                space_id: "default".into(),
+                global_home: home_b.clone(),
+                memory_dir: shared_mem.clone(),
+                data_dir: data_b.clone(),
+                run_dir: home_b.join("run"),
+                credentials_file: None,
+            };
+            let err_proc = Store::open_with_layout(layout_c)
+                .err()
+                .expect("Store::open must fail while external process holds store.writer.lock");
+            assert!(err_proc.to_string().contains("storage_writer_locked"));
+
+            // Release child and verify clean reopen
+            let _ = child.stdin.as_mut().unwrap().write_all(b"release\n");
+            let _ = child.wait();
+        }
+    }
+
+    let reopened = Store::open_with_layout(StoreLayout {
+        space_id: "default".into(),
+        global_home: home_b.clone(),
+        memory_dir: shared_mem,
+        data_dir: data_b,
+        run_dir: home_b.join("run"),
+        credentials_file: None,
+    })
+    .unwrap();
+    assert!(reopened.doctor_verify().unwrap().ok);
+}
+
+#[test]
+fn p2_01_encode_oplog_segments_bounded_splits_oversized_compressed_multi_op_batch() {
+    use kernel_core::limits::{zstd_decode_bounded, MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES};
+    use kernel_core::ops::OpPayload;
+    use kernel_store::oplog::encode_oplog_segments_bounded;
+
+    // Build 8 ops with deterministic pseudo-random hex payloads (~16 KiB each, ~128 KiB total)
+    // that resist Zstd compression so a single combined segment exceeds our tight compressed cap.
+    let mut ops = Vec::new();
+    for i in 0..8usize {
+        let mut details = String::with_capacity(16 * 1024);
+        for chunk in 0..256usize {
+            let h = blake3::hash(format!("incompressible-{}-{}", i, chunk).as_bytes()).to_hex();
+            details.push_str(&h);
+        }
+        let mut op = make_op(&format!("op_wire_{:02}", i), 1000 + i as i64, 0, "rep_wire");
+        op.payload = OpPayload::TimelineAppend {
+            id: format!("tml_wire_{:02}", i),
+            timestamp: format!("2026-02-12T10:{:02}:00Z", i),
+            workstream_id: None,
+            todo_id: None,
+            kind: "note".into(),
+            summary: format!("Wire cap op {}", i),
+            details,
+            files: Vec::new(),
+            commit_sha: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        ops.push(op);
+    }
+
+    let max_compressed = 20 * 1024; // 20 KiB compressed budget vs ~64 KiB compressed combined
+    let segs = encode_oplog_segments_bounded(
+        &ops,
+        1024 * 1024, // raw target intentionally larger so compressed-size splitting MUST trigger
+        MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES,
+        max_compressed,
+    )
+    .unwrap();
+
+    assert!(segs.len() >= 3, "expected compressed-budget bisect into >= 3 segments, got {}", segs.len());
+    let mut roundtripped_ids = Vec::new();
+    for (compressed, last_op_id) in &segs {
+        assert!(
+            compressed.len() <= max_compressed,
+            "sealed multi-op segment {} bytes exceeded compressed budget {}",
+            compressed.len(),
+            max_compressed
+        );
+        let raw = zstd_decode_bounded(compressed, MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES, "test").unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let mut last_in_seg = String::new();
+        for line in text.lines() {
+            let env: OpEnvelope = serde_json::from_str(line).unwrap();
+            last_in_seg = env.op_id.clone();
+            roundtripped_ids.push(env.op_id);
+        }
+        assert_eq!(&last_in_seg, last_op_id);
+    }
+    let expected_ids: Vec<String> = ops.iter().map(|o| o.op_id.clone()).collect();
+    assert_eq!(roundtripped_ids, expected_ids, "op ordering must be preserved across splits");
+
+    // Single op exceeding hard_max_raw_bytes fails closed
+    let err = encode_oplog_segments_bounded(&ops[..1], 64, 64, max_compressed).unwrap_err();
+    assert!(err.to_string().contains("exceeds hard segment limit"), "unexpected err: {err}");
+
+    // P2-01: Single op below raw ceiling whose compressed segment exceeds max_compressed_bytes
+    // MUST fail closed both directly and when bisected down from a multi-op batch!
+    let tight_comp = 1024;
+    let err_single = encode_oplog_segments_bounded(
+        &ops[..1],
+        1024 * 1024,
+        MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES,
+        tight_comp,
+    )
+    .unwrap_err();
+    assert!(
+        err_single.to_string().contains("exceeds hard sealed segment limit"),
+        "unexpected singleton compressed overflow err: {err_single}"
+    );
+    let err_bisect = encode_oplog_segments_bounded(
+        &ops[..2],
+        1024 * 1024,
+        MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES,
+        tight_comp,
+    )
+    .unwrap_err();
+    assert!(
+        err_bisect.to_string().contains("exceeds hard sealed segment limit"),
+        "unexpected bisected compressed overflow err: {err_bisect}"
+    );
+
+    // Pre-WAL gate (`validate_envelopes_fit_segment_budget`) rejects an indivisible high-entropy
+    // single operation (< 64 MiB raw, > 10 MiB Zstd-3) BEFORE WAL acceptance!
+    let mut big_hex = String::with_capacity(14 * 1024 * 1024);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    while big_hex.len() < 14 * 1024 * 1024 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut v = x;
+        for _ in 0..10 {
+            big_hex.push(BASE64[(v & 63) as usize] as char);
+            v >>= 6;
+        }
+    }
+    let mut oversized_op = make_op("op_big_comp", 2000, 0, "rep_wire");
+    oversized_op.payload = OpPayload::TimelineAppend {
+        id: "tml_big_comp".into(),
+        timestamp: "2026-02-12T10:30:00Z".into(),
+        workstream_id: None,
+        todo_id: None,
+        kind: "note".into(),
+        summary: "High-entropy compressed overflow".into(),
+        details: big_hex,
+        files: Vec::new(),
+        commit_sha: String::new(),
+        metadata: serde_json::json!({}),
+    };
+    let pre_wal_err = OpLogManager::validate_envelopes_fit_segment_budget(&[oversized_op]).unwrap_err();
+    assert!(
+        pre_wal_err.to_string().contains("exceeds hard sealed segment limit"),
+        "pre-WAL budget gate must reject compressed singleton overflow: {pre_wal_err}"
+    );
 }

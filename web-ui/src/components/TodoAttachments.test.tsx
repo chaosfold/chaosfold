@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { api } from '../lib/api';
+import { api, setActiveSpace } from '../lib/api';
 import {
   extractPastedImageFiles,
+  fileToBase64,
   handlePasteTodoImages,
   TodoAttachmentGallery,
   TodoImageUploadButton,
@@ -20,6 +21,7 @@ const sampleAtt: TodoAttachment = {
 describe('TodoAttachments', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    setActiveSpace('default');
   });
 
   it('uploads selected image files via file picker, ignores empty change, and surfaces Error & non-Error failures', async () => {
@@ -157,5 +159,72 @@ describe('TodoAttachments', () => {
     fireEvent.click(screen.getByTitle('Preview bug-shot.png'));
     fireEvent.click(screen.getByRole('dialog'));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('aborts remaining multi-file uploads and ignores callbacks when activeSpace changes mid-upload (P1-09)', async () => {
+    const onUploaded = vi.fn();
+    const onError = vi.fn();
+    let resolveFirst!: (v: { attachment: TodoAttachment }) => void;
+    const uploadSpy = vi
+      .spyOn(api, 'uploadTodoImage')
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveFirst = res;
+          })
+      );
+
+    render(<TodoImageUploadButton onUploaded={onUploaded} onError={onError} />);
+    const f1 = new File([new Uint8Array([1, 2])], 'first.png', { type: 'image/png' });
+    const f2 = new File([new Uint8Array([3, 4])], 'second.png', { type: 'image/png' });
+    fireEvent.change(screen.getByLabelText('Upload todo image'), { target: { files: [f1, f2] } });
+
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadSpy).toHaveBeenCalledWith('first.png', expect.any(String), { space: 'default' });
+
+    // Switch activeSpace while file 1 is in-flight -> file 2 must never upload, callbacks must not fire
+    onError.mockClear();
+    setActiveSpace('team-alpha');
+    resolveFirst({ attachment: sampleAtt });
+
+    await waitFor(() => {
+      expect(screen.getByText('Attach Image')).toBeInTheDocument();
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+    expect(onUploaded).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('rejects fileToBase64 cleanly on FileReader error or abort instead of hanging', async () => {
+    const origReader = globalThis.FileReader;
+    class FailingReader {
+      error: DOMException | null = new DOMException('Disk read failed', 'NotReadableError');
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      readAsDataURL() {
+        this.onerror?.();
+      }
+    }
+    class AbortingReader {
+      error: DOMException | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      readAsDataURL() {
+        this.onabort?.();
+      }
+    }
+    const f = new File([new Uint8Array([1])], 'bad.png', { type: 'image/png' });
+    try {
+      vi.stubGlobal('FileReader', FailingReader);
+      await expect(fileToBase64(f)).rejects.toThrow('Disk read failed');
+      vi.stubGlobal('FileReader', AbortingReader);
+      await expect(fileToBase64(f)).rejects.toThrow('File read aborted');
+    } finally {
+      vi.stubGlobal('FileReader', origReader);
+    }
   });
 });

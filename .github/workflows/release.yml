@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Release Preflight CI
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -32,6 +36,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify Release Tag & Package Version Parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "${GITHUB_REF:-}" "${GITHUB_REF_NAME:-}" <<'PY'
+          import json, re, sys
+          ref, ref_name = sys.argv[1], sys.argv[2]
+          cargo_toml = open("Cargo.toml", "r", encoding="utf-8").read()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              raise SystemExit("ERROR: Could not parse [workspace.package].version from Cargo.toml")
+          cargo_ver = m.group(1).strip()
+          web_ver = json.load(open("web-ui/package.json", "r", encoding="utf-8")).get("version", "").strip()
+          if cargo_ver != web_ver:
+              raise SystemExit(f"ERROR: Cargo.toml version ({cargo_ver}) != web-ui/package.json version ({web_ver})")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref_name[1:]
+              if cargo_ver != tag_ver:
+                  raise SystemExit(f"ERROR: git tag ({ref_name}) != Cargo.toml version ({cargo_ver})")
+          print(f"Release version parity verified: {cargo_ver}")
+          PY
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,10 +68,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 
@@ -75,14 +101,17 @@ jobs:
           mkdir -p "$STAGE" dist-out
           cp "$BIN" "${STAGE}/chaosfold"
           chmod 0755 "${STAGE}/chaosfold"
+          TAG_EPOCH="$(git show -s --format=%ct HEAD)"
+          TAG_TOUCH_UTC="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M.%S HEAD)"
           if [ "$(uname -s)" = "Darwin" ]; then
             strip -x "${STAGE}/chaosfold" || true
             codesign -s - -f "${STAGE}/chaosfold"
+            TZ=UTC touch -t "$TAG_TOUCH_UTC" "${STAGE}/chaosfold"
             COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname "" --gname "" -C "$STAGE" -cJf "dist-out/chaosfold-${TARGET}.tar.xz" chaosfold
             shasum -a 256 "dist-out/chaosfold-${TARGET}.tar.xz" | awk '{print $1 "  chaosfold-'"${TARGET}"'.tar.xz"}' > "dist-out/chaosfold-${TARGET}.tar.xz.sha256"
           else
             strip --strip-unneeded "${STAGE}/chaosfold" || true
-            tar --owner=0 --group=0 --numeric-owner -C "$STAGE" -cJf "dist-out/chaosfold-${TARGET}.tar.xz" chaosfold
+            tar --sort=name --mtime="@${TAG_EPOCH}" --owner=0 --group=0 --numeric-owner -C "$STAGE" -cJf "dist-out/chaosfold-${TARGET}.tar.xz" chaosfold
             sha256sum "dist-out/chaosfold-${TARGET}.tar.xz" | awk '{print $1 "  chaosfold-'"${TARGET}"'.tar.xz"}' > "dist-out/chaosfold-${TARGET}.tar.xz.sha256"
           fi
           # Verify no runner home or workspace paths leaked into final binary (direct byte scan avoids pipefail/SIGPIPE false negatives)
@@ -171,10 +200,20 @@ jobs:
           export CHAOSFOLD_HOME="${SMOKE_DIR}/cf-home"
           VER="$("$SMOKE_BIN" --version)"
           echo "Packaged version: ${VER}"
-          case "$VER" in
-            chaosfold\ *) ;;
-            *) echo "ERROR: unexpected --version output: $VER" >&2; exit 1 ;;
-          esac
+          python3 - "$VER" "${GITHUB_REF:-}" "${GITHUB_REF_NAME:-}" <<'PY'
+          import re, sys
+          bin_ver_out, ref, ref_name = sys.argv[1].strip(), sys.argv[2], sys.argv[3]
+          cargo_toml = open("Cargo.toml", "r", encoding="utf-8").read()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              raise SystemExit("ERROR: Could not parse [workspace.package].version from Cargo.toml")
+          cargo_ver = m.group(1).strip()
+          if not (bin_ver_out == f"chaosfold {cargo_ver}" or bin_ver_out.startswith(f"chaosfold {cargo_ver} ")):
+              raise SystemExit(f"ERROR: binary --version ({bin_ver_out!r}) does not match Cargo.toml ({cargo_ver})")
+          if ref.startswith("refs/tags/v") and cargo_ver != ref_name[1:]:
+              raise SystemExit(f"ERROR: binary version ({cargo_ver}) does not match tag ({ref_name})")
+          print(f"Packaged binary version verified: {bin_ver_out}")
+          PY
 
           "$SMOKE_BIN" ws status >/dev/null
           WS_ID="$("$SMOKE_BIN" ws create smoke-check --title "Smoke Check" --goal "Verify packaged binary" | python3 -c 'import json,sys; print(json.load(sys.stdin)["workstream"]["id"])')"
@@ -229,12 +268,38 @@ jobs:
 
   publish:
     name: Publish GitHub Release & Homebrew Tap
-    needs: build
+    needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verify Release Tag & Package Version Parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "${GITHUB_REF:-}" "${GITHUB_REF_NAME:-}" <<'PY'
+          import json, re, sys
+          ref, ref_name = sys.argv[1], sys.argv[2]
+          cargo_toml = open("Cargo.toml", "r", encoding="utf-8").read()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              raise SystemExit("ERROR: Could not parse [workspace.package].version from Cargo.toml")
+          cargo_ver = m.group(1).strip()
+          web_ver = json.load(open("web-ui/package.json", "r", encoding="utf-8")).get("version", "").strip()
+          if cargo_ver != web_ver:
+              raise SystemExit(f"ERROR: Cargo.toml version ({cargo_ver}) != web-ui/package.json version ({web_ver})")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref_name[1:]
+              if cargo_ver != tag_ver:
+                  raise SystemExit(f"ERROR: git tag ({ref_name}) != Cargo.toml version ({cargo_ver})")
+          print(f"Release version parity verified: {cargo_ver}")
+          PY
 
       - name: Download All Target Artifacts
         uses: actions/download-artifact@v4
@@ -250,8 +315,18 @@ jobs:
           SHORT_SHA="${GITHUB_SHA:0:7}"
           cp scripts/install.sh artifacts/install.sh
           python3 - "$TAG" "$VERSION" "$SHORT_SHA" <<'PY'
-          import datetime, json, os, sys
+          import datetime, json, os, re, sys
           tag, version, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          cargo_toml = open("Cargo.toml", "r", encoding="utf-8").read()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_toml)
+          if not m:
+              raise SystemExit("ERROR: Could not parse [workspace.package].version from Cargo.toml")
+          cargo_ver = m.group(1).strip()
+          web_ver = json.load(open("web-ui/package.json", "r", encoding="utf-8")).get("version", "").strip()
+          if version != cargo_ver or version != web_ver:
+              raise SystemExit(
+                  f"ERROR: Release version mismatch: tag={tag} cargo={cargo_ver} web-ui={web_ver}"
+              )
           targets = {}
           for t in [
               "aarch64-apple-darwin",
@@ -282,6 +357,15 @@ jobs:
               f.write("\n")
           PY
 
+      - name: Attest Build Provenance (Public Releases)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/chaosfold-*.tar.xz
+            artifacts/install.sh
+            artifacts/latest.json
+
       - name: Publish Immutable Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -291,6 +375,7 @@ jobs:
             --generate-notes
 
       - name: Update Homebrew Tap Formula
+        if: github.event.repository.private == false && github.repository == 'chaosfold/chaosfold'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |

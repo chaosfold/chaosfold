@@ -22,6 +22,25 @@ impl Default for ActorRef {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryContentIntent {
+    MetadataOnly,
+    ContentUpdate,
+    ResolveConflicts,
+}
+
+/// Structured exact causal context for `OpPayload::MemoryUpsert` (`Wave 1` MV-Register).
+/// Replaces arrival-order- and replica-linearity-dependent `vv:` / `override:` heuristics with
+/// immutable `Dot(op_id)` observed-head retirement sets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryCausality {
+    pub v: u8,
+    pub intent: MemoryContentIntent,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_heads: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpEnvelope {
     pub op_id: String,
@@ -43,19 +62,12 @@ pub enum OpPayload {
         status: String,
         goal: String,
         current_state: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cautions: Vec<String>,
-        #[serde(default)]
         decisions: Vec<String>,
-        #[serde(default)]
         blockers: Vec<String>,
-        #[serde(default)]
         open_questions: Vec<String>,
-        #[serde(default)]
         next_steps: Vec<String>,
-        #[serde(default)]
         touched_files: Vec<String>,
-        #[serde(default)]
         provenance: Value,
         repo_refs: Vec<String>,
         canvas_layout: Value,
@@ -68,7 +80,6 @@ pub enum OpPayload {
         description: String,
         kind: String,
         content_md: String,
-        #[serde(default)]
         metadata: Value,
         timestamp: String,
     },
@@ -87,7 +98,6 @@ pub enum OpPayload {
         source: String,
         blocker_reason: String,
         tags: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<TodoAttachment>,
         timestamp: String,
     },
@@ -107,6 +117,8 @@ pub enum OpPayload {
         description: String,
         body: String,
         base_op_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        causality: Option<MemoryCausality>,
         pattern_key: String,
         component: String,
         kind: String,
@@ -189,7 +201,6 @@ pub enum OpPayload {
         object_count: i64,
         etag: String,
         schema: Value,
-        #[serde(default)]
         descriptor: AssetDescriptor,
         current_version: String,
         tags: Vec<String>,
@@ -261,9 +272,7 @@ pub enum OpPayload {
         payload: Value,
         source_trace_ids: Vec<String>,
         source_learning_ids: Vec<String>,
-        #[serde(default)]
         source_turn_refs: Vec<String>,
-        #[serde(default)]
         dream_run_id: Option<String>,
         timestamp: String,
     },
@@ -286,6 +295,10 @@ pub enum OpPayload {
         turn_count: i64,
         user_turn_count: i64,
         signal_count: i64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user_turn_bitmap: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        signal_turn_bitmap: String,
         first_ts: String,
         last_ts: String,
         timestamp: String,
@@ -301,11 +314,17 @@ pub enum OpPayload {
         remote_key: String,
         blake3_hash: String,
         encrypted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprint: Option<String>,
         timestamp: String,
     },
     TranscriptRemoteObjectDeleted {
         destination_id: String,
         remote_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
         timestamp: String,
     },
     DreamRunUpsert {
@@ -315,7 +334,6 @@ pub enum OpPayload {
         executor: String,
         lease_expires_at: String,
         sessions_covered: Vec<String>,
-        #[serde(default)]
         session_watermarks: BTreeMap<String, i64>,
         turns_scanned: i64,
         proposals_created: i64,
@@ -333,9 +351,7 @@ pub enum OpPayload {
         headline: String,
         summary: String,
         user_notes: String,
-        #[serde(default)]
         highlights: Vec<String>,
-        #[serde(default)]
         tags: Vec<String>,
         timestamp: String,
     },
@@ -352,11 +368,14 @@ mod tests {
         assert_eq!(actor.client, "daemon");
         assert!(actor.session_id.is_none());
 
-        // Legacy WorkstreamUpsert JSON without `cautions` deserializes cleanly to empty Vec and omits empty `cautions` on re-serialize
-        let legacy = r#"{"op":"workstream_upsert","data":{"id":"ws1","slug":"s","title":"T","status":"active","goal":"","current_state":"","repo_refs":[],"canvas_layout":{},"timestamp":"2026-01-21T00:00:00Z"}}"#;
-        let parsed: OpPayload = serde_json::from_str(legacy).unwrap();
+        // Schema v2 requires explicit canonical fields on WorkstreamUpsert (no legacy default omission).
+        let legacy_missing = r#"{"op":"workstream_upsert","data":{"id":"ws1","slug":"s","title":"T","status":"active","goal":"","current_state":"","repo_refs":[],"canvas_layout":{},"timestamp":"2026-01-21T00:00:00Z"}}"#;
+        assert!(serde_json::from_str::<OpPayload>(legacy_missing).is_err());
+
+        let canonical = r#"{"op":"workstream_upsert","data":{"id":"ws1","slug":"s","title":"T","status":"active","goal":"","current_state":"","cautions":[],"decisions":[],"blockers":[],"open_questions":[],"next_steps":[],"touched_files":[],"provenance":{},"repo_refs":[],"canvas_layout":{},"timestamp":"2026-01-21T00:00:00Z"}}"#;
+        let parsed: OpPayload = serde_json::from_str(canonical).unwrap();
         let reserialized = serde_json::to_value(&parsed).unwrap();
         assert_eq!(reserialized["op"], "workstream_upsert");
-        assert!(reserialized["data"].get("cautions").is_none());
+        assert_eq!(reserialized["data"]["cautions"], serde_json::json!([]));
     }
 }

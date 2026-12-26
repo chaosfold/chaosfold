@@ -1,0 +1,141 @@
+{
+  "schema_v": 1,
+  "title": "Service Fleet SLO & Throughput Overview",
+  "description": "Cross-service p99 latency headroom and request throughput backed by shared Parquet telemetry.",
+  "category": "Operations/Reliability",
+  "mount": "nav",
+  "inputs": {
+    "metrics": "data://shared/ops/service_metrics"
+  },
+  "queries": {
+    "fleet": {
+      "sql": "SELECT service, team, rps, p50_ms, p99_ms, slo_ms, ROUND(slo_ms - p99_ms, 1) AS headroom_ms, err_pct FROM metrics ORDER BY p99_ms DESC",
+      "max_rows": 100,
+      "assertions": [
+        {
+          "id": "all_services_present",
+          "label": "All 6 core services reporting",
+          "severity": "error",
+          "rule": {
+            "type": "min_rows",
+            "value": 6
+          }
+        },
+        {
+          "id": "zero_slo_breaches",
+          "label": "Every service strictly within SLO budget",
+          "severity": "error",
+          "rule": {
+            "type": "sql_scalar_assert",
+            "sql": "SELECT COUNT(*) FROM metrics WHERE p99_ms > slo_ms",
+            "op": "==",
+            "value": 0.0
+          }
+        }
+      ]
+    }
+  },
+  "blocks": [
+    {
+      "id": "slo_banner",
+      "type": "assertion_banner",
+      "query": "fleet"
+    },
+    {
+      "id": "slo_kpis",
+      "type": "kpi_strip",
+      "query": "fleet",
+      "items": [
+        {
+          "label": "Services Healthy",
+          "agg": "count",
+          "column": "service",
+          "tone": "emerald"
+        },
+        {
+          "label": "Total Fleet RPS",
+          "agg": "sum",
+          "column": "rps",
+          "tone": "indigo"
+        },
+        {
+          "label": "Avg Fleet p99 (ms)",
+          "agg": "avg",
+          "column": "p99_ms",
+          "tone": "indigo"
+        },
+        {
+          "label": "Max Error Rate (%)",
+          "agg": "max",
+          "column": "err_pct",
+          "tone": "amber"
+        }
+      ]
+    },
+    {
+      "id": "fleet_p99_hbar",
+      "type": "chart",
+      "title": "p99 Latency by Service (ms)",
+      "query": "fleet",
+      "chart_type": "hbar",
+      "x_field": "service",
+      "y_field": "p99_ms",
+      "tone": "indigo"
+    },
+    {
+      "id": "fleet_rps_bar",
+      "type": "chart",
+      "title": "Peak Throughput by Service (RPS)",
+      "query": "fleet",
+      "chart_type": "bar",
+      "x_field": "service",
+      "y_field": "rps",
+      "tone": "emerald"
+    },
+    {
+      "id": "fleet_table",
+      "type": "data_table",
+      "title": "Service SLO Breakdown",
+      "query": "fleet",
+      "row_key": "service",
+      "default_collapsed": true,
+      "columns": [
+        {
+          "key": "service",
+          "label": "Service",
+          "format": "badge"
+        },
+        {
+          "key": "team",
+          "label": "Owner Team",
+          "format": "mono"
+        },
+        {
+          "key": "rps",
+          "label": "RPS",
+          "format": "number:0"
+        },
+        {
+          "key": "p99_ms",
+          "label": "p99 (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "slo_ms",
+          "label": "SLO (ms)",
+          "format": "number:0"
+        },
+        {
+          "key": "headroom_ms",
+          "label": "Headroom (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "err_pct",
+          "label": "Err %",
+          "format": "number:2"
+        }
+      ]
+    }
+  ]
+}

@@ -53,6 +53,9 @@ pub fn resolve_ui_dir_with(
 
 pub async fn serve_ui(State(state): State<AppState>, uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
+    if raw_path == "api" || raw_path.starts_with("api/") {
+        return (StatusCode::NOT_FOUND, "API route not found").into_response();
+    }
     let rel_path = if raw_path.is_empty() {
         "index.html"
     } else {

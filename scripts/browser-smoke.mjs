@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import { runLargeScaleSmoke } from './browser-smoke-scale.mjs';
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_BIN,
@@ -1598,9 +1599,9 @@ try {
   // Click Workstreams -> default Overview & Timeline -> verify compact collapsible Workstream Cautions + Goal + Done/Doing/Next + Todo Enter-no-submit, inline Edit (surviving live SSE), Delete, and Timeline, then Spatial Board
   await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.trim() === 'Workstreams').click()`);
   await waitFor(
-    () => cdp.eval(`(document.body.textContent || '').includes('Overview & Timeline') && /Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && (document.body.textContent || '').includes('Execution DAG (3)') && document.body.innerText.includes('3 sub-streams') && document.body.innerText.includes('Wait: smoke-dag-w2') && (document.body.textContent || '').includes('Workstream Cautions (1/5)') && document.body.innerText.includes('1 caution') && document.body.innerText.includes('+1 pending dream') && document.body.innerText.includes('Keep DataFusion schema backward-compatible') && document.querySelector('button[aria-label="Toggle workstream cautions"]')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('input[placeholder="Add workstream caution (max 5)…"]') && (document.body.textContent || '').includes('Iteration Timeline') && document.body.innerText.includes('Delivered DataFusion SQL') && document.body.innerText.includes('abc1234') && document.body.innerText.includes('Adopted embedded Apache DataFusion')`),
+    () => cdp.eval(`(document.body.textContent || '').includes('Overview & Timeline') && !/Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && Array.from(document.querySelectorAll('[title]')).some(el => /^Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(el.getAttribute('title') || '') && /^(?:\\d+[mhd] ago|\\d{4}-\\d{2}-\\d{2})$/.test((el.textContent || '').trim())) && (document.body.textContent || '').includes('Execution DAG (3)') && document.body.innerText.includes('3 sub-streams') && document.body.innerText.includes('Wait: smoke-dag-w2') && (document.body.textContent || '').includes('Workstream Cautions (1/5)') && document.body.innerText.includes('1 caution') && document.body.innerText.includes('+1 pending dream') && document.body.innerText.includes('Keep DataFusion schema backward-compatible') && document.querySelector('button[aria-label="Toggle workstream cautions"]')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('input[placeholder="Add workstream caution (max 5)…"]') && (document.body.textContent || '').includes('Iteration Timeline') && document.body.innerText.includes('Delivered DataFusion SQL') && document.body.innerText.includes('abc1234') && document.body.innerText.includes('Adopted embedded Apache DataFusion')`),
     8000,
-    'Workstreams default Overview & Timeline with Execution DAG, sub-streams tucking, last-updated badge, and collapsed Workstream Cautions bar'
+    'Workstreams default Overview & Timeline with Execution DAG, sub-streams tucking, compact last-updated badge + hover tooltip, and collapsed Workstream Cautions bar'
   );
   // Expand Workstream Cautions dropdown and seed unsaved caution draft before firing live SSE milestone to verify SSE open-state & draft preservation
   await cdp.eval(`document.querySelector('button[aria-label="Toggle workstream cautions"]').click()`);
@@ -1887,10 +1888,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `document.body.innerText.includes('Skills Studio') && document.body.innerText.includes('Quality Audit Smoke') && !document.body.innerText.includes('Smoke Retired SOP') && (document.body.textContent || '').includes('Package Files (3)') && document.body.innerText.includes('scripts/') && document.body.innerText.includes('references/') && document.body.innerText.includes('Smoke Quality Audit') && /Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText)`
+        `document.body.innerText.includes('Skills Studio') && document.body.innerText.includes('Quality Audit Smoke') && !document.body.innerText.includes('Smoke Retired SOP') && (document.body.textContent || '').includes('Package Files (3)') && document.body.innerText.includes('scripts/') && document.body.innerText.includes('references/') && document.body.innerText.includes('Smoke Quality Audit') && !/Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && Array.from(document.querySelectorAll('[title]')).some(el => /^Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(el.getAttribute('title') || '') && /^(?:\\d+[mhd] ago|\\d{4}-\\d{2}-\\d{2})$/.test((el.textContent || '').trim()))`
       ),
     8000,
-    'Skills Studio renders active skill catalog (hiding deprecated skills by default), internal folder hierarchy, updated timestamp, and SKILL.md'
+    'Skills Studio renders active skill catalog (hiding deprecated skills by default), internal folder hierarchy, compact updated timestamp + tooltip, and SKILL.md'
   );
   await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Show inactive').click()`);
   await waitFor(
@@ -1925,9 +1926,9 @@ try {
   );
   await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Smoke Parquet Summary')).click()`);
   await waitFor(
-    () => cdp.eval(`document.querySelectorAll('table th').length >= 2 && document.body.innerText.includes('12168') && document.body.innerText.includes('PARQUET · 2 loaded') && /Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText)`),
+    () => cdp.eval(`document.querySelectorAll('table th').length >= 2 && document.body.innerText.includes('12168') && document.body.innerText.includes('PARQUET · 2 loaded') && !/Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && Array.from(document.querySelectorAll('[title]')).some(el => /^Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(el.getAttribute('title') || '') && /^(?:\\d+[mhd] ago|\\d{4}-\\d{2}-\\d{2})$/.test((el.textContent || '').trim()))`),
     8000,
-    'Parquet DataTableExplorer preview and asset last-updated timestamp rendered'
+    'Parquet DataTableExplorer preview and compact asset last-updated timestamp + tooltip rendered'
   );
   // Exercise native DataTableExplorer search, sort, and fullscreen Expand modal on Parquet asset
   await cdp.eval(`(() => {
@@ -2002,10 +2003,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `document.body.innerText.includes('Service Smoke Monitor') && document.body.innerText.includes('145.00') && document.body.innerText.includes('All Checks Green') && document.body.innerText.includes('Smoke Composed Range & Distribution') && document.body.innerText.includes('Smoke HBar Chart') && /Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText)`
+        `document.body.innerText.includes('Service Smoke Monitor') && document.body.innerText.includes('145.00') && document.body.innerText.includes('All Checks Green') && document.body.innerText.includes('Smoke Composed Range & Distribution') && document.body.innerText.includes('Smoke HBar Chart') && !/Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && Array.from(document.querySelectorAll('[title]')).some(el => /^Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(el.getAttribute('title') || '') && /^(?:\\d+[mhd] ago|\\d{4}-\\d{2}-\\d{2})$/.test((el.textContent || '').trim()))`
       ),
     8000,
-    'DynamicView Service Smoke Monitor, last-updated timestamp, & composable chart rendered in real Chrome'
+    'DynamicView Service Smoke Monitor, compact last-updated timestamp + tooltip, & composable chart rendered in real Chrome'
   );
   // Verify default_collapsed secondary data_table starts collapsed, expands on click, and stays expanded across live SSE!
   await waitFor(
@@ -2139,7 +2140,7 @@ try {
     'Sandbox White-Box Search Lab input and idle Locate button visible'
   );
   const leakedDomainText = await cdp.eval(
-    `/BENCH_LEGACY|SYM\\.LEGACY|LegacyVendor/.test(document.body.innerText)`
+    `/DEMO_LEAK_CANARY|UNEXPECTED_FIXTURE_TOKEN/.test(document.body.innerText)`
   );
   if (leakedDomainText) {
     throw new Error('White-Box Search Lab leaked hardcoded domain fixture strings!');
@@ -2919,3 +2920,5 @@ try {
   fs.rmSync(tmpSandboxData, rmOpts);
   fs.rmSync(tmpChrome, rmOpts);
 }
+
+await runLargeScaleSmoke({ chromeBin, daemonBin, rootDir });

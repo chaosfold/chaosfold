@@ -1,8 +1,31 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
-pub const SYNC_LEGACY_PROTOCOL_VERSION: u32 = 1;
-pub const SYNC_PROTOCOL_VERSION: u32 = 2;
+pub const SYNC_PROTOCOL_VERSION: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncRemoteError {
+    NotFound { path: String },
+}
+
+impl fmt::Display for SyncRemoteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { path } => write!(f, "remote object not found: {}", path),
+        }
+    }
+}
+
+impl std::error::Error for SyncRemoteError {}
+
+pub fn is_remote_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<SyncRemoteError>()
+            .is_some_and(|e| matches!(e, SyncRemoteError::NotFound { .. }))
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncManifest {
@@ -12,6 +35,8 @@ pub struct SyncManifest {
     pub key_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_snapshot: Option<String>,
+    #[serde(default)]
+    pub manifest_epoch: u64,
     pub created_at: String,
 }
 
@@ -38,11 +63,23 @@ pub struct SnapshotUpload {
     pub chunks: Vec<(String, Vec<u8>)>,
     pub active_remote_chunk_filenames: Vec<String>,
     pub gc_grace_secs: u64,
+    pub gc_max_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
     Pushed { count: usize, head: Option<String> },
+    NothingToPush,
+    NonFastForward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionPushOutcome {
+    Pushed {
+        count: usize,
+        deleted_segments: usize,
+        head: Option<String>,
+    },
     NothingToPush,
     NonFastForward,
 }
@@ -91,7 +128,7 @@ pub trait ControlPlaneRemote {
         snapshot: &SnapshotUpload,
         delete_segment_rel_paths: &[String],
         commit_message: &str,
-    ) -> Result<PushOutcome>;
+    ) -> Result<CompactionPushOutcome>;
 }
 
 #[cfg(test)]
@@ -105,5 +142,11 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
             assert!(validate_segment_component(bad).is_err(), "should reject {:?}", bad);
         }
+        let nf = anyhow::Error::new(SyncRemoteError::NotFound {
+            path: "ops/r/seg".into(),
+        });
+        assert!(is_remote_not_found(&nf));
+        assert!(nf.to_string().contains("remote object not found"));
+        assert!(!is_remote_not_found(&anyhow!("other error")));
     }
 }

@@ -1,58 +1,21 @@
-import { useState, type ChangeEvent, type ClipboardEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { ImagePlus, X } from 'lucide-react';
-import { api } from '../lib/api';
+import { getActiveSpace } from '../lib/api';
 import type { TodoAttachment } from '../types';
+import {
+  extractPastedImageFiles,
+  fileToBase64,
+  getTodoImageSrc,
+  handlePasteTodoImages,
+  uploadTodoImageFiles,
+} from './todoAttachmentsApi';
 
-export function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.readAsDataURL(file);
-  });
-}
-
-export async function uploadTodoImageFiles(files: File[]): Promise<TodoAttachment[]> {
-  const uploaded: TodoAttachment[] = [];
-  for (const f of files) {
-    const dataBase64 = await fileToBase64(f);
-    const res = await api.uploadTodoImage(f.name, dataBase64);
-    uploaded.push(res.attachment);
-  }
-  return uploaded;
-}
-
-export function extractPastedImageFiles(e: ClipboardEvent<HTMLElement>): File[] {
-  const items = Array.from(e.clipboardData?.items ?? []);
-  const files: File[] = [];
-  for (const item of items) {
-    if (item.type.startsWith('image/')) {
-      const f = item.getAsFile();
-      if (f) files.push(f);
-    }
-  }
-  return files;
-}
-
-export async function handlePasteTodoImages(
-  e: ClipboardEvent<HTMLElement>,
-  onUploaded: (added: TodoAttachment[]) => void,
-  onError: (msg: string | null) => void
-): Promise<void> {
-  const files = extractPastedImageFiles(e);
-  if (files.length === 0) return;
-  e.preventDefault();
-  onError(null);
-  try {
-    const added = await uploadTodoImageFiles(files);
-    onUploaded(added);
-  } catch (err) {
-    onError(err instanceof Error ? err.message : 'Image upload failed');
-  }
-}
+export { extractPastedImageFiles, fileToBase64, handlePasteTodoImages, uploadTodoImageFiles };
 
 interface TodoImageUploadButtonProps {
   onUploaded: (added: TodoAttachment[]) => void;
   onError: (msg: string | null) => void;
+  captureIsCancelled?: () => () => boolean;
   compact?: boolean;
   inputAriaLabel?: string;
 }
@@ -60,24 +23,45 @@ interface TodoImageUploadButtonProps {
 export function TodoImageUploadButton({
   onUploaded,
   onError,
+  captureIsCancelled,
   compact = false,
   inputAriaLabel = 'Upload todo image',
 }: TodoImageUploadButtonProps) {
   const [uploading, setUploading] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (files.length === 0) return;
+    const targetSpace = getActiveSpace();
+    const isOriginCancelled = captureIsCancelled?.();
+    const isCancelled = () => !mountedRef.current || Boolean(isOriginCancelled?.());
     setUploading(true);
     onError(null);
     try {
-      const added = await uploadTodoImageFiles(files);
-      onUploaded(added);
+      const added = await uploadTodoImageFiles(files, {
+        space: targetSpace,
+        isCancelled,
+      });
+      if (added && !isCancelled() && getActiveSpace() === targetSpace) {
+        onUploaded(added);
+      }
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Image upload failed');
+      if (!isCancelled() && getActiveSpace() === targetSpace) {
+        onError(err instanceof Error ? err.message : 'Image upload failed');
+      }
     } finally {
-      setUploading(false);
+      if (mountedRef.current) {
+        setUploading(false);
+      }
     }
   };
 
@@ -126,7 +110,7 @@ export function TodoPendingAttachments({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1 pr-2 text-[11px]"
             >
               <img
-                src={api.todoImageUrl(att.blob_file)}
+                src={getTodoImageSrc(att.blob_file)}
                 alt={att.filename}
                 className="h-8 w-8 rounded object-cover"
               />
@@ -170,7 +154,7 @@ export function TodoAttachmentGallery({ attachments }: TodoAttachmentGalleryProp
             className="group relative overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] transition hover:border-indigo-400"
           >
             <img
-              src={api.todoImageUrl(att.blob_file)}
+              src={getTodoImageSrc(att.blob_file)}
               alt={att.filename}
               className="h-11 w-11 object-cover transition group-hover:scale-105"
             />
@@ -206,7 +190,7 @@ export function TodoAttachmentGallery({ attachments }: TodoAttachmentGalleryProp
               </button>
             </div>
             <img
-              src={api.todoImageUrl(preview.blob_file)}
+              src={getTodoImageSrc(preview.blob_file)}
               alt={preview.filename}
               className="max-h-[80vh] w-auto rounded-xl object-contain"
             />

@@ -1,0 +1,219 @@
+# Chaosfold User & Agent Guide
+
+This guide walks through how humans and coding agents use Chaosfold day to day—from sharing memory across agents to organizing long-running tasks, local tables, isolated workspaces, and optional multi-device sync.
+
+- Want an AI agent to install Chaosfold automatically? Hand it [agent-install.md](agent-install.md).
+- Looking for configuration keys and environment variables? See [configuration.md](configuration.md) and [config.example.toml](config.example.toml).
+- Looking for storage internals, sync protocols, or crate boundaries? See [architecture.md](architecture.md).
+
+---
+
+## 1. Shared Long-Term Memory
+
+Instead of maintaining giant static instruction files (like `CLAUDE.md` or `AGENTS.md`) or relying on opaque vector search, Chaosfold keeps your notes in a structured **Memory Graph** organized by topic.
+
+- **Automatic Project vs. Personal Separation**: Cross-project engineering principles and personal preferences stay in your `personal` memory, while repo-specific decisions and conventions stay scoped to each repository automatically.
+- **Inspectable & Editable**: Browse, search, and edit every note visually in the Workbench (`chaosfold ui --open`)—you always see exactly what your agents can recall.
+- **Self-Correcting Notes**: When you correct an agent or a decision changes, the agent updates or replaces the outdated note so stale advice doesn't keep coming back.
+
+```bash
+# Browse top memory topics or search across all notes, tasks, and tables
+chaosfold navigate
+chaosfold locate --query "rate limit" --scope all
+
+# Manually save a reusable personal rule under a topic
+chaosfold memory upsert ops.backoff-policy \
+  --title "Retry & Backoff Policy" \
+  --scope-id personal --freshness conceptual \
+  --parent ops.reliability-router \
+  --body-file - <<'EOF'
+Always add full jitter to exponential backoff and cap total retry budget per request.
+EOF
+```
+
+---
+
+## 2. Workstreams, Pinned Pitfalls & Timeline Swimlanes
+
+A **Workstream** tracks a multi-step task so context survives chat compactions and tool switches across **Claude Code, Codex, Cursor, and Antigravity**.
+
+- **Pick Up Anywhere**: Switch from Antigravity to Codex mid-task and say *"continue"*—your agent sees the current goal, progress summary, key decisions, attached Markdown docs, and open todos automatically.
+- **Pin Guardrails (`Cautions`)**: Attach must-follow warnings directly to a task (`--add-caution "..."`). Every new session and sub-task sees those warnings first so agents don't repeat yesterday's mistake.
+- **Break Down Large Projects**: Split multi-part refactors or parallel investigations into child workstreams with dependencies (`--parent`, `--depends-on`). Child tasks inherit the parent's cautions automatically and update progress as they finish.
+- **Timeline Swimlane & Daily Log**: See how time was spent across stages (active work vs. waiting/blocked) in the Workbench **Swimlane** view (`chaosfold ws swimlane <slug>`), or review any day's activity via `chaosfold daily get yesterday`.
+
+```bash
+# Start a tracked task with a guardrail and two dependent sub-tasks
+chaosfold ws create api-latency --title "API Latency v2" \
+  --goal "Reduce p99 latency below 80ms" \
+  --add-caution "Never alter wire response schema without updating contract tests"
+
+chaosfold ws create api-latency-profile --parent api-latency --status planned \
+  --title "Profile Hot Path" --goal "Measure p99 breakdown across handlers"
+
+chaosfold ws create api-latency-batch --parent api-latency --status planned \
+  --depends-on api-latency-profile \
+  --title "Batch Ledger Writes" --goal "Eliminate per-row fsync bottlenecks"
+
+# Check wave readiness and stage timeline
+chaosfold ws dag api-latency
+chaosfold ws swimlane api-latency
+```
+
+---
+
+## 3. Local Tables, External Data & Visual Views
+
+When agents work with benchmarks, logs, or CSV/JSON exports, pasting raw rows into chat wastes tokens and loses precision. Chaosfold gives agents a local data workspace paired with visual pages in the Workbench:
+
+1. **Versioned Local Tables (`chaosfold data`)**: Save CSV, TSV, JSONL, or Parquet outputs as versioned tables (`@ws/<name>` for task data or `@shared/<domain>/<name>` for recurring tables), update rows by key (`--pk`), and diff changes between versions (`chaosfold data diff`).
+2. **Query External Files Without Copying (`chaosfold asset` / `chaosfold query`)**: Register existing local folders or S3/R2/HTTPS files and run read-only SQL queries directly against them without duplicating data.
+3. **Interactive Visual Views (`chaosfold view`)**: Turn datasets into clean Workbench pages with KPI cards, multi-series charts, and automated checks so you can review results visually instead of reading raw JSON.
+
+```bash
+# Save a dataset, scaffold a visual View, verify its checks, and publish it to the Workbench
+chaosfold data put @ws/service_metrics --pk service --file fixtures/service_metrics.jsonl
+chaosfold view scaffold @ws/service_metrics --mount ws --category "Operations/SLO" > ./slo_view.json
+chaosfold view check --file ./slo_view.json
+chaosfold view put @ws/slo_overview --mount ws --category "Operations/SLO" --file ./slo_view.json
+```
+
+---
+
+## 4. Multi-Space Isolation (Personal vs. Work)
+
+If you use the same machine for personal projects and separate client or employer repositories, **Spaces** keep each world completely isolated—separate memories, tasks, tables, credentials, and sync settings—while sharing one local Workbench UI with a top-bar switcher.
+
+- Routes automatically by Git remote or workspace folder (or explicitly via `--space <id>`).
+- Named spaces never accidentally inherit your default space's mounts, sync remotes, or credentials.
+
+```bash
+# Create an isolated space routed by Git remote and folder path
+chaosfold space init team-alpha \
+  --label "Team Alpha" \
+  --git-remote git.example.com/team-alpha \
+  --path "/Users/demo/workspace/team-alpha/**"
+
+# Confirm which space applies to your current directory
+chaosfold space resolve
+chaosfold space list
+```
+
+---
+
+## 5. On-Demand Domain Skills
+
+Instead of copying dozens of project-specific runbooks into your agent's global skill folder (where they bloat every unrelated chat), attach domain skills to a Memory Graph topic:
+
+```bash
+chaosfold skill save ./my-runbook-skill --link-memory ops.reliability-router --detach-host
+```
+
+Agents discover the skill automatically when working in that topic and load it only when needed.
+
+---
+
+## 6. Optional Encrypted Multi-Device Sync
+
+Chaosfold is 100% local by default. If you work across multiple personal machines (for example, a laptop and a desktop or remote dev box), you can opt in to end-to-end encrypted sync over a **private Git repo**, a **synced cloud folder** (Dropbox, Google Drive Desktop, iCloud Drive, or Syncthing), or **S3 / R2**.
+
+### Option A: Private Git Sync (Recommended Free Default)
+
+```bash
+chaosfold sync keygen
+chaosfold sync init \
+  --git https://git.example.com/demo-lab/chaosfold-sync.git \
+  --encrypt
+chaosfold sync status
+```
+
+### Option B: Synced Cloud Folder (Dropbox / Google Drive / iCloud Drive)
+
+Point Chaosfold's filesystem sync backend at any folder synced by your desktop cloud drive client:
+
+```bash
+chaosfold sync keygen
+chaosfold sync init-opendal \
+  --provider fs \
+  --root ~/Dropbox/chaosfold-sync \
+  --encrypt
+chaosfold sync status
+```
+
+> **Tips for cloud-drive folders**:
+> - Mark the sync folder as **Available Offline / Always Keep on This Device** in your Dropbox, Google Drive, or iCloud client so sync files are not evicted to online-only placeholders.
+> - Cloud-drive folders do not support atomic compare-and-swap writes, so remote snapshot compaction is disabled by default for safety (everyday incremental sync works normally; if you only compact from one primary machine, you can opt in via `single_writer = true` under `[sync.opendal]`). For fully automatic multi-device compaction, prefer a private Git repo (Option A) or S3/R2 (Option C).
+
+### Option C: S3 / R2 Sync
+
+```bash
+chaosfold sync keygen
+chaosfold sync init-opendal \
+  --provider r2 --bucket demo-lab-memory \
+  --region auto --endpoint https://r2.example.com \
+  --root control-plane --encrypt
+```
+
+### Setting Up a Second Device
+
+Export your settings, credentials, and encryption key as a single passphrase-protected bundle and import it on your second machine:
+
+```bash
+# On Machine A:
+chaosfold config export --passphrase "choose-a-strong-passphrase"
+
+# On Machine B:
+chaosfold config import "<cfge1_...>" \
+  --passphrase "choose-a-strong-passphrase" \
+  --device-label "demo-laptop"
+```
+
+If two devices edit the same note or dataset offline at the same time, Chaosfold preserves both versions as inspectable conflicts rather than silently dropping work.
+
+---
+
+## 7. Mobile & iPad Workbench Access (Tailscale)
+
+Browse your Workstreams, Todos, Memory Graph, and Views from your phone or iPad over your private Tailscale network using a single-use 60-second QR code:
+
+```bash
+chaosfold remote tailscale on
+chaosfold remote pair               # prints a 60s single-use pairing URL + terminal QR
+chaosfold remote tailscale status
+chaosfold remote tailscale off
+```
+
+---
+
+## 8. Markdown & Obsidian Export / Import
+
+Your data is never locked in. Export any Space into clean Markdown files with an `INDEX.md` (compatible with Obsidian and plain editors), or import existing Obsidian vaults and Claude memory folders:
+
+```bash
+# Export active space as Markdown / Obsidian vault
+chaosfold export ./my-vault --link-style wikilink
+
+# Preview and import an Obsidian vault or Claude memory directory
+chaosfold import ./existing-vault --format obsidian --dry-run
+chaosfold import ./existing-vault --format obsidian --parent knowledge.imported-router
+```
+
+---
+
+## 9. Agent Integrations, Upgrades & Troubleshooting
+
+- **Global vs. Project-Local Install**:
+  - Daily use (recommended): `chaosfold install --claude --codex --cursor --antigravity`
+  - Repo-scoped only: `chaosfold install --claude --codex --project /path/to/repo`
+- **Safe Upgrades**: Run `brew upgrade chaosfold` (Homebrew) or `chaosfold update` (standalone) to update the binary, restart the local daemon, and refresh built-in skills without resetting your agent settings.
+- **Clean Uninstall**: `chaosfold uninstall --claude --codex --cursor --antigravity` removes only Chaosfold entries and leaves all third-party hooks and configs untouched.
+- **Privacy & Reminder Controls**: Exclude directories from local session archiving via `[transcripts].exclude_paths` (or disable archiving via `enabled = false`), tune reminder verbosity via `[hooks] stop_nudge = "edits_only" | "all" | "off"` in `~/.chaosfold/config.toml`, and delete any archived session anytime via `chaosfold purge-transcript <session_id>`.
+- **Self-Diagnosis**:
+  - Run `chaosfold doctor` to verify local storage health.
+  - Run **`/chaosfold-agent-doctor`** inside Claude Code, Codex, Cursor, or Antigravity if hooks stop firing, context isn't appearing, or `PATH` / config directories are out of sync.
+
+---
+
+## 10. Offline Memory Consolidation (`/chaosfold-dream`, Experimental)
+
+When you run `/chaosfold-dream` inside a connected agent, it reviews recent locally archived conversations and captured corrections using your existing agent (with no extra API key), records consolidation proposals, and **automatically applies clear, high-confidence updates** (such as promoting unambiguous facts, superseding contradicted notes, or pruning obsolete items) while leaving ambiguous or higher-risk proposals pending for your review in the Workbench Inbox. This workflow is still evolving and strictly optional; you can also disable local transcript archiving altogether via `[transcripts] enabled = false` in `~/.chaosfold/config.toml`.

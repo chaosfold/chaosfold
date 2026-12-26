@@ -1,0 +1,17 @@
+[package]
+name = "kernel-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+kernel-core.workspace = true
+opendal.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

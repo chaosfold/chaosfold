@@ -55,8 +55,11 @@ trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 echo "==> Installing Chaosfold (${TARGET}) from ${REPO} into ${INSTALL_DIR}"
 
 if [ -n "$TOKEN" ]; then
+  NL='
+'
+  CR="$(printf '\r')"
   case "$TOKEN" in
-    *"$(printf '\n')"*|*"$(printf '\r')"*)
+    *"$NL"*|*"$CR"*)
       echo "Error: CHAOSFOLD_RELEASE_TOKEN must not contain newline characters" >&2
       exit 1
       ;;
@@ -141,16 +144,31 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 mv -f "$TMP_BIN" "${INSTALL_DIR}/chaosfold"
 
+# Verify live PID identity before signaling or assuming a daemon is running (avoid stale PID reuse).
+is_chaosfold_pid() {
+  _pid="$1"
+  [ -n "$_pid" ] && [ "$_pid" -gt 1 ] 2>/dev/null || return 1
+  kill -0 "$_pid" 2>/dev/null || return 1
+  _cmd="$(ps -p "$_pid" -o args= 2>/dev/null || true)"
+  if [ -z "$_cmd" ]; then
+    _cmd="$(ps -p "$_pid" -o comm= 2>/dev/null || true)"
+  fi
+  case "$_cmd" in
+    *chaosfold*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Restart running local daemon after new signed binary is in place
 PID_FILE="${CF_HOME}/run/daemon.pid"
 WAS_RUNNING=0
 if [ -f "$PID_FILE" ]; then
   OLD_PID="$(tr -d '[:space:]' < "$PID_FILE" || true)"
-  if [ -n "$OLD_PID" ] && [ "$OLD_PID" -gt 1 ] 2>/dev/null; then
+  if is_chaosfold_pid "$OLD_PID"; then
     if kill -TERM "$OLD_PID" 2>/dev/null; then
       WAS_RUNNING=1
       for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if ! kill -0 "$OLD_PID" 2>/dev/null; then
+        if ! is_chaosfold_pid "$OLD_PID"; then
           break
         fi
         sleep 0.5
@@ -163,7 +181,7 @@ if [ "$WAS_RUNNING" -eq 1 ]; then
   NEED_START=1
   if [ -f "$PID_FILE" ]; then
     CUR_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$CUR_PID" ] && [ "$CUR_PID" -gt 1 ] 2>/dev/null && kill -0 "$CUR_PID" 2>/dev/null; then
+    if is_chaosfold_pid "$CUR_PID"; then
       NEED_START=0
     fi
   fi

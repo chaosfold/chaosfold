@@ -16,26 +16,27 @@ fs2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
+kernel-app.workspace = true
 kernel-core.workspace = true
 kernel-data.workspace = true
 kernel-hooks.workspace = true
+kernel-remote.workspace = true
 kernel-search.workspace = true
 kernel-store.workspace = true
 kernel-sync.workspace = true
-opendal.workspace = true
 rand.workspace = true
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 ulid.workspace = true
-zstd.workspace = true
 
 [dev-dependencies]
 http-body = "1"
 kernel-uds.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber.workspace = true
+zstd.workspace = true

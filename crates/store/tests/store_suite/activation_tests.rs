@@ -1,6 +1,7 @@
 use kernel_store::activation::{
     apply_activation_pulse, apply_recall_trace_activation, compute_activation_score,
     hlc_ms_to_rfc3339, load_activation_map, parse_ts_ms, upsert_activation_pulses,
+    RecallTraceActivationInput,
 };
 use kernel_store::schema::configure_and_init;
 use rusqlite::Connection;
@@ -52,8 +53,8 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
     let row_ba = &map_ba["mem.alpha"];
     assert_eq!(row_ab.citation_days, 1);
     assert_eq!(row_ba.citation_days, 1);
-    assert_eq!(row_ab.ref_ts, "2026-01-01T10:00:00Z");
-    assert_eq!(row_ba.ref_ts, "2026-01-01T10:00:00Z");
+    assert_eq!(row_ab.ref_ts, "2026-01-01T00:00:00Z");
+    assert_eq!(row_ba.ref_ts, "2026-01-01T00:00:00Z");
     assert!((row_ab.fast_energy - row_ba.fast_energy).abs() < 1e-12);
     assert!((row_ab.slow_energy - row_ba.slow_energy).abs() < 1e-12);
 
@@ -99,12 +100,31 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
             [],
         )
         .unwrap();
+    let mut seq = 0usize;
+    let mut call_trace_act = |tx: &rusqlite::Transaction<'_>,
+                              trace_id: &str,
+                              new_step: Option<&serde_json::Value>,
+                              new_outcome: Option<&str>,
+                              ts: &str| {
+        seq += 1;
+        let op_id = format!("op_act_test_{seq}");
+        apply_recall_trace_activation(
+            tx,
+            &RecallTraceActivationInput {
+                op_id: &op_id,
+                trace_id,
+                new_step,
+                new_outcome,
+                timestamp: ts,
+            },
+        )
+    };
     {
         let tx = conn_ab.transaction().unwrap();
         let s_batch = json!({"kind": "get_batch", "day": "2026-01-17", "keys": ["mem_ulid_1", "  "]});
         let s_get = json!({"kind": "get", "key": "canon.key"});
-        apply_recall_trace_activation(&tx, std::slice::from_ref(&s_batch), Some(&s_batch), None, "2026-01-17T01:00:00Z").unwrap();
-        apply_recall_trace_activation(&tx, std::slice::from_ref(&s_get), Some(&s_get), None, "2026-01-18T01:00:00Z").unwrap();
+        call_trace_act(&tx, "trc_canon", Some(&s_batch), None, "2026-01-17T01:00:00Z").unwrap();
+        call_trace_act(&tx, "trc_canon", Some(&s_get), None, "2026-01-18T01:00:00Z").unwrap();
         tx.commit().unwrap();
     }
     let before_helpful = load_activation_map(&conn_ab).unwrap().remove("canon.key").unwrap();
@@ -113,11 +133,9 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
     // Same-UTC-day `helpful` right after `get` MUST NOT be swallowed by `cited_days_mask`
     {
         let tx = conn_ab.transaction().unwrap();
-        let s_get = json!({"kind": "get", "key": "canon.key"});
         let s_exp = json!({"kind": "navigate", "mode": "expand", "start_ids": ["canon.key"], "returned": ["canon.key"]});
-        let s_batch = json!({"kind": "get_batch", "day": "2026-01-17", "keys": ["mem_ulid_1", "  "]});
         let s_loc = json!({"kind": "locate", "hits": ["canon.key", ""]});
-        apply_recall_trace_activation(&tx, &[s_get, s_exp.clone()], Some(&s_exp), Some("helpful"), "2026-01-18T02:00:00Z").unwrap();
+        call_trace_act(&tx, "trc_canon", Some(&s_exp), Some("helpful"), "2026-01-18T02:00:00Z").unwrap();
         tx.commit().unwrap();
 
         let after_helpful = load_activation_map(&conn_ab).unwrap().remove("canon.key").unwrap();
@@ -126,8 +144,8 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
         assert!(after_helpful.slow_energy > before_helpful.slow_energy + 0.90);
 
         let tx = conn_ab.transaction().unwrap();
-        apply_recall_trace_activation(&tx, std::slice::from_ref(&s_loc), Some(&s_loc), None, "2026-01-20T00:00:00Z").unwrap();
-        apply_recall_trace_activation(&tx, &[s_batch, s_loc], None, Some("stale"), "2026-01-20T01:00:00Z").unwrap();
+        call_trace_act(&tx, "trc_canon", Some(&s_loc), None, "2026-01-20T00:00:00Z").unwrap();
+        call_trace_act(&tx, "trc_canon", None, Some("stale"), "2026-01-20T01:00:00Z").unwrap();
         tx.commit().unwrap();
     }
     let canon = &load_activation_map(&conn_ab).unwrap()["canon.key"];
@@ -141,13 +159,13 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
     let s_get_same = json!({"kind": "get", "key": "mem.same-day"});
     {
         let tx1 = c1.transaction().unwrap();
-        apply_recall_trace_activation(&tx1, std::slice::from_ref(&s_get_same), Some(&s_get_same), None, "2026-01-21T05:00:00Z").unwrap();
-        apply_recall_trace_activation(&tx1, std::slice::from_ref(&s_get_same), None, Some("helpful"), "2026-01-21T05:10:00Z").unwrap();
+        call_trace_act(&tx1, "trc_same", Some(&s_get_same), None, "2026-01-21T05:00:00Z").unwrap();
+        call_trace_act(&tx1, "trc_same", None, Some("helpful"), "2026-01-21T05:10:00Z").unwrap();
         tx1.commit().unwrap();
 
         let tx2 = c2.transaction().unwrap();
-        apply_recall_trace_activation(&tx2, std::slice::from_ref(&s_get_same), None, Some("helpful"), "2026-01-21T05:10:00Z").unwrap();
-        apply_recall_trace_activation(&tx2, std::slice::from_ref(&s_get_same), Some(&s_get_same), None, "2026-01-21T05:00:00Z").unwrap();
+        call_trace_act(&tx2, "trc_same", None, Some("helpful"), "2026-01-21T05:10:00Z").unwrap();
+        call_trace_act(&tx2, "trc_same", Some(&s_get_same), None, "2026-01-21T05:00:00Z").unwrap();
         tx2.commit().unwrap();
     }
     let r1 = &load_activation_map(&c1).unwrap()["mem.same-day"];
@@ -166,11 +184,12 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
         apply_activation_pulse(&tx, "mem.good", "2026-01-21T01:00:00Z", None, 1.0, 0.5).unwrap();
         apply_activation_pulse(&tx, "mem.bad", "2026-01-21T01:00:00Z", None, 1.0, 0.5).unwrap();
         apply_activation_pulse(&tx, "mem.bystander", "2026-01-21T01:00:00Z", None, 1.0, 0.5).unwrap();
+        call_trace_act(&tx, "trc_multi", Some(&multi_loc), None, "2026-01-21T01:00:00Z").unwrap();
 
         let target_helpful = json!({"kind": "feedback_target", "target_keys": ["mem.good"]});
-        apply_recall_trace_activation(
+        call_trace_act(
             &tx,
-            &[multi_loc.clone(), target_helpful.clone()],
+            "trc_multi",
             Some(&target_helpful),
             Some("helpful"),
             "2026-01-21T01:00:00Z",
@@ -178,9 +197,9 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
         .unwrap();
 
         let target_stale = json!({"kind": "feedback_target", "target_keys": ["mem.bad"]});
-        apply_recall_trace_activation(
+        call_trace_act(
             &tx,
-            &[multi_loc, target_stale.clone()],
+            "trc_multi",
             Some(&target_stale),
             Some("stale"),
             "2026-01-21T01:00:00Z",
@@ -204,4 +223,178 @@ fn commutative_two_component_decay_and_64d_bitmask_cover_all_branches() {
         (0.25, 0.25)
     );
     assert_eq!(upsert_activation_pulses("agent", "api", &json!({})), (1.60, 0.25));
+}
+
+#[test]
+fn locate_trace_skips_graph_rebuild_and_incremental_activation_patch_matches_full_rebuild() {
+    use kernel_core::models::EdgeKind;
+    use kernel_core::ops::{ActorRef, OpPayload};
+    use kernel_store::Store;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let actor = ActorRef {
+        kind: "agent".into(),
+        client: "test".into(),
+        session_id: None,
+    };
+
+    // Build 2 init routers (root.a, root.b) and 2 child leaves under root.a (leaf.a, leaf.b)
+    let ts_old = "2026-01-01T00:00:00Z".to_string();
+    let ts_now = chrono::Utc::now().to_rfc3339();
+    let mk_mem = |id: &str, key: &str, layer: &str, is_init: bool| OpPayload::MemoryUpsert {
+        id: id.into(),
+        key: key.into(),
+        name: key.into(),
+        title: key.into(),
+        layer: layer.into(),
+        status: "active".into(),
+        is_init,
+        freshness_profile: "conceptual".into(),
+        description: key.into(),
+        body: format!("{} body", key),
+        base_op_id: "".into(),
+        causality: None,
+        pattern_key: "".into(),
+        component: "".into(),
+        kind: "".into(),
+        stage: "".into(),
+        actionability: "".into(),
+        recurrence_count: 1,
+        last_updated_at: ts_old.clone(),
+        last_confirmed_at: None,
+        verification_status: "verified".into(),
+        provenance: json!({}),
+    };
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("personal"),
+            vec![
+                mk_mem("mem_root_a", "root.a", "abstract", true),
+                mk_mem("mem_root_b", "root.b", "abstract", true),
+                mk_mem("mem_leaf_a", "leaf.a", "detailed", false),
+                mk_mem("mem_leaf_b", "leaf.b", "detailed", false),
+                OpPayload::EdgeAdd {
+                    src_id: "mem_root_a".into(),
+                    kind: EdgeKind::LoadNext,
+                    dst_id: "mem_leaf_a".into(),
+                },
+                OpPayload::EdgeAdd {
+                    src_id: "mem_root_a".into(),
+                    kind: EdgeKind::LoadNext,
+                    dst_id: "mem_leaf_b".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // 1. A `locate` RecallTraceUpsert MUST NOT rebuild or clone MemoryGraph (exact same Arc pointer!)
+    let graph_before_locate = store.graph();
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("personal"),
+            vec![OpPayload::RecallTraceUpsert {
+                trace_id: "trc_loc_noop".into(),
+                session_id: None,
+                question: "find leaf".into(),
+                step: Some(json!({ "kind": "locate", "query": "leaf", "hits": ["leaf.a"] })),
+                outcome: None,
+                notes: None,
+                missing_target: None,
+                timestamp: ts_now.clone(),
+            }],
+        )
+        .unwrap();
+    let graph_after_locate = store.graph();
+    assert!(
+        Arc::ptr_eq(&graph_before_locate, &graph_after_locate),
+        "locate trace with no activation mutation must not rebuild MemoryGraph"
+    );
+
+    // 2. Activation pulse targeting a nonexistent key leaves MemoryGraph untouched
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("personal"),
+            vec![OpPayload::RecallTraceUpsert {
+                trace_id: "trc_missing_key".into(),
+                session_id: None,
+                question: "".into(),
+                step: Some(json!({ "kind": "get", "key": "ghost.missing" })),
+                outcome: None,
+                notes: None,
+                missing_target: None,
+                timestamp: ts_now.clone(),
+            }],
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&graph_after_locate, &store.graph()));
+
+    // 3. Boost `root.b` (init router) and `leaf.b` (child of root.a) via get + EvalCaseUpsert ->
+    //    incremental patch updates activation scores & re-sorts both `init_keys` and `root.a.load_next`!
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("personal"),
+            vec![
+                OpPayload::RecallTraceUpsert {
+                    trace_id: "trc_boost".into(),
+                    session_id: None,
+                    question: "".into(),
+                    step: Some(json!({ "kind": "get_batch", "keys": ["root.b", "leaf.b"] })),
+                    outcome: Some("helpful".into()),
+                    notes: None,
+                    missing_target: None,
+                    timestamp: ts_now.clone(),
+                },
+                OpPayload::EvalCaseUpsert {
+                    id: "evc_1".into(),
+                    case_id: "EVAL-1".into(),
+                    suite: "default".into(),
+                    case_type: "guardrail".into(),
+                    status: "active".into(),
+                    description: "".into(),
+                    question: "q".into(),
+                    active_answer_id: "ans_1".into(),
+                    current_answer: json!({"answer": "a"}),
+                    answer_history: json!([]),
+                    evidence: json!({"source_memory_ids": ["leaf.b"]}),
+                    diagnostics: json!({}),
+                    tags: vec![],
+                    timestamp: ts_now.clone(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let patched_graph = store.graph();
+    assert!(!Arc::ptr_eq(&graph_after_locate, &patched_graph));
+    assert_eq!(patched_graph.init_keys[0], "root.b");
+    assert_eq!(patched_graph.nodes_by_key["root.a"].load_next[0], "leaf.b");
+    assert!(patched_graph.nodes_by_key["leaf.b"].activation_score > 0.0);
+    assert_eq!(patched_graph.nodes_by_key["leaf.b"].citation_days, 1);
+
+    // Reopen Store to force full `MemoryGraph::build_from_db` and verify exact parity!
+    drop(store);
+    let reopened = Store::open(dir.path()).unwrap();
+    let rebuilt_graph = reopened.graph();
+    assert_eq!(patched_graph.init_keys, rebuilt_graph.init_keys);
+    assert_eq!(
+        patched_graph.nodes_by_key["root.a"].load_next,
+        rebuilt_graph.nodes_by_key["root.a"].load_next
+    );
+    assert_eq!(
+        patched_graph.nodes_by_key["leaf.b"].citation_days,
+        rebuilt_graph.nodes_by_key["leaf.b"].citation_days
+    );
+    assert!(
+        (patched_graph.nodes_by_key["leaf.b"].activation_score
+            - rebuilt_graph.nodes_by_key["leaf.b"].activation_score)
+            .abs()
+            < 0.01
+    );
 }

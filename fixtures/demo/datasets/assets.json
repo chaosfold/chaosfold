@@ -1,0 +1,51 @@
+[
+  {
+    "id": "ast_demo_bench",
+    "dataset_key": "latency_bench",
+    "uri": "data://ws/checkout-latency-v2/latency_bench",
+    "title": "Checkout Latency Benchmark",
+    "description": "Synthetic staging latency measurements across 4 rollout stages.",
+    "virtual_path": "Engineering/Benchmarks",
+    "when_to_use": "Stage-level p50/p99 latency and error rate benchmark table.",
+    "access_recipe": "SELECT stage, p50_ms, p99_ms, err_rate FROM ws_checkout_latency_v2__latency_bench",
+    "tags": [
+      "demo",
+      "benchmark"
+    ],
+    "role": "deliverable",
+    "workstream_id": "ws_demo_checkout_v2",
+    "workstream_slug": "checkout-latency-v2"
+  },
+  {
+    "id": "ast_demo_slo",
+    "dataset_key": "service_metrics",
+    "uri": "data://shared/ops/service_metrics",
+    "title": "Fleet Service SLO Metrics",
+    "description": "Cross-service p50/p99 latency, SLO targets, RPS, and error rates across 6 core services.",
+    "virtual_path": "Operations/Reliability",
+    "when_to_use": "Compare fleet-wide latency headroom and RPS across core services.",
+    "access_recipe": "SELECT service, p99_ms, slo_ms, rps FROM shared_ops__service_metrics",
+    "tags": [
+      "demo",
+      "slo"
+    ],
+    "role": "state"
+  },
+  {
+    "id": "ast_demo_canary",
+    "dataset_key": "canary_telemetry",
+    "uri": "data://shared/ops/canary_telemetry",
+    "title": "Canary Rollout Telemetry",
+    "description": "12-window synthetic canary traffic ramp tracking p50/p99 latency, RPS, and error rate.",
+    "virtual_path": "Release/Rollout",
+    "when_to_use": "Evaluate canary stability against 120ms p99 and 0.15% 5xx rollback gates.",
+    "access_recipe": "SELECT window, canary_pct, p99_ms, err_pct FROM shared_ops__canary_telemetry",
+    "tags": [
+      "demo",
+      "canary"
+    ],
+    "role": "deliverable",
+    "workstream_id": "ws_demo_checkout_v2",
+    "workstream_slug": "checkout-latency-v2"
+  }
+]

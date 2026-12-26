@@ -1,0 +1,73 @@
+[
+  {
+    "id": "rcp_demo_view",
+    "spec_key": "latency_overview",
+    "uri": "view://ws/checkout-latency-v2/latency_overview",
+    "title": "Checkout Latency Optimization Benchmarks",
+    "description": "Stage-by-stage p50/p99 latency and error rate across the synthetic acme-checkout rollout.",
+    "input_assets": [
+      "data://ws/checkout-latency-v2/latency_bench"
+    ],
+    "assertions": [
+      {
+        "id": "bench_non_empty",
+        "severity": "error"
+      },
+      {
+        "id": "p99_slo_met",
+        "severity": "error"
+      }
+    ],
+    "category": "Engineering/Benchmarks",
+    "workstream_id": "ws_demo_checkout_v2",
+    "workstream_slug": "checkout-latency-v2"
+  },
+  {
+    "id": "rcp_demo_slo_view",
+    "spec_key": "service_slo_overview",
+    "uri": "view://shared/ops/service_slo_overview",
+    "title": "Service Fleet SLO & Throughput Overview",
+    "description": "Cross-service p99 latency headroom and request throughput backed by shared Parquet telemetry.",
+    "input_assets": [
+      "data://shared/ops/service_metrics"
+    ],
+    "assertions": [
+      {
+        "id": "all_services_present",
+        "severity": "error"
+      },
+      {
+        "id": "zero_slo_breaches",
+        "severity": "error"
+      }
+    ],
+    "category": "Operations/Reliability"
+  },
+  {
+    "id": "rcp_demo_canary_view",
+    "spec_key": "canary_trend",
+    "uri": "view://shared/release/canary_trend",
+    "title": "Canary Ramp & Tail-Latency Trend",
+    "description": "12-window canary traffic progression validating p99 stabilization and 5xx auto-abort threshold.",
+    "input_assets": [
+      "data://shared/ops/canary_telemetry"
+    ],
+    "assertions": [
+      {
+        "id": "canary_windows",
+        "severity": "error"
+      },
+      {
+        "id": "canary_5xx_guard",
+        "severity": "error"
+      },
+      {
+        "id": "canary_p99_guard",
+        "severity": "error"
+      }
+    ],
+    "category": "Release/Rollout",
+    "workstream_id": "ws_demo_checkout_v2",
+    "workstream_slug": "checkout-latency-v2"
+  }
+]

@@ -11,277 +11,7 @@ import {
   resolveCellTone,
 } from './DynamicView';
 import { api } from '../lib/api';
-import type { ViewSnapshot, ViewSummary } from '../types';
-
-function makeViewSummary(overrides: Partial<ViewSummary> = {}): ViewSummary {
-  return {
-    id: 'rcp_1',
-    uri: 'view://shared/ops/slo_monitor',
-    shorthand: '@shared/ops/slo_monitor',
-    name: 'slo_monitor',
-    title: 'Service SLO Monitor',
-    description: 'Daily SLO radar',
-    mount: 'nav',
-    version: 2,
-    verification_status: 'verified',
-    health_status: 'passed',
-    fingerprint: 'fp_abc',
-    last_run_at: '2026-01-23T04:00:00Z',
-    last_run_status: 'passed#fp_abc',
-    input_assets: ['data://shared/ops/service_bounds'],
-    scope_id: 'personal',
-    revision: 'rev_2',
-    updated_at: '2026-01-23T04:00:00Z',
-    ...overrides,
-  };
-}
-
-function makeRichSnapshot(overrides: Partial<ViewSnapshot> = {}): ViewSnapshot {
-  return {
-    uri: 'view://shared/ops/slo_monitor',
-    title: 'Service SLO Monitor',
-    description: 'Cross-region SLO radar',
-    version: 2,
-    revision: 'rev_2',
-    fingerprint: 'fp_abc',
-    passed: true,
-    error_failures: 0,
-    warn_failures: 1,
-    input_versions: { v: 'v3', q: 'v9' },
-    generated_at: '2026-01-23T04:00:00Z',
-    spec: {
-      schema_v: 1,
-      title: 'Service SLO Monitor',
-      mount: 'nav',
-      inputs: { v: 'data://shared/ops/service_bounds', q: 'data://shared/ops/live_metrics' },
-      blocks: [
-        { id: 'health', type: 'assertion_banner', query: 'main', title: 'Monitor Health' },
-        { id: 'missing_q_banner', type: 'assertion_banner', query: 'ghost' },
-        {
-          id: 'kpis',
-          type: 'kpi_strip',
-          query: 'main',
-          items: [
-            { label: 'Below Target', agg: 'count_where', tone: 'emerald' },
-            { label: 'Plain Count', agg: 'count' },
-          ],
-        },
-        { id: 'missing_q_table', type: 'data_table', query: 'ghost', row_key: ['service'], columns: [{ key: 'service', label: 'T' }] },
-        {
-          id: 'grid',
-          type: 'data_table',
-          query: 'main',
-          title: 'Signals Grid',
-          row_key: ['service'],
-          default_sort: { column: 'vs_low_pct', dir: 'asc' },
-          filters: [
-            { column: 'signal', kind: 'pills', label: 'Signal' },
-            { column: 'region', kind: 'select', label: 'Region' },
-            { column: 'service', kind: 'search', label: 'Search', also_columns: ['name'] },
-          ],
-          columns: [
-            { key: 'service', label: 'Service', format: 'mono', align: 'left' },
-            { key: 'name', label: 'Owner', align: 'center' },
-            { key: 'p99_ms', label: 'P99 (ms)', format: 'number:2', align: 'right' },
-            {
-              key: 'vs_low_pct',
-              label: 'Vs Low',
-              format: 'percent:1',
-              align: 'right',
-              tone_rule: { lt: 0, tone: 'emerald', gt: 0.25, tone_hi: 'rose' },
-            },
-            {
-              key: 'signal',
-              label: 'Signal',
-              format: 'badge',
-              badge_map: {
-                BELOW_TARGET: { label: 'Below Target · Watch', tone: 'emerald' },
-              },
-            },
-            { key: 'as_of', label: 'Date', format: 'date' },
-            { key: 'metric_ts', label: 'Updated', format: 'datetime' },
-          ],
-        },
-        { id: 'missing_q_chart', type: 'chart', query: 'ghost', chart_type: 'bar', x_field: 'service', y_field: 'vs_low_pct' },
-        {
-          id: 'gap_chart',
-          type: 'chart',
-          query: 'main',
-          title: 'Latency Gap',
-          span: 1,
-          chart_type: 'bar',
-          x_field: 'service',
-          y_field: 'vs_low_pct',
-          color_by_sign: true,
-        },
-        {
-          id: 'composed_chart',
-          type: 'chart',
-          query: 'main',
-          title: 'Composed Signal Chart',
-          span: 1,
-          chart_type: 'composed',
-          x_field: 'service',
-          group_by: 'region',
-          layers: [{ kind: 'bar', y_field: 'p99_ms', color_by_sign: true }],
-          ref_lines_query: { query: 'levels', value_field: 'val', label_field: 'lbl' },
-          regions_query: { query: 'boxes', y_min_field: 'y0', y_max_field: 'y1', label_field: 'lbl' },
-          marginal_y: { query: 'dist', y_low_field: 'lo', y_high_field: 'hi', value_field: 'w' },
-        },
-      ],
-      detail_drawer: {
-        query: 'main',
-        title_column: 'name',
-        subtitle_column: 'service',
-        ref_link: { workstream_column: 'ws_slug', ref_id_column: 'ref_id' },
-        memory_key_column: 'memory_key',
-        actions: [
-          {
-            when: { column: 'signal', eq: 'BELOW_TARGET' },
-            kind: 'copy_prompt',
-            label: 'Copy Deep-Dive Prompt',
-            template: 'Review {{service}} at {{p99_ms}} (note={{missing_note}})',
-          },
-          {
-            kind: 'copy_prompt',
-            label: 'Copy Summary',
-            template: 'Summary {{service}}',
-          },
-        ],
-      },
-    },
-    queries: {
-      main: {
-        columns: ['service', 'name', 'region', 'p99_ms', 'vs_low_pct', 'signal', 'as_of', 'metric_ts', 'ws_slug', 'ref_id', 'memory_key'],
-        rows: [
-          {
-            service: 'SVC-A',
-            name: 'Gateway Inc',
-            region: 'US',
-            p99_ms: 145.0,
-            vs_low_pct: -0.12,
-            signal: 'BELOW_TARGET',
-            as_of: '2026-01-23T00:00:00Z',
-            metric_ts: '2026-01-23T03:50:00Z',
-            ws_slug: 'ops-ws',
-            ref_id: 'ref_svca',
-            memory_key: 'ops.gateway.runbook',
-          },
-          {
-            service: 'SVC-B',
-            name: 'AuthEdge Corp',
-            region: 'US',
-            p99_ms: 450.0,
-            vs_low_pct: 0.32,
-            signal: 'ABOVE_TARGET',
-            as_of: '2026-01-23',
-            metric_ts: '2026-01-23T03:50:00Z',
-            ws_slug: 'ops-ws',
-            ref_id: 'ref_broken',
-            memory_key: '',
-          },
-          {
-            service: 'SVC-C',
-            name: 'Apex Services',
-            region: 'EU',
-            p99_ms: null,
-            vs_low_pct: null,
-            signal: 'MISSING_METRIC',
-            as_of: null,
-            metric_ts: null,
-            ws_slug: null,
-            ref_id: null,
-            memory_key: null,
-          },
-          {
-            service: 'SVC-D',
-            name: 'SearchIndex Corp',
-            region: 'US',
-            p99_ms: 170.0,
-            vs_low_pct: 0.05,
-            signal: 'NOMINAL_ZONE',
-            as_of: '2026-01-23',
-            metric_ts: '2026-01-23T03:50:00Z',
-            ws_slug: null,
-            ref_id: null,
-            memory_key: null,
-          },
-        ],
-        total_rows: 10,
-        row_count: 4,
-        truncated: true,
-        assertions: [
-          {
-            id: 'auto_row_key_grid',
-            severity: 'error',
-            target: '__result',
-            rule_type: 'row_key_unique',
-            passed: true,
-            detail: 'unique across 4 rows',
-            observed: {},
-          },
-          {
-            id: 'metric_fresh',
-            label: 'Data freshness check',
-            description: 'Some metric series have not refreshed within 24 hours',
-            severity: 'warn',
-            target: '__result',
-            rule_type: 'freshness_max_hours',
-            passed: false,
-            detail: '1 missing timestamp',
-            observed: null,
-          },
-        ],
-        passed: true,
-        error_failures: 0,
-        warn_failures: 1,
-      },
-      levels: {
-        columns: ['region', 'val', 'lbl'],
-        rows: [
-          { region: 'US', val: 200, lbl: 'US Ref 200' },
-          { region: 'EU', val: 300, lbl: 'EU Ref 300' },
-        ],
-        total_rows: 2,
-        row_count: 2,
-        truncated: false,
-        assertions: [],
-        passed: true,
-        error_failures: 0,
-        warn_failures: 0,
-      },
-      boxes: {
-        columns: ['region', 'y0', 'y1', 'lbl'],
-        rows: [{ region: 'US', y0: 140, y1: 180, lbl: 'US Band' }],
-        total_rows: 1,
-        row_count: 1,
-        truncated: false,
-        assertions: [],
-        passed: true,
-        error_failures: 0,
-        warn_failures: 0,
-      },
-      dist: {
-        columns: ['region', 'lo', 'hi', 'w'],
-        rows: [{ region: 'US', lo: 140, hi: 180, w: 60 }],
-        total_rows: 1,
-        row_count: 1,
-        truncated: false,
-        assertions: [],
-        passed: true,
-        error_failures: 0,
-        warn_failures: 0,
-      },
-    },
-    block_kpis: {
-      kpis: [
-        { label: 'Below Target', value: 1, tone: 'emerald' },
-        { label: 'Plain Count', value: 4 },
-      ],
-    },
-    ...overrides,
-  };
-}
+import { makeRichSnapshot, makeViewSummary } from '../test/dataViews/dynamicViewFixtures';
 
 describe('DynamicView & DynamicViewCanvas', () => {
   beforeEach(() => {
@@ -559,128 +289,6 @@ describe('DynamicView & DynamicViewCanvas', () => {
     expect(runSpy).toHaveBeenCalled();
   });
 
-  it('preserves open drawer, active filters, and sort across SSE refreshTick while resetting on view switch', async () => {
-    let liveP99 = 145.0;
-    vi.spyOn(api, 'runView').mockImplementation(async (target) => {
-      if (target === 'view://shared/ops/second') {
-        const base = makeRichSnapshot({
-          uri: 'view://shared/ops/second',
-          title: 'Second Monitor',
-          spec: {
-            ...makeRichSnapshot().spec,
-            blocks: [
-              {
-                id: 'other_grid',
-                type: 'data_table',
-                query: 'main',
-                row_key: ['service'],
-                columns: [{ key: 'name', label: 'Owner' }],
-              },
-            ],
-            detail_drawer: {
-              query: 'main',
-              title_column: 'name',
-            },
-          },
-        });
-        return base;
-      }
-      const snap = makeRichSnapshot();
-      snap.queries.main.rows[0].p99_ms = liveP99;
-      return snap;
-    });
-    vi.spyOn(api, 'getWorkstreamRef').mockResolvedValue({
-      ref: {
-        id: 'ref_svca',
-        workstream_id: 'ws_1',
-        name: 'gateway-slo.md',
-        description: '',
-        kind: 'reference',
-        content_bytes: 10,
-        created_at: '2026-01-23T00:00:00Z',
-        updated_at: '2026-01-23T00:00:00Z',
-        content_md: ' SLO doc ',
-      },
-    });
-
-    const { rerender } = render(
-      <DynamicViewCanvas
-        targetUri="view://shared/ops/slo_monitor"
-        refreshTick={1}
-        onOpenMemory={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('145.00')).toBeInTheDocument();
-    });
-    expect(screen.getByText(/^Updated \d{4}-\d{2}-\d{2} \d{2}:\d{2}/)).toBeInTheDocument();
-
-    // Enter deep interactive state: search filter + custom sort + open DetailDrawer on SVC-A + switch composed chart group pill to EU
-    const searchInput = screen.getByRole('textbox', { name: 'Search' }) as HTMLInputElement;
-    fireEvent.change(searchInput, { target: { value: 'Gateway' } });
-    fireEvent.click(screen.getByRole('button', { name: 'P99 (ms)' }));
-    fireEvent.click(screen.getByText('Gateway Inc'));
-    const euGroupBtn = screen.getByRole('button', { name: 'EU', pressed: false });
-    fireEvent.click(euGroupBtn);
-    expect(screen.getByRole('button', { name: 'EU', pressed: true })).toBeInTheDocument();
-
-    await waitFor(() => {
-      expect(screen.getByLabelText('Row detail drawer')).toBeInTheDocument();
-    });
-
-    // Concurrent SSE refreshTick arrives with updated latency (145 -> 138.25)
-    liveP99 = 138.25;
-    rerender(
-      <DynamicViewCanvas
-        targetUri="view://shared/ops/slo_monitor"
-        refreshTick={2}
-        onOpenMemory={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getAllByText('138.25').length).toBeGreaterThanOrEqual(2);
-    });
-    // Interactive drawer, search filter, AND active chart group_by pill MUST survive SSE refreshTick!
-    expect(screen.getByLabelText('Row detail drawer')).toBeInTheDocument();
-    expect(searchInput.value).toBe('Gateway');
-    expect(screen.getByRole('button', { name: 'EU', pressed: true })).toBeInTheDocument();
-
-    // Contrast assertion: switching targetUri resets open drawer & filters!
-    // Also cover row disappearing from query snapshot on subsequent refresh (`?? null` fallback)
-    rerender(
-      <DynamicViewCanvas
-        targetUri="view://shared/ops/second"
-        refreshTick={2}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getByText('Second Monitor')).toBeInTheDocument();
-    });
-    expect(screen.queryByLabelText('Row detail drawer')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByText('Gateway Inc'));
-    expect(screen.getByLabelText('Row detail drawer')).toBeInTheDocument();
-
-    vi.spyOn(api, 'runView').mockResolvedValueOnce({
-      ...makeRichSnapshot({ updated_at: '2026-01-24T09:15:00Z' }),
-      uri: 'view://shared/ops/second',
-      queries: {},
-    });
-    rerender(
-      <DynamicViewCanvas
-        targetUri="view://shared/ops/second"
-        refreshTick={3}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.queryByLabelText('Row detail drawer')).not.toBeInTheDocument();
-    });
-  });
-
   it('renders error banner cleanly when runView rejects with Error or string', async () => {
     const runSpy = vi
       .spyOn(api, 'runView')
@@ -732,329 +340,103 @@ describe('DynamicView & DynamicViewCanvas', () => {
     }
   });
 
-  it('defaults to Recent flat newest-first across nav+ws views, switches to Smart Categories collapsible tree, filters by mount, and preserves state across SSE refreshTick', async () => {
-    const wsNewest = makeViewSummary({
-      id: 'rcp_ws_new',
-      uri: 'view://ws/perf-ws/bench_report',
-      shorthand: '@ws/bench_report',
-      title: 'Benchmark Report',
-      mount: 'ws',
-      category: 'Engineering/Benchmarks',
-      effective_category: 'Engineering/Benchmarks',
-      workstream_slug: 'perf-ws',
-      updated_at: '2026-01-29T12:00:00Z',
+  it('prevents cross-row stale ref flash (P2-07) and out-of-order listViews clobbering (P2-08)', async () => {
+    const v1 = makeViewSummary({
+      id: 'rcp_1',
+      uri: 'view://shared/ops/v1',
+      title: 'View One',
     });
-    const navOlder = makeViewSummary({
-      id: 'rcp_nav_old',
-      uri: 'view://shared/ops/slo_monitor',
-      shorthand: '@shared/ops/slo_monitor',
-      title: 'SLO Monitor',
-      mount: 'nav',
-      category: 'Operations/Reliability',
-      effective_category: 'Operations/Reliability',
-      workstream_slug: null,
-      updated_at: '2026-01-27T08:00:00Z',
-    });
-    const navUpdated = makeViewSummary({
-      ...navOlder,
-      version: 2,
-      title: 'SLO Monitor v2',
+    const v2 = makeViewSummary({
+      id: 'rcp_2',
+      uri: 'view://shared/ops/v2',
+      title: 'View Two',
     });
 
+    let resolveR1!: (v: { status: string; total: number; items: typeof v1[] }) => void;
+    let resolveR2!: (v: { status: string; total: number; items: typeof v1[] }) => void;
     const listSpy = vi
       .spyOn(api, 'listViews')
-      .mockResolvedValueOnce({ status: 'ok', total: 2, items: [navOlder, wsNewest] })
-      .mockResolvedValueOnce({ status: 'ok', total: 2, items: [navUpdated, wsNewest] });
-    vi.spyOn(api, 'runView').mockImplementation(async (uri) =>
-      makeRichSnapshot({
-        uri,
-        title: uri.includes('bench') ? 'Benchmark Report' : 'SLO Monitor',
-        spec: {
-          schema_v: 1,
-          mount: uri.includes('bench') ? 'ws' : 'nav',
-          category: uri.includes('bench') ? 'Engineering/Benchmarks' : 'Operations/Reliability',
-          inputs: { v: 'data://shared/ops/slo' },
-          blocks: [{ id: 'b1', type: 'assertion_banner', query: 'main' }],
-        },
-      })
-    );
-
-    const { rerender } = render(<DynamicView refreshTick={0} onOpenMemory={vi.fn()} />);
-
-    // 1. Default Recent mode loads scope=all (including mount: ws!) and orders newest-first
-    await waitFor(() => {
-      expect(screen.getByText('Views (2)')).toBeInTheDocument();
-    });
-    expect(listSpy).toHaveBeenCalledWith({ scope: 'all' });
-    expect(screen.getByRole('button', { name: 'Recent' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText('WS')).toBeInTheDocument();
-    expect(screen.getAllByText('Engineering / Benchmarks').length).toBeGreaterThanOrEqual(1);
-
-    const viewButtons = screen
-      .getAllByRole('button')
-      .filter((b) => /Benchmark Report|SLO Monitor/.test(b.textContent ?? ''));
-    expect(viewButtons[0].textContent).toContain('Benchmark Report');
-    expect(viewButtons[1].textContent).toContain('SLO Monitor');
-
-    // 2. Mount filter pills (`Nav`, `WS`, `All`) + empty filter message
-    fireEvent.click(screen.getByRole('button', { name: 'Nav (1)' }));
-    expect(screen.getByText('Views (1)')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'WS (1)' }));
-    expect(screen.getByText('Views (1)')).toBeInTheDocument();
-    fireEvent.change(screen.getByPlaceholderText('Filter views or categories…'), {
-      target: { value: 'does-not-exist' },
-    });
-    expect(screen.getByText('No views match the current filter.')).toBeInTheDocument();
-    fireEvent.change(screen.getByPlaceholderText('Filter views or categories…'), {
-      target: { value: '' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'All (2)' }));
-
-    // 3. Switch to Smart Categories hierarchical tree, collapse & re-expand folders
-    fireEvent.click(screen.getByRole('button', { name: 'Smart Categories' }));
-    expect(screen.getByRole('button', { name: 'Smart Categories' })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    );
-    const engFolder = screen.getByRole('button', { name: /Engineering\s*1/ });
-    expect(engFolder).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByRole('button', { name: /Benchmarks\s*1/ })).toBeInTheDocument();
-
-    // Collapse Engineering folder -> hides Benchmarks child & Benchmark Report card
-    fireEvent.click(engFolder);
-    expect(engFolder).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('button', { name: /Benchmarks\s*1/ })).not.toBeInTheDocument();
-
-    // 4. SSE refreshTick revalidates server data WITHOUT resetting Smart Categories mode, collapsed folder, or selection
-    rerender(<DynamicView refreshTick={1} onOpenMemory={vi.fn()} />);
-    await waitFor(() => {
-      expect(screen.getByText('SLO Monitor v2')).toBeInTheDocument();
-    });
-    expect(screen.getByRole('button', { name: 'Smart Categories' })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    );
-    expect(screen.getByRole('button', { name: /Engineering\s*1/ })).toHaveAttribute(
-      'aria-expanded',
-      'false'
-    );
-
-    // Re-expand Engineering folder & switch back to Recent
-    fireEvent.click(screen.getByRole('button', { name: /Engineering\s*1/ }));
-    expect(screen.getByRole('button', { name: /Benchmarks\s*1/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Recent' }));
-    expect(screen.getByRole('button', { name: 'Recent' })).toHaveAttribute('aria-pressed', 'true');
-  });
-
-  it('honors data_table default_collapsed, preserves user collapse/expand state across SSE refreshTick, and resets on targetUri switch', async () => {
-    let liveSecondaryVal = 'ALPHA-v1';
-    const buildCollapsibleSnap = (uri: string): ViewSnapshot =>
-      makeRichSnapshot({
-        uri,
-        title: uri.endsWith('/b') ? 'Second Collapsible View' : 'First Collapsible View',
-        spec: {
-          schema_v: 1,
-          mount: 'ws',
-          inputs: { d: 'data://ws/demo/d' },
-          blocks: [
-            {
-              id: 'tbl_open',
-              type: 'data_table',
-              query: 'primary',
-              title: 'Primary Table',
-              row_key: ['k'],
-              columns: [{ key: 'k', label: 'Key' }],
-            },
-            {
-              id: 'tbl_collapsed',
-              type: 'data_table',
-              query: 'secondary',
-              title: 'Secondary Detail',
-              default_collapsed: true,
-              row_key: ['k'],
-              filters: [{ column: 'k', kind: 'pills' }],
-              columns: [{ key: 'k', label: 'Detail Key' }],
-            },
-          ],
-        },
-        queries: {
-          primary: {
-            columns: ['k'],
-            rows: [{ k: 'PRIMARY_ROW' }],
-            total_rows: 1,
-            row_count: 1,
-            truncated: false,
-            assertions: [],
-            passed: true,
-            error_failures: 0,
-            warn_failures: 0,
-          },
-          secondary: {
-            columns: ['k'],
-            rows: [{ k: liveSecondaryVal }],
-            total_rows: 1,
-            row_count: 1,
-            truncated: false,
-            assertions: [],
-            passed: true,
-            error_failures: 0,
-            warn_failures: 0,
-          },
-        },
-      });
-
-    vi.spyOn(api, 'runView').mockImplementation(async (uri) => buildCollapsibleSnap(uri));
-
-    const { rerender } = render(
-      <DynamicViewCanvas
-        targetUri="view://ws/demo/a"
-        refreshTick={1}
-        onOpenMemory={vi.fn()}
-      />
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText('PRIMARY_ROW')).toBeInTheDocument();
-    });
-
-    const primaryToggle = screen.getByRole('button', { name: /Primary Table/ });
-    const secondaryToggle = screen.getByRole('button', { name: /Secondary Detail/ });
-    expect(primaryToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(secondaryToggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByText('ALPHA-v1')).not.toBeInTheDocument();
-
-    // Expand secondary table and collapse primary table
-    fireEvent.click(secondaryToggle);
-    fireEvent.click(primaryToggle);
-    expect(secondaryToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(primaryToggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getAllByText('ALPHA-v1').length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText('PRIMARY_ROW')).not.toBeInTheDocument();
-
-    // SSE refreshTick updates underlying data WITHOUT resetting collapse/expand toggles!
-    liveSecondaryVal = 'ALPHA-v2';
-    rerender(
-      <DynamicViewCanvas
-        targetUri="view://ws/demo/a"
-        refreshTick={2}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getAllByText('ALPHA-v2').length).toBeGreaterThanOrEqual(1);
-    });
-    expect(screen.getByRole('button', { name: /Secondary Detail/ })).toHaveAttribute(
-      'aria-expanded',
-      'true'
-    );
-    expect(screen.getByRole('button', { name: /Primary Table/ })).toHaveAttribute(
-      'aria-expanded',
-      'false'
-    );
-
-    // Contrast assertion: switching targetUri resets collapsedTables back to default_collapsed
-    rerender(
-      <DynamicViewCanvas
-        targetUri="view://ws/demo/b"
-        refreshTick={2}
-        onOpenMemory={vi.fn()}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getByText('Second Collapsible View')).toBeInTheDocument();
-    });
-    expect(screen.getByRole('button', { name: /Primary Table/ })).toHaveAttribute(
-      'aria-expanded',
-      'true'
-    );
-    expect(screen.getByRole('button', { name: /Secondary Detail/ })).toHaveAttribute(
-      'aria-expanded',
-      'false'
-    );
-  });
-
-  it('ignores stale runView resolve/reject and stale getWorkstreamRef responses after switching views', async () => {
-    let resolveViewA!: (s: ViewSnapshot) => void;
-    let rejectViewB!: (e: Error) => void;
-    const viewCSnap = makeRichSnapshot({ uri: 'view://shared/ops/c', title: 'Fresh View C' });
-    vi.spyOn(api, 'runView')
       .mockImplementationOnce(
         () =>
-          new Promise<ViewSnapshot>((res) => {
-            resolveViewA = res;
+          new Promise((r) => {
+            resolveR1 = r;
           })
       )
       .mockImplementationOnce(
         () =>
-          new Promise<ViewSnapshot>((_, rej) => {
-            rejectViewB = rej;
-          })
-      )
-      .mockResolvedValueOnce(viewCSnap);
-
-    let resolveRef1!: (r: Awaited<ReturnType<typeof api.getWorkstreamRef>>) => void;
-    let rejectRef2!: (e: Error) => void;
-    vi.spyOn(api, 'getWorkstreamRef')
-      .mockImplementationOnce(
-        () =>
-          new Promise((res) => {
-            resolveRef1 = res;
-          })
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((_, rej) => {
-            rejectRef2 = rej;
+          new Promise((r) => {
+            resolveR2 = r;
           })
       );
+    vi.spyOn(api, 'runView').mockResolvedValue(makeRichSnapshot());
 
-    const { rerender } = render(
-      <DynamicViewCanvas targetUri="view://shared/ops/a" refreshTick={0} onOpenMemory={vi.fn()} />
-    );
-    // Navigate A -> B -> C while A and B are still in-flight
-    rerender(
-      <DynamicViewCanvas targetUri="view://shared/ops/b" refreshTick={0} onOpenMemory={vi.fn()} />
-    );
-    rerender(
-      <DynamicViewCanvas targetUri="view://shared/ops/c" refreshTick={0} onOpenMemory={vi.fn()} />
-    );
-    await waitFor(() => {
-      expect(screen.getByText('Fresh View C')).toBeInTheDocument();
+    let resolveRefB!: (v: { ref: any }) => void;
+    vi.spyOn(api, 'getWorkstreamRef').mockImplementation(async (_ws, refId) => {
+      if (refId === 'ref_svca') {
+        return {
+          ref: {
+            id: 'ref_svca',
+            workstream_id: 'ws_1',
+            name: 'gateway-slo.md',
+            description: 'Row A doc',
+            kind: 'reference',
+            content_bytes: 64,
+            created_at: '2026-01-23T00:00:00Z',
+            updated_at: '2026-01-23T00:00:00Z',
+            content_md: '# Row A Exclusive Content',
+          },
+        };
+      }
+      return new Promise((r) => {
+        resolveRefB = r;
+      });
     });
 
-    // Late resolve for A and late reject for B must both be ignored!
-    resolveViewA(makeRichSnapshot({ uri: 'view://shared/ops/a', title: 'Stale View A' }));
-    rejectViewB(new Error('Stale View B error'));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(screen.getByText('Fresh View C')).toBeInTheDocument();
-    expect(screen.queryByText('Stale View A')).not.toBeInTheDocument();
-    expect(screen.queryByText('Stale View B error')).not.toBeInTheDocument();
+    const { rerender } = render(<DynamicView refreshTick={0} onOpenMemory={vi.fn()} />);
+    // Trigger second overlapping refresh before R1 resolves
+    rerender(<DynamicView refreshTick={1} onOpenMemory={vi.fn()} />);
+    expect(listSpy).toHaveBeenCalledTimes(2);
 
-    // Open drawer -> trigger SSE refresh -> close drawer -> late resolve/reject of ref requests ignored
+    // R2 resolves FIRST with [v1, v2]; user switches to View Two
+    resolveR2({ status: 'ok', total: 2, items: [v1, v2] });
+    await waitFor(() => {
+      expect(screen.getByText('View Two')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('View Two'));
+
+    // Stale R1 resolves AFTER with only [v1] -> MUST NOT clobber views or reset View Two selection!
+    resolveR1({ status: 'ok', total: 1, items: [v1] });
+    await waitFor(() => {
+      expect(screen.getByText('View Two')).toBeInTheDocument();
+    });
+
+    // P2-07: Open Row A (ref_svca loads), then click Row B (ref_svcb pending) -> Row A content disappears immediately!
+    await waitFor(() => {
+      expect(screen.getByText('Gateway Inc')).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByText('Gateway Inc'));
-    rerender(
-      <DynamicViewCanvas targetUri="view://shared/ops/c" refreshTick={1} onOpenMemory={vi.fn()} />
-    );
-    rerender(
-      <DynamicViewCanvas targetUri="view://shared/ops/d" refreshTick={1} onOpenMemory={vi.fn()} />
-    );
-    resolveRef1({
+    await waitFor(() => {
+      expect(screen.getByText('Row A Exclusive Content')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('AuthEdge Corp'));
+    expect(screen.queryByText('Row A Exclusive Content')).not.toBeInTheDocument();
+
+    resolveRefB({
       ref: {
-        id: 'ref_stale',
+        id: 'ref_svcb',
         workstream_id: 'ws_1',
-        name: 'stale.md',
-        description: '',
+        name: 'authedge-slo.md',
+        description: 'Row B doc',
         kind: 'reference',
-        content_bytes: 5,
+        content_bytes: 64,
         created_at: '2026-01-23T00:00:00Z',
         updated_at: '2026-01-23T00:00:00Z',
-        content_md: 'stale ref body',
+        content_md: '# Row B Loaded Content',
       },
     });
-    rejectRef2(new Error('stale ref err'));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(screen.queryByText('stale ref body')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Row B Loaded Content')).toBeInTheDocument();
+    });
   });
 });

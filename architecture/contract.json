@@ -1,0 +1,1195 @@
+{
+  "schema_version": 1,
+  "description": "Single machine-checked architecture constitution for Chaosfold. Verified by scripts/arch-guard.mjs using Cargo metadata, Clippy compiler diagnostics, syn AST, and TypeScript TypeChecker. Never weaken or add unjustified exceptions.",
+  "toolchain_envelope": {
+    "rustc_min_minor": "1.88",
+    "tested_rustc": "1.100.1",
+    "tested_clippy": "0.1.100",
+    "tested_node": "22+",
+    "tested_typescript": "5.9.3"
+  },
+  "packages": {
+    "active": {
+      "kernel-core": {
+        "kind": "prod",
+        "dir_rel": "crates/core",
+        "layer": "L0-foundation",
+        "role": "Domain models, HLC, OpLog wire types, bounded ZSTD codecs, atomic FS publisher, exhaustive SecretGuard."
+      },
+      "kernel-remote": {
+        "kind": "prod",
+        "dir_rel": "crates/remote",
+        "layer": "L0-remote",
+        "role": "Consolidated capability-gated OpenDAL + S3/FS remote object layer (sole owner of opendal)."
+      },
+      "kernel-store": {
+        "kind": "prod",
+        "dir_rel": "crates/store",
+        "layer": "L0-storage",
+        "role": "Control Plane WAL/OpLog, rebuildable SQLite index.db projection, chunked snapshots, algebraic merge, MemoryGraph, LiveSecurityBundle."
+      },
+      "kernel-sync": {
+        "kind": "prod",
+        "dir_rel": "crates/sync",
+        "layer": "L1-engine",
+        "role": "Control Plane sync protocol (push/pull/compaction/GC), encrypted bundles, Git & OpenDAL control-plane remotes."
+      },
+      "kernel-search": {
+        "kind": "prod",
+        "dir_rel": "crates/search",
+        "layer": "L1-engine",
+        "role": "Cross-entity FTS5/BM25/graph-activation locate and retrieval engine."
+      },
+      "kernel-data": {
+        "kind": "prod",
+        "dir_rel": "crates/data",
+        "layer": "L1-engine",
+        "role": "Managed Parquet ingestion, schema inference, and bounded DataFusion SQL query engine."
+      },
+      "kernel-app": {
+        "kind": "prod",
+        "dir_rel": "crates/app",
+        "layer": "L1-application",
+        "role": "HTTP-free control-plane application services owning all 8 mutable write boundaries (common CAS/guard/request, dataset, workstream/DAG, todo, knowledge, recipe/views, eval)."
+      },
+      "kernel-hooks": {
+        "kind": "prod",
+        "dir_rel": "crates/hooks",
+        "layer": "L1-edge",
+        "role": "Host coding-agent transcript parsers and hook formatters."
+      },
+      "kernel-uds": {
+        "kind": "prod",
+        "dir_rel": "crates/uds",
+        "layer": "L1-edge",
+        "role": "Local Unix domain socket client, daemon bootstrap, process flock, and log rotation."
+      },
+      "kernel-daemon": {
+        "kind": "prod",
+        "dir_rel": "crates/daemon",
+        "layer": "L2-runtime",
+        "role": "Axum HTTP/SSE control server, CAS write handlers, Data Plane orchestrator, Dream & Reflection workflows, pairing auth."
+      },
+      "kernel-cli": {
+        "kind": "prod",
+        "dir_rel": "crates/cli",
+        "layer": "L2-frontend",
+        "role": "User and agent CLI frontend, installer, self-updater, and daemon launcher."
+      },
+      "chaosfold-arch-check": {
+        "kind": "tooling",
+        "dir_rel": "tools/arch-check",
+        "layer": "tooling",
+        "role": "Build-time syn AST indexer for span-to-item ownership, module SCCs, lint-escape detection, and exhaustive dispatch auditing."
+      }
+    },
+    "planned": {}
+  },
+  "crate_edges": {
+    "target_allowed": {
+      "kernel-core": { "normal": [], "dev": [], "build": [] },
+      "kernel-remote": { "normal": ["kernel-core"], "dev": [], "build": [] },
+      "kernel-store": { "normal": ["kernel-core"], "dev": [], "build": [] },
+      "kernel-hooks": { "normal": ["kernel-core"], "dev": [], "build": [] },
+      "kernel-uds": { "normal": ["kernel-core"], "dev": [], "build": [] },
+      "kernel-data": { "normal": ["kernel-core"], "dev": [], "build": [] },
+      "kernel-app": { "normal": ["kernel-core", "kernel-store", "kernel-data"], "dev": [], "build": [] },
+      "kernel-search": { "normal": ["kernel-core", "kernel-store"], "dev": [], "build": [] },
+      "kernel-sync": { "normal": ["kernel-core", "kernel-remote", "kernel-store"], "dev": [], "build": [] },
+      "kernel-daemon": {
+        "normal": [
+          "kernel-core",
+          "kernel-remote",
+          "kernel-store",
+          "kernel-data",
+          "kernel-app",
+          "kernel-search",
+          "kernel-sync",
+          "kernel-hooks"
+        ],
+        "dev": ["kernel-uds"],
+        "build": []
+      },
+      "kernel-cli": {
+        "normal": [
+          "kernel-core",
+          "kernel-store",
+          "kernel-data",
+          "kernel-search",
+          "kernel-sync",
+          "kernel-hooks",
+          "kernel-uds",
+          "kernel-daemon"
+        ],
+        "dev": [],
+        "build": []
+      },
+      "chaosfold-arch-check": { "normal": [], "dev": [], "build": [] }
+    },
+    "temporary_edges": []
+  },
+  "exclusive_deps": {
+    "zstd": {
+      "owners": ["kernel-core"],
+      "temporary_owners": [],
+      "dev_allowed": ["kernel-store", "kernel-sync", "kernel-daemon"],
+      "reason": "Bounded ZSTD compression/decompression belongs strictly in kernel_core::limits."
+    },
+    "rusqlite": {
+      "owners": ["kernel-store"],
+      "temporary_owners": [],
+      "dev_allowed": ["kernel-search", "kernel-daemon"],
+      "reason": "SQLite projection ownership belongs strictly in kernel-store."
+    },
+    "opendal": {
+      "owners": ["kernel-remote"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "Remote object storage access belongs strictly in capability-gated kernel-remote."
+    },
+    "chacha20poly1305": {
+      "owners": ["kernel-sync"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "Authenticated payload encryption belongs strictly in kernel-sync::crypto."
+    },
+    "datafusion": {
+      "owners": ["kernel-data"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "Bounded Parquet SQL execution belongs strictly in kernel-data."
+    },
+    "axum": {
+      "owners": ["kernel-daemon"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "HTTP/SSE transport belongs strictly in kernel-daemon."
+    },
+    "flate2": {
+      "owners": ["kernel-daemon"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "HTTP gzip response/export compression belongs strictly in kernel-daemon."
+    }
+  },
+  "layer_forbidden_deps": {
+    "L1-application": {
+      "deps": [
+        "actix-web",
+        "axum",
+        "axum-core",
+        "http",
+        "http-body",
+        "hyper",
+        "hyper-util",
+        "poem",
+        "reqwest",
+        "rocket",
+        "salvo",
+        "tower",
+        "tower-http",
+        "ureq",
+        "warp",
+        "opendal",
+        "rusqlite",
+        "chacha20poly1305",
+        "flate2"
+      ],
+      "reason": "L1-application crates (kernel-app) must remain strictly HTTP-free, transport-free, SQLite-free, OpenDAL-free, and crypto-free."
+    }
+  },
+  "capability_ops": {
+    "ARCH-E010": {
+      "title": "Durable File Publish / Replace",
+      "sole_owner": "crates/core/src/atomic_fs.rs (atomic_write_bytes / atomic_write_bytes_secure)",
+      "replacement": "Use kernel_core::atomic_fs::atomic_write_bytes or atomic_write_bytes_secure instead of raw fs::rename/copy/hard_link.",
+      "clippy_methods": [
+        "std::fs::rename",
+        "std::fs::copy",
+        "std::fs::hard_link",
+        "tokio::fs::rename",
+        "tokio::fs::copy",
+        "tokio::fs::hard_link"
+      ],
+      "owners": [
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::atomic_write_bytes_inner",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority for durable atomic file publishing (tmp + sync_all + rename + sync_parent_dir)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::rebuild_preserving_machine_local_state",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "SQLite projection DB swap followed by atomic_fs::sync_parent_dir."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::activate_and_swap_shadow_db",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Shadow SQLite DB swap followed by atomic_fs::sync_parent_dir."
+        }
+      ],
+      "classified_ephemeral_owners": [
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::open_daemon_log_files",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Machine-local daemon stderr/stdout log rotation."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/analytical/hydrate.rs",
+          "item": "kernel_daemon::analytical::hydrate::stage_cached_file_or_bytes",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Machine-local read-only analytical cache staging publish."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/analytical/hydrate.rs",
+          "item": "kernel_daemon::analytical::hydrate::stage_cached_file_or_bytes",
+          "callee": "std::fs::hard_link",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Zero-copy hard link from verified content-addressed local cache."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/data_handlers/materialize.rs",
+          "item": "kernel_daemon::data_handlers::materialize::stage_readonly_view_file",
+          "callee": "std::fs::copy",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Machine-local read-only view file materialization staging."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/data_handlers/materialize.rs",
+          "item": "kernel_daemon::data_handlers::materialize::stage_readonly_view_file",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Machine-local read-only view file materialization publish."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/hydrated_cache.rs",
+          "item": "kernel_daemon::hydrated_cache::HydratedCacheManager::get_or_fetch_boxed",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Machine-local hydrated blob cache atomic publish."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/updater/install_ops.rs",
+          "item": "kernel_cli::updater::install_ops::install_single_binary",
+          "callee": "std::fs::copy",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Self-updater binary staging copy before atomic executable swap."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/updater/install_ops.rs",
+          "item": "kernel_cli::updater::install_ops::install_single_binary",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Self-updater executable atomic replacement."
+        }
+      ],
+      "legacy_sites": []
+    },
+    "ARCH-E011": {
+      "title": "Direct File Write / Create / OpenOptions",
+      "sole_owner": "crates/core/src/atomic_fs.rs (durable files), crates/store/src/oplog/ (WAL), crates/uds/src/lib.rs & crates/daemon/src/lib.rs (flocks)",
+      "replacement": "Use kernel_core::atomic_fs::atomic_write_bytes or atomic_write_bytes_secure instead of direct fs::write / File::create / OpenOptions::new.",
+      "clippy_methods": [
+        "std::fs::write",
+        "std::fs::File::create",
+        "std::fs::File::create_new",
+        "std::fs::File::options",
+        "std::fs::OpenOptions::new",
+        "tokio::fs::write",
+        "tokio::fs::File::create",
+        "tokio::fs::File::create_new",
+        "tokio::fs::File::options",
+        "tokio::fs::OpenOptions::new"
+      ],
+      "owners": [
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::atomic_write_bytes_inner",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Atomic publisher temp-file creation with explicit permissions."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/oplog/wal.rs",
+          "item": "kernel_store::oplog::wal::recover_and_read_wal",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 2,
+          "target_cfg": "any",
+          "purpose": "Append-only WAL crash recovery open and trailing partial-frame truncation."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/oplog/mod.rs",
+          "item": "kernel_store::oplog::OpLogManager::append_wal_line",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Append-only WAL frame writer with fsync."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/oplog/mod.rs",
+          "item": "kernel_store::oplog::OpLogManager::seal_wal_multi",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "WAL reset/truncation after durable segment sealing."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::acquire_storage_writer_lock",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Exclusive per-memory_dir OS file lock (flock) preventing concurrent writers across distinct global homes."
+        },
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::UdsClient::ensure_daemon_running_with_expected",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Daemon auto-start coordination lock file."
+        },
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::open_daemon_log_files",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Append-mode daemon stdout/stderr log file open."
+        },
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::try_acquire_instance_lock",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Exclusive OS flock lock file open."
+        },
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::is_instance_lock_held",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Non-blocking OS flock liveness probe."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/lib.rs",
+          "item": "kernel_daemon::acquire_daemon_instance_lock",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Daemon singleton OS flock acquisition."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/updater/install_ops.rs",
+          "item": "kernel_cli::updater::install_ops::open_daemon_stdio",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Append-mode daemon log stdio open during self-update restart."
+        }
+      ],
+      "classified_ephemeral_owners": [
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/build.rs",
+          "item": "kernel_daemon::build_script::main",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Cargo build script emitting $OUT_DIR/embedded_ui.rs."
+        },
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/skill_bundle/materialize.rs",
+          "item": "kernel_core::skill_bundle::materialize::sync_bundle_manifest",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Rebuildable local skill bundle manifest cache write."
+        },
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/skill_bundle/materialize.rs",
+          "item": "kernel_core::skill_bundle::materialize::materialize_skill_bundle",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Rebuildable local skill bundle asset extraction."
+        },
+        {
+          "package": "kernel-sync",
+          "file": "crates/sync/src/git_remote.rs",
+          "item": "kernel_sync::git_remote::<GitControlPlaneRemote as ControlPlaneRemote>::push_segments",
+          "callee": "std::fs::write",
+          "expected_sites": 2,
+          "target_cfg": "any",
+          "purpose": "Git working-tree staging inside locked sync repo before git commit."
+        },
+        {
+          "package": "kernel-sync",
+          "file": "crates/sync/src/git_remote.rs",
+          "item": "kernel_sync::git_remote::GitControlPlaneRemote::write_compaction_snapshot_files",
+          "callee": "std::fs::write",
+          "expected_sites": 4,
+          "target_cfg": "any",
+          "purpose": "Git working-tree compaction snapshot staging before git commit."
+        },
+        {
+          "package": "kernel-data",
+          "file": "crates/data/src/ingest.rs",
+          "item": "kernel_data::ingest::ingest_tabular_with_decimal_schema",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Temp scratch staging for DataFusion CSV/JSON to Parquet conversion."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/analytical/hydrate.rs",
+          "item": "kernel_daemon::analytical::hydrate::stage_cached_file_or_bytes",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Temp cache file staging before rename in analytical hydrator."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/analytical/materialize.rs",
+          "item": "kernel_daemon::analytical::materialize::stage_materialized_parquet",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Temp Parquet staging prior to content-addressed publication."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/hydrated_cache.rs",
+          "item": "kernel_daemon::hydrated_cache::HydratedCacheManager::get_or_fetch_boxed",
+          "callee": "tokio::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Async temp blob staging inside hydrated cache before rename."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/lib.rs",
+          "item": "kernel_daemon::run_daemon_inner",
+          "callee": "std::fs::write",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Ephemeral daemon PID/port discovery hint file (flock is authoritative)."
+        }
+      ],
+      "legacy_sites": []
+    },
+    "ARCH-E013": {
+      "title": "Direct SQLite Connection Opening",
+      "sole_owner": "crates/store/src/store/ (Store::open_with_layout / open_read_conn / shadow_db)",
+      "replacement": "Use kernel_store::Store APIs instead of calling rusqlite::Connection::open* directly.",
+      "clippy_methods": [
+        "rusqlite::Connection::open",
+        "rusqlite::Connection::open_with_flags",
+        "rusqlite::Connection::open_with_flags_and_vfs",
+        "rusqlite::Connection::open_in_memory",
+        "rusqlite::Connection::open_in_memory_with_flags",
+        "rusqlite::Connection::open_in_memory_with_flags_and_vfs"
+      ],
+      "owners": [
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/compaction.rs",
+          "item": "kernel_store::store::compaction::Store::doctor_verify",
+          "callee": "rusqlite::Connection::open_in_memory",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "In-memory replay verification DB for Store::doctor_verify."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::open_readable_previous_index",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Read previous index.db during schema rebuild machine-local preservation."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::build_preserved_shadow_index",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Construct shadow index.db during preserved rebuild."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::rebuild_preserving_machine_local_state",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 2,
+          "target_cfg": "any",
+          "purpose": "Open newly swapped index.db and fallback recovery handle."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::prepare_index_connection",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Primary Store index.db writable connection opener."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open.rs",
+          "item": "kernel_store::store::open::inspect_existing_index_db",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Inspect existing index.db schema and integrity before startup."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::copy_machine_local_tables",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Open shadow DB to copy machine-local state tables."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::activate_and_swap_shadow_db",
+          "callee": "rusqlite::Connection::open_in_memory",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Temporary in-memory placeholder connection during index.db swap."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::activate_and_swap_shadow_db",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "expected_sites_windows": 2,
+          "target_cfg": "any",
+          "purpose": "Reopen live index.db after shadow swap (plus Windows rollback branch)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::build_shadow_merge_db",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Open shadow SQLite DB for multi-replica snapshot merge."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/shadow_db.rs",
+          "item": "kernel_store::store::shadow_db::build_shadow_restore_db",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Open shadow SQLite DB for snapshot restore."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/mod.rs",
+          "item": "kernel_store::store::Store::open_read_conn",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Open read-only query connection for index.db."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/external_vscdb.rs",
+          "item": "kernel_store::external_vscdb::visit_cursor_composer_headers",
+          "callee": "rusqlite::Connection::open_with_flags",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Read-only streaming external Cursor IDE state.vscdb importer isolated inside kernel-store."
+        }
+      ],
+      "classified_ephemeral_owners": [],
+      "legacy_sites": []
+    },
+    "ARCH-E014": {
+      "title": "Direct Unbounded ZSTD Codecs",
+      "sole_owner": "crates/core/src/limits.rs (zstd_encode_bounded / zstd_decode_bounded)",
+      "replacement": "Use kernel_core::limits::zstd_encode_bounded or zstd_decode_bounded; never invoke raw zstd codecs.",
+      "clippy_methods": [
+        "zstd::encode_all",
+        "zstd::decode_all",
+        "zstd::stream::encode_all",
+        "zstd::stream::decode_all",
+        "zstd::stream::copy_encode",
+        "zstd::stream::copy_decode",
+        "zstd::stream::read::Decoder::new",
+        "zstd::stream::write::Encoder::new",
+        "zstd::bulk::compress",
+        "zstd::bulk::decompress",
+        "zstd::bulk::Compressor::new",
+        "zstd::bulk::Decompressor::new"
+      ],
+      "owners": [
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/limits.rs",
+          "item": "kernel_core::limits::zstd_encode_bounded",
+          "callee": "zstd::stream::encode_all",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority for bounded ZSTD encoding."
+        },
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/limits.rs",
+          "item": "kernel_core::limits::zstd_decode_bounded",
+          "callee": "zstd::stream::read::Decoder::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority for bounded ZSTD decoding with decompression-bomb cap."
+        }
+      ],
+      "classified_ephemeral_owners": [],
+      "legacy_sites": []
+    },
+    "ARCH-E015": {
+      "title": "Direct OpenDAL Operator Construction & Unrestricted Data Plane Resolution",
+      "sole_owner": "crates/remote/src/config.rs (build_hardened_fs_operator / build_s3_operator) & crates/daemon/src/data_plane/config.rs (resolve_data_plane)",
+      "replacement": "Use capability-gated handles (ControlPlaneObjectStore, ReadDataPlane, TableUploadDataPlane, ReadOnlyCloudAsset) instead of raw opendal::Operator constructors or unrestricted resolve_data_plane.",
+      "clippy_methods": [
+        "opendal::Operator::new",
+        "opendal::Operator::via_iter",
+        "opendal::Operator::from_iter",
+        "opendal::Operator::from_config",
+        "opendal::Operator::from_map",
+        "opendal::Operator::via_map",
+        "kernel_remote::data_plane::resolve_data_plane"
+      ],
+      "owners": [
+        {
+          "package": "kernel-remote",
+          "file": "crates/remote/src/config.rs",
+          "item": "kernel_remote::config::build_hardened_fs_operator",
+          "callee": "opendal::Operator::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Sole hardened local filesystem OpenDAL operator builder with mountpoint/sentinel fail-closed guards."
+        },
+        {
+          "package": "kernel-remote",
+          "file": "crates/remote/src/config.rs",
+          "item": "kernel_remote::config::build_s3_operator",
+          "callee": "opendal::Operator::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Sole S3/R2 OpenDAL operator builder across Control Plane, Data Plane, and ReadOnlyCloudAsset."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/data_plane/config.rs",
+          "item": "kernel_daemon::data_plane::config::resolve_data_plane",
+          "callee": "kernel_remote::data_plane::resolve_data_plane",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Sole daemon entry point resolving writable DataPlaneObjectStore (confines writes to data_plane::*)."
+        }
+      ],
+      "classified_ephemeral_owners": [],
+      "legacy_sites": []
+    }
+  },
+  "allowed_include_macros": [
+    {
+      "package": "kernel-daemon",
+      "file": "crates/daemon/src/ui.rs",
+      "item_path": "kernel_daemon::ui",
+      "tokens": "concat ! (env ! (\"OUT_DIR\") , \"/embedded_ui.rs\")",
+      "expected_count": 1,
+      "purpose": "Embed build.rs-generated web-ui/dist static asset table."
+    }
+  ],
+  "closed_variant_factories": {
+    "OpPayload::AssetUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::AssetUpsert Construction",
+      "sole_owner": "crates/store/src/dataset/command.rs & command_publications.rs (DatasetCommand) + designated non-dataset asset factories",
+      "replacement": "Route managed-dataset, metadata, lifecycle, verification, and Data Plane location writes through kernel_store::dataset::{DatasetCommand, compile_dataset_command, build_dataset_upsert_op}.",
+      "allowed_factories": [
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/dataset/command.rs",
+          "item": "kernel_store::dataset::command::clone_existing_op",
+          "expected_sites": 1,
+          "purpose": "Sole managed-dataset Describe/SetLifecycle/RecordVerification/Acknowledge factory (DatasetCommand)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/dataset/command_publications.rs",
+          "item": "kernel_store::dataset::command_publications::compile_versioned_location_update",
+          "expected_sites": 1,
+          "purpose": "Sole versioned Data Plane location update factory (DatasetCommand::UpdateLocation)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/dataset/command_publications.rs",
+          "item": "kernel_store::dataset::command_publications::compile_publish",
+          "expected_sites": 1,
+          "purpose": "Sole managed dataset Publish factory (DatasetCommand::Publish)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/dataset/command_publications.rs",
+          "item": "kernel_store::dataset::command_publications::compile_promote",
+          "expected_sites": 1,
+          "purpose": "Sole conflict-branch Promote factory (DatasetCommand::Promote)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/vault_import/skills.rs",
+          "item": "kernel_store::vault_import::skills::build_skill_asset_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Non-dataset skill bundle vault import factory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/handlers/asset_register.rs",
+          "item": "kernel_daemon::handlers::asset_register::build_register_ops",
+          "expected_sites": 1,
+          "purpose": "External/reference asset registration factory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/handlers/asset_refresh.rs",
+          "item": "kernel_daemon::handlers::asset_refresh::build_cached_skill_refresh_op",
+          "expected_sites": 1,
+          "purpose": "Non-dataset cached skill bundle refresh factory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/handlers/asset_refresh.rs",
+          "item": "kernel_daemon::handlers::asset_refresh::build_probe_refresh_op",
+          "expected_sites": 1,
+          "purpose": "External/reference asset probe refresh factory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/skill_handlers/save.rs",
+          "item": "kernel_daemon::skill_handlers::save::build_skill_asset_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Non-dataset skill bundle save factory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/skill_handlers/actions.rs",
+          "item": "kernel_daemon::skill_handlers::actions::build_push_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Non-dataset skill bundle push factory."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/assets.rs",
+          "item": "kernel_cli::demo::assets::build_dataset_asset_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed dataset fixture factory."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/assets.rs",
+          "item": "kernel_cli::demo::assets::build_skill_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed skill fixture factory."
+        }
+      ]
+    },
+    "OpPayload::WorkstreamUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::WorkstreamUpsert Construction",
+      "sole_owner": "crates/app/src/workstream/ops.rs (kernel-app workstream domain) + demo seed fixture",
+      "replacement": "Route Workstream writes through kernel_app::workstream::{upsert_workstream, add_ref_or_compact_workstream, build_ws_cautions_update_op}.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::build_ws_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Primary workstream create/update/pin/unpin op factory."
+        },
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::build_compact_ws_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Workstream compaction summary update op factory."
+        },
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::build_reopen_closed_workstream_op",
+          "expected_sites": 1,
+          "purpose": "Atomic workstream reopen factory when a live todo attaches."
+        },
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::build_ws_cautions_update_op",
+          "expected_sites": 1,
+          "purpose": "Normalized cautions update op factory for reflection apply."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/workstreams.rs",
+          "item": "kernel_cli::demo::workstreams::build_workstream_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed workstream fixture factory."
+        }
+      ]
+    },
+    "OpPayload::TodoUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::TodoUpsert Construction",
+      "sole_owner": "crates/app/src/todo/mutation.rs & crates/app/src/workstream/ops.rs + demo seed fixture",
+      "replacement": "Route Todo writes through kernel_app::todo::upsert_todo or kernel_app::workstream::upsert_workstream.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/todo/mutation.rs",
+          "item": "kernel_app::todo::mutation::build_todo_upsert_ops",
+          "expected_sites": 1,
+          "purpose": "Primary todo create/update op factory."
+        },
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::append_ws_todo_cascade_ops",
+          "expected_sites": 1,
+          "purpose": "Workstream close/scope-migration todo cascade factory."
+        },
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/workstream/ops.rs",
+          "item": "kernel_app::workstream::ops::append_parent_todo_sync_op",
+          "expected_sites": 1,
+          "purpose": "Child workstream close parent-todo completion sync factory."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/workstreams.rs",
+          "item": "kernel_cli::demo::workstreams::build_todo_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed todo fixture factory."
+        }
+      ]
+    },
+    "OpPayload::MemoryUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::MemoryUpsert Construction",
+      "sole_owner": "crates/app/src/knowledge/memory_ops.rs (kernel-app knowledge domain) + vault import & demo fixtures",
+      "replacement": "Route Memory writes through kernel_app::knowledge::{upsert_memory, rebalance_memories, build_memory_upsert_op} with explicit MemoryWriteIntent.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/knowledge/memory_ops.rs",
+          "item": "kernel_app::knowledge::memory_ops::build_memory_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Sole application/daemon MemoryUpsert factory enforcing MemoryWriteIntent and canonical key/id anchoring."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/vault_import/plan.rs",
+          "item": "kernel_store::vault_import::plan::plan_router_ops",
+          "expected_sites": 1,
+          "purpose": "Vault import router memory factory with causal base_op_id and checked CAS."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/vault_import/plan.rs",
+          "item": "kernel_store::vault_import::plan::push_note_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Vault import note memory factory with causal base_op_id and checked CAS."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/graph.rs",
+          "item": "kernel_cli::demo::graph::build_memory_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed memory fixture factory."
+        }
+      ]
+    },
+    "OpPayload::LearningUpdateStatus": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::LearningUpdateStatus Construction",
+      "sole_owner": "crates/app/src/knowledge/learning.rs (kernel-app knowledge domain)",
+      "replacement": "Route Learning status transitions through kernel_app::knowledge::{build_conditional_learning_status_op, update_learning_status, archive_learnings_batch}.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/knowledge/learning.rs",
+          "item": "kernel_app::knowledge::learning::make_learning_status_op",
+          "expected_sites": 1,
+          "purpose": "Sole workspace LearningUpdateStatus factory paired with RevisionTarget::LearningState CAS."
+        }
+      ]
+    },
+    "OpPayload::DailyNoteUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::DailyNoteUpsert Construction",
+      "sole_owner": "crates/app/src/knowledge/daily.rs (kernel-app knowledge domain) + demo fixture",
+      "replacement": "Route Daily Note writes through kernel_app::knowledge::upsert_daily_note.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/knowledge/daily.rs",
+          "item": "kernel_app::knowledge::daily::build_daily_note_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Sole application/daemon DailyNoteUpsert factory enforcing SecretGuard and RevisionTarget::DailyNote CAS."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/graph.rs",
+          "item": "kernel_cli::demo::graph::build_daily_note_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed daily note fixture factory."
+        }
+      ]
+    },
+    "OpPayload::RecipeUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::RecipeUpsert Construction",
+      "sole_owner": "crates/app/src/recipe/ops.rs (kernel-app recipe domain) + demo fixture",
+      "replacement": "Route SQL recipe and Dynamic View writes through kernel_app::recipe::{save_sql_recipe, build_linked_recipe_materialize_fragment, commit_view_put, classify_views, commit_view_lifecycle}.",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/recipe/ops.rs",
+          "item": "kernel_app::recipe::ops::build_recipe_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Sole application/daemon RecipeUpsert factory unifying view:// protection and pre-validation CAS."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/assets.rs",
+          "item": "kernel_cli::demo::assets::build_view_op",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed view recipe fixture factory."
+        }
+      ]
+    },
+    "OpPayload::EvalCaseUpsert": {
+      "rule": "ARCH-E028",
+      "title": "Closed OpPayload::EvalCaseUpsert Construction",
+      "sole_owner": "crates/app/src/eval/mutation.rs (kernel-app eval domain) + demo fixture",
+      "replacement": "Route Eval Case record/update writes through kernel_app::eval::record_or_update_eval_case (or kernel_daemon::eval_app for offline CLI).",
+      "allowed_factories": [
+        {
+          "package": "kernel-app",
+          "file": "crates/app/src/eval/mutation.rs",
+          "item": "kernel_app::eval::mutation::build_eval_upsert_op",
+          "expected_sites": 1,
+          "purpose": "Sole application/daemon/CLI EvalCaseUpsert factory enforcing SecretGuard, answer history, and RevisionTarget::EvalCase CAS."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/demo/quality.rs",
+          "item": "kernel_cli::demo::quality::push_eval_ops",
+          "expected_sites": 1,
+          "purpose": "Deterministic demo seed eval case fixture factory."
+        }
+      ]
+    }
+  },
+  "module_graph_baseline": {
+    "max_unresolved_refs": 0,
+    "cyclic_edges": {
+      "kernel-cli": [
+        "kernel-cli::commands -> demo",
+        "kernel-cli::demo -> commands"
+      ],
+      "kernel-daemon": [
+        "kernel-daemon::analytical -> data_handlers",
+        "kernel-daemon::analytical -> data_plane",
+        "kernel-daemon::analytical -> state",
+        "kernel-daemon::asset_store -> analytical",
+        "kernel-daemon::asset_store -> data_handlers",
+        "kernel-daemon::asset_store -> data_plane",
+        "kernel-daemon::asset_store -> handlers",
+        "kernel-daemon::asset_store -> state",
+        "kernel-daemon::auto_dream -> dream",
+        "kernel-daemon::auto_dream -> state",
+        "kernel-daemon::daily_handlers -> handlers",
+        "kernel-daemon::daily_handlers -> state",
+        "kernel-daemon::data_handlers -> analytical",
+        "kernel-daemon::data_handlers -> asset_store",
+        "kernel-daemon::data_handlers -> data_plane",
+        "kernel-daemon::data_handlers -> handlers",
+        "kernel-daemon::data_handlers -> state",
+        "kernel-daemon::data_handlers -> view_handlers",
+        "kernel-daemon::data_plane -> handlers",
+        "kernel-daemon::dream -> auto_dream",
+        "kernel-daemon::dream -> reflection",
+        "kernel-daemon::dream -> state",
+        "kernel-daemon::dream -> view_handlers",
+        "kernel-daemon::handlers -> analytical",
+        "kernel-daemon::handlers -> asset_store",
+        "kernel-daemon::handlers -> auto_dream",
+        "kernel-daemon::handlers -> daily_handlers",
+        "kernel-daemon::handlers -> data_handlers",
+        "kernel-daemon::handlers -> data_plane",
+        "kernel-daemon::handlers -> dream",
+        "kernel-daemon::handlers -> reflection",
+        "kernel-daemon::handlers -> security",
+        "kernel-daemon::handlers -> state",
+        "kernel-daemon::handlers -> view_handlers",
+        "kernel-daemon::reflection -> state",
+        "kernel-daemon::security -> state",
+        "kernel-daemon::state -> data_plane",
+        "kernel-daemon::view_handlers -> data_handlers",
+        "kernel-daemon::view_handlers -> data_plane",
+        "kernel-daemon::view_handlers -> handlers",
+        "kernel-daemon::view_handlers -> security",
+        "kernel-daemon::view_handlers -> state"
+      ],
+      "kernel-store": [
+        "kernel-store::apply -> oplog",
+        "kernel-store::apply -> store",
+        "kernel-store::daily -> store",
+        "kernel-store::frontier -> oplog",
+        "kernel-store::frontier -> snapshot",
+        "kernel-store::oplog -> frontier",
+        "kernel-store::oplog -> snapshot",
+        "kernel-store::replay_guard -> snapshot",
+        "kernel-store::snapshot -> apply",
+        "kernel-store::store -> apply",
+        "kernel-store::store -> daily",
+        "kernel-store::store -> frontier",
+        "kernel-store::store -> oplog",
+        "kernel-store::store -> replay_guard",
+        "kernel-store::store -> snapshot"
+      ]
+    }
+  },
+  "webui_boundaries": {
+    "layer_order": ["types", "lib", "api", "components", "app"],
+    "file_classification": {
+      "types": ["web-ui/src/types.ts", "web-ui/src/types/**"],
+      "lib": ["web-ui/src/branding.ts", "web-ui/src/lib/*.ts"],
+      "api": ["web-ui/src/lib/api.ts", "web-ui/src/lib/api/**"],
+      "components": ["web-ui/src/components/**"],
+      "app": ["web-ui/src/App.tsx", "web-ui/src/main.tsx", "web-ui/src/app/**"]
+    },
+    "fetch_owners": [
+      "web-ui/src/lib/api/client.ts",
+      "web-ui/src/lib/api/dataApi.ts"
+    ],
+    "sse_owners": [
+      "web-ui/src/lib/api/events.ts"
+    ],
+    "api_barrel": "web-ui/src/lib/api.ts",
+    "api_internal_prefix": "web-ui/src/lib/api/",
+    "raw_api_owners": [
+      "web-ui/src/app/useDaemonSession.ts",
+      "web-ui/src/components/assets/useAssetCatalog.ts",
+      "web-ui/src/components/assets/useAssetDataCard.ts",
+      "web-ui/src/components/assets/useAssetModals.ts",
+      "web-ui/src/components/assets/useSqlStudio.ts",
+      "web-ui/src/components/daily/dailyActivity.ts",
+      "web-ui/src/components/daily/useDailyData.ts",
+      "web-ui/src/components/daily/useDailyNoteEditor.ts",
+      "web-ui/src/components/daily/useDailySessions.ts",
+      "web-ui/src/components/inbox/useEvalsState.ts",
+      "web-ui/src/components/inbox/useLearningsState.ts",
+      "web-ui/src/components/inbox/useReflectionsState.ts",
+      "web-ui/src/components/inbox/useTracesState.ts",
+      "web-ui/src/components/inbox/useTranscriptsState.ts",
+      "web-ui/src/components/memory/useMemoryInspector.ts",
+      "web-ui/src/components/memory/useMemoryStudio.ts",
+      "web-ui/src/components/modals/useSystemStatusActions.ts",
+      "web-ui/src/components/now/useNowDashboardData.ts",
+      "web-ui/src/components/skills/useSkillsStudio.ts",
+      "web-ui/src/components/todoAttachmentsApi.ts",
+      "web-ui/src/components/views/useDynamicViewCanvas.ts",
+      "web-ui/src/components/workstreams/useWorkstreamAssets.ts",
+      "web-ui/src/components/workstreams/useWorkstreamCanvas.ts",
+      "web-ui/src/components/workstreams/useWorkstreamData.ts",
+      "web-ui/src/components/workstreams/useWorkstreamUiState.ts",
+      "web-ui/src/components/workstreams/useWorkstreamsListNav.ts",
+      "web-ui/src/components/workstreams/workstreamActions.ts"
+    ],
+    "legacy_tsx_api_callers": [],
+    "guard_owners": {
+      "useDraftSaveGuard": ["web-ui/src/lib/useDraftSaveGuard.ts"],
+      "useLatestRequest": ["web-ui/src/lib/useLatestRequest.ts"],
+      "getActiveSpace": ["web-ui/src/lib/api/client.ts", "web-ui/src/lib/api.ts"]
+    },
+    "required_hook_guards": {
+      "web-ui/src/components/assets/useAssetModals.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/assets/useSqlStudio.ts": ["useDraftSaveGuard", "getActiveSpace"],
+      "web-ui/src/components/daily/useDailyNoteEditor.ts": ["useDraftSaveGuard"],
+      "web-ui/src/components/inbox/useEvalsState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/inbox/useLearningsState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/inbox/useReflectionsState.ts": ["getActiveSpace"],
+      "web-ui/src/components/inbox/useTracesState.ts": ["useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/inbox/useTranscriptsState.ts": ["useLatestRequest"],
+      "web-ui/src/components/memory/useMemoryInspector.ts": ["useDraftSaveGuard"],
+      "web-ui/src/components/modals/useTodoDraftEditor.ts": ["useDraftSaveGuard"],
+      "web-ui/src/components/now/TodoComposer.tsx": ["useDraftSaveGuard", "getActiveSpace"],
+      "web-ui/src/components/now/useNowDashboardData.ts": ["useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/workstreams/useWorkstreamUiState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"]
+    }
+  },
+  "docs_checked": [
+    "docs/architecture.md",
+    "docs/architecture-map.md"
+  ]
+}

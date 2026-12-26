@@ -1,0 +1,59 @@
+too-many-lines-threshold = 70
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 8
+
+# Synchronized with architecture/contract.json (verified by scripts/arch-guard.mjs).
+# Enforced via `--force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types`
+# with compiler span-to-item ownership attribution (zero production `#[allow]` escapes).
+disallowed-methods = [
+  # ARCH-E010: Durable file publish / replace
+  { path = "std::fs::rename", reason = "ARCH-E010|Use kernel_core::atomic_fs::atomic_write_bytes (or authorized SQLite/log swap owner)", allow-invalid = true },
+  { path = "std::fs::copy", reason = "ARCH-E010|Use kernel_core::atomic_fs::atomic_write_bytes instead of raw fs::copy", allow-invalid = true },
+  { path = "std::fs::hard_link", reason = "ARCH-E010|Hard links must stay inside authorized cache/hydration owners", allow-invalid = true },
+  { path = "tokio::fs::rename", reason = "ARCH-E010|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::copy", reason = "ARCH-E010|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::hard_link", reason = "ARCH-E010|Hard links must stay inside authorized cache/hydration owners", allow-invalid = true },
+
+  # ARCH-E011: Direct file creation / overwrite / raw OpenOptions / File::options / create_new
+  { path = "std::fs::write", reason = "ARCH-E011|Use kernel_core::atomic_fs::atomic_write_bytes or atomic_write_bytes_secure", allow-invalid = true },
+  { path = "std::fs::File::create", reason = "ARCH-E011|Use kernel_core::atomic_fs or an explicitly classified ephemeral/WAL owner", allow-invalid = true },
+  { path = "std::fs::File::create_new", reason = "ARCH-E011|Use kernel_core::atomic_fs or an explicitly classified ephemeral/WAL owner", allow-invalid = true },
+  { path = "std::fs::File::options", reason = "ARCH-E011|Use kernel_core::atomic_fs or an explicitly classified lock/WAL/log owner", allow-invalid = true },
+  { path = "std::fs::OpenOptions::new", reason = "ARCH-E011|Use kernel_core::atomic_fs or an explicitly classified lock/WAL/log owner", allow-invalid = true },
+  { path = "tokio::fs::write", reason = "ARCH-E011|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::File::create", reason = "ARCH-E011|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::File::create_new", reason = "ARCH-E011|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::File::options", reason = "ARCH-E011|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+  { path = "tokio::fs::OpenOptions::new", reason = "ARCH-E011|Use spawn_blocking + kernel_core::atomic_fs::atomic_write_bytes", allow-invalid = true },
+
+  # ARCH-E013: Direct SQLite connection opening
+  { path = "rusqlite::Connection::open", reason = "ARCH-E013|Use kernel_store::Store::open_with_layout (no direct SQLite opens outside store)", allow-invalid = true },
+  { path = "rusqlite::Connection::open_with_flags", reason = "ARCH-E013|Use kernel_store::Store::open_with_layout or fixed read-only store adapter", allow-invalid = true },
+  { path = "rusqlite::Connection::open_with_flags_and_vfs", reason = "ARCH-E013|Use kernel_store::Store::open_with_layout (no direct SQLite opens outside store)", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory", reason = "ARCH-E013|Direct SQLite in-memory connections belong strictly inside kernel_store", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "ARCH-E013|Direct SQLite in-memory connections belong strictly inside kernel_store", allow-invalid = true },
+  { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", reason = "ARCH-E013|Direct SQLite in-memory connections belong strictly inside kernel_store", allow-invalid = true },
+
+  # ARCH-E014: Direct unbounded ZSTD codecs
+  { path = "zstd::encode_all", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::decode_all", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+  { path = "zstd::stream::encode_all", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::stream::decode_all", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+  { path = "zstd::stream::copy_encode", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::stream::copy_decode", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+  { path = "zstd::stream::read::Decoder::new", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+  { path = "zstd::stream::write::Encoder::new", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::bulk::compress", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::bulk::decompress", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+  { path = "zstd::bulk::Compressor::new", reason = "ARCH-E014|Use kernel_core::limits::zstd_encode_bounded", allow-invalid = true },
+  { path = "zstd::bulk::Decompressor::new", reason = "ARCH-E014|Use kernel_core::limits::zstd_decode_bounded", allow-invalid = true },
+
+  # ARCH-E015: Direct OpenDAL operator construction & unrestricted Data Plane resolver
+  { path = "opendal::Operator::new", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "opendal::Operator::via_iter", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "opendal::Operator::from_iter", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "opendal::Operator::from_config", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "opendal::Operator::from_map", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "opendal::Operator::via_map", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
+  { path = "kernel_remote::data_plane::resolve_data_plane", reason = "ARCH-E015|Use ReadDataPlane / TableUploadDataPlane outside data_plane::config", allow-invalid = true },
+]

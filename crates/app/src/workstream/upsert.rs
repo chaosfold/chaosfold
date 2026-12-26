@@ -1,0 +1,487 @@
+//! Workstream create/update/pin/unpin application use case (`Step A2`).
+
+use super::dag::{
+    check_parent_all_children_done, count_unfinished_children, find_newly_unblocked_dependents,
+};
+use super::dto::{
+    WorkstreamActionContext, WorkstreamManageBody, WorkstreamWritePermit, WorkstreamWriteResult,
+};
+use super::ops::{
+    append_parent_todo_sync_op, append_ws_todo_cascade_ops, build_ws_upsert_op,
+    resolve_ws_cautions, resolve_ws_dag_and_provenance, resolve_ws_pin_and_status,
+    ResolvedWsDag, ResolvedWsStatus, TodoCascadeCounts, WsOpsOut, WsUpsertOpMeta,
+};
+use crate::common::{
+    commit_with_implicit_cas, guard_json_value, guard_opt_mut, guard_opt_vec_mut, guard_vec_mut,
+    validate_safe_path_segment, ControlPlaneError, RequestFacts,
+};
+use kernel_core::models::{new_ulid, now_utc_rfc3339, Workstream};
+use kernel_core::ops::OpPayload;
+use kernel_store::{RevisionCheck, RevisionTarget, Store};
+use serde_json::json;
+
+struct WsUpsertCommitInput {
+    ws_id: String,
+    structured_only: bool,
+    pre_cap_count: usize,
+    next_parent_id: Option<String>,
+    ws_status: ResolvedWsStatus,
+    scoped_ops: Vec<(String, OpPayload)>,
+    rev_checks: Vec<RevisionCheck>,
+    cascades: TodoCascadeCounts,
+    synced_parent_todo: Option<String>,
+}
+
+struct WsScopedOpsBundle {
+    scoped_ops: Vec<(String, OpPayload)>,
+    rev_checks: Vec<RevisionCheck>,
+    cascades: TodoCascadeCounts,
+    synced_parent_todo: Option<String>,
+    next_parent_id: Option<String>,
+}
+
+struct WsResolvedPrep {
+    ws_id: String,
+    slug: String,
+    cautions: Vec<String>,
+    dag: ResolvedWsDag,
+    ws_status: ResolvedWsStatus,
+}
+
+fn guard_workstream_upsert_req(
+    store: &Store,
+    req: &mut WorkstreamManageBody,
+) -> Result<(), ControlPlaneError> {
+    guard_opt_mut(store, &mut req.title)?;
+    guard_opt_mut(store, &mut req.goal)?;
+    guard_opt_mut(store, &mut req.current_state)?;
+    guard_opt_mut(store, &mut req.stage)?;
+    guard_vec_mut(store, &mut req.add_cautions)?;
+    guard_opt_vec_mut(store, &mut req.cautions)?;
+    guard_opt_vec_mut(store, &mut req.decisions)?;
+    guard_opt_vec_mut(store, &mut req.blockers)?;
+    guard_opt_vec_mut(store, &mut req.open_questions)?;
+    guard_opt_vec_mut(store, &mut req.next_steps)?;
+    if let Some(ref mut layout) = req.canvas_layout {
+        guard_json_value(store, layout)?;
+    }
+    Ok(())
+}
+
+fn update_ws_session_binding(
+    store: &Store,
+    ctx: &WorkstreamActionContext,
+    ws_id: &str,
+    ws_status: &ResolvedWsStatus,
+    next_parent_id: Option<&str>,
+    existing: Option<&Workstream>,
+) {
+    if ws_status.is_closing {
+        let _ = store.unbind_sessions_from_workstream(ws_id);
+    } else if !ws_status.is_planned {
+        let dir = ctx.effective_cwd.as_deref().or_else(|| {
+            ctx.sess.as_ref().map(|s| {
+                if !s.repo_root.is_empty() {
+                    s.repo_root.as_str()
+                } else {
+                    s.cwd.as_str()
+                }
+            })
+        });
+        let parent_for_binding_guard =
+            next_parent_id.or_else(|| existing.and_then(|w| w.parent_workstream_id.as_deref()));
+        let preserve_parent_binding = parent_for_binding_guard.is_some_and(|pid| {
+            ctx.sess
+                .as_ref()
+                .and_then(|s| s.bound_workstream_id.as_deref())
+                == Some(pid)
+                || dir
+                    .and_then(|d| store.get_cwd_hint_workstream(d).ok().flatten())
+                    .is_some_and(|w| w.id == pid)
+        });
+        if !preserve_parent_binding {
+            let _ = store.bind_session_workstream(&ctx.sid, ws_id, dir);
+        }
+    }
+}
+
+fn build_ws_upsert_warnings_and_hint(
+    store: &Store,
+    input: &WsUpsertCommitInput,
+) -> (Vec<String>, bool, Vec<String>, Option<String>) {
+    let ws_id = input.ws_id.as_str();
+    let ws_status = &input.ws_status;
+    let next_parent_id = input.next_parent_id.as_deref();
+    let unblocked_workstreams = if ws_status.is_closing {
+        find_newly_unblocked_dependents(store, ws_id)
+    } else {
+        Vec::new()
+    };
+    let parent_all_children_done = ws_status.is_closing
+        && next_parent_id.is_some_and(|pid| check_parent_all_children_done(store, pid));
+    let mut warnings: Vec<String> = Vec::new();
+    if ws_status.auto_promoted_planned {
+        warnings.push("Top-level workstreams use 'active' or 'done'; automatically promoted status from 'planned' to 'active'.".to_string());
+    }
+    if input.structured_only {
+        warnings.push("Updated decisions/next_steps without refreshing current_state; if stage or architecture milestones changed, update current_state so the Workstream Overview stays accurate.".to_string());
+    }
+    if input.pre_cap_count > kernel_core::models::MAX_WORKSTREAM_CAUTIONS {
+        warnings.push(format!(
+            "Workstream cautions capped at {} most recent items; run `{}` or `--remove-caution` to prune obsolete pitfalls.",
+            kernel_core::models::MAX_WORKSTREAM_CAUTIONS,
+            kernel_core::branding::DREAM_COMMAND
+        ));
+    }
+    if ws_status.is_closing && input.cascades.remaining_open > 0 {
+        warnings.push(format!(
+            "Workstream closed with {} open todo(s) remaining; pass --complete-open-todos or --cancel-open-todos to cascade them.",
+            input.cascades.remaining_open
+        ));
+    }
+    if ws_status.is_closing {
+        let (active_children, planned_children) = count_unfinished_children(store, ws_id);
+        if active_children + planned_children > 0 {
+            warnings.push(format!(
+                "Workstream closed with {} active and {} planned child workstream(s) remaining; child workstreams were NOT force-closed.",
+                active_children, planned_children
+            ));
+        }
+    }
+    let next_hint = if !unblocked_workstreams.is_empty() {
+        Some(format!(
+            "Newly unblocked child workstream(s): {} — activate via `chaosfold ws update <slug> --status active` or inspect full DAG via `chaosfold ws dag`.",
+            unblocked_workstreams.join(", ")
+        ))
+    } else if parent_all_children_done {
+        Some(
+            "All child workstreams under the parent Master are now closed — review and close the Master workstream when ready.".to_string(),
+        )
+    } else {
+        None
+    };
+    (
+        unblocked_workstreams,
+        parent_all_children_done,
+        warnings,
+        next_hint,
+    )
+}
+
+fn maybe_push_ws_transition_op(
+    scoped_ops: &mut Vec<(String, OpPayload)>,
+    target_scope: &str,
+    existing: Option<&Workstream>,
+    prep: &WsResolvedPrep,
+    next_stage: Option<&str>,
+    next_blocked: bool,
+    now_ts: &str,
+) {
+    let Some(prev) = existing else {
+        return;
+    };
+    if let Some(tx_op) = super::swimlane::build_ws_transition_op(
+        super::swimlane::WsTransitionSpec {
+            ws_id: &prep.ws_id,
+            slug: &prep.slug,
+            prev,
+            next_status: &prep.ws_status.status,
+            next_stage,
+            next_blocked,
+            now_ts,
+        },
+    ) {
+        scoped_ops.push((target_scope.to_string(), tx_op));
+    }
+}
+
+fn resolve_ws_target_scope(
+    req_scope: Option<&str>,
+    existing: Option<&Workstream>,
+    parent_ws: Option<&Workstream>,
+    active_scope: &str,
+) -> String {
+    req_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all" && *s != "default")
+        .map(ToString::to_string)
+        .or_else(|| existing.map(|w| w.scope_id.clone()))
+        .or_else(|| parent_ws.map(|p| p.scope_id.clone()))
+        .unwrap_or_else(|| active_scope.to_string())
+}
+
+fn append_ws_core_and_transition_ops(
+    ctx: &WorkstreamActionContext,
+    req: &mut WorkstreamManageBody,
+    existing: Option<&Workstream>,
+    prep: &mut WsResolvedPrep,
+    target_scope: &str,
+    now_ts: &str,
+) -> Vec<(String, OpPayload)> {
+    let next_stage = super::swimlane::extract_ws_stage(&prep.dag.provenance);
+    let next_blocked = req
+        .blockers
+        .as_ref()
+        .map(|b| !b.is_empty())
+        .unwrap_or_else(|| existing.is_some_and(|w| !w.blockers.is_empty()));
+    let mut scoped_ops = Vec::new();
+    maybe_push_ws_transition_op(
+        &mut scoped_ops,
+        target_scope,
+        existing,
+        prep,
+        next_stage.as_deref(),
+        next_blocked,
+        now_ts,
+    );
+    let op = build_ws_upsert_op(
+        ctx,
+        req,
+        existing,
+        WsUpsertOpMeta {
+            ws_id: &prep.ws_id,
+            slug: &prep.slug,
+            cautions: std::mem::take(&mut prep.cautions),
+            provenance: std::mem::take(&mut prep.dag.provenance),
+            ws_status: &prep.ws_status,
+            now_ts,
+        },
+    );
+    scoped_ops.insert(0, (target_scope.to_string(), op));
+    scoped_ops
+}
+
+fn build_ws_scoped_ops_bundle(
+    store: &Store,
+    ctx: &WorkstreamActionContext,
+    req: &mut WorkstreamManageBody,
+    existing: Option<&Workstream>,
+    mut prep: WsResolvedPrep,
+) -> Result<(WsScopedOpsBundle, String, String, ResolvedWsStatus), ControlPlaneError> {
+    let target_scope = resolve_ws_target_scope(
+        req.scope.as_deref(),
+        existing,
+        prep.dag.parent_ws_obj.as_ref(),
+        &ctx.active_scope,
+    );
+    let scope_changed = existing.is_some_and(|w| w.scope_id != target_scope);
+    let cascade_status = if req.complete_open_todos {
+        Some("done")
+    } else if req.cancel_open_todos {
+        Some("cancelled")
+    } else {
+        None
+    };
+    let now_ts = now_utc_rfc3339();
+    let mut scoped_ops = append_ws_core_and_transition_ops(
+        ctx,
+        req,
+        existing,
+        &mut prep,
+        &target_scope,
+        &now_ts,
+    );
+    let mut rev_checks = Vec::new();
+    let mut out = WsOpsOut {
+        scoped_ops: &mut scoped_ops,
+        rev_checks: &mut rev_checks,
+    };
+    let cascades = if existing.is_some() {
+        append_ws_todo_cascade_ops(
+            store,
+            &prep.ws_id,
+            &target_scope,
+            cascade_status,
+            scope_changed,
+            &now_ts,
+            &mut out,
+        )
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+    } else {
+        TodoCascadeCounts::default()
+    };
+    let synced_parent_todo = append_parent_todo_sync_op(
+        store,
+        prep.ws_status.is_closing,
+        prep.dag.next_parent_id.as_ref(),
+        prep.dag.next_parent_todo_id.as_deref(),
+        &now_ts,
+        &mut out,
+    );
+    let bundle = WsScopedOpsBundle {
+        scoped_ops,
+        rev_checks,
+        cascades,
+        synced_parent_todo,
+        next_parent_id: prep.dag.next_parent_id,
+    };
+    Ok((bundle, prep.ws_id, prep.slug, prep.ws_status))
+}
+
+fn validate_missing_ws_preconditions(
+    key: &str,
+    action: &str,
+    explicit_rev: Option<&str>,
+) -> Result<(), ControlPlaneError> {
+    if action == "pin" || action == "unpin" {
+        return Err(ControlPlaneError::NotFound(format!(
+            "workstream not found: {}",
+            key
+        )));
+    }
+    if let Some(exp) = explicit_rev.filter(|r| !r.is_empty()) {
+        return Err(ControlPlaneError::RevisionConflict {
+            expected: exp.to_string(),
+            actual: String::new(),
+            current: serde_json::Value::Null,
+        });
+    }
+    validate_safe_path_segment("workstream slug", key)
+}
+
+fn prepare_ws_upsert_locked(
+    store: &Store,
+    ctx: &WorkstreamActionContext,
+    key: String,
+    existing: Option<&Workstream>,
+    explicit_rev: Option<&str>,
+    mut req: WorkstreamManageBody,
+) -> Result<WsUpsertCommitInput, ControlPlaneError> {
+    if existing.is_none() {
+        validate_missing_ws_preconditions(&key, &req.action, explicit_rev)?;
+    }
+    let structured_only = existing.is_some()
+        && req.current_state.is_none()
+        && (req.decisions.is_some() || req.next_steps.is_some());
+    let ws_id = existing
+        .map(|w| w.id.clone())
+        .unwrap_or_else(|| format!("ws_{}", new_ulid()));
+    let slug = existing.map(|w| w.slug.clone()).unwrap_or(key);
+    let (cautions, pre_cap_count) = resolve_ws_cautions(&mut req, existing);
+    let mut dag = resolve_ws_dag_and_provenance(store, &ws_id, &mut req, existing)?;
+    let ws_status = resolve_ws_pin_and_status(
+        &mut req,
+        existing,
+        &slug,
+        &mut dag.provenance,
+        dag.next_parent_id.as_deref(),
+    )?;
+    let (mut bundle, ws_id, slug, ws_status) = build_ws_scoped_ops_bundle(
+        store,
+        ctx,
+        &mut req,
+        existing,
+        WsResolvedPrep {
+            ws_id,
+            slug,
+            cautions,
+            dag,
+            ws_status,
+        },
+    )?;
+    let primary_check = match explicit_rev {
+        Some(rev) => RevisionCheck {
+            target: RevisionTarget::Workstream(slug.clone()),
+            expected_revision: rev.to_string(),
+        },
+        None => RevisionCheck {
+            target: RevisionTarget::Workstream(
+                existing
+                    .map(|w| w.id.clone())
+                    .unwrap_or_else(|| slug.clone()),
+            ),
+            expected_revision: existing.map(|w| w.revision.clone()).unwrap_or_default(),
+        },
+    };
+    bundle.rev_checks.insert(0, primary_check);
+    Ok(WsUpsertCommitInput {
+        ws_id,
+        structured_only,
+        pre_cap_count,
+        next_parent_id: bundle.next_parent_id,
+        ws_status,
+        scoped_ops: bundle.scoped_ops,
+        rev_checks: bundle.rev_checks,
+        cascades: bundle.cascades,
+        synced_parent_todo: bundle.synced_parent_todo,
+    })
+}
+
+pub fn upsert_workstream(
+    store: &Store,
+    _permit: WorkstreamWritePermit<'_>,
+    facts: &RequestFacts,
+    ctx: &WorkstreamActionContext,
+    mut req: WorkstreamManageBody,
+) -> Result<WorkstreamWriteResult, ControlPlaneError> {
+    guard_workstream_upsert_req(store, &mut req)?;
+    let target_key = req
+        .slug
+        .clone()
+        .or_else(|| ctx.sess.as_ref().and_then(|s| s.bound_workstream_id.clone()));
+    let Some(key) = target_key.filter(|s| !s.trim().is_empty()) else {
+        return Err(ControlPlaneError::BadRequest(
+            "slug is required (or bind a workstream first)".into(),
+        ));
+    };
+    let explicit_rev = facts
+        .if_match_revision
+        .clone()
+        .or_else(|| req.expected_revision.clone());
+    let committed = commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
+        let existing = store.get_workstream_by_id_or_slug(&key)?;
+        let mut prepared = match prepare_ws_upsert_locked(
+            store,
+            ctx,
+            key.clone(),
+            existing.as_ref(),
+            exp,
+            req.clone(),
+        ) {
+            Ok(p) => p,
+            Err(err) => return Ok(Err(err)),
+        };
+        let ops = std::mem::take(&mut prepared.scoped_ops);
+        let outcome = store.commit_scoped_ops_checked_many_with_outcome(
+            facts.actor.clone(),
+            ops,
+            &prepared.rev_checks,
+        )?;
+        let committed_ws = outcome.workstreams.get(&prepared.ws_id).cloned();
+        Ok(Ok((existing, prepared, committed_ws)))
+    });
+    let (existing, prepared, committed_ws) = match committed {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => return Err(err),
+        Err(e) => {
+            return Err(ControlPlaneError::from_revision_or_internal(
+                e,
+                json!(store.get_workstream_by_id_or_slug(&key).ok().flatten()),
+            ));
+        }
+    };
+    update_ws_session_binding(
+        store,
+        ctx,
+        &prepared.ws_id,
+        &prepared.ws_status,
+        prepared.next_parent_id.as_deref(),
+        existing.as_ref(),
+    );
+    let (unblocked_workstreams, parent_all_children_done, warnings, next_hint) =
+        build_ws_upsert_warnings_and_hint(store, &prepared);
+    Ok(WorkstreamWriteResult {
+        ws_id: prepared.ws_id,
+        workstream: committed_ws,
+        session_id: ctx.sid.clone(),
+        parent_workstream_id: prepared.next_parent_id,
+        completed_todos_count: prepared.cascades.completed,
+        cancelled_todos_count: prepared.cascades.cancelled,
+        migrated_todos_count: prepared.cascades.migrated,
+        synced_parent_todo: prepared.synced_parent_todo,
+        unblocked_workstreams,
+        parent_all_children_done,
+        next_hint,
+        warnings,
+    })
+}

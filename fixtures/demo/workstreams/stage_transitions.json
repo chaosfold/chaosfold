@@ -1,0 +1,456 @@
+[
+  {
+    "id": "tml_demo_st_chk_1",
+    "hours_ago": 58.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "summary": "Stage → Wave 1 · Core Impl",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-latency-v2",
+      "from_stage": "Discovery & Profiling",
+      "stage": "Wave 1 · Core Impl",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_chk_2",
+    "hours_ago": 32.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "summary": "Stage → Blocked · DBA Lock Review (active → blocked)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-latency-v2",
+      "from_stage": "Wave 1 · Core Impl",
+      "stage": "Blocked · DBA Lock Review",
+      "from_status": "active",
+      "to_status": "blocked",
+      "blocked": true
+    }
+  },
+  {
+    "id": "tml_demo_st_chk_3",
+    "hours_ago": 24.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "summary": "Stage → Wave 2 · Load Soak (blocked → active)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-latency-v2",
+      "from_stage": "Blocked · DBA Lock Review",
+      "stage": "Wave 2 · Load Soak",
+      "from_status": "blocked",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_chk_4",
+    "hours_ago": 6.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "summary": "Stage → Canary Gate & Chaos Pass",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-latency-v2",
+      "from_stage": "Wave 2 · Load Soak",
+      "stage": "Canary Gate & Chaos Pass",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w1a_1",
+    "hours_ago": 50.0,
+    "workstream_id": "ws_demo_cache_warm",
+    "todo_id": null,
+    "summary": "Stage → Parallel Pre-Loader",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-cache-warming",
+      "from_stage": "Chunk Design",
+      "stage": "Parallel Pre-Loader",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w1a_2",
+    "hours_ago": 40.0,
+    "workstream_id": "ws_demo_cache_warm",
+    "todo_id": null,
+    "summary": "Stage → Cold-Boot Verified (active → completed)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-cache-warming",
+      "from_stage": "Parallel Pre-Loader",
+      "stage": "Cold-Boot Verified",
+      "from_status": "active",
+      "to_status": "completed",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w1b_1",
+    "hours_ago": 46.0,
+    "workstream_id": "ws_demo_ledger_batch",
+    "todo_id": null,
+    "summary": "Stage → Micro-Batch Writer",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-ledger-batching",
+      "from_stage": "Fencing Design",
+      "stage": "Micro-Batch Writer",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w1b_2",
+    "hours_ago": 32.0,
+    "workstream_id": "ws_demo_ledger_batch",
+    "todo_id": null,
+    "summary": "Stage → Blocked · DBA Review (active → blocked)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-ledger-batching",
+      "from_stage": "Micro-Batch Writer",
+      "stage": "Blocked · DBA Review",
+      "from_status": "active",
+      "to_status": "blocked",
+      "blocked": true
+    }
+  },
+  {
+    "id": "tml_demo_st_w1b_3",
+    "hours_ago": 26.0,
+    "workstream_id": "ws_demo_ledger_batch",
+    "todo_id": null,
+    "summary": "Stage → Retry Storm Verified (blocked → completed)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-ledger-batching",
+      "from_stage": "Blocked · DBA Review",
+      "stage": "Retry Storm Verified",
+      "from_status": "blocked",
+      "to_status": "completed",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w2a_1",
+    "hours_ago": 16.0,
+    "workstream_id": "ws_demo_load_verify",
+    "todo_id": null,
+    "summary": "Stage → 2x Peak Soak",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-load-verification",
+      "from_stage": "Soak Harness",
+      "stage": "2x Peak Soak",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w2a_2",
+    "hours_ago": 5.0,
+    "workstream_id": "ws_demo_load_verify",
+    "todo_id": null,
+    "summary": "Stage → Redis Chaos Pass",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-load-verification",
+      "from_stage": "2x Peak Soak",
+      "stage": "Redis Chaos Pass",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_w2b_1",
+    "hours_ago": 12.0,
+    "workstream_id": "ws_demo_canary_ramp",
+    "todo_id": null,
+    "summary": "Stage → Ready to Launch (blocked → planned)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "checkout-canary-ramp",
+      "from_stage": "Awaiting Staging Gate",
+      "stage": "Ready to Launch",
+      "from_status": "blocked",
+      "to_status": "planned",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_td1_1",
+    "hours_ago": 56.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_1",
+    "summary": "Todo: inbox → in_progress (Land regional read-cache pre-warming loader)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_1",
+      "stage": "In Progress",
+      "from_status": "inbox",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_td1_2",
+    "hours_ago": 38.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_1",
+    "summary": "Todo: in_progress → done (Land regional read-cache pre-warming loader)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_1",
+      "stage": "Done",
+      "from_status": "in_progress",
+      "to_status": "done"
+    }
+  },
+  {
+    "id": "tml_demo_st_td2_1",
+    "hours_ago": 54.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_2",
+    "summary": "Todo: inbox → in_progress (Ship write-behind batch ledger commits)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_2",
+      "stage": "In Progress",
+      "from_status": "inbox",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_td2_2",
+    "hours_ago": 32.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_2",
+    "summary": "Todo: in_progress → blocked (Ship write-behind batch ledger commits)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_2",
+      "stage": "Blocked",
+      "from_status": "in_progress",
+      "to_status": "blocked"
+    }
+  },
+  {
+    "id": "tml_demo_st_td2_3",
+    "hours_ago": 26.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_2",
+    "summary": "Todo: blocked → in_progress (Ship write-behind batch ledger commits)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_2",
+      "stage": "In Progress",
+      "from_status": "blocked",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_td2_4",
+    "hours_ago": 25.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_2",
+    "summary": "Todo: in_progress → done (Ship write-behind batch ledger commits)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_2",
+      "stage": "Done",
+      "from_status": "in_progress",
+      "to_status": "done"
+    }
+  },
+  {
+    "id": "tml_demo_st_td3_1",
+    "hours_ago": 24.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_3",
+    "summary": "Todo: next → in_progress (Run 2-hour staging tail-latency soak)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_3",
+      "stage": "In Progress",
+      "from_status": "next",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_td4_1",
+    "hours_ago": 12.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_4",
+    "summary": "Todo: blocked → open (Promote checkout-latency-v2 to 5% canary traffic)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_4",
+      "stage": "Open",
+      "from_status": "blocked",
+      "to_status": "open"
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_1",
+    "hours_ago": 36.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": null,
+    "summary": "Stage → Blocked · Sandbox Keys (active → blocked)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "payment-webhook-reliability",
+      "from_stage": "HMAC Spec & Design",
+      "stage": "Blocked · Sandbox Keys",
+      "from_status": "active",
+      "to_status": "blocked",
+      "blocked": true
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_2",
+    "hours_ago": 28.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": null,
+    "summary": "Stage → Retry Worker Impl (blocked → active)",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "payment-webhook-reliability",
+      "from_stage": "Blocked · Sandbox Keys",
+      "stage": "Retry Worker Impl",
+      "from_status": "blocked",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_3",
+    "hours_ago": 10.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": null,
+    "summary": "Stage → Dead-Letter Replay CLI",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "payment-webhook-reliability",
+      "from_stage": "Retry Worker Impl",
+      "stage": "Dead-Letter Replay CLI",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_td1",
+    "hours_ago": 44.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": "tod_demo_wh_1",
+    "summary": "Todo: inbox → in_progress (Enforce raw-body constant-time HMAC-SHA256)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_wh_1",
+      "stage": "In Progress",
+      "from_status": "inbox",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_td2",
+    "hours_ago": 24.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": "tod_demo_wh_1",
+    "summary": "Todo: in_progress → done (Enforce raw-body constant-time HMAC-SHA256)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_wh_1",
+      "stage": "Done",
+      "from_status": "in_progress",
+      "to_status": "done"
+    }
+  },
+  {
+    "id": "tml_demo_st_wh_td3",
+    "hours_ago": 10.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": "tod_demo_wh_2",
+    "summary": "Todo: next → in_progress (Add dead-letter queue replay CLI)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_wh_2",
+      "stage": "In Progress",
+      "from_status": "next",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_ot_1",
+    "hours_ago": 24.0,
+    "workstream_id": "ws_demo_otel_sampling",
+    "todo_id": null,
+    "summary": "Stage → Shadow Collector Rollout",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "otel-trace-sampling",
+      "from_stage": "Policy Design",
+      "stage": "Shadow Collector Rollout",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_ot_2",
+    "hours_ago": 8.0,
+    "workstream_id": "ws_demo_otel_sampling",
+    "todo_id": null,
+    "summary": "Stage → Retention Audit",
+    "metadata": {
+      "entity": "workstream",
+      "lane": "otel-trace-sampling",
+      "from_stage": "Shadow Collector Rollout",
+      "stage": "Retention Audit",
+      "from_status": "active",
+      "to_status": "active",
+      "blocked": false
+    }
+  },
+  {
+    "id": "tml_demo_st_ot_td1",
+    "hours_ago": 28.0,
+    "workstream_id": "ws_demo_otel_sampling",
+    "todo_id": "tod_demo_ot_1",
+    "summary": "Todo: inbox → in_progress (Deploy tail-sampling collector policy)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_ot_1",
+      "stage": "In Progress",
+      "from_status": "inbox",
+      "to_status": "in_progress"
+    }
+  },
+  {
+    "id": "tml_demo_st_ot_td2",
+    "hours_ago": 15.0,
+    "workstream_id": "ws_demo_otel_sampling",
+    "todo_id": "tod_demo_ot_1",
+    "summary": "Todo: in_progress → done (Deploy tail-sampling collector policy)",
+    "metadata": {
+      "entity": "todo",
+      "todo_id": "tod_demo_ot_1",
+      "stage": "Done",
+      "from_status": "in_progress",
+      "to_status": "done"
+    }
+  }
+]

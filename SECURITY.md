@@ -17,3 +17,11 @@ Chaosfold is designed as a **local-first** memory and data workbench:
 - **Zero cloud uploads by default**: Control Plane sync and Data Plane remote uploads are disabled out of the box (`mode = "local"`). Opt-in remote sync supports fail-closed XChaCha20-Poly1305 end-to-end encryption (`sync.key` / passphrase KDF).
 - **Secret & Private-Tag Guard**: Chaosfold scans writes for common credential patterns and strips `<private>...</private>` blocks before persisting memories, todos, workstream refs, daily notes, and local transcripts.
 - **Read-Only Analytical SQL**: Dynamic Views restrict DataFusion queries to read-only `SELECT` / `WITH` statements over declared dataset inputs, blocking DDL/DML and arbitrary filesystem readers.
+
+## Verifying Release Provenance
+
+Public release tarballs (`chaosfold-*.tar.xz`) are published with companion `.sha256` checksum files, and all public release artifacts (`chaosfold-*.tar.xz`, `install.sh`, and `latest.json`) are published with signed GitHub Build Provenance attestations. You can verify any downloaded artifact with the GitHub CLI:
+
+```bash
+gh attestation verify chaosfold-aarch64-apple-darwin.tar.xz --repo chaosfold/chaosfold
+```

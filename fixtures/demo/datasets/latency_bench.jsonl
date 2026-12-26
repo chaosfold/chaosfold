@@ -1,0 +1,4 @@
+{"stage":"baseline","endpoint":"POST /checkout","p50_ms":48.2,"p99_ms":215.4,"err_rate":0.0042}
+{"stage":"pool_tuning","endpoint":"POST /checkout","p50_ms":36.5,"p99_ms":142.8,"err_rate":0.0021}
+{"stage":"read_cache","endpoint":"POST /checkout","p50_ms":21.8,"p99_ms":84.6,"err_rate":0.0009}
+{"stage":"batch_ledger","endpoint":"POST /checkout","p50_ms":17.4,"p99_ms":61.2,"err_rate":0.0004}

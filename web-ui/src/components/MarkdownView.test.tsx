@@ -2,7 +2,6 @@ import { createElement } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
-  clearMermaidCacheForTests,
   extractMermaidCode,
   MarkdownPre,
   MarkdownView,
@@ -20,7 +19,6 @@ vi.mock('mermaid', () => ({
 
 describe('MarkdownView', () => {
   beforeEach(() => {
-    clearMermaidCacheForTests();
     document.documentElement.classList.remove('dark');
     mermaidInitializeMock.mockReset();
     mermaidRenderMock.mockReset();

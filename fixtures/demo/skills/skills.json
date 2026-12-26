@@ -1,0 +1,18 @@
+[
+  {
+    "id": "ast_demo_skill_canary",
+    "slug": "canary-gate-audit",
+    "skill_key": "canary_gate_audit",
+    "title": "Canary Gate Audit Skill",
+    "description": "Verify p99 latency, 5xx ceiling, and kill-switch readiness before promoting canary traffic.",
+    "when_to_use": "Run whenever promoting a checkout or API rollout from 5% canary to 25% or 100% traffic."
+  },
+  {
+    "id": "ast_demo_skill_triage",
+    "slug": "latency-regression-triage",
+    "skill_key": "latency_regression_triage",
+    "title": "Latency Regression Triage Skill",
+    "description": "Systematically diagnose p99 regressions across cache hit rate, connection pools, and lock TTLs.",
+    "when_to_use": "Use when a benchmark or canary view triggers a p99 SLO assertion warning."
+  }
+]

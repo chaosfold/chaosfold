@@ -107,6 +107,9 @@ describe('TodoDetailModal', () => {
     expect(screen.getByRole('heading', { name: 'Background' })).toBeInTheDocument();
     expect(screen.getByText('#memory')).toBeInTheDocument();
     expect(screen.getByText('#activation')).toBeInTheDocument();
+    const updatedStamp = screen.getByTitle(/^Updated \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+    expect(updatedStamp).toHaveTextContent('2026-01-29');
+    expect(screen.queryByText(/Updated Updated/i)).not.toBeInTheDocument();
 
     // Clicking inside modal content must not close it
     fireEvent.click(screen.getByText('Waiting on schema benchmark'));
@@ -278,10 +281,12 @@ describe('TodoDetailModal', () => {
           expected_revision: 'rev_1',
         }
       );
+      expect(onClose).toHaveBeenCalledTimes(1);
     });
 
     // Blank title guard does not call onSave
     onSave.mockClear();
+    onClose.mockClear();
     fireEvent.change(screen.getByLabelText('Edit todo title'), { target: { value: '   ' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
     expect(onSave).not.toHaveBeenCalled();
@@ -428,5 +433,107 @@ describe('TodoDetailModal', () => {
         })
       );
     });
+  });
+
+  it('keeps modal open, preserves newer edits made during in-flight save, and advances base revision (P2-06)', async () => {
+    const onClose = vi.fn();
+    let resolveFirstSave!: (saved: Todo) => void;
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Todo>((res) => {
+            resolveFirstSave = res;
+          })
+      )
+      .mockResolvedValueOnce(makeTodo({ revision: 'rev_3', description: 'Draft B typed mid-save' }));
+
+    const todoV1 = makeTodo({ revision: 'rev_1', description: 'Initial body' });
+    render(<TodoDetailModal todo={todoV1} mode="edit" onClose={onClose} onSave={onSave} />);
+
+    const descBox = screen.getByLabelText('Edit todo description');
+    fireEvent.change(descBox, { target: { value: 'Draft A' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
+
+    // Continue editing while first save is still in flight
+    fireEvent.change(descBox, { target: { value: 'Draft B typed mid-save' } });
+    resolveFirstSave(makeTodo({ revision: 'rev_2', description: 'Draft A' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Save todo changes' })).not.toBeDisabled();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(descBox).toHaveValue('Draft B typed mid-save');
+
+    // Second save sends advanced rev_2 and closes modal once no newer edits occur
+    fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenLastCalledWith(
+        todoV1,
+        expect.objectContaining({
+          description: 'Draft B typed mid-save',
+          expected_revision: 'rev_2',
+        })
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('drops in-flight pasted and button-uploaded todo images and errors after switching todos (R13-P2-03)', async () => {
+    let resolvePaste!: (v: { attachment: TodoAttachment }) => void;
+    let rejectBtn!: (err: Error) => void;
+    vi.spyOn(api, 'uploadTodoImage')
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolvePaste = res;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, rej) => {
+            rejectBtn = rej;
+          })
+      );
+
+    const todoA = makeTodo({ id: 'tod_A', title: 'Todo A', attachments: [] });
+    const todoB = makeTodo({ id: 'tod_B', title: 'Todo B', attachments: [] });
+    const onClose = vi.fn();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <TodoDetailModal todo={todoA} mode="edit" onClose={onClose} onSave={onSave} />
+    );
+
+    const f1 = new File([new Uint8Array([1, 2])], 'leak-a.png', { type: 'image/png' });
+    fireEvent.paste(screen.getByLabelText('Edit todo description'), {
+      clipboardData: { items: [{ type: 'image/png', getAsFile: () => f1 }] },
+    });
+    const f2 = new File([new Uint8Array([3, 4])], 'err-a.png', { type: 'image/png' });
+    fireEvent.change(screen.getByLabelText('Upload edited todo image'), {
+      target: { files: [f2] },
+    });
+
+    await waitFor(() => {
+      expect(api.uploadTodoImage).toHaveBeenCalledTimes(2);
+    });
+
+    // Switch to Todo B while both Todo A uploads are still in flight
+    rerender(<TodoDetailModal todo={todoB} mode="edit" onClose={onClose} onSave={onSave} />);
+    expect(screen.getByLabelText('Edit todo title')).toHaveValue('Todo B');
+
+    resolvePaste({
+      attachment: {
+        blob_file: 'a'.repeat(64) + '.png',
+        filename: 'leak-a.png',
+        mime_type: 'image/png',
+        byte_size: 128,
+      },
+    });
+    rejectBtn(new Error('Stale Todo A upload error'));
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(screen.queryByText('leak-a.png')).not.toBeInTheDocument();
+    expect(screen.queryByText('Stale Todo A upload error')).not.toBeInTheDocument();
   });
 });

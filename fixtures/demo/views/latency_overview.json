@@ -1,0 +1,141 @@
+{
+  "schema_v": 1,
+  "title": "Checkout Latency Optimization Benchmarks",
+  "description": "Stage-by-stage p50/p99 latency and error rate across the synthetic acme-checkout rollout.",
+  "category": "Engineering/Benchmarks",
+  "mount": "nav",
+  "inputs": {
+    "bench": "data://ws/checkout-latency-v2/latency_bench"
+  },
+  "queries": {
+    "summary": {
+      "sql": "SELECT stage, endpoint, p50_ms, p99_ms, err_rate FROM bench ORDER BY p99_ms DESC",
+      "max_rows": 100,
+      "assertions": [
+        {
+          "id": "bench_non_empty",
+          "label": "All 4 benchmark stages populated",
+          "severity": "error",
+          "rule": {
+            "type": "min_rows",
+            "value": 4
+          }
+        },
+        {
+          "id": "p99_slo_met",
+          "label": "Optimized p99 strictly below 80ms SLO",
+          "severity": "error",
+          "rule": {
+            "type": "sql_scalar_assert",
+            "sql": "SELECT MIN(p99_ms) FROM bench",
+            "op": "<=",
+            "value": 80.0
+          }
+        }
+      ]
+    }
+  },
+  "blocks": [
+    {
+      "id": "health",
+      "type": "assertion_banner",
+      "query": "summary"
+    },
+    {
+      "id": "kpis",
+      "type": "kpi_strip",
+      "query": "summary",
+      "items": [
+        {
+          "label": "Best p99 (ms)",
+          "agg": "min",
+          "column": "p99_ms",
+          "tone": "emerald"
+        },
+        {
+          "label": "Best p50 (ms)",
+          "agg": "min",
+          "column": "p50_ms",
+          "tone": "indigo"
+        },
+        {
+          "label": "Baseline p99 (ms)",
+          "agg": "max",
+          "column": "p99_ms",
+          "tone": "amber"
+        },
+        {
+          "label": "Stages Tested",
+          "agg": "count",
+          "column": "stage",
+          "tone": "slate"
+        }
+      ]
+    },
+    {
+      "id": "p99_p50_composed",
+      "type": "chart",
+      "title": "p99 vs p50 Latency Across Optimization Stages (ms)",
+      "query": "summary",
+      "chart_type": "composed",
+      "x_field": "stage",
+      "layers": [
+        {
+          "kind": "bar",
+          "label": "p99 (ms)",
+          "y_field": "p99_ms",
+          "tone": "indigo"
+        },
+        {
+          "kind": "line",
+          "label": "p50 (ms)",
+          "y_field": "p50_ms",
+          "tone": "emerald"
+        }
+      ],
+      "ref_lines": [
+        {
+          "value": 80.0,
+          "label": "80ms SLO Target",
+          "tone": "emerald",
+          "style": "dashed"
+        }
+      ]
+    },
+    {
+      "id": "raw_grid",
+      "type": "data_table",
+      "title": "Raw Benchmark Rows",
+      "query": "summary",
+      "row_key": "stage",
+      "default_collapsed": true,
+      "columns": [
+        {
+          "key": "stage",
+          "label": "Stage",
+          "format": "badge"
+        },
+        {
+          "key": "endpoint",
+          "label": "Endpoint",
+          "format": "mono"
+        },
+        {
+          "key": "p50_ms",
+          "label": "p50 (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "p99_ms",
+          "label": "p99 (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "err_rate",
+          "label": "Error Rate",
+          "format": "percent:2"
+        }
+      ]
+    }
+  ]
+}

@@ -2,10 +2,11 @@
 # Lightweight crates (core/store/search/sync/hooks/uds/data) run across all CPU cores.
 # Heavy DataFusion/subprocess suites (kernel-daemon + kernel-cli, ~450MB instrumented binaries)
 # share one bounded group; kernel-cli subprocess tests reserve 2 slots each to prevent
-# simultaneous multi-hundred-MB child daemon boot storms.
+# simultaneous multi-hundred-MB child daemon boot storms while still saturating 8-10 core hosts.
+# Nextest automatically caps group concurrency at overall `--test-threads` (num-cpus) on smaller CI runners.
 
 [test-groups]
-heavy-daemon = { max-threads = 4 }
+heavy-daemon = { max-threads = 8 }
 
 [profile.default]
 fail-fast = false

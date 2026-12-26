@@ -348,28 +348,57 @@ fn try_acquire_instance_lock_enforces_exclusive_ownership_until_dropped() {
 async fn spawn_custom_healthz_uds_server(
     sock_path: PathBuf,
     healthz_body: String,
+    allow_shutdown: bool,
+    instance_lock_home: Option<PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
     let _ = std::fs::remove_file(&sock_path);
     std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
     let listener = UnixListener::bind(&sock_path).unwrap();
+    let held_lock = instance_lock_home.map(|h| try_acquire_instance_lock(&h).unwrap());
     tokio::spawn(async move {
+        let _lock = held_lock;
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let body = healthz_body.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let _ = stream.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
+            tokio::select! {
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    let Ok((mut stream, _)) = accept_res else {
+                        break;
+                    };
+                    let body = healthz_body.clone();
+                    let tx_req = tx.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let (status, resp_body) = if first_line.starts_with("POST /api/v1/admin/shutdown ") {
+                            if allow_shutdown {
+                                let _ = tx_req.send(true);
+                                ("200 OK", r#"{"ok":true,"shutting_down":true}"#.to_string())
+                            } else {
+                                ("404 Not Found", r#"{"error":"unsupported"}"#.to_string())
+                            }
+                        } else {
+                            ("200 OK", body)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            status,
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
         }
+        let _ = std::fs::remove_file(&sock_path);
     })
 }
 
@@ -415,24 +444,28 @@ fn is_daemon_version_stale_truth_table_and_pid_guards() {
     // Lightweight mock server (no version, no replica_id) -> never stale
     assert!(!is_daemon_version_stale(&json!({"ok": true}), "0.1.2", "abc1234"));
 
-    // stop_running_daemon refuses missing, non-numeric, <= 1, self, and dead PIDs
+    // stop_running_daemon refuses missing socket and NEVER kills an unrelated process via stale daemon.pid!
     let dir = std::env::temp_dir().join(format!("cf-uds-stop-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(dir.join("run")).unwrap();
     assert!(!stop_running_daemon(&dir));
+    let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
     let pid_file = dir.join("run/daemon.pid");
-    std::fs::write(&pid_file, "bad\n").unwrap();
-    assert!(!stop_running_daemon(&dir));
-    std::fs::write(&pid_file, "1\n").unwrap();
-    assert!(!stop_running_daemon(&dir));
-    std::fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
-    assert!(!stop_running_daemon(&dir));
-    std::fs::write(&pid_file, "999999\n").unwrap();
-    assert!(!stop_running_daemon(&dir));
+    std::fs::write(&pid_file, format!("{}\n", unrelated.id())).unwrap();
+    assert!(
+        !stop_running_daemon(&dir),
+        "stale daemon.pid without live UDS socket must never report stopped"
+    );
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "P1-06: unrelated process referenced by stale daemon.pid MUST NOT receive SIGTERM"
+    );
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully_without_pid() {
+async fn ensure_daemon_running_uses_uds_shutdown_verifies_lock_and_rejects_stale_replacement() {
     let dir = std::env::temp_dir().join(format!("cf-uds-drift-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(dir.join("run")).unwrap();
     let sock = resolve_socket_path(&dir);
@@ -441,26 +474,34 @@ async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully
     let old_body = r#"{"status":"ok","app":"Chaosfold","version":"0.1.1","git_sha":"oldsha","replica_id":"rep_1"}"#.to_string();
     let new_body = r#"{"status":"ok","app":"Chaosfold","version":"0.1.2","git_sha":"newsha","replica_id":"rep_1"}"#.to_string();
 
-    // 1. Stale daemon without daemon.pid -> degrades gracefully without failing or spawning
-    let old_srv = spawn_custom_healthz_uds_server(sock.clone(), old_body).await;
-    client
+    // 1. Stale daemon that rejects /api/v1/admin/shutdown MUST return Err (never false Ok!)
+    let stubborn_srv =
+        spawn_custom_healthz_uds_server(sock.clone(), old_body.clone(), false, Some(dir.clone()))
+            .await;
+    let err = client
         .ensure_daemon_running_with_expected(
             Path::new("/nonexistent/must-not-spawn"),
-            Duration::from_millis(500),
+            Duration::from_millis(400),
             Duration::from_millis(10),
             "0.1.2",
             "newsha",
         )
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("failed to stop stale daemon"),
+        "expected explicit shutdown failure, got: {err}"
+    );
+    stubborn_srv.abort();
+    let _ = stubborn_srv.await;
+    let _ = std::fs::remove_file(&sock);
 
-    // 2. Stale daemon WITH live child PID -> SIGTERMs old process, unlinks stale socket,
-    //    spawns new binary, and waits for healthy new daemon!
-    let mut old_proc = Command::new("sleep").arg("30").spawn().unwrap();
-    std::fs::write(dir.join("run/daemon.pid"), format!("{}\n", old_proc.id())).unwrap();
-    // Reap old_proc on exit (matching init/launchd reaping a detached background daemon so it
-    // doesn't linger as a zombie where `kill -0` still reports exit 0).
-    let reap_old = std::thread::spawn(move || old_proc.wait().unwrap());
+    // 2. Stale daemon accepting UDS shutdown releases daemon.instance.lock cleanly, spawns
+    //    new binary, and waits until replacement reports matching version & git_sha!
+    let old_srv =
+        spawn_custom_healthz_uds_server(sock.clone(), old_body.clone(), true, Some(dir.clone()))
+            .await;
+    assert!(is_daemon_running(&dir), "old mock daemon must hold instance lock");
 
     let spawned_marker = dir.join("new-daemon-spawned");
     let new_daemon_script = dir.join("new-daemon.sh");
@@ -476,11 +517,10 @@ async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully
             .unwrap();
     }
 
-    // Once ensure_daemon_running stops the old process, unlinks the stale socket, and spawns
-    // `new_daemon_script`, abort the old mock listener and bring up the upgraded mock listener.
     let sock_watch = sock.clone();
     let marker_watch = spawned_marker.clone();
     let new_body_bg = new_body.clone();
+    let dir_bg = dir.clone();
     let upgrade_task = tokio::spawn(async move {
         for _ in 0..500 {
             if marker_watch.exists() {
@@ -489,8 +529,7 @@ async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(marker_watch.exists(), "new daemon script was never spawned");
-        old_srv.abort();
-        spawn_custom_healthz_uds_server(sock_watch, new_body_bg).await
+        spawn_custom_healthz_uds_server(sock_watch, new_body_bg, true, Some(dir_bg)).await
     });
 
     client
@@ -504,11 +543,10 @@ async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully
         .await
         .unwrap();
 
-    let exit_st = reap_old.join().unwrap();
-    assert!(!exit_st.success(), "stale child must have been terminated by SIGTERM");
+    old_srv.await.unwrap();
     let new_srv = upgrade_task.await.unwrap();
 
-    // Verify client now talks to upgraded daemon and fast-path skips restart
+    // 3. Verify upgraded daemon answers expected version and fast-path skips restart
     let (st, val) = client
         .request(Method::GET, "/healthz", None, None, None)
         .await
@@ -527,6 +565,58 @@ async fn ensure_daemon_running_hot_restarts_stale_daemon_and_degrades_gracefully
         .await
         .unwrap();
 
-    new_srv.abort();
+    // Cleanly stop upgraded mock daemon via UDS shutdown and verify lock release!
+    let dir_stop = dir.clone();
+    let stopped = tokio::task::spawn_blocking(move || stop_running_daemon(&dir_stop))
+        .await
+        .unwrap();
+    assert!(stopped, "stop_running_daemon must verify clean UDS shutdown + lock release");
+    assert!(!is_daemon_running(&dir));
+    new_srv.await.unwrap();
+
+    // 4. Held instance lock without reachable UDS shutdown socket returns Err (never false Ok!)
+    let _dangling_lock = try_acquire_instance_lock(&dir).unwrap();
+    assert!(stop_running_daemon_with_timeout(&dir, Duration::from_millis(100)).is_err());
+    drop(_dangling_lock);
+
+    // 5. P1-06: `is_uds_healthz_matching_identity` requires POSITIVE equality for both version and git_sha;
+    //    empty JSON, `{"ok":true}`, missing `git_sha`, and mismatched `git_sha` MUST all return false!
+    for (body, expected_ok) in [
+        ("{}", false),
+        ("{\"ok\":true}", false),
+        ("{\"version\":\"0.1.2\"}", false),
+        ("{\"version\":\"0.1.2\",\"git_sha\":\"wrongsha\"}", false),
+        ("{\"version\":\"0.1.2\",\"git_sha\":\"newsha\"}", true),
+    ] {
+        let probe_sock = resolve_socket_path(&dir);
+        let _ = std::fs::remove_file(&probe_sock);
+        let listener = tokio::net::UnixListener::bind(&probe_sock).unwrap();
+        let body_owned = body.to_string();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_owned.len(),
+                    body_owned
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let probe_path = probe_sock.clone();
+        let matched = tokio::task::spawn_blocking(move || {
+            is_uds_healthz_matching_identity(&probe_path, "0.1.2", "newsha")
+        })
+        .await
+        .unwrap();
+        let _ = srv.await;
+        let _ = std::fs::remove_file(&probe_sock);
+        assert_eq!(
+            matched, expected_ok,
+            "P1-06: healthz body {body} matching expected identity must be {expected_ok}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

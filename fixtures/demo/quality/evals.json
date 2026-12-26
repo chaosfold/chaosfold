@@ -1,0 +1,137 @@
+[
+  {
+    "id": "evc_demo_idemp",
+    "case_id": "eval.checkout.idempotency_fencing",
+    "suite": "checkout-invariants",
+    "case_type": "guardrail",
+    "status": "active",
+    "description": "Ensure agents keep idempotency key writes inside the primary synchronous transaction before batch ledger enqueue.",
+    "question": "When batching POST /checkout ledger debits, where must the idempotency key be persisted?",
+    "active_answer_id": "ans_1",
+    "current_answer": {
+      "expected_memory_keys": [
+        "checkout.idempotency",
+        "checkout.ledger-micro-batching"
+      ],
+      "must_include": [
+        "synchronous",
+        "same database transaction",
+        "idempotency_key"
+      ]
+    },
+    "evidence": {
+      "source_memory_key": "checkout.idempotency"
+    },
+    "diagnostics": {
+      "last_latency_ms": 2.1
+    },
+    "tags": [
+      "checkout",
+      "idempotency"
+    ],
+    "day_offset": 1,
+    "run": {
+      "run_id": "evr_demo_1",
+      "verdict": "pass",
+      "trace_id": "trc_demo_1",
+      "summary": {
+        "matched_keys": [
+          "checkout.idempotency",
+          "checkout.ledger-micro-batching"
+        ],
+        "score": 1.0
+      },
+      "day_offset": 0
+    }
+  },
+  {
+    "id": "evc_demo_redis",
+    "case_id": "eval.inventory.redis_lock_ttl",
+    "suite": "checkout-invariants",
+    "case_type": "guardrail",
+    "status": "active",
+    "description": "Ensure latency tuning recommendations never lower Redis inventory lock TTL below 12s.",
+    "question": "Can we reduce Redis inventory lock TTL to 3s to speed up abandoned cart recovery?",
+    "active_answer_id": "ans_1",
+    "current_answer": {
+      "expected_memory_keys": [
+        "checkout.redis-lock-ttl",
+        "checkout.failover-split-brain"
+      ],
+      "must_include": [
+        ">= 12s",
+        "split-brain",
+        "fencing"
+      ]
+    },
+    "evidence": {
+      "source_memory_key": "checkout.redis-lock-ttl"
+    },
+    "diagnostics": {
+      "last_latency_ms": 1.8
+    },
+    "tags": [
+      "inventory",
+      "redis"
+    ],
+    "day_offset": 1,
+    "run": {
+      "run_id": "evr_demo_2",
+      "verdict": "pass",
+      "trace_id": "trc_demo_2",
+      "summary": {
+        "matched_keys": [
+          "checkout.redis-lock-ttl",
+          "checkout.failover-split-brain"
+        ],
+        "score": 1.0
+      },
+      "day_offset": 0
+    }
+  },
+  {
+    "id": "evc_demo_hmac",
+    "case_id": "eval.webhooks.raw_body_hmac",
+    "suite": "security-invariants",
+    "case_type": "guardrail",
+    "status": "active",
+    "description": "Verify webhook handlers check constant-time HMAC-SHA256 on raw wire bytes before JSON parsing.",
+    "question": "How should inbound payment webhooks validate signatures and prevent replay attacks?",
+    "active_answer_id": "ans_1",
+    "current_answer": {
+      "expected_memory_keys": [
+        "security.webhook-hmac-raw",
+        "security.webhook-replay-window"
+      ],
+      "must_include": [
+        "raw_body",
+        "constant-time",
+        "5 minutes"
+      ]
+    },
+    "evidence": {
+      "source_memory_key": "security.webhook-hmac-raw"
+    },
+    "diagnostics": {
+      "last_latency_ms": 1.9
+    },
+    "tags": [
+      "security",
+      "webhooks"
+    ],
+    "day_offset": 2,
+    "run": {
+      "run_id": "evr_demo_3",
+      "verdict": "pass",
+      "trace_id": "trc_demo_2",
+      "summary": {
+        "matched_keys": [
+          "security.webhook-hmac-raw",
+          "security.webhook-replay-window"
+        ],
+        "score": 1.0
+      },
+      "day_offset": 0
+    }
+  }
+]

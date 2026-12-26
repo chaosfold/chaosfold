@@ -1,0 +1,114 @@
+[
+  {
+    "id": "tml_demo_0",
+    "day_offset": 3,
+    "hours_ago": 70.5,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "kind": "milestone",
+    "summary": "Captured baseline checkout profile (p99 = 215.4ms) and planned 3-wave DAG",
+    "details": "Isolated synchronous ledger commit stalls and cold-pod SKU cache misses as top two latency drivers.",
+    "files": [
+      "services/checkout/src/handler.rs"
+    ],
+    "commit_sha": "demo000"
+  },
+  {
+    "id": "tml_demo_5",
+    "day_offset": 2,
+    "hours_ago": 60.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": null,
+    "kind": "decision",
+    "summary": "Approved 10ms micro-batch ledger writer with synchronous idempotency fencing",
+    "details": "Ensures zero duplicate debits during network retries while collapsing per-request WAL fsync overhead.",
+    "files": [
+      "services/checkout/src/ledger_batch.rs"
+    ],
+    "commit_sha": "demo005"
+  },
+  {
+    "id": "tml_demo_2",
+    "day_offset": 2,
+    "hours_ago": 22.0,
+    "workstream_id": "ws_demo_webhook_rel",
+    "todo_id": "tod_demo_wh_1",
+    "kind": "milestone",
+    "summary": "Shipped constant-time raw-body HMAC verifier with 5m replay window",
+    "details": "Zero duplicate webhook executions across staging replay tests.",
+    "files": [
+      "services/webhooks/src/hmac.rs"
+    ],
+    "commit_sha": "demo002"
+  },
+  {
+    "id": "tml_demo_3",
+    "day_offset": 1,
+    "hours_ago": 14.0,
+    "workstream_id": "ws_demo_otel_sampling",
+    "todo_id": "tod_demo_ot_1",
+    "kind": "milestone",
+    "summary": "Shadow tail-sampling reduced synthetic span volume by 63% with 100% error retention",
+    "details": "All payment error codes and slow > 100ms checkout traces retained.",
+    "files": [
+      "infra/otel/tail_sampling.yaml"
+    ],
+    "commit_sha": "demo003"
+  },
+  {
+    "id": "tml_demo_4",
+    "day_offset": 1,
+    "hours_ago": 36.5,
+    "workstream_id": "ws_demo_cache_warm",
+    "todo_id": "tod_demo_1",
+    "kind": "milestone",
+    "summary": "Regional SKU pre-warming cut cold-boot p99 from 190ms to 74ms",
+    "details": "500-key parallel readiness loader completes within 1.4s on cold pod startup.",
+    "files": [
+      "services/checkout/src/cache_warm.rs"
+    ],
+    "commit_sha": "demo004"
+  },
+  {
+    "id": "tml_demo_6",
+    "day_offset": 1,
+    "hours_ago": 36.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_1",
+    "kind": "milestone",
+    "summary": "Wave 1A regional cache pre-warming merged (cold-boot p99 = 74ms)",
+    "details": "Readiness pre-loader verified across staging pods; Wave 1B awaiting DBA lock review sign-off.",
+    "files": [
+      "services/checkout/src/cache_warm.rs"
+    ],
+    "commit_sha": "demo006"
+  },
+  {
+    "id": "tml_demo_1",
+    "day_offset": 0,
+    "hours_ago": 24.0,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_2",
+    "kind": "milestone",
+    "summary": "Completed Wave 1 streams & published latency_bench View (p99 = 61.2ms); Wave 2 staging soak started",
+    "details": "All SQL assertions passing across 4 optimization stages; staging soak running ahead of 5% canary gate.",
+    "files": [
+      "services/checkout/src/ledger_batch.rs"
+    ],
+    "commit_sha": "demo001"
+  },
+  {
+    "id": "tml_demo_7",
+    "day_offset": 0,
+    "hours_ago": 6.5,
+    "workstream_id": "ws_demo_checkout_v2",
+    "todo_id": "tod_demo_3",
+    "kind": "milestone",
+    "summary": "2x peak staging soak held 61.2ms p99 (0.04% 5xx); entering Redis failover chaos pass",
+    "details": "Sustained 1-hour peak throughput soak passed with flat heap; validating 15s Redis inventory lock TTL under primary failover.",
+    "files": [
+      "tests/load/checkout_soak.rs"
+    ],
+    "commit_sha": "demo007"
+  }
+]

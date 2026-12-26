@@ -1,14 +1,15 @@
 use crate::transport::{
-    validate_segment_component, ControlPlaneRemote, PendingUpload, PushOutcome, RemoteSegmentEntry,
-    SnapshotUpload, SyncManifest,
+    validate_segment_component, CompactionPushOutcome, ControlPlaneRemote, PendingUpload,
+    PushOutcome, RemoteSegmentEntry, SnapshotUpload, SyncManifest, SyncRemoteError,
 };
 use anyhow::{anyhow, Context, Result};
 use kernel_core::config::GitSyncConfig;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, UNIX_EPOCH};
 
 fn sync_mirror_readme() -> String {
     format!(
@@ -24,6 +25,7 @@ Data Plane blobs and raw session transcripts are strictly excluded.\n",
 pub struct GitControlPlaneRemote {
     mirror_dir: PathBuf,
     cfg: GitSyncConfig,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl GitControlPlaneRemote {
@@ -35,19 +37,86 @@ impl GitControlPlaneRemote {
             ));
         }
         let mirror_dir = home.join("sync").join("git-mirror");
-        Ok(Self { mirror_dir, cfg })
+        Ok(Self {
+            mirror_dir,
+            cfg,
+            shutdown: None,
+        })
+    }
+
+    pub fn with_shutdown(mut self, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn mirror_dir(&self) -> &Path {
         &self.mirror_dir
     }
 
+    fn kill_child_tree(child: &mut std::process::Child) {
+        #[cfg(unix)]
+        {
+            let pgid = format!("-{}", child.id());
+            let _ = Command::new("kill").args(["-KILL", &pgid]).status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     fn run_git(&self, cwd: &Path, args: &[&str]) -> Result<Output> {
-        Ok(Command::new("git")
-            .current_dir(cwd)
+        let Some(ref rx) = self.shutdown else {
+            return Ok(Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()?);
+        };
+        if *rx.borrow() {
+            return Err(anyhow!("sync cancelled by daemon shutdown"));
+        }
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(args)
-            .output()?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn()?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let out_t = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe.take() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_t = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe.take() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let status = loop {
+            if *rx.borrow() {
+                Self::kill_child_tree(&mut child);
+                return Err(anyhow!("sync cancelled by daemon shutdown"));
+            }
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        Ok(Output {
+            status,
+            stdout: out_t.join().unwrap_or_default(),
+            stderr: err_t.join().unwrap_or_default(),
+        })
     }
 
     fn run_git_checked(&self, cwd: &Path, args: &[&str]) -> Result<String> {
@@ -248,7 +317,15 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
         validate_segment_component(parts[1])?;
         validate_segment_component(parts[2])?;
         let full = self.mirror_dir.join("ops").join(parts[1]).join(parts[2]);
-        fs::read(&full).with_context(|| format!("read remote segment {}", rel_path))
+        fs::read(&full).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::Error::new(SyncRemoteError::NotFound {
+                    path: rel_path.to_string(),
+                })
+            } else {
+                anyhow::Error::new(e).context(format!("read remote segment {}", rel_path))
+            }
+        })
     }
 
     fn list_snapshot_chunks(&self) -> Result<Vec<String>> {
@@ -281,7 +358,15 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
             .join("snapshots")
             .join("manifests")
             .join(remote_manifest_filename);
-        fs::read(&p).context("read git snapshot manifest")
+        fs::read(&p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::Error::new(SyncRemoteError::NotFound {
+                    path: format!("snapshots/manifests/{}", remote_manifest_filename),
+                })
+            } else {
+                anyhow::Error::new(e).context("read git snapshot manifest")
+            }
+        })
     }
 
     fn read_snapshot_chunks_batch(
@@ -294,7 +379,16 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
         for fname in remote_chunk_filenames {
             validate_segment_component(fname)?;
             let p = dir.join(fname);
-            out.push(fs::read(&p).context("read git snapshot chunk")?);
+            let bytes = fs::read(&p).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::Error::new(SyncRemoteError::NotFound {
+                        path: format!("snapshots/chunks/{}", fname),
+                    })
+                } else {
+                    anyhow::Error::new(e).context("read git snapshot chunk")
+                }
+            })?;
+            out.push(bytes);
         }
         Ok(out)
     }
@@ -342,11 +436,8 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
                 ));
             }
             let target_dir = self.mirror_dir.join("ops").join(&upload.replica_id);
-            fs::create_dir_all(&target_dir)?;
             let target_path = target_dir.join(&upload.remote_filename);
-            let tmp_path = target_dir.join(format!(".tmp-{}", ulid::Ulid::new()));
-            fs::write(&tmp_path, &upload.bytes)?;
-            fs::rename(&tmp_path, &target_path)?;
+            kernel_core::atomic_fs::atomic_write_bytes(&target_path, &upload.bytes)?;
             rel_paths_to_add.push(format!("ops/{}/{}", upload.replica_id, upload.remote_filename));
         }
 
@@ -386,9 +477,56 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
         snapshot: &SnapshotUpload,
         delete_segment_rel_paths: &[String],
         commit_message: &str,
-    ) -> Result<PushOutcome> {
+    ) -> Result<CompactionPushOutcome> {
         self.ensure_mirror()?;
+        self.write_compaction_snapshot_files(manifest, snapshot)?;
+        let deleted_segments = self.prune_compacted_segments(delete_segment_rel_paths)?;
 
+        self.run_git_checked(&self.mirror_dir, &["add", "-A"])?;
+        let tree_sha = self.run_git_checked(&self.mirror_dir, &["write-tree"])?;
+        let commit_sha =
+            self.run_git_checked(&self.mirror_dir, &["commit-tree", &tree_sha, "-m", commit_message])?;
+
+        let push_target = format!("{}:refs/heads/{}", commit_sha, self.cfg.branch);
+        let lease = format!(
+            "--force-with-lease=refs/heads/{}:{}",
+            self.cfg.branch,
+            expected_head.unwrap_or("")
+        );
+        let push_out = self.run_git(
+            &self.mirror_dir,
+            &["push", "-q", &lease, "origin", &push_target],
+        )?;
+
+        if !push_out.status.success() {
+            let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
+            if Self::is_cas_conflict_stderr(&stderr) {
+                return Ok(CompactionPushOutcome::NonFastForward);
+            }
+            return Err(anyhow!("git compaction push failed: {}", stderr));
+        }
+
+        self.run_git_checked(
+            &self.mirror_dir,
+            &["checkout", "-B", &self.cfg.branch, &commit_sha],
+        )?;
+        self.run_git_checked(&self.mirror_dir, &["reset", "--hard", &commit_sha])?;
+        let _ = self.run_git(&self.mirror_dir, &["gc", "--prune=now", "-q"]);
+
+        Ok(CompactionPushOutcome::Pushed {
+            count: 1 + snapshot.chunks.len(),
+            deleted_segments,
+            head: Some(commit_sha),
+        })
+    }
+}
+
+impl GitControlPlaneRemote {
+    fn write_compaction_snapshot_files(
+        &self,
+        manifest: &SyncManifest,
+        snapshot: &SnapshotUpload,
+    ) -> Result<()> {
         let max_bytes = self.cfg.max_segment_mb.max(1) * 1024 * 1024;
         validate_segment_component(&snapshot.remote_manifest_filename)?;
         for (fname, bytes) in &snapshot.chunks {
@@ -447,8 +585,11 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
                 let _ = fs::remove_file(&p);
             }
         }
+        Ok(())
+    }
 
-        // Remove compacted segment files and prune empty replica directories
+    fn prune_compacted_segments(&self, delete_segment_rel_paths: &[String]) -> Result<usize> {
+        let mut deleted = 0usize;
         for rel in delete_segment_rel_paths {
             let parts: Vec<&str> = rel.split('/').collect();
             if parts.len() != 3 || parts[0] != "ops" {
@@ -457,7 +598,9 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
             validate_segment_component(parts[1])?;
             validate_segment_component(parts[2])?;
             let seg_file = self.mirror_dir.join("ops").join(parts[1]).join(parts[2]);
-            let _ = fs::remove_file(&seg_file);
+            if fs::remove_file(&seg_file).is_ok() {
+                deleted += 1;
+            }
             let rep_dir = self.mirror_dir.join("ops").join(parts[1]);
             if rep_dir
                 .read_dir()
@@ -467,41 +610,6 @@ impl ControlPlaneRemote for GitControlPlaneRemote {
                 let _ = fs::remove_dir(&rep_dir);
             }
         }
-
-        self.run_git_checked(&self.mirror_dir, &["add", "-A"])?;
-        let tree_sha = self.run_git_checked(&self.mirror_dir, &["write-tree"])?;
-        let commit_sha =
-            self.run_git_checked(&self.mirror_dir, &["commit-tree", &tree_sha, "-m", commit_message])?;
-
-        let push_target = format!("{}:refs/heads/{}", commit_sha, self.cfg.branch);
-        let lease = format!(
-            "--force-with-lease=refs/heads/{}:{}",
-            self.cfg.branch,
-            expected_head.unwrap_or("")
-        );
-        let push_out = self.run_git(
-            &self.mirror_dir,
-            &["push", "-q", &lease, "origin", &push_target],
-        )?;
-
-        if !push_out.status.success() {
-            let stderr = String::from_utf8_lossy(&push_out.stderr).trim().to_string();
-            if Self::is_cas_conflict_stderr(&stderr) {
-                return Ok(PushOutcome::NonFastForward);
-            }
-            return Err(anyhow!("git compaction push failed: {}", stderr));
-        }
-
-        self.run_git_checked(
-            &self.mirror_dir,
-            &["checkout", "-B", &self.cfg.branch, &commit_sha],
-        )?;
-        self.run_git_checked(&self.mirror_dir, &["reset", "--hard", &commit_sha])?;
-        let _ = self.run_git(&self.mirror_dir, &["gc", "--prune=now", "-q"]);
-
-        Ok(PushOutcome::Pushed {
-            count: 1 + snapshot.chunks.len(),
-            head: Some(commit_sha),
-        })
+        Ok(deleted)
     }
 }

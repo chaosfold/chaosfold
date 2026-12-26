@@ -152,7 +152,7 @@ describe('workstreamDag helpers', () => {
     expect(isClosedWsStatus('planned')).toBe(false);
   });
 
-  it('tucks child workstreams under master, keeps legacy top-level planned visible in active mode, and surfaces matches on search', () => {
+  it('tucks child workstreams under master, keeps missing-parent orphans visible in active mode, and surfaces matches on search', () => {
     const master = makeWs({
       id: 'ws_m',
       slug: 'master',
@@ -192,13 +192,6 @@ describe('workstreamDag helpers', () => {
       parent_workstream_id: 'ws_m',
       updated_at: '2026-01-29T11:55:00Z',
     });
-    const standalonePlanned = makeWs({
-      id: 'ws_sp',
-      slug: 'standalone-planned',
-      title: 'Standalone Planned',
-      status: 'planned',
-      updated_at: '2026-01-29T09:00:00Z',
-    });
     const closedMaster = makeWs({
       id: 'ws_cm',
       slug: 'closed-master',
@@ -221,16 +214,14 @@ describe('workstreamDag helpers', () => {
       childPlan,
       childDone,
       childRun2,
-      standalonePlanned,
       closedMaster,
       orphanChild,
     ];
 
-    // Active mode without search: children tucked under master, closed hidden, legacy top-level planned stays visible
+    // Active mode without search: children tucked under master, closed hidden, missing-parent orphan stays visible
     const activeGroups = buildSidebarWorkstreamGroups(all, 'active', '', 'recent', 'master');
     expect(activeGroups.map((g) => g.workstream.slug)).toEqual([
       'master',
-      'standalone-planned',
       'orphan-child',
     ]);
     expect(activeGroups[0].children.map((c) => c.slug)).toEqual([

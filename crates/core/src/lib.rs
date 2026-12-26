@@ -1,11 +1,14 @@
+pub mod atomic_fs;
 pub mod branding;
 pub mod config;
 pub mod error;
 pub mod hlc;
+pub mod limits;
 pub mod models;
 pub mod ops;
 pub mod protocol;
 pub mod redact;
+pub mod redact_ops;
 pub mod remote;
 pub mod scope;
 pub mod skill_bundle;

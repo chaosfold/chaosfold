@@ -25,12 +25,44 @@ fn resolve_git_sha() -> String {
     "unknown".to_string()
 }
 
+fn resolve_git_dir(manifest: &str) -> Option<PathBuf> {
+    let dot_git = PathBuf::from(manifest).join("../../.git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rest);
+        return Some(if p.is_absolute() {
+            p
+        } else {
+            dot_git.parent()?.join(p)
+        });
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=CHAOSFOLD_BUILD_GIT_SHA");
     if let Ok(manifest) = env::var("CARGO_MANIFEST_DIR") {
-        let head_path = PathBuf::from(manifest).join("../../.git/HEAD");
-        if head_path.is_file() {
-            println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Some(git_dir) = resolve_git_dir(&manifest) {
+            let head_path = git_dir.join("HEAD");
+            if head_path.is_file() {
+                println!("cargo:rerun-if-changed={}", head_path.display());
+                if let Ok(head_text) = std::fs::read_to_string(&head_path) {
+                    if let Some(ref_rel) = head_text.trim().strip_prefix("ref:") {
+                        let ref_path = git_dir.join(ref_rel.trim());
+                        if ref_path.is_file() {
+                            println!("cargo:rerun-if-changed={}", ref_path.display());
+                        }
+                        let packed = git_dir.join("packed-refs");
+                        if packed.is_file() {
+                            println!("cargo:rerun-if-changed={}", packed.display());
+                        }
+                    }
+                }
+            }
         }
     }
     println!("cargo:rustc-env=CHAOSFOLD_GIT_SHA={}", resolve_git_sha());

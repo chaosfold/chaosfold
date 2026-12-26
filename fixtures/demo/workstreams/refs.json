@@ -1,0 +1,29 @@
+[
+  {
+    "ref_id": "ref_demo_bench_notes",
+    "workstream_id": "ws_demo_checkout_v2",
+    "name": "benchmark-notes.md",
+    "content_key": "benchmark_notes",
+    "description": "Synthetic staging latency summary comparing four optimization stages.",
+    "kind": "report",
+    "day_offset": 0
+  },
+  {
+    "ref_id": "ref_demo_canary_runbook",
+    "workstream_id": "ws_demo_checkout_v2",
+    "name": "canary-rollout-runbook.md",
+    "content_key": "canary_rollout_runbook",
+    "description": "Step-by-step 5% -> 25% -> 100% promotion thresholds and kill-switch procedure.",
+    "kind": "runbook",
+    "day_offset": 1
+  },
+  {
+    "ref_id": "ref_demo_webhook_spec",
+    "workstream_id": "ws_demo_webhook_rel",
+    "name": "webhook-retry-spec.md",
+    "content_key": "webhook_retry_spec",
+    "description": "Backoff schedule, HMAC verification contract, and dead-letter replay rules.",
+    "kind": "design",
+    "day_offset": 2
+  }
+]

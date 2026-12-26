@@ -9,9 +9,9 @@ anyhow.workspace = true
 chrono.workspace = true
 kernel-core.workspace = true
 kernel-store.workspace = true
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

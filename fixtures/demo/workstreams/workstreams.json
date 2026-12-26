@@ -1,0 +1,219 @@
+[
+  {
+    "id": "ws_demo_checkout_v2",
+    "slug": "checkout-latency-v2",
+    "title": "Checkout Latency v2 (< 80ms p99)",
+    "status": "active",
+    "stage": "Canary Gate & Chaos Pass",
+    "goal": "Cut POST /checkout p99 latency below 80ms without regressing ledger idempotency or error rate.",
+    "current_state": "Wave 1 (cache warming & batch ledger commits) completed in staging (p99 dropped from 215.4ms to 61.2ms). Wave 2 load soak is running while 5% canary rollout is ready to launch; Wave 3 global cutover awaits both Wave 2 gates.",
+    "cautions": [
+      "Never lower Redis inventory lock TTL below 12s during latency tuning.",
+      "Run benchmark & canary View SQL assertions before promoting traffic past 5%.",
+      "Always commit idempotency fencing synchronously before enqueuing write-behind ledger batches."
+    ],
+    "decisions": [
+      "Adopt write-behind 10ms micro-batch ledger commits with synchronous idempotency fencing.",
+      "Pre-warm top 5,000 SKU pricing entries in 500-key parallel chunks during readiness probe."
+    ],
+    "next_steps": [
+      "Finish staging tail-latency soak and claim ready sub-workstream `checkout-canary-ramp`"
+    ],
+    "touched_files": [
+      "services/checkout/src/handler.rs",
+      "services/checkout/src/ledger_batch.rs",
+      "services/checkout/src/cache_warm.rs"
+    ],
+    "pinned": true,
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 0,
+    "created_hours_ago": 72.0,
+    "updated_hours_ago": 0.5
+  },
+  {
+    "id": "ws_demo_cache_warm",
+    "slug": "checkout-cache-warming",
+    "title": "Wave 1 · Regional Read-Cache Pre-Warming",
+    "status": "completed",
+    "stage": "Cold-Boot Verified",
+    "goal": "Pre-warm top 5,000 SKU pricing entries on cold pod boot to eliminate first-minute tail spikes.",
+    "current_state": "Warmup loader landed and verified: cold-boot p99 stays at 74ms within 1.4s of pod startup.",
+    "decisions": [
+      "Load SKU snapshots in parallel chunks of 500 keys during readiness probe."
+    ],
+    "touched_files": [
+      "services/checkout/src/cache_warm.rs"
+    ],
+    "parent_id": "ws_demo_checkout_v2",
+    "parent_todo_id": "tod_demo_1",
+    "depends_on": [],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 1,
+    "created_hours_ago": 56.0,
+    "updated_hours_ago": 36.0
+  },
+  {
+    "id": "ws_demo_ledger_batch",
+    "slug": "checkout-ledger-batching",
+    "title": "Wave 1 · Write-Behind Batch Ledger Commits",
+    "status": "completed",
+    "stage": "Retry Storm Verified",
+    "goal": "Coalesce ledger debit inserts into 10ms micro-batches while preserving synchronous idempotency fencing.",
+    "current_state": "Batch committer merged and verified with zero double-charge regressions under 10k retry storm tests.",
+    "decisions": [
+      "Keep idempotency token insert in the primary commit before enqueueing ledger flush."
+    ],
+    "touched_files": [
+      "services/checkout/src/ledger_batch.rs"
+    ],
+    "parent_id": "ws_demo_checkout_v2",
+    "parent_todo_id": "tod_demo_2",
+    "depends_on": [],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 0,
+    "created_hours_ago": 54.0,
+    "updated_hours_ago": 24.0
+  },
+  {
+    "id": "ws_demo_load_verify",
+    "slug": "checkout-load-verification",
+    "title": "Wave 2 · Staging Load & Tail-Latency Soak",
+    "status": "active",
+    "stage": "Redis Chaos Pass",
+    "goal": "Run a 2-hour synthetic peak-traffic soak combining read-cache warming and batched ledger writes.",
+    "current_state": "1-hour sustained 2x peak soak completed at 61.2ms p99; running final fault-injection chaos pass.",
+    "next_steps": [
+      "Complete Redis failover chaos pass and attach soak report"
+    ],
+    "touched_files": [
+      "tests/load/checkout_soak.rs"
+    ],
+    "parent_id": "ws_demo_checkout_v2",
+    "parent_todo_id": "tod_demo_3",
+    "depends_on": [
+      "ws_demo_cache_warm",
+      "ws_demo_ledger_batch"
+    ],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 0,
+    "created_hours_ago": 24.5,
+    "updated_hours_ago": 1.0
+  },
+  {
+    "id": "ws_demo_canary_ramp",
+    "slug": "checkout-canary-ramp",
+    "title": "Wave 2 · 5% Canary Rollout & Auto-Abort Gate",
+    "status": "planned",
+    "stage": "Ready to Launch",
+    "goal": "Route 5% production checkout traffic to v2 and enforce automated rollback if 5xx > 0.15% or p99 > 120ms.",
+    "current_state": "Unblocked now that both Wave 1 foundation streams are complete; ready to claim and activate.",
+    "next_steps": [
+      "Activate 5% traffic split and hold for 15-minute observation window"
+    ],
+    "touched_files": [
+      "deploy/canary/checkout-v2.yaml"
+    ],
+    "parent_id": "ws_demo_checkout_v2",
+    "parent_todo_id": "tod_demo_4",
+    "depends_on": [
+      "ws_demo_cache_warm",
+      "ws_demo_ledger_batch"
+    ],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 0,
+    "created_hours_ago": 24.0,
+    "updated_hours_ago": 12.0
+  },
+  {
+    "id": "ws_demo_global_cutover",
+    "slug": "checkout-global-cutover",
+    "title": "Wave 3 · 100% Global Cutover & Post-Launch Audit",
+    "status": "planned",
+    "stage": "Awaiting Wave 2 Gates",
+    "goal": "Promote checkout v2 to 100% traffic across all regions, retire legacy write path, and publish final SLO audit.",
+    "current_state": "Waiting on staging soak verification and 5% canary gate sign-off.",
+    "next_steps": [
+      "Shift 100% traffic and archive legacy checkout path"
+    ],
+    "touched_files": [
+      "deploy/prod/checkout-routing.yaml"
+    ],
+    "parent_id": "ws_demo_checkout_v2",
+    "parent_todo_id": "tod_demo_5",
+    "depends_on": [
+      "ws_demo_load_verify",
+      "ws_demo_canary_ramp"
+    ],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 0,
+    "created_hours_ago": 23.0,
+    "updated_hours_ago": 23.0
+  },
+  {
+    "id": "ws_demo_webhook_rel",
+    "slug": "payment-webhook-reliability",
+    "title": "Payment Webhook Delivery & Replay Guard",
+    "status": "active",
+    "stage": "Dead-Letter Replay CLI",
+    "goal": "Guarantee at-least-once webhook delivery with constant-time HMAC verification and zero duplicate charge side effects.",
+    "current_state": "Exponential retry worker and raw-body HMAC verifier landed in staging; dead-letter replay CLI is in progress.",
+    "cautions": [
+      "Always verify raw request bytes with constant-time HMAC comparison before JSON parsing."
+    ],
+    "decisions": [
+      "Reject webhook timestamps skewed by more than 5 minutes to bound replay windows."
+    ],
+    "next_steps": [
+      "Finish dead-letter replay dry-run mode and alert thresholds"
+    ],
+    "touched_files": [
+      "services/webhooks/src/hmac.rs",
+      "services/webhooks/src/retry_queue.rs"
+    ],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 2,
+    "created_hours_ago": 52.0,
+    "updated_hours_ago": 1.5
+  },
+  {
+    "id": "ws_demo_otel_sampling",
+    "slug": "otel-trace-sampling",
+    "title": "OpenTelemetry Tail-Based Trace Sampling",
+    "status": "active",
+    "stage": "Retention Audit",
+    "goal": "Cut trace ingestion spend by 60% while retaining 100% of error spans and slow checkout traces (> 100ms).",
+    "current_state": "Collector tail-sampling policies deployed in shadow mode; validating span drop ratios against staging alerts.",
+    "cautions": [
+      "Keep 100% retention on payment error codes and idempotency-conflict spans when tuning sampling rates."
+    ],
+    "decisions": [
+      "Retain 100% of 5xx/slow (> 100ms) traces and sample healthy baseline traffic at 10%."
+    ],
+    "next_steps": [
+      "Promote tail-sampling policy from shadow to active collector pipeline"
+    ],
+    "touched_files": [
+      "infra/otel/tail_sampling.yaml"
+    ],
+    "repo_refs": [
+      "github.com/acme/checkout"
+    ],
+    "day_offset": 1,
+    "created_hours_ago": 38.0,
+    "updated_hours_ago": 2.0
+  }
+]

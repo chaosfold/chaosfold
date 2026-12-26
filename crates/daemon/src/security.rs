@@ -132,13 +132,12 @@ fn has_valid_bearer(req: &Request<Body>, expected: &str) -> bool {
     false
 }
 
-fn has_valid_auth_cookie(req: &Request<Body>, expected: &str) -> bool {
+pub(crate) fn headers_have_valid_auth_cookie(
+    headers: &axum::http::HeaderMap,
+    expected: &str,
+) -> bool {
     let prefix = format!("{}=", kernel_core::protocol::AUTH_COOKIE_NAME);
-    if let Some(cookie_hdr) = req
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie_hdr.split(';') {
             let trimmed = part.trim();
             if let Some(val) = trimmed.strip_prefix(&prefix) {
@@ -149,6 +148,10 @@ fn has_valid_auth_cookie(req: &Request<Body>, expected: &str) -> bool {
         }
     }
     false
+}
+
+fn has_valid_auth_cookie(req: &Request<Body>, expected: &str) -> bool {
+    headers_have_valid_auth_cookie(req.headers(), expected)
 }
 
 fn forbidden(msg: &str) -> Response {

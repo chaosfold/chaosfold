@@ -46,14 +46,10 @@ function childSortRank(status: string): number {
   return 0;
 }
 
-export function buildSidebarWorkstreamGroups(
+function groupChildrenByParent(
   list: WorkstreamSummary[],
-  statusFilter: 'active' | 'done' | 'all',
-  search: string,
-  sortBy: 'recent' | 'refs',
-  selectedSlug: string | null
-): SidebarWorkstreamRow[] {
-  const byId = new Map(list.map((w) => [w.id, w]));
+  byId: Map<string, WorkstreamSummary>
+): Map<string, WorkstreamSummary[]> {
   const childrenByParent = new Map<string, WorkstreamSummary[]>();
   for (const w of list) {
     if (w.parent_workstream_id && byId.has(w.parent_workstream_id)) {
@@ -65,25 +61,35 @@ export function buildSidebarWorkstreamGroups(
   for (const kids of childrenByParent.values()) {
     kids.sort((a, b) => {
       const dr = childSortRank(a.status) - childSortRank(b.status);
-      if (dr !== 0) return dr;
-      return b.updated_at.localeCompare(a.updated_at);
+      return dr !== 0 ? dr : b.updated_at.localeCompare(a.updated_at);
     });
   }
+  return childrenByParent;
+}
 
+function sortWorkstreamRows(
+  items: WorkstreamSummary[],
+  sortBy: 'recent' | 'refs'
+): WorkstreamSummary[] {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return sortBy === 'refs'
+      ? b.refs_count - a.refs_count
+      : b.updated_at.localeCompare(a.updated_at);
+  });
+}
+
+export function buildSidebarWorkstreamGroups(
+  list: WorkstreamSummary[],
+  statusFilter: 'active' | 'done' | 'all',
+  search: string,
+  sortBy: 'recent' | 'refs',
+  selectedSlug: string | null
+): SidebarWorkstreamRow[] {
+  const byId = new Map(list.map((w) => [w.id, w]));
+  const childrenByParent = groupChildrenByParent(list, byId);
   const q = search.trim().toLowerCase();
-  const matchesQuery = (w: WorkstreamSummary) =>
-    w.slug.toLowerCase().includes(q) ||
-    w.title.toLowerCase().includes(q) ||
-    w.goal.toLowerCase().includes(q);
-
-  const sortRows = (items: WorkstreamSummary[]) =>
-    [...items].sort((a, b) => {
-      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-      if (pinDiff !== 0) return pinDiff;
-      return sortBy === 'refs'
-        ? b.refs_count - a.refs_count
-        : b.updated_at.localeCompare(a.updated_at);
-    });
 
   // When searching explicitly, surface every matching workstream (including tucked children) directly
   if (q) {
@@ -92,9 +98,13 @@ export function buildSidebarWorkstreamGroups(
       if (statusFilter === 'active' && isClosedWsStatus(w.status) && w.slug !== selectedSlug) {
         return false;
       }
-      return matchesQuery(w);
+      return (
+        w.slug.toLowerCase().includes(q) ||
+        w.title.toLowerCase().includes(q) ||
+        w.goal.toLowerCase().includes(q)
+      );
     });
-    return sortRows(matched).map((w) => ({
+    return sortWorkstreamRows(matched, sortBy).map((w) => ({
       workstream: w,
       children: [],
       parentSlug: w.parent_workstream_id ? (byId.get(w.parent_workstream_id)?.slug ?? null) : null,
@@ -102,25 +112,17 @@ export function buildSidebarWorkstreamGroups(
   }
 
   // Default hierarchy mode: tuck children (including `planned` nodes) under their Master Workstream.
-  // Top-level workstreams (including any legacy `planned` records) remain visible in `active` mode.
+  // Top-level workstreams and missing-parent orphans remain visible in `active` mode.
   const topLevel = list.filter((w) => {
-    if (w.parent_workstream_id && byId.has(w.parent_workstream_id)) {
+    if (w.parent_workstream_id && byId.has(w.parent_workstream_id)) return false;
+    const hasSelectedChild = (childrenByParent.get(w.id) ?? []).some((k) => k.slug === selectedSlug);
+    if (statusFilter === 'active' && isClosedWsStatus(w.status) && w.slug !== selectedSlug && !hasSelectedChild) {
       return false;
     }
-    const kids = childrenByParent.get(w.id) ?? [];
-    const hasSelectedChild = kids.some((k) => k.slug === selectedSlug);
-    if (statusFilter === 'active') {
-      if (isClosedWsStatus(w.status) && w.slug !== selectedSlug && !hasSelectedChild) {
-        return false;
-      }
-    }
-    if (statusFilter === 'done' && !isClosedWsStatus(w.status)) {
-      return false;
-    }
-    return true;
+    return statusFilter !== 'done' || isClosedWsStatus(w.status);
   });
 
-  return sortRows(topLevel).map((w) => ({
+  return sortWorkstreamRows(topLevel, sortBy).map((w) => ({
     workstream: w,
     children: childrenByParent.get(w.id) ?? [],
     parentSlug: null,

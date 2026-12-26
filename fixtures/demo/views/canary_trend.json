@@ -1,0 +1,181 @@
+{
+  "schema_v": 1,
+  "title": "Canary Ramp & Tail-Latency Trend",
+  "description": "12-window canary traffic progression validating p99 stabilization and 5xx auto-abort threshold.",
+  "category": "Release/Rollout",
+  "mount": "nav",
+  "inputs": {
+    "canary": "data://shared/ops/canary_telemetry"
+  },
+  "queries": {
+    "trend": {
+      "sql": "SELECT window, canary_pct, rps, p50_ms, p99_ms, err_pct FROM canary",
+      "max_rows": 100,
+      "assertions": [
+        {
+          "id": "canary_windows",
+          "label": "12 observation windows recorded",
+          "severity": "error",
+          "rule": {
+            "type": "min_rows",
+            "value": 12
+          }
+        },
+        {
+          "id": "canary_5xx_guard",
+          "label": "Peak error rate strictly below 0.15% auto-abort gate",
+          "severity": "error",
+          "rule": {
+            "type": "sql_scalar_assert",
+            "sql": "SELECT MAX(err_pct) FROM canary",
+            "op": "<",
+            "value": 0.15
+          }
+        },
+        {
+          "id": "canary_p99_guard",
+          "label": "Peak canary p99 strictly below 120ms gate",
+          "severity": "error",
+          "rule": {
+            "type": "sql_scalar_assert",
+            "sql": "SELECT MAX(p99_ms) FROM canary",
+            "op": "<",
+            "value": 120.0
+          }
+        }
+      ]
+    }
+  },
+  "blocks": [
+    {
+      "id": "canary_banner",
+      "type": "assertion_banner",
+      "query": "trend"
+    },
+    {
+      "id": "canary_kpis",
+      "type": "kpi_strip",
+      "query": "trend",
+      "items": [
+        {
+          "label": "Current p99 (ms)",
+          "agg": "min",
+          "column": "p99_ms",
+          "tone": "emerald"
+        },
+        {
+          "label": "Peak Canary RPS",
+          "agg": "max",
+          "column": "rps",
+          "tone": "indigo"
+        },
+        {
+          "label": "Lowest Err (%)",
+          "agg": "min",
+          "column": "err_pct",
+          "tone": "emerald"
+        },
+        {
+          "label": "Windows Verified",
+          "agg": "count",
+          "column": "window",
+          "tone": "slate"
+        }
+      ]
+    },
+    {
+      "id": "canary_latency_trend",
+      "type": "chart",
+      "title": "Canary Tail Latency Stabilization (p99 vs p50 ms)",
+      "query": "trend",
+      "chart_type": "composed",
+      "x_field": "window",
+      "layers": [
+        {
+          "kind": "area",
+          "label": "p50 (ms)",
+          "y_field": "p50_ms",
+          "tone": "emerald"
+        },
+        {
+          "kind": "line",
+          "label": "p99 (ms)",
+          "y_field": "p99_ms",
+          "tone": "indigo"
+        }
+      ],
+      "ref_lines": [
+        {
+          "value": 120.0,
+          "label": "120ms Auto-Abort Gate",
+          "tone": "rose",
+          "style": "dashed"
+        },
+        {
+          "value": 80.0,
+          "label": "80ms Target SLO",
+          "tone": "emerald",
+          "style": "dashed"
+        }
+      ]
+    },
+    {
+      "id": "canary_err_bar",
+      "type": "chart",
+      "title": "Canary Error Rate Progression (%)",
+      "query": "trend",
+      "chart_type": "bar",
+      "x_field": "window",
+      "y_field": "err_pct",
+      "tone": "amber",
+      "ref_lines": [
+        {
+          "value": 0.15,
+          "label": "0.15% Rollback Ceiling",
+          "tone": "rose",
+          "style": "dashed"
+        }
+      ]
+    },
+    {
+      "id": "canary_table",
+      "type": "data_table",
+      "title": "Hourly Canary Telemetry",
+      "query": "trend",
+      "row_key": "window",
+      "default_collapsed": true,
+      "columns": [
+        {
+          "key": "window",
+          "label": "Window",
+          "format": "badge"
+        },
+        {
+          "key": "canary_pct",
+          "label": "Traffic %",
+          "format": "number:0"
+        },
+        {
+          "key": "rps",
+          "label": "RPS",
+          "format": "number:0"
+        },
+        {
+          "key": "p50_ms",
+          "label": "p50 (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "p99_ms",
+          "label": "p99 (ms)",
+          "format": "number:1"
+        },
+        {
+          "key": "err_pct",
+          "label": "Err %",
+          "format": "number:2"
+        }
+      ]
+    }
+  ]
+}

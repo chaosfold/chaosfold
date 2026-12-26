@@ -1,0 +1,23 @@
+[package]
+name = "kernel-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "HTTP-free application service layer for Chaosfold (L1-application)"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+kernel-core.workspace = true
+kernel-data.workspace = true
+kernel-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -1,0 +1,16 @@
+mod backup_fork_recovery_tests;
+mod backup_fork_same_key_fuzz_tests;
+mod cas_gc_tests;
+mod compaction_git_tests;
+mod compaction_opendal_tests;
+mod git_sync_tests;
+mod mock_s3_server;
+mod multi_replica_convergence_tests;
+mod sync_harness;
+mod opendal_sync_tests;
+mod recovery_tests;
+mod remote_tail_causal_identity_tests;
+mod sync_absorption_receipt_oracles_tests;
+mod sync_backup_fork_matrix_tests;
+mod late_same_replica_fork_sync_tests;
+mod sync_frontier_and_retention_tests;

@@ -6,6 +6,7 @@ pub mod compression;
 pub mod daily_handlers;
 pub mod data_handlers;
 pub mod data_plane;
+pub(crate) mod dataset_errors;
 pub mod dream;
 pub mod external_assets;
 pub mod fs_probe;
@@ -18,9 +19,10 @@ pub mod skill_handlers;
 pub mod state;
 pub mod ui;
 pub mod view_handlers;
-pub mod workstream_dag;
+pub use kernel_app::eval as eval_app;
+pub use kernel_app::workstream::dag as workstream_dag;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use fs2::FileExt;
 use kernel_store::Store;
 use std::fs::{self, OpenOptions};
@@ -40,7 +42,27 @@ pub async fn run_daemon_with_ui(
     http_port_override: Option<u16>,
     ui_dir_override: Option<&Path>,
 ) -> Result<()> {
-    run_daemon_with_shutdown(home, http_port_override, ui_dir_override, shutdown_signal()).await
+    run_daemon_inner(
+        home,
+        http_port_override,
+        ui_dir_override,
+        false,
+        Box::pin(shutdown_signal()),
+    )
+    .await
+}
+
+/// Run an isolated disposable demo daemon (`demo_mode = true`) whose in-memory session pair
+/// code remains reusable across local browsers strictly until the demo process exits.
+pub async fn run_demo_daemon(home: &Path, bind_port: u16) -> Result<()> {
+    run_daemon_inner(
+        home,
+        Some(bind_port),
+        None,
+        true,
+        Box::pin(shutdown_signal()),
+    )
+    .await
 }
 
 async fn shutdown_signal() {
@@ -74,7 +96,14 @@ pub async fn run_daemon_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    run_daemon_inner(home, http_port_override, ui_dir_override, Box::pin(shutdown)).await
+    run_daemon_inner(
+        home,
+        http_port_override,
+        ui_dir_override,
+        false,
+        Box::pin(shutdown),
+    )
+    .await
 }
 
 async fn bind_tcp_with_retry(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -92,21 +121,22 @@ async fn bind_tcp_with_retry(addr: SocketAddr) -> std::io::Result<TcpListener> {
     Err(last_err)
 }
 
-async fn run_daemon_inner(
-    home: &Path,
-    http_port_override: Option<u16>,
-    ui_dir_override: Option<&Path>,
-    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
-) -> Result<()> {
+struct InstanceLockGuard(fs::File);
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_daemon_instance_lock(home: &Path) -> Result<InstanceLockGuard> {
     let boot_run_dir = home.join("run");
     fs::create_dir_all(&boot_run_dir)?;
     let instance_lock_path = boot_run_dir.join("daemon.instance.lock");
-    let open_lock_res = OpenOptions::new()
+    let instance_lock = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(&instance_lock_path);
-    let instance_lock = open_lock_res?;
+        .open(&instance_lock_path)?;
     if instance_lock.try_lock_exclusive().is_err() {
         anyhow::bail!(
             "{} daemon is already running for {}",
@@ -114,54 +144,144 @@ async fn run_daemon_inner(
             home.display()
         );
     }
-    struct InstanceLockGuard(fs::File);
-    impl Drop for InstanceLockGuard {
-        fn drop(&mut self) {
-            let _ = self.0.unlock();
+    Ok(InstanceLockGuard(instance_lock))
+}
+
+async fn bind_optional_tcp_listener(requested_port: u16) -> (Option<TcpListener>, u16) {
+    if requested_port == 0 {
+        return (None, 0);
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
+    match bind_tcp_with_retry(addr).await {
+        Ok(listener) => (Some(listener), requested_port),
+        Err(e) => {
+            let warn_msg = format!(
+                "Failed to bind localhost HTTP port {requested_port} ({e}); UDS listener still active"
+            );
+            tracing::warn!("{warn_msg}");
+            (None, 0)
         }
     }
-    let _instance_lock = InstanceLockGuard(instance_lock);
+}
 
-    let store = Arc::new(Store::open(home)?);
-    let requested_port = http_port_override.unwrap_or(store.config().http_port);
-    let ui_dir = ui::resolve_ui_dir(ui_dir_override);
+fn spawn_background_daemon_tasks(
+    state: &state::AppState,
+    store: &Store,
+    tcp_listener_opt: Option<TcpListener>,
+    tcp_app: axum::Router,
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> (
+    Option<tokio::task::JoinHandle<()>>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let tcp_task = tcp_listener_opt.map(|listener| {
+        let mut rx = state.registry.subscribe_shutdown();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, tcp_app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+        })
+    });
 
-    let (tcp_listener_opt, effective_port) = if requested_port > 0 {
-        let addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
-        match bind_tcp_with_retry(addr).await {
-            Ok(listener) => (Some(listener), requested_port),
-            Err(e) => {
-                let warn_msg = format!(
-                    "Failed to bind localhost HTTP port {requested_port} ({e}); UDS listener still active"
-                );
-                tracing::warn!("{warn_msg}");
-                (None, 0)
+    let seal_registry = state.registry.clone();
+    let mut seal_rx = state.registry.subscribe_shutdown();
+    let seal_secs = store.config().wal_seal_idle_secs.max(10);
+    let seal_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(seal_secs));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => { seal_registry.seal_all_wals(); }
+                _ = seal_rx.changed() => break,
             }
         }
-    } else {
-        (None, 0)
-    };
+    });
 
-    let state = state::AppState::new_with_ui(store.clone(), effective_port, ui_dir)?;
+    let sync_registry = state.registry.clone();
+    let mut sync_rx = state.registry.subscribe_shutdown();
+    let sync_secs = store.config().sync.interval_secs.max(1);
+    let sync_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(sync_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sync_rx.changed() => break,
+                _ = interval.tick() => {
+                    tokio::select! {
+                        biased;
+                        _ = sync_rx.changed() => break,
+                        _ = sync_registry.run_scheduled_syncs() => {}
+                    }
+                }
+            }
+        }
+    });
 
-    let run_dir = store.run_dir();
+    let sig_registry = state.registry.clone();
+    let shutdown_task = tokio::spawn(async move {
+        shutdown.await;
+        sig_registry.notify_shutdown();
+    });
+    (tcp_task, seal_task, sync_task, shutdown_task)
+}
+
+fn bind_uds_listener(home: &Path) -> Result<(UnixListener, std::path::PathBuf)> {
     let sock_path = kernel_core::config::resolve_socket_path(home);
     if sock_path.exists() {
         let _ = fs::remove_file(&sock_path);
     }
-    let pid_path = run_dir.join("daemon.pid");
-    fs::write(&pid_path, format!("{}\n", std::process::id()))?;
-
     let uds_listener = UnixListener::bind(&sock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        if let Err(err) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "failed to enforce 0600 permissions on UDS socket {}",
+                    sock_path.display()
+                )
+            })
+        {
+            drop(uds_listener);
+            let _ = fs::remove_file(&sock_path);
+            return Err(err);
+        }
+    }
+    Ok((uds_listener, sock_path))
+}
+
+async fn run_daemon_inner(
+    home: &Path,
+    http_port_override: Option<u16>,
+    ui_dir_override: Option<&Path>,
+    demo_mode: bool,
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> Result<()> {
+    let _instance_lock = acquire_daemon_instance_lock(home)?;
+    let store = Arc::new(Store::open(home)?);
+    let requested_port = http_port_override.unwrap_or(store.config().http_port);
+    let ui_dir = ui::resolve_ui_dir(ui_dir_override);
+    let (tcp_listener_opt, effective_port) = bind_optional_tcp_listener(requested_port).await;
+
+    let state = if demo_mode {
+        state::AppState::new_demo(store.clone(), effective_port, ui_dir)?
+    } else {
+        state::AppState::new_with_ui(store.clone(), effective_port, ui_dir)?
+    };
+    let (uds_listener, sock_path) = bind_uds_listener(home)?;
+    let pid_path = store.run_dir().join("daemon.pid");
+    if let Err(err) = fs::write(&pid_path, format!("{}\n", std::process::id())) {
+        drop(uds_listener);
+        let _ = fs::remove_file(&sock_path);
+        return Err(err.into());
     }
 
     let uds_app = router::build_router(state.clone(), false);
     let tcp_app = router::build_router(state.clone(), true);
-
     let startup_msg = format!(
         "{} daemon listening (home={}, sock={}, http_port={}, replica_id={})",
         kernel_core::branding::APP_NAME,
@@ -173,61 +293,8 @@ async fn run_daemon_inner(
     tracing::info!("{startup_msg}");
 
     let mut shutdown_rx = state.registry.subscribe_shutdown();
-
-    // Optional TCP localhost listener (0 disables TCP)
-    let tcp_task = match tcp_listener_opt {
-        Some(listener) => {
-            let mut rx = state.registry.subscribe_shutdown();
-            Some(tokio::spawn(async move {
-                let _ = axum::serve(listener, tcp_app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.changed().await;
-                    })
-                    .await;
-            }))
-        }
-        None => None,
-    };
-
-    // Idle WAL sealer background task (seals all loaded namespaces)
-    let seal_registry = state.registry.clone();
-    let mut seal_rx = state.registry.subscribe_shutdown();
-    let seal_secs = store.config().wal_seal_idle_secs.max(10);
-    let seal_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(seal_secs));
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    seal_registry.seal_all_wals();
-                }
-                _ = seal_rx.changed() => break,
-            }
-        }
-    });
-
-    // Background Control Plane sync & local-only auto-compaction task across all spaces
-    let sync_registry = state.registry.clone();
-    let mut sync_rx = state.registry.subscribe_shutdown();
-    let sync_secs = store.config().sync.interval_secs.max(1);
-    let sync_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(sync_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    sync_registry.run_scheduled_syncs().await;
-                }
-                _ = sync_rx.changed() => break,
-            }
-        }
-    });
-
-    // Shutdown trigger task
-    let sig_registry = state.registry.clone();
-    let shutdown_task = tokio::spawn(async move {
-        shutdown.await;
-        sig_registry.notify_shutdown();
-    });
+    let (tcp_task, seal_task, sync_task, shutdown_task) =
+        spawn_background_daemon_tasks(&state, &store, tcp_listener_opt, tcp_app, shutdown);
 
     axum::serve(uds_listener, uds_app)
         .with_graceful_shutdown(async move {
@@ -242,6 +309,7 @@ async fn run_daemon_inner(
     }
     let _ = seal_task.await;
     let _ = sync_task.await;
+    state.registry.drain_all_syncs().await;
     state.registry.flush_and_seal_all_wals();
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&pid_path);

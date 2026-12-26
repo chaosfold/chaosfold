@@ -1,30 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { STORAGE_KEYS } from './branding';
 import type { ServerEvent, StatusResponse } from './types';
-
-function createMemoryStorage(): Storage {
-  const store = new Map<string, string>();
-  return {
-    get length() {
-      return store.size;
-    },
-    clear() {
-      store.clear();
-    },
-    getItem(key: string) {
-      return store.has(key) ? store.get(key)! : null;
-    },
-    key(index: number) {
-      return Array.from(store.keys())[index] ?? null;
-    },
-    removeItem(key: string) {
-      store.delete(key);
-    },
-    setItem(key: string, value: string) {
-      store.set(key, String(value));
-    },
-  };
-}
+import { createMemoryStorage, sampleStatus } from './test/appMemory/appTestStubs';
 
 vi.mock('./lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./lib/api')>();
@@ -35,274 +13,39 @@ vi.mock('./lib/api', async (importOriginal) => {
     setActiveScopeFilter: vi.fn(),
     setActiveSpace: vi.fn(),
     subscribeEvents: vi.fn(),
-    api: {
-      ...actual.api,
-      status: vi.fn(),
-      listSpaces: vi.fn(),
-      listScopes: vi.fn(),
-    },
+    api: { ...actual.api, status: vi.fn(), listSpaces: vi.fn(), listScopes: vi.fn() },
   };
 });
 
-vi.mock('./components/NowDashboard', () => ({
-  NowDashboard: ({
-    status,
-    refreshTick,
-    onNavigateTab,
-    onOpenDailyDate,
-    onOpenWorkstream,
-    onOpenMemory,
-  }: {
-    status: StatusResponse | null;
-    refreshTick: number;
-    onNavigateTab: (tab: string) => void;
-    onOpenDailyDate?: (date: string) => void;
-    onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="now-dashboard">
-      <span data-testid="now-tick">{refreshTick}</span>
-      <span data-testid="now-home">{status?.home ?? 'no-status'}</span>
-      <button onClick={() => onNavigateTab('inbox')}>now-go-inbox</button>
-      <button onClick={() => onNavigateTab('workstreams')}>now-view-all-ws</button>
-      <button onClick={() => onOpenDailyDate?.('2026-01-29')}>now-open-daily-date</button>
-      <button onClick={() => onOpenWorkstream('ws-default')}>now-open-ws-default</button>
-      <button onClick={() => onOpenWorkstream('ws-canvas', 'canvas')}>now-open-ws-canvas</button>
-      <button onClick={() => onOpenMemory('mem.from.now')}>now-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/NowDashboard', async () => ({
+  NowDashboard: (await import('./test/appMemory/appTestStubs')).StubNowDashboard,
 }));
-
-vi.mock('./components/DailyView', () => ({
-  DailyView: ({
-    initialDate,
-    refreshTick,
-    onDateChange,
-    onOpenWorkstream,
-    onOpenMemory,
-  }: {
-    initialDate?: string | null;
-    refreshTick: number;
-    onDateChange?: (d: string) => void;
-    onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="daily-view">
-      <span data-testid="daily-tick">{refreshTick}</span>
-      <span data-testid="daily-init-date">{initialDate ?? 'today'}</span>
-      <button onClick={() => onDateChange?.('2026-01-14')}>daily-set-date</button>
-      <button onClick={() => onOpenWorkstream('ws-from-daily')}>daily-open-ws-default</button>
-      <button onClick={() => onOpenWorkstream('ws-from-daily', 'refs')}>daily-open-ws-refs</button>
-      <button onClick={() => onOpenMemory('mem.from.daily')}>daily-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/DailyView', async () => ({
+  DailyView: (await import('./test/appMemory/appTestStubs')).StubDailyView,
 }));
-
-vi.mock('./components/WorkstreamsView', () => ({
-  WorkstreamsView: ({
-    initialSlug,
-    initialMode,
-    initialStatusFilter = 'active',
-    refreshTick,
-    onSelectWorkstream,
-    onStatusFilterChange,
-    onOpenMemory,
-    onOpenAsset,
-  }: {
-    initialSlug: string | null;
-    initialMode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views';
-    initialStatusFilter?: 'active' | 'done' | 'all';
-    refreshTick: number;
-    onSelectWorkstream?: (
-      slug: string,
-      mode: 'overview' | 'dag' | 'canvas' | 'refs' | 'assets' | 'views'
-    ) => void;
-    onStatusFilterChange?: (status: 'active' | 'done' | 'all') => void;
-    onOpenMemory: (key: string) => void;
-    onOpenAsset?: (assetId: string) => void;
-  }) => (
-    <div data-testid="workstreams-view">
-      <span data-testid="ws-slug">{initialSlug ?? 'none'}</span>
-      <span data-testid="ws-mode">{initialMode}</span>
-      <span data-testid="ws-status">{initialStatusFilter}</span>
-      <span data-testid="ws-tick">{refreshTick}</span>
-      <button onClick={() => onSelectWorkstream?.('ws-picked', 'canvas')}>ws-select-picked</button>
-      <button onClick={() => onStatusFilterChange?.('done')}>ws-status-done</button>
-      <button onClick={() => onStatusFilterChange?.('active')}>ws-status-active</button>
-      <button onClick={() => onOpenMemory('mem.from.ws')}>ws-open-mem</button>
-      <button onClick={() => onOpenAsset?.('ast_from_ws')}>ws-open-asset</button>
-    </div>
-  ),
+vi.mock('./components/WorkstreamsView', async () => ({
+  WorkstreamsView: (await import('./test/appMemory/appTestStubs')).StubWorkstreamsView,
 }));
-
-vi.mock('./components/DynamicView', () => ({
-  DynamicView: ({
-    initialViewUri,
-    refreshTick,
-    onSelectView,
-    onOpenMemory,
-  }: {
-    initialViewUri?: string | null;
-    refreshTick: number;
-    onSelectView?: (uri: string) => void;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="dynamic-view">
-      <span data-testid="view-uri">{initialViewUri ?? 'none'}</span>
-      <span data-testid="view-tick">{refreshTick}</span>
-      <button onClick={() => onSelectView?.('view://shared/ops/slo_monitor')}>
-        view-select-monitor
-      </button>
-      <button onClick={() => onOpenMemory('mem.from.view')}>view-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/DynamicView', async () => ({
+  DynamicView: (await import('./test/appMemory/appTestStubs')).StubDynamicView,
 }));
-
-vi.mock('./components/MemoryStudioView', () => ({
-  MemoryStudioView: ({
-    initialMode,
-    initialQuery,
-    refreshTick,
-    onModeChange,
-    onOpenMemory,
-    onOpenWorkstream,
-    onOpenInbox,
-  }: {
-    initialMode: 'navigate' | 'map' | 'recent' | 'locate';
-    initialQuery: string;
-    refreshTick: number;
-    onModeChange?: (mode: 'navigate' | 'map' | 'recent' | 'locate') => void;
-    onOpenMemory: (key: string) => void;
-    onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
-    onOpenInbox?: () => void;
-  }) => (
-    <div data-testid="memory-studio-view">
-      <span data-testid="mem-mode">{initialMode}</span>
-      <span data-testid="mem-query">{initialQuery}</span>
-      <span data-testid="mem-tick">{refreshTick}</span>
-      <button onClick={() => onModeChange?.('recent')}>studio-mode-recent</button>
-      <button onClick={() => onOpenMemory('mem.from.studio')}>studio-open-mem</button>
-      <button onClick={() => onOpenWorkstream('ws-from-mem-default')}>studio-open-ws-default</button>
-      <button onClick={() => onOpenWorkstream('ws-from-mem-refs', 'refs')}>studio-open-ws-refs</button>
-      <button onClick={() => onOpenInbox?.()}>studio-open-inbox</button>
-    </div>
-  ),
+vi.mock('./components/MemoryStudioView', async () => ({
+  MemoryStudioView: (await import('./test/appMemory/appTestStubs')).StubMemoryStudioView,
 }));
-
-vi.mock('./components/SkillsView', () => ({
-  SkillsView: ({
-    initialSkill,
-    initialFile,
-    refreshTick,
-    onSelectSkill,
-    onOpenMemory,
-  }: {
-    initialSkill?: string | null;
-    initialFile?: string | null;
-    refreshTick: number;
-    onSelectSkill?: (slug: string, file: string) => void;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="skills-view">
-      <span data-testid="skill-slug">{initialSkill ?? 'none'}</span>
-      <span data-testid="skill-file">{initialFile ?? 'default'}</span>
-      <span data-testid="skill-tick">{refreshTick}</span>
-      <button onClick={() => onSelectSkill?.('quality-audit', 'SKILL.md')}>
-        skill-select-root
-      </button>
-      <button onClick={() => onSelectSkill?.('quality-audit', 'scripts/audit.sh')}>
-        skill-select-script
-      </button>
-      <button onClick={() => onOpenMemory('mem.from.skills')}>skills-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/SkillsView', async () => ({
+  SkillsView: (await import('./test/appMemory/appTestStubs')).StubSkillsView,
 }));
-
-vi.mock('./components/InboxEvalsView', () => ({
-  InboxEvalsView: ({
-    refreshTick,
-    onOpenMemory,
-  }: {
-    refreshTick: number;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="inbox-evals-view">
-      <span data-testid="inbox-tick">{refreshTick}</span>
-      <button onClick={() => onOpenMemory('mem.from.inbox')}>inbox-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/InboxEvalsView', async () => ({
+  InboxEvalsView: (await import('./test/appMemory/appTestStubs')).StubInboxEvalsView,
 }));
-
-vi.mock('./components/AssetsSqlView', () => ({
-  AssetsSqlView: ({
-    initialAssetId,
-    refreshTick,
-    onSelectAsset,
-    onOpenMemory,
-  }: {
-    initialAssetId?: string | null;
-    refreshTick: number;
-    onSelectAsset?: (assetId: string) => void;
-    onOpenMemory: (key: string) => void;
-  }) => (
-    <div data-testid="assets-sql-view">
-      <span data-testid="assets-init-id">{initialAssetId ?? 'none'}</span>
-      <button onClick={() => onSelectAsset?.('ast_picked')}>assets-select-picked</button>
-      <span data-testid="assets-tick">{refreshTick}</span>
-      <button onClick={() => onOpenMemory('mem.from.assets')}>assets-open-mem</button>
-    </div>
-  ),
+vi.mock('./components/AssetsSqlView', async () => ({
+  AssetsSqlView: (await import('./test/appMemory/appTestStubs')).StubAssetsSqlView,
 }));
-
-vi.mock('./components/MemoryInspector', () => ({
-  MemoryInspector: ({
-    memoryKey,
-    canGoBack,
-    onBack,
-    onClose,
-    onOpenMemory,
-    onOpenSkill,
-    onUpdated,
-  }: {
-    memoryKey: string | null;
-    canGoBack?: boolean;
-    onBack?: () => void;
-    onClose: () => void;
-    onOpenMemory: (key: string) => void;
-    onOpenSkill?: (slug: string) => void;
-    onUpdated: () => void;
-  }) => (
-    <div data-testid="memory-inspector">
-      <span data-testid="inspector-key">{memoryKey ?? 'closed'}</span>
-      <span data-testid="inspector-can-back">{String(Boolean(canGoBack))}</span>
-      <button onClick={() => onBack?.()}>inspector-back</button>
-      <button onClick={onClose}>inspector-close</button>
-      <button onClick={() => onOpenMemory('mem.linked')}>inspector-open-linked</button>
-      <button onClick={() => onOpenSkill?.('quality-audit')}>inspector-open-skill</button>
-      <button onClick={onUpdated}>inspector-updated</button>
-    </div>
-  ),
+vi.mock('./components/MemoryInspector', async () => ({
+  MemoryInspector: (await import('./test/appMemory/appTestStubs')).StubMemoryInspector,
 }));
-
-vi.mock('./components/SystemStatusModal', () => ({
-  SystemStatusModal: ({
-    open,
-    status,
-    sseConnected,
-    onClose,
-  }: {
-    open: boolean;
-    status: StatusResponse | null;
-    sseConnected: boolean;
-    onClose: () => void;
-  }) => (
-    <div data-testid="system-status-modal">
-      <span data-testid="system-open">{String(open)}</span>
-      <span data-testid="system-sse">{String(sseConnected)}</span>
-      <span data-testid="system-app">{status?.app ?? 'none'}</span>
-      <button onClick={onClose}>system-close</button>
-    </div>
-  ),
+vi.mock('./components/SystemStatusModal', async () => ({
+  SystemStatusModal: (await import('./test/appMemory/appTestStubs')).StubSystemStatusModal,
 }));
 
 import App, { App as NamedApp } from './App';
@@ -315,33 +58,6 @@ import {
   setActiveSpace,
   subscribeEvents,
 } from './lib/api';
-
-const sampleStatus: StatusResponse = {
-  app: 'Chaosfold',
-  home: '/Users/dev/.chaosfold',
-  http_port: 23653,
-  replica: {
-    replica_id: 'rep_abcdef1234567890',
-    device_label: 'workstation-1',
-    hw_fingerprint_sha256: 'deadbeef',
-    created_at: '2026-01-16T00:00:00Z',
-    schema_v: 1,
-  },
-  counts: {
-    workstreams: 4,
-    workstream_refs: 12,
-    todos: 7,
-    memories: 23,
-    memory_edges: 31,
-    learnings: 9,
-    timeline_events: 18,
-    assets: 5,
-    recipes: 3,
-    eval_cases: 11,
-  },
-  init_memory_count: 3,
-  active_sessions: [],
-};
 
 describe('App', () => {
   let mockUnsub: ReturnType<typeof vi.fn>;
@@ -359,10 +75,7 @@ describe('App', () => {
     vi.mocked(bootstrapAuthFromUrl).mockResolvedValue(false);
     vi.mocked(exchangeToken).mockResolvedValue(true);
     vi.mocked(setActiveSpace).mockClear();
-    vi.mocked(api.listSpaces).mockResolvedValue({
-      active_space: 'default',
-      spaces: [],
-    });
+    vi.mocked(api.listSpaces).mockResolvedValue({ active_space: 'default', spaces: [] });
     vi.mocked(setActiveScopeFilter).mockReset();
     vi.mocked(api.status).mockResolvedValue(sampleStatus);
     vi.mocked(api.listScopes).mockResolvedValue({ scopes: [], scope_mode: 'layered' });
@@ -418,11 +131,9 @@ describe('App', () => {
 
     const tokenInput = screen.getByPlaceholderText('Paste 64-char local auth token…');
 
-    // Non-Enter keydown should not submit
     fireEvent.keyDown(tokenInput, { key: 'Escape' });
     expect(exchangeToken).not.toHaveBeenCalled();
 
-    // Failed token exchange via button click
     vi.mocked(exchangeToken).mockResolvedValueOnce(false);
     fireEvent.change(tokenInput, { target: { value: 'bad-token' } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock Workbench' }));
@@ -436,7 +147,6 @@ describe('App', () => {
     });
     expect(exchangeToken).toHaveBeenCalledWith('bad-token');
 
-    // Successful token exchange via Enter key
     vi.mocked(exchangeToken).mockResolvedValueOnce(true);
     vi.mocked(api.status).mockResolvedValueOnce(sampleStatus);
     fireEvent.change(tokenInput, { target: { value: 'good-token-64' } });
@@ -498,13 +208,11 @@ describe('App', () => {
       expect(subscribeEvents).toHaveBeenCalledTimes(1);
     });
 
-    // SSE status true when no connErr is active does not trigger extra status reload
     act(() => {
       sseOnStatus?.(true);
     });
     expect(screen.getByText('Live')).toBeInTheDocument();
 
-    // 1) Transient Error during mid-session SSE event keeps dashboard mounted and shows banner
     vi.mocked(api.status).mockRejectedValueOnce(new Error('Tailscale tunnel blip'));
     await act(async () => {
       sseOnEvent?.({ event_type: 'todo_updated', entity_id: 'tod_1' } as ServerEvent);
@@ -518,14 +226,12 @@ describe('App', () => {
     expect(screen.queryByText('Unlock Local Chaosfold Workbench')).not.toBeInTheDocument();
     expect(screen.getByText('Syncing')).toBeInTheDocument();
 
-    // Manual Retry clears banner and keeps session ready
     vi.mocked(api.status).mockResolvedValueOnce(sampleStatus);
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => {
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
     });
 
-    // 2) Non-Error rejection sets fallback message, and SSE onopen (`onStatus(true)`) auto-recovers
     vi.mocked(api.status).mockRejectedValueOnce('socket-reset');
     await act(async () => {
       sseOnEvent?.({ event_type: 'todo_updated', entity_id: 'tod_2' } as ServerEvent);
@@ -547,7 +253,6 @@ describe('App', () => {
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
     });
 
-    // 3) Genuine HTTP 401 transitions to locked screen and clears any active connErr
     vi.mocked(api.status).mockRejectedValueOnce(new Error('Brief drop'));
     await act(async () => {
       sseOnEvent?.({ event_type: 'todo_updated', entity_id: 'tod_3' } as ServerEvent);
@@ -574,15 +279,11 @@ describe('App', () => {
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(localStorage.getItem('wb_theme')).toBe('dark');
 
-    const toLightBtn = screen.getByTitle('Switch to Paper Light');
-    fireEvent.click(toLightBtn);
-
+    fireEvent.click(screen.getByTitle('Switch to Paper Light'));
     expect(document.documentElement.classList.contains('dark')).toBe(false);
     expect(localStorage.getItem('wb_theme')).toBe('light');
 
-    const toDarkBtn = screen.getByTitle('Switch to Obsidian Dark');
-    fireEvent.click(toDarkBtn);
-
+    fireEvent.click(screen.getByTitle('Switch to Obsidian Dark'));
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(localStorage.getItem('wb_theme')).toBe('dark');
   });
@@ -599,145 +300,6 @@ describe('App', () => {
     expect(screen.getByTitle('Switch to Obsidian Dark')).toBeInTheDocument();
   });
 
-  it('navigates across all tabs without count badges and wires all child view callbacks', async () => {
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-      expect(subscribeEvents).toHaveBeenCalledTimes(1);
-    });
-
-    // Top-bar nav tabs render streamlined single-word labels without numeric count badges
-    expect(screen.getByRole('button', { name: 'Workstreams' })).toHaveTextContent(/^Workstreams$/);
-    expect(screen.getByRole('button', { name: 'Memory' })).toHaveTextContent(/^Memory$/);
-    expect(screen.getByRole('button', { name: 'Skills' })).toHaveTextContent(/^Skills$/);
-    expect(screen.getByRole('button', { name: 'Inbox' })).toHaveTextContent(/^Inbox$/);
-    expect(screen.getByRole('button', { name: 'Assets' })).toHaveTextContent(/^Assets$/);
-
-    // NowDashboard callbacks: onOpenMemory, onOpenWorkstream (default mode & explicit mode), onNavigateTab
-    fireEvent.click(screen.getByText('now-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.now');
-
-    fireEvent.click(screen.getByText('now-open-ws-default'));
-    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-default');
-    expect(screen.getByTestId('ws-mode')).toHaveTextContent('overview');
-
-    // WorkstreamsView callbacks: onOpenMemory & onOpenAsset (deep-links to ?tab=assets&asset=ast_from_ws)
-    fireEvent.click(screen.getByText('ws-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.ws');
-    fireEvent.click(screen.getByText('ws-open-asset'));
-    expect(screen.getByTestId('assets-sql-view')).toBeInTheDocument();
-    expect(screen.getByTestId('assets-init-id')).toHaveTextContent('ast_from_ws');
-    expect(window.location.search).toBe('?tab=assets&asset=ast_from_ws');
-    fireEvent.click(screen.getByText('assets-select-picked'));
-    expect(window.location.search).toBe('?tab=assets&asset=ast_picked');
-
-    // Brand button navigates back to Now
-    fireEvent.click(screen.getByRole('button', { name: /Chaosfold/i }));
-    expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-
-    // Explicit mode from NowDashboard
-    fireEvent.click(screen.getByText('now-open-ws-canvas'));
-    expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-canvas');
-    expect(screen.getByTestId('ws-mode')).toHaveTextContent('canvas');
-
-    // Navigate back to Now via nav tab, test onOpenDailyDate, then trigger onNavigateTab('inbox')
-    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
-    fireEvent.click(screen.getByText('now-open-daily-date'));
-    expect(screen.getByTestId('daily-view')).toBeInTheDocument();
-    expect(screen.getByTestId('daily-init-date')).toHaveTextContent('2026-01-29');
-    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
-    fireEvent.click(screen.getByText('now-view-all-ws'));
-    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    expect(screen.getByTestId('ws-status')).toHaveTextContent('all');
-    expect(window.location.search).toBe('?tab=workstreams&wsStatus=all');
-    fireEvent.click(screen.getByText('ws-status-done'));
-    expect(screen.getByTestId('ws-status')).toHaveTextContent('done');
-    expect(window.location.search).toBe('?tab=workstreams&wsStatus=done');
-    fireEvent.click(screen.getByText('ws-status-active'));
-    expect(screen.getByTestId('ws-status')).toHaveTextContent('active');
-    expect(window.location.search).toBe('?tab=workstreams');
-    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
-    fireEvent.click(screen.getByText('now-go-inbox'));
-    expect(screen.getByTestId('inbox-evals-view')).toBeInTheDocument();
-
-    // InboxEvalsView callback: onOpenMemory
-    fireEvent.click(screen.getByText('inbox-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.inbox');
-
-    // Memory nav tab + callbacks (onModeChange, onOpenMemory, onOpenWorkstream default & explicit)
-    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
-    expect(screen.getByTestId('mem-mode')).toHaveTextContent('map');
-    fireEvent.click(screen.getByText('studio-mode-recent'));
-    expect(screen.getByTestId('mem-mode')).toHaveTextContent('recent');
-    expect(window.location.search).toBe('?tab=memory&memMode=recent');
-
-    fireEvent.click(screen.getByText('studio-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.studio');
-
-    fireEvent.click(screen.getByText('studio-open-ws-default'));
-    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-from-mem-default');
-    expect(screen.getByTestId('ws-mode')).toHaveTextContent('overview');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    fireEvent.click(screen.getByText('studio-open-inbox'));
-    expect(screen.getByTestId('inbox-evals-view')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
-    fireEvent.click(screen.getByText('studio-open-ws-refs'));
-    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-from-mem-refs');
-    expect(screen.getByTestId('ws-mode')).toHaveTextContent('refs');
-
-    // Skills nav tab + URL sync (SKILL.md omitted vs non-root file included) + MemoryInspector onOpenSkill deep-link
-    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
-    expect(screen.getByTestId('skills-view')).toBeInTheDocument();
-    fireEvent.click(screen.getByText('skill-select-root'));
-    expect(window.location.search).toBe('?tab=skills&skill=quality-audit');
-    fireEvent.click(screen.getByText('skill-select-script'));
-    expect(window.location.search).toBe('?tab=skills&skill=quality-audit&file=scripts%2Faudit.sh');
-    fireEvent.click(screen.getByText('skills-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.skills');
-
-    // Navigate away to Assets, then jump back to Skills via MemoryInspector's onOpenSkill
-    fireEvent.click(screen.getByRole('button', { name: 'Assets' }));
-    expect(screen.getByTestId('assets-sql-view')).toBeInTheDocument();
-    fireEvent.click(screen.getByText('assets-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.assets');
-    fireEvent.click(screen.getByText('inspector-open-skill'));
-    expect(screen.getByTestId('skills-view')).toBeInTheDocument();
-    expect(screen.getByTestId('skill-slug')).toHaveTextContent('quality-audit');
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('closed');
-  });
-
-  it('handles global white-box search submission and ignores non-Enter or blank input', async () => {
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-      expect(subscribeEvents).toHaveBeenCalledTimes(1);
-    });
-
-    const searchInput = screen.getByPlaceholderText('White-box locate… (Enter)');
-
-    // Blank query on Enter should do nothing
-    fireEvent.change(searchInput, { target: { value: '   ' } });
-    fireEvent.keyDown(searchInput, { key: 'Enter' });
-    expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-
-    // Non-Enter key with query should do nothing
-    fireEvent.change(searchInput, { target: { value: '  raft consensus  ' } });
-    fireEvent.keyDown(searchInput, { key: 'a' });
-    expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-
-    // Enter with non-empty query navigates to Memory Studio in locate mode with trimmed query
-    fireEvent.keyDown(searchInput, { key: 'Enter' });
-    expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
-    expect(screen.getByTestId('mem-mode')).toHaveTextContent('locate');
-    expect(screen.getByTestId('mem-query')).toHaveTextContent('raft consensus');
-  });
-
   it('wires SSE live status, refresh events, cleanup, MemoryInspector, and SystemStatusModal', async () => {
     const { unmount } = render(<App />);
     await waitFor(() => {
@@ -745,25 +307,21 @@ describe('App', () => {
       expect(subscribeEvents).toHaveBeenCalledTimes(1);
     });
 
-    // Initially SSE is not connected -> Syncing
     expect(screen.getByText('Syncing')).toBeInTheDocument();
     expect(screen.getByTestId('system-sse')).toHaveTextContent('false');
     expect(screen.getByTestId('now-tick')).toHaveTextContent('0');
 
-    // SSE connects
     act(() => {
       sseOnStatus?.(true);
     });
     expect(screen.getByText('Live')).toBeInTheDocument();
     expect(screen.getByTestId('system-sse')).toHaveTextContent('true');
 
-    // SSE disconnects
     act(() => {
       sseOnStatus?.(false);
     });
     expect(screen.getByText('Syncing')).toBeInTheDocument();
 
-    // SSE server event increments refreshTick and reloads status
     expect(api.status).toHaveBeenCalledTimes(1);
     await act(async () => {
       sseOnEvent?.({
@@ -777,7 +335,6 @@ describe('App', () => {
       expect(api.status).toHaveBeenCalledTimes(2);
     });
 
-    // MemoryInspector callbacks: onOpenMemory, onUpdated, onClose
     fireEvent.click(screen.getByText('inspector-open-linked'));
     expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.linked');
 
@@ -787,14 +344,12 @@ describe('App', () => {
     fireEvent.click(screen.getByText('inspector-close'));
     expect(screen.getByTestId('inspector-key')).toHaveTextContent('closed');
 
-    // SystemStatusModal open & close
     expect(screen.getByTestId('system-open')).toHaveTextContent('false');
     fireEvent.click(screen.getByTitle('Replica status & Golden Invariant doctor'));
     expect(screen.getByTestId('system-open')).toHaveTextContent('true');
     fireEvent.click(screen.getByText('system-close'));
     expect(screen.getByTestId('system-open')).toHaveTextContent('false');
 
-    // Unmount cleans up SSE subscription
     unmount();
     expect(mockUnsub).toHaveBeenCalledTimes(1);
   });
@@ -816,7 +371,6 @@ describe('App', () => {
     expect(screen.getByRole('button', { name: 'Inbox' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Assets' })).toBeInTheDocument();
 
-    // Navigate to Daily tab & trigger its workstream/memory callbacks
     fireEvent.click(screen.getByRole('button', { name: 'Daily' }));
     expect(screen.getByTestId('daily-view')).toBeInTheDocument();
     fireEvent.click(screen.getByText('daily-open-mem'));
@@ -829,279 +383,162 @@ describe('App', () => {
     expect(screen.getByTestId('ws-mode')).toHaveTextContent('refs');
   });
 
-  it('renders project Scope Switcher, updates active scope filter, and ignores listScopes failure', async () => {
-    vi.mocked(api.listScopes).mockResolvedValueOnce({
-      scopes: [
-        {
-          scope_id: 'project:alpha/repo',
-          memory_count: 10,
-          workstream_count: 2,
-          todo_count: 3,
-          learning_count: 4,
-          eval_count: 1,
-        },
-        {
-          scope_id: 'personal',
-          memory_count: 5,
-          workstream_count: 1,
-          todo_count: 0,
-          learning_count: 2,
-          eval_count: 0,
-        },
-      ],
-      scope_mode: 'layered',
-    });
-
-    const first = render(<App />);
-    const switcher = await screen.findByLabelText('Active scope');
-    expect(switcher).toHaveValue('all');
-    expect(screen.getByText('All scopes (2)')).toBeInTheDocument();
-    expect(screen.getByText('project:alpha/repo (10m/2w)')).toBeInTheDocument();
-
-    fireEvent.change(switcher, { target: { value: 'project:alpha/repo' } });
-    expect(switcher).toHaveValue('project:alpha/repo');
-    expect(setActiveScopeFilter).toHaveBeenCalledWith('project:alpha/repo');
-    expect(screen.getByTestId('now-tick')).toHaveTextContent('1');
-    first.unmount();
-
-    // listScopes & listSpaces rejections degrade gracefully without locking UI
-    vi.mocked(api.listSpaces).mockRejectedValueOnce(new Error('older daemon'));
-    vi.mocked(api.listScopes).mockRejectedValueOnce(new Error('older daemon'));
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-      expect(subscribeEvents).toHaveBeenCalledTimes(1);
-    });
-    expect(screen.queryByLabelText('Active scope')).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Active space')).not.toBeInTheDocument();
-  });
-
-  it('switches isolated spaces, updates URL/localStorage, resets entity state, and recovers from 404 stale space', async () => {
-    const spList = [
+  it('ignores stale in-flight status and scopes responses across rapid space switches (P2-12)', async () => {
+    const spacesList = [
       {
         id: 'default',
         label: 'Default',
-        memory_dir: '/Users/dev/.chaosfold',
-        data_dir: '/Users/dev/.chaosfold',
+        memory_dir: '/Users/dev/demo-spaces/default',
+        data_dir: '/Users/dev/demo-spaces/default',
         git_remotes: [],
         paths: [],
-        sync_enabled: true,
-        data_plane_mode: 'opendal',
+        sync_enabled: false,
+        data_plane_mode: 'none',
         loaded: true,
       },
       {
-        id: 'corp',
-        label: 'Corp Work',
-        memory_dir: '/Users/dev/work/mem',
-        data_dir: '/Users/dev/work/data',
-        git_remotes: ['git.example.com'],
-        paths: ['/Users/dev/work'],
+        id: 'work',
+        label: 'Work',
+        memory_dir: '/Users/dev/demo-spaces/work',
+        data_dir: '/Users/dev/demo-spaces/work',
+        git_remotes: [],
+        paths: [],
         sync_enabled: false,
-        data_plane_mode: 'local',
+        data_plane_mode: 'none',
+        loaded: true,
+      },
+      {
+        id: 'personal',
+        label: 'Personal',
+        memory_dir: '/Users/dev/demo-spaces/personal',
+        data_dir: '/Users/dev/demo-spaces/personal',
+        git_remotes: [],
+        paths: [],
+        sync_enabled: false,
+        data_plane_mode: 'none',
         loaded: true,
       },
     ];
-    vi.mocked(api.listSpaces).mockResolvedValue({
-      active_space: 'default',
-      spaces: spList,
-    });
+    vi.mocked(api.listSpaces).mockResolvedValue({ active_space: 'default', spaces: spacesList });
+    vi.mocked(api.status).mockResolvedValueOnce({ ...sampleStatus, home: '/Users/dev/demo-spaces/default' });
 
-    // Boot with URL ?space=corp -> initializes directly to corp
-    window.history.replaceState({}, '', '/?space=corp');
-    const first = render(<App />);
-    const spSelect = await screen.findByLabelText('Active space');
-    expect(spSelect).toHaveValue('corp');
-    expect(setActiveSpace).toHaveBeenCalledWith('corp');
-
-    // Open inspector, then switch back to default -> resets inspector, scope, URL & reconnects SSE
-    fireEvent.click(screen.getByText('now-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.now');
-
-    fireEvent.change(spSelect, { target: { value: 'default' } });
+    render(<App />);
     await waitFor(() => {
-      expect(spSelect).toHaveValue('default');
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/default');
     });
-    expect(window.location.search).toBe('');
-    expect(localStorage.getItem('wb_space')).toBe('default');
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('closed');
-    expect(setActiveScopeFilter).toHaveBeenCalledWith('all');
 
-    // Switch to corp again -> updates ?space=corp in URL
-    fireEvent.change(spSelect, { target: { value: 'corp' } });
-    await waitFor(() => {
-      expect(spSelect).toHaveValue('corp');
-    });
-    expect(window.location.search).toBe('?space=corp');
-    first.unmount();
-
-    // Boot from stale localStorage space that returns 404 -> auto-recovers to default
-    window.history.replaceState({}, '', '/');
-    localStorage.setItem('wb_space', 'deleted-sp');
+    let resolveWorkStatus!: (s: StatusResponse) => void;
+    let resolvePersonalStatus!: (s: StatusResponse) => void;
     vi.mocked(api.status)
-      .mockRejectedValueOnce(new ApiError(404, 'unknown space'))
-      .mockResolvedValueOnce(sampleStatus);
-    render(<App />);
-    await waitFor(() => {
-      expect(setActiveSpace).toHaveBeenCalledWith('default');
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-    });
-    expect(localStorage.getItem('wb_space')).toBe('default');
-  });
-
-  it('syncs navigation state to URL query params (reload preservation), removes custom top-bar Back/Forward buttons, and handles browser popstate', async () => {
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-    });
-
-    // Top-bar custom Back/Forward buttons must NOT exist (browser native Back/Forward is used)
-    expect(screen.queryByRole('button', { name: 'Go back' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Go forward' })).not.toBeInTheDocument();
-
-    // Clicking already-active Now tab is a no-op
-    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
-    expect(window.location.search).toBe('');
-
-    // Go to Daily -> URL updates to ?tab=daily; selecting date via replaceNav updates ?tab=daily&date=2026-01-14 (idempotent on repeat)
-    fireEvent.click(screen.getByRole('button', { name: 'Daily' }));
-    expect(screen.getByTestId('daily-view')).toBeInTheDocument();
-    expect(window.location.search).toBe('?tab=daily');
-    fireEvent.click(screen.getByText('daily-set-date'));
-    fireEvent.click(screen.getByText('daily-set-date'));
-    expect(window.location.search).toBe('?tab=daily&date=2026-01-14');
-
-    // Deep-link from Daily to Workstreams refs -> URL updates, then replaceNav updates ?tab=workstreams&ws=ws-picked&wsMode=canvas
-    fireEvent.click(screen.getByText('daily-open-ws-refs'));
-    expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    expect(window.location.search).toBe('?tab=workstreams&ws=ws-from-daily&wsMode=refs');
-    fireEvent.click(screen.getByText('ws-select-picked'));
-    expect(window.location.search).toBe('?tab=workstreams&ws=ws-picked&wsMode=canvas');
-
-    // Open Memory A -> walk edge to Memory B -> click inspector Back (window.history.back) -> returns to Memory A
-    fireEvent.click(screen.getByText('ws-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.ws');
-    expect(screen.getByTestId('inspector-can-back')).toHaveTextContent('true');
-    expect(window.location.search).toBe(
-      '?tab=workstreams&ws=ws-picked&wsMode=canvas&inspect=mem.from.ws'
-    );
-    fireEvent.click(screen.getByText('inspector-open-linked'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.linked');
-    expect(window.location.search).toBe(
-      '?tab=workstreams&ws=ws-picked&wsMode=canvas&inspect=mem.linked'
-    );
-
-    fireEvent.click(screen.getByText('inspector-back'));
-    await waitFor(() => {
-      expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.ws');
-    });
-
-    // Global search updates ?tab=memory&memMode=locate&q=...
-    const searchInput = screen.getByPlaceholderText('White-box locate… (Enter)');
-    fireEvent.change(searchInput, { target: { value: 'DataFusion' } });
-    fireEvent.keyDown(searchInput, { key: 'Enter' });
-    expect(window.location.search).toBe('?tab=memory&memMode=locate&q=DataFusion');
-
-    // Browser popstate restores route AND updates space/scope when URL params differ
-    act(() => {
-      window.history.pushState(
-        { navDepth: 2 },
-        '',
-        '/?space=corp&scope=personal&tab=daily&date=2026-01-16'
+      .mockImplementationOnce(
+        () =>
+          new Promise<StatusResponse>((res) => {
+            resolveWorkStatus = res;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<StatusResponse>((res) => {
+            resolvePersonalStatus = res;
+          })
       );
-      window.dispatchEvent(new PopStateEvent('popstate', { state: { navDepth: 2 } }));
-    });
-    expect(screen.getByTestId('daily-view')).toBeInTheDocument();
-    expect(screen.getByTestId('daily-init-date')).toHaveTextContent('2026-01-16');
-    expect(setActiveSpace).toHaveBeenCalledWith('corp');
-    expect(setActiveScopeFilter).toHaveBeenCalledWith('personal');
 
-    // Popstate with null state resets depth to 0 while keeping same space/scope
-    act(() => {
-      window.history.pushState(null, '', '/?space=corp&scope=personal');
-      window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+    const spaceSelect = screen.getByLabelText('Active space');
+    fireEvent.change(spaceSelect, { target: { value: 'work' } });
+    fireEvent.change(spaceSelect, { target: { value: 'personal' } });
+
+    await act(async () => {
+      resolvePersonalStatus({ ...sampleStatus, home: '/Users/dev/demo-spaces/personal' });
     });
-    expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/personal');
+    });
+
+    // Late resolution from the older `work` request MUST be ignored and NEVER overwrite `personal`
+    await act(async () => {
+      resolveWorkStatus({ ...sampleStatus, home: '/Users/dev/demo-spaces/work-stale' });
+    });
+    expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/personal');
+
+    // Also verify a stale rejection does not clobber the active space with an error banner
+    let rejectStaleWork!: (err: Error) => void;
+    vi.mocked(api.status)
+      .mockImplementationOnce(
+        () =>
+          new Promise<StatusResponse>((_res, rej) => {
+            rejectStaleWork = rej;
+          })
+      )
+      .mockResolvedValueOnce({ ...sampleStatus, home: '/Users/dev/demo-spaces/default-fresh' });
+
+    fireEvent.change(spaceSelect, { target: { value: 'work' } });
+    fireEvent.change(spaceSelect, { target: { value: 'default' } });
+    await waitFor(() => {
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/default-fresh');
+    });
+    await act(async () => {
+      rejectStaleWork(new Error('Stale space network error'));
+    });
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/default-fresh');
   });
 
-  it('hydrates active tab, workstream/mode, memory locate query, daily date, scope, and depth across page reloads (with safe invalid-param fallbacks)', async () => {
-    // 1. Reload on Workstreams refs + inspector + scope + pre-existing history depth
-    window.history.replaceState(
-      { navDepth: 3 },
-      '',
-      '/?tab=workstreams&ws=ws-reloaded&wsMode=refs&wsStatus=all&scope=personal&inspect=mem.reload'
-    );
-    const r1 = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('workstreams-view')).toBeInTheDocument();
-    });
-    expect(screen.getByTestId('ws-status')).toHaveTextContent('all');
-    expect(screen.getByTestId('ws-slug')).toHaveTextContent('ws-reloaded');
-    expect(screen.getByTestId('ws-mode')).toHaveTextContent('refs');
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.reload');
-    expect(screen.getByTestId('inspector-can-back')).toHaveTextContent('true');
-    expect(setActiveScopeFilter).toHaveBeenCalledWith('personal');
-    r1.unmount();
+  it('restores default space on browser Back instead of staying stuck on localStorage space (P2-07)', async () => {
+    const spacesList = [
+      {
+        id: 'default',
+        label: 'Default',
+        memory_dir: '/Users/dev/demo-spaces/default',
+        data_dir: '/Users/dev/demo-spaces/default',
+        git_remotes: [],
+        paths: [],
+        sync_enabled: false,
+        data_plane_mode: 'none',
+        loaded: true,
+      },
+      {
+        id: 'team-alpha',
+        label: 'Team Alpha',
+        memory_dir: '/Users/dev/demo-spaces/team-alpha',
+        data_dir: '/Users/dev/demo-spaces/team-alpha',
+        git_remotes: [],
+        paths: [],
+        sync_enabled: false,
+        data_plane_mode: 'none',
+        loaded: true,
+      },
+    ];
+    vi.mocked(api.listSpaces).mockResolvedValue({ active_space: 'default', spaces: spacesList });
+    vi.mocked(api.status)
+      .mockResolvedValueOnce({ ...sampleStatus, home: '/Users/dev/demo-spaces/default' })
+      .mockResolvedValueOnce({ ...sampleStatus, home: '/Users/dev/demo-spaces/team-alpha' })
+      .mockResolvedValueOnce({ ...sampleStatus, home: '/Users/dev/demo-spaces/default-back' });
 
-    // 2. Reload on Memory Studio locate mode with query & recent mode
-    window.history.replaceState({}, '', '/?tab=memory&memMode=locate&q=Parquet');
-    const r2 = render(<App />);
+    render(<App />);
     await waitFor(() => {
-      expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/default');
     });
-    expect(screen.getByTestId('mem-mode')).toHaveTextContent('locate');
-    expect(screen.getByTestId('mem-query')).toHaveTextContent('Parquet');
-    r2.unmount();
 
-    window.history.replaceState({}, '', '/?tab=memory&memMode=recent');
-    const rRecent = render(<App />);
+    // Switch to non-default space (updates localStorage to 'team-alpha' and pushes ?space=team-alpha)
+    fireEvent.change(screen.getByLabelText('Active space'), { target: { value: 'team-alpha' } });
     await waitFor(() => {
-      expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/team-alpha');
     });
-    expect(screen.getByTestId('mem-mode')).toHaveTextContent('recent');
-    rRecent.unmount();
+    expect(window.location.search).toContain('space=team-alpha');
+    expect(localStorage.getItem(STORAGE_KEYS.space)).toBe('team-alpha');
 
-    // 3. Reload on Skills Studio deep-link with skill + nested file
-    window.history.replaceState({}, '', '/?tab=skills&skill=docs-helper&file=references/api.md');
-    const rSkills = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('skills-view')).toBeInTheDocument();
+    // Simulate browser Back to default entry ('/' without ?space= query param)
+    window.history.replaceState({ navDepth: 0, space: 'default' }, '', '/');
+    await act(async () => {
+      window.dispatchEvent(
+        new PopStateEvent('popstate', { state: { navDepth: 0, space: 'default' } })
+      );
     });
-    expect(screen.getByTestId('skill-slug')).toHaveTextContent('docs-helper');
-    expect(screen.getByTestId('skill-file')).toHaveTextContent('references/api.md');
-    rSkills.unmount();
 
-    // 3b. Reload on Assets deep-link with asset id
-    window.history.replaceState({}, '', '/?tab=assets&asset=ast_reloaded');
-    const rAssets = render(<App />);
     await waitFor(() => {
-      expect(screen.getByTestId('assets-sql-view')).toBeInTheDocument();
+      expect(screen.getByLabelText('Active space')).toHaveValue('default');
+      expect(screen.getByTestId('now-home')).toHaveTextContent('/Users/dev/demo-spaces/default-back');
     });
-    expect(screen.getByTestId('assets-init-id')).toHaveTextContent('ast_reloaded');
-    rAssets.unmount();
-
-    // 4. Reload with unknown tab/wsMode/wsStatus/memMode falls back safely to defaults
-    window.history.replaceState({}, '', '/?tab=invalid&wsMode=invalid&wsStatus=invalid&memMode=invalid');
-    const r3 = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
-    });
-    r3.unmount();
-
-    // 5. Reload and navigate on Views tab with view URI + memory inspector bridge
-    window.history.replaceState(
-      {},
-      '',
-      '/?tab=views&view=view%3A%2F%2Fshared%2Fops%2Finitial'
-    );
-    const rViews = render(<App />);
-    await waitFor(() => {
-      expect(screen.getByTestId('dynamic-view')).toBeInTheDocument();
-    });
-    expect(screen.getByTestId('view-uri')).toHaveTextContent('view://shared/ops/initial');
-    fireEvent.click(screen.getByText('view-select-monitor'));
-    expect(window.location.search).toContain('view=view%3A%2F%2Fshared%2Fops%2Fslo_monitor');
-    fireEvent.click(screen.getByText('view-open-mem'));
-    expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.view');
-    rViews.unmount();
+    expect(localStorage.getItem(STORAGE_KEYS.space)).toBe('default');
   });
 });

@@ -1,0 +1,311 @@
+{
+  "memories": [
+    {
+      "id": "mem_demo_p_root",
+      "key": "personal.root",
+      "name": "root",
+      "title": "Personal Engineering Root",
+      "layer": "abstract",
+      "is_init": true,
+      "freshness": "conceptual",
+      "component": "personal",
+      "kind": "router",
+      "actionability": "",
+      "recurrence": 6,
+      "description": "Top-level personal router for cross-project habits, review standards, and multi-agent continuity playbooks.",
+      "body": "Start here to traverse cross-task engineering habits, testing invariants, review playbooks, and multi-agent handoff protocols."
+    },
+    {
+      "id": "mem_demo_p_habits",
+      "key": "personal.engineering-habits",
+      "name": "engineering-habits",
+      "title": "Core Engineering & Verification Habits",
+      "layer": "abstract",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "engineering",
+      "kind": "router",
+      "actionability": "",
+      "recurrence": 5,
+      "description": "Router for evergreen engineering standards, redlines, and deterministic verification habits.",
+      "body": "Branches into working redlines, deterministic fixture hygiene, minimal-diff refactors, and error-budget prioritization."
+    },
+    {
+      "id": "mem_demo_p_agents",
+      "key": "personal.agent-workflows",
+      "name": "agent-workflows",
+      "title": "Multi-Agent Continuity Playbooks",
+      "layer": "abstract",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "agents",
+      "kind": "router",
+      "actionability": "",
+      "recurrence": 4,
+      "description": "Router for Claude Code, Codex, Cursor, and Antigravity handoff, dreaming, and compaction recovery playbooks.",
+      "body": "Covers post-compaction restoration, Wave DAG orchestration, zero-token Parquet analytical handoffs, and offline dreaming."
+    },
+    {
+      "id": "mem_demo_p_reviews",
+      "key": "personal.review-standards",
+      "name": "review-standards",
+      "title": "Code Review & Migration Standards",
+      "layer": "abstract",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "engineering",
+      "kind": "router",
+      "actionability": "",
+      "recurrence": 4,
+      "description": "Router for architecture decision records and reversible rollout review practices.",
+      "body": "Ensures high-risk schema, latency, and security changes ship with explicit rollback levers and concise design notes."
+    },
+    {
+      "id": "mem_demo_redlines",
+      "key": "personal.working-redlines",
+      "name": "working-redlines",
+      "title": "Cross-Task Working Redlines",
+      "layer": "detailed",
+      "is_init": true,
+      "freshness": "conceptual",
+      "component": "engineering",
+      "kind": "redlines",
+      "actionability": "must_follow",
+      "recurrence": 6,
+      "description": "Concise evergreen engineering habits surfaced at session start.",
+      "body": "- Verify latency benchmarks with deterministic synthetic fixtures before rollout.\n- Always guard payment mutations with idempotency keys and bounded retries.\n- Never leave iteratable benchmark datasets solely in /tmp; register versioned Parquet assets."
+    },
+    {
+      "id": "mem_demo_p_fixtures",
+      "key": "personal.deterministic-fixtures",
+      "name": "deterministic-fixtures",
+      "title": "Deterministic Synthetic Test Fixtures",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "testing",
+      "kind": "standard",
+      "actionability": "must_follow",
+      "recurrence": 3,
+      "description": "Use fixed UTC timestamps, RFC 2606 domains, and neutral service fixtures across test suites.",
+      "body": "Reproducible fixtures prevent flaky timezone regressions and keep test assertions completely self-contained."
+    },
+    {
+      "id": "mem_demo_p_min_diff",
+      "key": "personal.minimal-diff-discipline",
+      "name": "minimal-diff-discipline",
+      "title": "Minimal-Diff Refactoring Discipline",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "engineering",
+      "kind": "habit",
+      "actionability": "advisory",
+      "recurrence": 2,
+      "description": "Keep behavioral changes separate from formatting sweeps so rollbacks stay atomic.",
+      "body": "Avoid mixing opportunistic renames with hot-path latency fixes; commit mechanical refactors independently."
+    },
+    {
+      "id": "mem_demo_p_err_budget",
+      "key": "personal.error-budget-first",
+      "name": "error-budget-first",
+      "title": "SLO & Error-Budget Prioritization",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "reliability",
+      "kind": "framework",
+      "actionability": "advisory",
+      "recurrence": 3,
+      "description": "Gate feature rollouts behind explicit p99 and 5xx error-budget thresholds.",
+      "body": "When error budget burn exceeds 2x baseline, pause non-essential rollouts and prioritize reliability debt."
+    },
+    {
+      "id": "mem_demo_p_compaction",
+      "key": "personal.compaction-recovery",
+      "name": "compaction-recovery",
+      "title": "Post-Compaction Context Recovery",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "workflow",
+      "component": "agents",
+      "kind": "playbook",
+      "actionability": "must_follow",
+      "recurrence": 5,
+      "description": "Run `ws status` and `navigate` immediately after context compaction to restore cautions and todos.",
+      "body": "Context compaction strips intermediate tool outputs; reloading the bound Workstream restores pinned cautions and exact next milestones in 2ms."
+    },
+    {
+      "id": "mem_demo_p_dag",
+      "key": "personal.dag-wave-orchestration",
+      "name": "dag-wave-orchestration",
+      "title": "Workstream Wave DAG Orchestration",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "workflow",
+      "component": "agents",
+      "kind": "playbook",
+      "actionability": "checklist",
+      "recurrence": 4,
+      "description": "Model parallel multi-agent branches as 1-level child workstreams with explicit `--depends-on` waves.",
+      "body": "Children inherit master cautions live and auto-complete their linked parent todo on close, preventing drift across parallel agents."
+    },
+    {
+      "id": "mem_demo_p_parquet",
+      "key": "personal.zero-token-analytics",
+      "name": "zero-token-analytics",
+      "title": "Zero-Token Parquet Analytics Handoff",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "workflow",
+      "component": "data",
+      "kind": "playbook",
+      "actionability": "must_follow",
+      "recurrence": 4,
+      "description": "Store tabular logs as versioned ZSTD Parquet and query with embedded DataFusion instead of pasting CSV into chat.",
+      "body": "Attaching a Dynamic View with pre-commit SQL assertions keeps subsequent agent sessions grounded on verified metrics with zero token bloat."
+    },
+    {
+      "id": "mem_demo_p_dream",
+      "key": "personal.dreaming-hygiene",
+      "name": "dreaming-hygiene",
+      "title": "Memory Dreaming & Inbox Consolidation",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "workflow",
+      "component": "agents",
+      "kind": "playbook",
+      "actionability": "checklist",
+      "recurrence": 3,
+      "description": "Consolidate recurring inbox learnings into typed Memory Graph nodes and prune superseded notes periodically.",
+      "body": "Keeps graph navigation compact by promoting repeated corrections into evergreen rules with explicit parent routers."
+    },
+    {
+      "id": "mem_demo_p_adr",
+      "key": "personal.adr-before-migration",
+      "name": "adr-before-migration",
+      "title": "Lightweight ADR Before Irreversible Migrations",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "engineering",
+      "kind": "standard",
+      "actionability": "checklist",
+      "recurrence": 3,
+      "description": "Capture alternatives, failure modes, and rollback cost in a 1-page note before altering durable schemas.",
+      "body": "Prevents implicit coupling between service waves and gives on-call engineers immediate context during rollouts."
+    },
+    {
+      "id": "mem_demo_p_rollback",
+      "key": "personal.rollback-first-pr",
+      "name": "rollback-first-pr",
+      "title": "Rollback-First Rollout Reviews",
+      "layer": "detailed",
+      "is_init": false,
+      "freshness": "conceptual",
+      "component": "release",
+      "kind": "habit",
+      "actionability": "must_follow",
+      "recurrence": 4,
+      "description": "Every hot-path PR must state how to disable the change in under 60 seconds without redeploying.",
+      "body": "Feature flags and reversible config switches turn high-severity latency regressions into 1-minute mitigations."
+    }
+  ],
+  "edges": [
+    [
+      "mem_demo_p_root",
+      "load_next",
+      "mem_demo_p_habits"
+    ],
+    [
+      "mem_demo_p_root",
+      "load_next",
+      "mem_demo_p_agents"
+    ],
+    [
+      "mem_demo_p_root",
+      "load_next",
+      "mem_demo_p_reviews"
+    ],
+    [
+      "mem_demo_p_habits",
+      "load_next",
+      "mem_demo_redlines"
+    ],
+    [
+      "mem_demo_p_habits",
+      "load_next",
+      "mem_demo_p_fixtures"
+    ],
+    [
+      "mem_demo_p_habits",
+      "load_next",
+      "mem_demo_p_min_diff"
+    ],
+    [
+      "mem_demo_p_habits",
+      "load_next",
+      "mem_demo_p_err_budget"
+    ],
+    [
+      "mem_demo_p_agents",
+      "load_next",
+      "mem_demo_p_compaction"
+    ],
+    [
+      "mem_demo_p_agents",
+      "load_next",
+      "mem_demo_p_dag"
+    ],
+    [
+      "mem_demo_p_agents",
+      "load_next",
+      "mem_demo_p_parquet"
+    ],
+    [
+      "mem_demo_p_agents",
+      "load_next",
+      "mem_demo_p_dream"
+    ],
+    [
+      "mem_demo_p_reviews",
+      "load_next",
+      "mem_demo_p_adr"
+    ],
+    [
+      "mem_demo_p_reviews",
+      "load_next",
+      "mem_demo_p_rollback"
+    ],
+    [
+      "mem_demo_redlines",
+      "related",
+      "mem_demo_p_parquet"
+    ],
+    [
+      "mem_demo_p_compaction",
+      "related",
+      "mem_demo_p_dag"
+    ],
+    [
+      "mem_demo_p_dream",
+      "related",
+      "mem_demo_redlines"
+    ],
+    [
+      "mem_demo_p_err_budget",
+      "related",
+      "mem_demo_p_rollback"
+    ],
+    [
+      "mem_demo_p_fixtures",
+      "related",
+      "mem_demo_p_parquet"
+    ],
+    [
+      "mem_demo_p_min_diff",
+      "related",
+      "mem_demo_p_adr"
+    ]
+  ]
+}

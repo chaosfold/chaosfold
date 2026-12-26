@@ -46,6 +46,16 @@ const SYNTHETIC_USERS = new Set([
   'mac_only',
 ]);
 
+const SYNTHETIC_VOLUMES = new Set([
+  'work',
+  'nasshare',
+  'syncdrive',
+  'demodrive',
+  'demo',
+  'test',
+  'example',
+]);
+
 const IGNORE_FILES = new Set([
   'Cargo.lock',
   'web-ui/package-lock.json',
@@ -81,6 +91,7 @@ function validateCanonicalFixtures() {
     'fixtures/service_metrics.jsonl',
     'fixtures/sample_view.json',
     'fixtures/neutral_cases.json',
+    'fixtures/compat_v2_oplog.jsonl',
   ];
   for (const rel of required) {
     const abs = path.join(ROOT, rel);
@@ -123,19 +134,63 @@ function validateCanonicalFixtures() {
       fail(`${jsonRel} invalid JSON: ${err.message}`);
     }
   }
+
+  const demoFiles = stagedOnly
+    ? execFileSync('git', ['ls-files', '-z', '--cached', 'fixtures/demo'], { cwd: ROOT, encoding: 'utf8' })
+        .split('\0')
+        .filter(Boolean)
+    : (() => {
+        const demoRoot = path.join(ROOT, 'fixtures/demo');
+        if (!fs.existsSync(demoRoot)) return [];
+        const collected = [];
+        const walkDemo = (dir) => {
+          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const abs = path.join(dir, ent.name);
+            if (ent.isDirectory()) walkDemo(abs);
+            else if (ent.isFile()) collected.push(path.relative(ROOT, abs));
+          }
+        };
+        walkDemo(demoRoot);
+        return collected;
+      })();
+
+  if (demoFiles.length === 0) {
+    fail('fixtures/demo must contain embedded demo fixture files');
+    return;
+  }
+  for (const rel of demoFiles) {
+    const raw = readTargetContent(rel);
+    if (raw === null || !raw.trim()) {
+      fail(`${rel} must not be empty`);
+      continue;
+    }
+    if (rel.endsWith('.json')) {
+      try {
+        JSON.parse(raw);
+      } catch (err) {
+        fail(`${rel} invalid JSON: ${err.message}`);
+      }
+    } else if (rel.endsWith('.jsonl')) {
+      const lines = raw.trim().split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        try {
+          JSON.parse(lines[i]);
+        } catch (err) {
+          fail(`${rel}:${i + 1} invalid JSONL: ${err.message}`);
+        }
+      }
+    }
+  }
 }
 
 function listAllTrackedFiles() {
   const gitArgs = stagedOnly
-    ? ['diff', '--cached', '--name-only', '--diff-filter=ACMR']
+    ? ['diff', '-z', '--cached', '--name-only', '--diff-filter=ACMR']
     : includeUntracked
-      ? ['ls-files', '--cached', '--others', '--exclude-standard']
-      : ['ls-files'];
+      ? ['ls-files', '-z', '--cached', '--others', '--exclude-standard']
+      : ['ls-files', '-z'];
   const raw = execFileSync('git', gitArgs, { cwd: ROOT, encoding: 'utf8' });
-  return raw
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return raw.split('\0').filter(Boolean);
 }
 
 function listTargetFiles(allFiles) {
@@ -187,7 +242,8 @@ function validatePngMetadata(allFiles) {
     let buf;
     try {
       buf = readTargetBuffer(rel);
-    } catch {
+    } catch (err) {
+      fail(`${rel}: Unable to read PNG asset for metadata verification: ${err.message}`);
       continue;
     }
     if (!buf) continue;
@@ -232,47 +288,125 @@ function readTargetContent(rel) {
   return fs.readFileSync(abs, 'utf8');
 }
 
+function lineAllowsRule(line, rule) {
+  return line.includes(`fixture-allow:${rule}`) || line.includes('fixture-allow: ');
+}
+
 function checkContent(rel, content) {
   const lines = content.split(/\r?\n/);
   const homePathRe = /(?:\/Users|\/home)\/([A-Za-z0-9._-]{2,32})(?:\/|["'`\s]|$)/g;
+  const winUserPathRe = /\b[A-Za-z]:\\{1,2}Users\\{1,2}([A-Za-z0-9._-]{2,32})(?:\\|["'`\s]|$)/gi;
+  const volumePathRe = /\/Volumes\/([A-Za-z0-9._-]{2,64})(?:\/|["'`\s]|$)/g;
+  const mediaPathRe = /(?:\/run)?\/media\/([A-Za-z0-9._-]{2,32})(?:\/|["'`\s]|$)/g;
   const personalGitRe = /https?:\/\/github\.com\/personal\//i;
   const ghNoreplyRe = /\b\d{5,12}\+[A-Za-z0-9_.\[\]-]+@users\.noreply\.github\.com\b/gi;
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
-    if (line.includes('fixture-allow:')) continue;
 
-    homePathRe.lastIndex = 0;
-    let m;
-    while ((m = homePathRe.exec(line)) !== null) {
-      const user = m[1].toLowerCase();
-      if (!SYNTHETIC_USERS.has(user) && !user.startsWith('<') && !user.startsWith('$')) {
-        fail(
-          `${rel}:${idx + 1}: Non-synthetic home directory path "/${m[0].slice(1).trim()}" — use a synthetic user (e.g. /Users/dev) or fixtures/`
-        );
+    if (!lineAllowsRule(line, 'home-path')) {
+      homePathRe.lastIndex = 0;
+      let m;
+      while ((m = homePathRe.exec(line)) !== null) {
+        const user = m[1].toLowerCase();
+        if (!SYNTHETIC_USERS.has(user) && !user.startsWith('<') && !user.startsWith('$')) {
+          fail(
+            `${rel}:${idx + 1}: Non-synthetic home directory path — use a synthetic user (e.g. /Users/dev) or fixtures/`
+          );
+        }
+      }
+
+      winUserPathRe.lastIndex = 0;
+      while ((m = winUserPathRe.exec(line)) !== null) {
+        const user = m[1].toLowerCase();
+        if (!SYNTHETIC_USERS.has(user) && !user.startsWith('<') && !user.startsWith('$')) {
+          fail(
+            `${rel}:${idx + 1}: Non-synthetic Windows user directory path — use a synthetic user (e.g. C:\\Users\\dev) or fixtures/`
+          );
+        }
       }
     }
 
-    if (personalGitRe.test(line)) {
+    if (!lineAllowsRule(line, 'volume-path')) {
+      volumePathRe.lastIndex = 0;
+      let vm;
+      while ((vm = volumePathRe.exec(line)) !== null) {
+        const vol = vm[1].toLowerCase();
+        if (
+          !SYNTHETIC_VOLUMES.has(vol) &&
+          !vol.startsWith('__cf_') &&
+          !vol.startsWith('<') &&
+          !vol.startsWith('$')
+        ) {
+          fail(
+            `${rel}:${idx + 1}: Non-synthetic macOS volume path — use a synthetic volume name (e.g. /Volumes/DemoDrive)`
+          );
+        }
+      }
+
+      mediaPathRe.lastIndex = 0;
+      let mm;
+      while ((mm = mediaPathRe.exec(line)) !== null) {
+        const user = mm[1].toLowerCase();
+        if (!SYNTHETIC_USERS.has(user) && !user.startsWith('<') && !user.startsWith('$')) {
+          fail(
+            `${rel}:${idx + 1}: Non-synthetic Linux media path — use a synthetic user (e.g. /media/demo)`
+          );
+        }
+      }
+    }
+
+    if (!lineAllowsRule(line, 'personal-git') && personalGitRe.test(line)) {
       fail(
         `${rel}:${idx + 1}: Avoid github.com/personal/ placeholder URLs — use RFC 2606 git.example.com/team/sync.git`
       );
     }
 
-    ghNoreplyRe.lastIndex = 0;
-    let ghm;
-    while ((ghm = ghNoreplyRe.exec(line)) !== null) {
-      const addr = ghm[0].toLowerCase();
-      if (!ALLOWED_GITHUB_NOREPLY.has(addr)) {
-        fail(
-          `${rel}:${idx + 1}: Unexpected numeric GitHub noreply identity "${ghm[0]}" — use github-actions[bot] or remove account-linked UIDs`
-        );
+    if (!lineAllowsRule(line, 'github-noreply')) {
+      ghNoreplyRe.lastIndex = 0;
+      let ghm;
+      while ((ghm = ghNoreplyRe.exec(line)) !== null) {
+        const addr = ghm[0].toLowerCase();
+        if (!ALLOWED_GITHUB_NOREPLY.has(addr)) {
+          fail(
+            `${rel}:${idx + 1}: Unexpected numeric GitHub noreply identity — use github-actions[bot] or remove account-linked UIDs`
+          );
+        }
       }
     }
   }
 }
 
+function validateReleaseDocParity() {
+  let releaseYml = null;
+  try {
+    releaseYml = readTargetContent('.github/workflows/release.yml');
+  } catch {
+    const abs = path.join(ROOT, '.github/workflows/release.yml');
+    if (fs.existsSync(abs)) releaseYml = fs.readFileSync(abs, 'utf8');
+  }
+  if (!releaseYml) return;
+  const formulaHasService = /^\s*service\s+do\b/m.test(releaseYml);
+  if (formulaHasService) return;
+  for (const rel of ['README.md', 'docs/configuration.md', 'docs/features.md']) {
+    let text = null;
+    try {
+      text = readTargetContent(rel);
+    } catch {
+      const abs = path.join(ROOT, rel);
+      if (fs.existsSync(abs)) text = fs.readFileSync(abs, 'utf8');
+    }
+    if (!text) continue;
+    if (/\bbrew\s+services\b/.test(text)) {
+      fail(
+        `${rel}: mentions 'brew services' but .github/workflows/release.yml Homebrew Formula defines no 'service do' block`
+      );
+    }
+  }
+}
+
 validateCanonicalFixtures();
+validateReleaseDocParity();
 const allFiles = listAllTrackedFiles();
 validateLockfiles(allFiles);
 validatePngMetadata(allFiles);
@@ -281,7 +415,8 @@ for (const rel of files) {
   let content;
   try {
     content = readTargetContent(rel);
-  } catch {
+  } catch (err) {
+    fail(`${rel}: Unable to read file for hygiene inspection: ${err.message}`);
     continue;
   }
   if (content !== null) {

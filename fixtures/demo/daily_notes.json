@@ -1,0 +1,58 @@
+[
+  {
+    "day_offset": 3,
+    "headline": "Profiled checkout hot path and identified lock & ledger bottlenecks",
+    "summary": "Baseline POST /checkout p99 stood at 215.4ms under 2x load; isolated cold SKU cache misses and synchronous ledger inserts.",
+    "user_notes": "Pinned Redis lock TTL and idempotency invariants before starting Wave 1 optimizations.",
+    "highlights": [
+      "Captured baseline Parquet dataset (`p99 = 215.4ms`, `err_rate = 0.42%`)",
+      "Decomposed rollout into 5 sub-workstreams across 3 dependency waves"
+    ],
+    "tags": [
+      "demo",
+      "profiling"
+    ]
+  },
+  {
+    "day_offset": 2,
+    "headline": "Connection pool tuning & constant-time HMAC webhook verifier landed",
+    "summary": "Pool tuning cut p99 to 142.8ms; shipped raw-body HMAC-SHA256 verification with 5-minute replay window.",
+    "user_notes": "Promoted HMAC verification correction into the Security Memory Graph router.",
+    "highlights": [
+      "Connection pool bounds dropped p99 by 33.7% (`215.4ms -> 142.8ms`)",
+      "Zero duplicate webhook executions across replay storm suite"
+    ],
+    "tags": [
+      "demo",
+      "security"
+    ]
+  },
+  {
+    "day_offset": 1,
+    "headline": "Wave 1 complete: SKU cache pre-warming + shadow OTel tail-sampling",
+    "summary": "Cold-pod SKU warmup cut p99 to 84.6ms; shadow tail-sampling reduced synthetic trace ingestion volume by 63%.",
+    "user_notes": "Added pre-commit SQL assertions on fleet SLO and canary telemetry views.",
+    "highlights": [
+      "Cold-pod warmup completes in 1.4s with 74ms cold-boot p99",
+      "100% retention on 5xx and >100ms traces while trimming baseline span spend"
+    ],
+    "tags": [
+      "demo",
+      "observability"
+    ]
+  },
+  {
+    "day_offset": 0,
+    "headline": "Checkout latency v2 hit 61.2ms p99; Wave 2 canary gate unblocked",
+    "summary": "Write-behind micro-batch ledger commits brought p99 down to 61.2ms (-71.6%); all 3 Dynamic Views green.",
+    "user_notes": "Synthetic Chaosfold demo workspace — explore Workstreams, Memory Graph (134 nodes across 4 galaxies), Views, Daily, Learnings, Evals & Skills.",
+    "highlights": [
+      "Reduced p99 latency from 215.4ms to 61.2ms (-71.6%) across 4 benchmark stages",
+      "Verified idempotency guard, Redis lock TTL bounds, and 12-window canary trend"
+    ],
+    "tags": [
+      "demo",
+      "performance"
+    ]
+  }
+]

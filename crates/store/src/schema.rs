@@ -8,16 +8,18 @@ CREATE TABLE IF NOT EXISTS meta_state (
 );
 
 CREATE TABLE IF NOT EXISTS applied_ops (
-    op_id      TEXT PRIMARY KEY,
-    hlc_ms     INTEGER NOT NULL,
-    hlc_log    INTEGER NOT NULL,
-    replica_id TEXT NOT NULL,
-    applied_at TEXT NOT NULL
+    op_id          TEXT PRIMARY KEY,
+    hlc_ms         INTEGER NOT NULL,
+    hlc_log        INTEGER NOT NULL,
+    replica_id     TEXT NOT NULL,
+    applied_at     TEXT NOT NULL,
+    payload_digest TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS workstreams (
     id                  TEXT PRIMARY KEY,
     scope_id            TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id        TEXT NOT NULL DEFAULT 'personal',
     slug                TEXT NOT NULL UNIQUE,
     title               TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'active',
@@ -34,20 +36,27 @@ CREATE TABLE IF NOT EXISTS workstreams (
     canvas_layout_json  TEXT NOT NULL DEFAULT '{}',
     revision            TEXT NOT NULL,
     hlc_sort            TEXT NOT NULL,
+    winner_op_id        TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     deleted             INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS workstream_id_aliases (
+    alias_id     TEXT PRIMARY KEY,
+    canonical_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workstream_refs (
     id            TEXT PRIMARY KEY,
-    workstream_id TEXT NOT NULL REFERENCES workstreams(id),
+    workstream_id TEXT NOT NULL,
     name          TEXT NOT NULL,
     description   TEXT NOT NULL DEFAULT '',
     kind          TEXT NOT NULL DEFAULT 'reference',
     content_md    TEXT NOT NULL,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     hlc_sort      TEXT NOT NULL DEFAULT '',
+    winner_op_id  TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     UNIQUE(workstream_id, name)
@@ -75,6 +84,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS workstream_refs_fts USING fts5(
 CREATE TABLE IF NOT EXISTS todos (
     id             TEXT PRIMARY KEY,
     scope_id       TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id   TEXT NOT NULL DEFAULT 'personal',
     workstream_id  TEXT,
     title          TEXT NOT NULL,
     description    TEXT NOT NULL DEFAULT '',
@@ -87,6 +97,7 @@ CREATE TABLE IF NOT EXISTS todos (
     attachments_json TEXT NOT NULL DEFAULT '[]',
     revision       TEXT NOT NULL,
     hlc_sort       TEXT NOT NULL,
+    winner_op_id   TEXT NOT NULL DEFAULT '',
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
     deleted        INTEGER NOT NULL DEFAULT 0
@@ -97,6 +108,7 @@ CREATE INDEX IF NOT EXISTS idx_todos_ws ON todos(workstream_id, status);
 CREATE TABLE IF NOT EXISTS memories (
     id                     TEXT PRIMARY KEY,
     scope_id               TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id           TEXT NOT NULL DEFAULT 'personal',
     key                    TEXT NOT NULL UNIQUE,
     name                   TEXT NOT NULL,
     title                  TEXT NOT NULL,
@@ -118,6 +130,9 @@ CREATE TABLE IF NOT EXISTS memories (
     provenance_json        TEXT NOT NULL DEFAULT '{}',
     body_base_op_id        TEXT NOT NULL DEFAULT '',
     conflict_branches_json TEXT NOT NULL DEFAULT '[]',
+    winner_dot             TEXT NOT NULL DEFAULT '',
+    meta_hlc_sort          TEXT NOT NULL DEFAULT '',
+    meta_op_id             TEXT NOT NULL DEFAULT '',
     revision               TEXT NOT NULL,
     hlc_sort               TEXT NOT NULL,
     deleted                INTEGER NOT NULL DEFAULT 0
@@ -125,27 +140,47 @@ CREATE TABLE IF NOT EXISTS memories (
 CREATE INDEX IF NOT EXISTS idx_memories_pattern ON memories(pattern_key) WHERE pattern_key != '';
 CREATE INDEX IF NOT EXISTS idx_memories_init ON memories(is_init, status) WHERE is_init = 1;
 
+CREATE TABLE IF NOT EXISTS memory_content_versions (
+    memory_id   TEXT NOT NULL,
+    dot_op_id   TEXT NOT NULL,
+    replica_id  TEXT NOT NULL,
+    hlc_sort    TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    PRIMARY KEY (memory_id, dot_op_id)
+);
+
+CREATE TABLE IF NOT EXISTS memory_retired_dots (
+    memory_id TEXT NOT NULL,
+    dot_op_id TEXT NOT NULL,
+    PRIMARY KEY (memory_id, dot_op_id)
+);
+
 CREATE TABLE IF NOT EXISTS memory_id_aliases (
     alias_id     TEXT PRIMARY KEY,
     canonical_id TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memory_edges (
-    src_id      TEXT NOT NULL,
-    kind        TEXT NOT NULL,
-    dst_id      TEXT NOT NULL,
-    last_hlc    TEXT NOT NULL,
-    deleted     INTEGER NOT NULL DEFAULT 0,
+    src_id       TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    dst_id       TEXT NOT NULL,
+    last_hlc     TEXT NOT NULL,
+    winner_op_id TEXT NOT NULL DEFAULT '',
+    deleted      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (src_id, kind, dst_id)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON memory_edges(dst_id, kind) WHERE deleted = 0;
 
 CREATE TABLE IF NOT EXISTS memory_set_items (
-    memory_id   TEXT NOT NULL,
-    field       TEXT NOT NULL,
-    value       TEXT NOT NULL,
-    last_hlc    TEXT NOT NULL,
-    deleted     INTEGER NOT NULL DEFAULT 0,
+    memory_id    TEXT NOT NULL,
+    field        TEXT NOT NULL,
+    value        TEXT NOT NULL,
+    last_hlc     TEXT NOT NULL,
+    winner_op_id TEXT NOT NULL DEFAULT '',
+    deleted      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (memory_id, field, value)
 );
 CREATE INDEX IF NOT EXISTS idx_mem_set_lookup ON memory_set_items(field, value) WHERE deleted = 0;
@@ -165,6 +200,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 CREATE TABLE IF NOT EXISTS learnings (
     id                       TEXT PRIMARY KEY,
     scope_id                 TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id             TEXT NOT NULL DEFAULT 'personal',
     external_dl_id           TEXT UNIQUE,
     timestamp                TEXT NOT NULL,
     source_workstream_id     TEXT,
@@ -179,9 +215,15 @@ CREATE TABLE IF NOT EXISTS learnings (
     related_files_json       TEXT NOT NULL DEFAULT '[]',
     see_also                 TEXT NOT NULL DEFAULT '',
     status                   TEXT NOT NULL DEFAULT 'inbox',
-    promoted_memory_ids_json TEXT NOT NULL DEFAULT '[]'
+    promoted_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+    hlc_sort                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_learnings_status_ts ON learnings(status, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS learning_id_aliases (
+    alias_id     TEXT PRIMARY KEY,
+    canonical_id TEXT NOT NULL
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS learnings_fts USING fts5(
     learning_id UNINDEXED,
@@ -196,6 +238,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS learnings_fts USING fts5(
 CREATE TABLE IF NOT EXISTS timeline_events (
     id            TEXT PRIMARY KEY,
     scope_id      TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id  TEXT NOT NULL DEFAULT 'personal',
     timestamp     TEXT NOT NULL,
     workstream_id TEXT,
     todo_id       TEXT,
@@ -212,6 +255,7 @@ CREATE INDEX IF NOT EXISTS idx_timeline_ws ON timeline_events(workstream_id, tim
 CREATE TABLE IF NOT EXISTS assets (
     id                  TEXT PRIMARY KEY,
     scope_id            TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id        TEXT NOT NULL DEFAULT 'personal',
     uri                 TEXT NOT NULL UNIQUE,
     title               TEXT NOT NULL,
     description         TEXT NOT NULL DEFAULT '',
@@ -233,14 +277,45 @@ CREATE TABLE IF NOT EXISTS assets (
     provenance_json     TEXT NOT NULL DEFAULT '{}',
     verification_status TEXT NOT NULL DEFAULT 'draft',
     revision            TEXT NOT NULL,
+    version_rank        INTEGER NOT NULL DEFAULT 1,
+    hlc_sort            TEXT NOT NULL DEFAULT '',
+    winner_op_id        TEXT NOT NULL DEFAULT '',
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     deleted             INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS asset_id_aliases (
+    alias_id     TEXT PRIMARY KEY,
+    canonical_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scope_redirects (
+    from_scope   TEXT PRIMARY KEY,
+    to_scope     TEXT NOT NULL,
+    hlc_sort     TEXT NOT NULL,
+    source_op_id TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS entity_tombstones (
+    entity_kind        TEXT NOT NULL,
+    entity_id          TEXT NOT NULL,
+    natural_key        TEXT NOT NULL DEFAULT '',
+    hlc_sort           TEXT NOT NULL,
+    source_op_id       TEXT NOT NULL DEFAULT '',
+    terminal_status    TEXT NOT NULL DEFAULT 'deleted',
+    pruned_through_hlc TEXT NOT NULL DEFAULT '',
+    payload_json       TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (entity_kind, entity_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tombstones_kind_natkey ON entity_tombstones(entity_kind, natural_key);
+
 CREATE TABLE IF NOT EXISTS recipes (
     id                  TEXT PRIMARY KEY,
     scope_id            TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id        TEXT NOT NULL DEFAULT 'personal',
     uri                 TEXT NOT NULL UNIQUE,
     title               TEXT NOT NULL,
     description         TEXT NOT NULL DEFAULT '',
@@ -255,6 +330,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     provenance_json     TEXT NOT NULL DEFAULT '{}',
     verification_status TEXT NOT NULL DEFAULT 'draft',
     revision            TEXT NOT NULL,
+    hlc_sort            TEXT NOT NULL DEFAULT '',
+    winner_op_id        TEXT NOT NULL DEFAULT '',
     updated_at          TEXT NOT NULL,
     deleted             INTEGER NOT NULL DEFAULT 0
 );
@@ -262,6 +339,7 @@ CREATE TABLE IF NOT EXISTS recipes (
 CREATE TABLE IF NOT EXISTS eval_cases (
     id                   TEXT PRIMARY KEY,
     scope_id             TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id         TEXT NOT NULL DEFAULT 'personal',
     case_id              TEXT NOT NULL UNIQUE,
     suite                TEXT NOT NULL DEFAULT 'memory-behavior',
     case_type            TEXT NOT NULL DEFAULT 'behavior',
@@ -301,9 +379,42 @@ CREATE TABLE IF NOT EXISTS memory_activation_stats (
     last_touched_at  TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS activation_citation_days (
+    raw_target TEXT NOT NULL,
+    day_utc    TEXT NOT NULL,
+    PRIMARY KEY (raw_target, day_utc)
+);
+
+CREATE TABLE IF NOT EXISTS activation_pulses (
+    pulse_id   TEXT PRIMARY KEY,
+    raw_target TEXT NOT NULL,
+    ts_ms      INTEGER NOT NULL,
+    fast_milli INTEGER NOT NULL,
+    slow_milli INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activation_pulses_target ON activation_pulses(raw_target);
+
+CREATE TABLE IF NOT EXISTS activation_trace_targets (
+    trace_id   TEXT NOT NULL,
+    raw_target TEXT NOT NULL,
+    PRIMARY KEY (trace_id, raw_target)
+);
+CREATE INDEX IF NOT EXISTS idx_activation_trace_targets_target
+    ON activation_trace_targets(raw_target);
+
+CREATE TABLE IF NOT EXISTS activation_trace_feedbacks (
+    op_id    TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    outcome  TEXT NOT NULL,
+    ts_ms    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activation_trace_feedbacks_trace
+    ON activation_trace_feedbacks(trace_id);
+
 CREATE TABLE IF NOT EXISTS reflection_proposals (
     id                       TEXT PRIMARY KEY,
     scope_id                 TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id             TEXT NOT NULL DEFAULT 'personal',
     kind                     TEXT NOT NULL,
     status                   TEXT NOT NULL DEFAULT 'pending',
     title                    TEXT NOT NULL,
@@ -315,13 +426,15 @@ CREATE TABLE IF NOT EXISTS reflection_proposals (
     source_turn_refs_json    TEXT NOT NULL DEFAULT '[]',
     dream_run_id             TEXT,
     created_at               TEXT NOT NULL,
-    resolved_at              TEXT
+    resolved_at              TEXT,
+    hlc_sort                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_reflections_status_ts ON reflection_proposals(status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS transcript_sessions (
     session_id         TEXT PRIMARY KEY,
     scope_id           TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id       TEXT NOT NULL DEFAULT 'personal',
     host               TEXT NOT NULL DEFAULT 'generic',
     cwd                TEXT NOT NULL DEFAULT '',
     repo_root          TEXT NOT NULL DEFAULT '',
@@ -337,32 +450,41 @@ CREATE TABLE IF NOT EXISTS transcript_sessions (
 CREATE INDEX IF NOT EXISTS idx_transcript_sessions_last_ts ON transcript_sessions(purged, last_ts DESC);
 
 CREATE TABLE IF NOT EXISTS transcript_chunks (
-    chunk_id         TEXT PRIMARY KEY,
-    session_id       TEXT NOT NULL,
-    blob_rel_path    TEXT NOT NULL,
-    blake3_hash      TEXT NOT NULL,
-    start_turn_index INTEGER NOT NULL,
-    end_turn_index   INTEGER NOT NULL,
-    turn_count       INTEGER NOT NULL,
-    indexed_local    INTEGER NOT NULL DEFAULT 0,
-    created_at       TEXT NOT NULL
+    chunk_id          TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
+    blob_rel_path     TEXT NOT NULL,
+    blake3_hash       TEXT NOT NULL,
+    start_turn_index  INTEGER NOT NULL,
+    end_turn_index    INTEGER NOT NULL,
+    turn_count        INTEGER NOT NULL,
+    user_turn_count   INTEGER NOT NULL DEFAULT 0,
+    signal_count      INTEGER NOT NULL DEFAULT 0,
+    raw_workstream_id TEXT,
+    user_turn_bitmap  TEXT NOT NULL DEFAULT '',
+    signal_turn_bitmap TEXT NOT NULL DEFAULT '',
+    indexed_local     INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_chunks_session ON transcript_chunks(session_id, start_turn_index ASC);
 CREATE INDEX IF NOT EXISTS idx_transcript_chunks_indexed ON transcript_chunks(indexed_local, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS transcript_remote_objects (
-    destination_id TEXT NOT NULL,
-    remote_key     TEXT NOT NULL,
-    session_id     TEXT NOT NULL,
-    chunk_id       TEXT NOT NULL,
-    blake3_hash    TEXT NOT NULL DEFAULT '',
-    encrypted      INTEGER NOT NULL DEFAULT 0,
-    deleted        INTEGER NOT NULL DEFAULT 0,
-    updated_at     TEXT NOT NULL DEFAULT '',
+    destination_id  TEXT NOT NULL,
+    remote_key      TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    chunk_id        TEXT NOT NULL,
+    blake3_hash     TEXT NOT NULL DEFAULT '',
+    encrypted       INTEGER NOT NULL DEFAULT 0,
+    deleted         INTEGER NOT NULL DEFAULT 0,
+    state           TEXT NOT NULL DEFAULT 'intent',
+    key_fingerprint TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (destination_id, remote_key)
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_remote_objects_session
     ON transcript_remote_objects(session_id, deleted);
+CREATE INDEX IF NOT EXISTS idx_transcript_remote_objects_state
+    ON transcript_remote_objects(session_id, state);
 
 CREATE TABLE IF NOT EXISTS transcript_turns (
     turn_id          TEXT PRIMARY KEY,
@@ -401,12 +523,14 @@ CREATE TABLE IF NOT EXISTS transcript_ingest_cursors (
     next_turn_index INTEGER NOT NULL DEFAULT 0,
     chunk_seq       INTEGER NOT NULL DEFAULT 0,
     file_size       INTEGER NOT NULL DEFAULT 0,
+    prefix_hash     TEXT NOT NULL DEFAULT '',
     updated_at      TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dream_runs (
     run_id                TEXT PRIMARY KEY,
     scope_id              TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id          TEXT NOT NULL DEFAULT 'personal',
     mode                  TEXT NOT NULL,
     status                TEXT NOT NULL,
     executor              TEXT NOT NULL,
@@ -477,6 +601,7 @@ CREATE TABLE IF NOT EXISTS asset_candidates (
     nudged_at              TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_asset_candidates_status ON asset_candidates(status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assets_scope_updated ON assets(scope_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS hydrated_cache_entries (
     cache_key        TEXT PRIMARY KEY,
@@ -507,6 +632,7 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     run_id       TEXT PRIMARY KEY,
     case_id      TEXT NOT NULL,
     scope_id     TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id TEXT NOT NULL DEFAULT 'personal',
     verdict      TEXT NOT NULL,
     trace_id     TEXT NOT NULL DEFAULT '',
     summary_json TEXT NOT NULL DEFAULT '{}',
@@ -517,6 +643,7 @@ CREATE INDEX IF NOT EXISTS idx_eval_runs_case_ts ON eval_runs(case_id, ran_at DE
 CREATE TABLE IF NOT EXISTS daily_notes (
     date            TEXT PRIMARY KEY,
     scope_id        TEXT NOT NULL DEFAULT 'personal',
+    raw_scope_id    TEXT NOT NULL DEFAULT 'personal',
     headline        TEXT NOT NULL DEFAULT '',
     summary         TEXT NOT NULL DEFAULT '',
     user_notes      TEXT NOT NULL DEFAULT '',
@@ -531,6 +658,10 @@ CREATE INDEX IF NOT EXISTS idx_daily_notes_updated ON daily_notes(updated_at DES
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope_id, deleted, status);
 CREATE INDEX IF NOT EXISTS idx_workstreams_scope ON workstreams(scope_id, deleted, status);
 CREATE INDEX IF NOT EXISTS idx_todos_scope ON todos(scope_id, deleted, status);
+CREATE INDEX IF NOT EXISTS idx_refs_ws_updated_name ON workstream_refs(workstream_id, updated_at DESC, name ASC);
+CREATE INDEX IF NOT EXISTS idx_recall_traces_updated ON recall_traces(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_todos_ws_updated_active ON todos(workstream_id, updated_at DESC) WHERE deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_memories_scope_recent ON memories(scope_id, last_updated_at DESC) WHERE deleted = 0 AND last_updated_at != '';
 "#;
 
 pub fn configure_and_init(conn: &Connection) -> rusqlite::Result<()> {

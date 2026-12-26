@@ -398,8 +398,8 @@ mod tests {
         creds.mounts.insert(
             "m1".into(),
             MountCredentials {
-                access_key_id: "mount_akid_12345678".into(),
-                secret_access_key: "mount_skey_abcdefgh".into(),
+                access_key_id: "mount_key_12345678".into(),
+                secret_access_key: "mount_secret_abcdefgh".into(),
                 region: "us-east-1".into(),
                 endpoint: String::new(),
             },
@@ -408,8 +408,8 @@ mod tests {
         sp_creds.mounts.insert(
             "m2".into(),
             MountCredentials {
-                access_key_id: "space_akid_87654321".into(),
-                secret_access_key: "space_skey_zyxwvuts".into(),
+                access_key_id: "space_key_87654321".into(),
+                secret_access_key: "space_secret_zyxwvuts".into(),
                 region: String::new(),
                 endpoint: String::new(),
             },
@@ -433,15 +433,15 @@ mod tests {
         let _runtime = SecretGuard::from_runtime(&[&CredentialsFile::default()]);
 
         // Block mode catches registered arbitrary known secrets with zero regex pattern!
-        let text = "leaked mount_skey_abcdefgh and env_secret_value_999 and pat_custom_release_987654 and space_skey_zyxwvuts";
+        let text = "leaked mount_secret_abcdefgh and env_secret_value_999 and pat_custom_release_987654 and space_secret_zyxwvuts";
         let hits = guard.detect_secrets(text);
         assert!(hits.contains(&"known_secret".to_string()));
         assert!(guard.apply(text, &RedactMode::Block).is_err());
 
         // Mask mode replaces every known secret + strips <private> + masks regex secrets
-        let mixed = "a=mount_akid_12345678 b=env_secret_value_999 <private>hidden</private> c=AKIAIOSFODNN7EXAMPLE";
+        let mixed = "a=mount_key_12345678 b=env_secret_value_999 <private>hidden</private> c=AKIAIOSFODNN7EXAMPLE";
         let masked = guard.apply(mixed, &RedactMode::Mask).unwrap();
-        assert!(!masked.contains("mount_akid_12345678"));
+        assert!(!masked.contains("mount_key_12345678"));
         assert!(!masked.contains("env_secret_value_999"));
         assert!(!masked.contains("hidden"));
         assert!(!masked.contains("AKIAIOSFODNN7EXAMPLE"));

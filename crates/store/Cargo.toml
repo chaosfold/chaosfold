@@ -10,7 +10,6 @@ arc-swap.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 fs2.workspace = true
-hex.workspace = true
 kernel-core.workspace = true
 once_cell.workspace = true
 regex.workspace = true
@@ -21,7 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 ulid.workspace = true
-zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zstd.workspace = true

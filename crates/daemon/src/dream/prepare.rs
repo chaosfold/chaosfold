@@ -1,0 +1,332 @@
+use super::gather::{
+    build_high_signal_slices, build_orient_section, collect_high_citation_deep_nodes,
+    collect_missed_traces, collect_orphan_nodes, collect_stale_memories,
+    collect_workstream_correction_candidates, format_inbox_learnings, gather_undreamed_sessions,
+    UndreamedSessionsGather,
+};
+use super::ALLOWED_PROPOSAL_KINDS;
+use crate::state::AppState;
+use anyhow::{anyhow, Result};
+use chrono::{DateTime, Duration, Utc};
+use kernel_core::models::{new_ulid, Workstream};
+use kernel_core::ops::{ActorRef, OpPayload};
+use kernel_core::scope::ScopeFilter;
+use kernel_store::graph::MemoryGraph;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+fn build_dream_rubric() -> Value {
+    json!({
+        "phases": [
+            "1. Orient: review init_memories and active_workstreams.",
+            "2. Gather: inspect high_signal_slices, unpersisted_sessions (especially deep_discussion=true), orphan_nodes, high_citation_deep_nodes, view_taxonomy, missed_traces, inbox_summary, inbox_learnings (prioritized: corrections/pitfalls first), stale_observations_to_archive (>30d observations), and stale_memories. Use dream_manage(action='read_transcript') or action='search_transcripts' to drill into any session if needed.",
+            "3. Consolidate: curate active workstream_correction_candidates via update_ws_cautions (<=5 standalone <=160-char items with newest/repeated user corrections promoted to cautions[0]; when 5/5 slots are full, evict/demote resolved or low-frequency items rather than appending to unrelated tails), synthesize durable domain rules and deep-discussion models into Topic Router proposals, wire any orphan_nodes to an init_set router via add_edge (every proposal MUST cite source_turn_refs, source_learning_ids, or source_trace_ids), and organize any uncategorized or fragmented Dynamic Views in view_taxonomy via `chaosfold view classify --plan-stdin` into clean <=3-level hierarchical categories.",
+            "4. Prune: use supersede_memory or prune_memory for contradicted or obsolete memories, and emit batched archive_learning proposals (listing multiple low-value/resolved/aged ids in source_learning_ids, target_memory_key='inbox:archive') to clear noise and stale_observations_to_archive from the Learning Inbox, then call dream_manage(action='complete', run_id=..., proposals=[...])."
+        ],
+        "allowed_proposal_kinds": ALLOWED_PROPOSAL_KINDS,
+    })
+}
+
+fn build_gather_section(
+    state: &AppState,
+    graph: &MemoryGraph,
+    all_workstreams: &[Workstream],
+    sessions: &UndreamedSessionsGather,
+    slice_budget: usize,
+    now_dt: DateTime<Utc>,
+) -> Result<(Value, bool)> {
+    let signaled_turns: Vec<_> = state
+        .store
+        .list_undreamed_signaled_turns_asc(200)?
+        .into_iter()
+        .filter(|t| {
+            sessions
+                .session_watermarks
+                .get(&t.session_id)
+                .is_some_and(|&max_turn| t.turn_index <= max_turn)
+        })
+        .collect();
+    let (high_signal_slices, truncated) =
+        build_high_signal_slices(state, &signaled_turns, slice_budget)?;
+    let recent_traces = state.store.list_recall_traces(50)?;
+    let missed_traces = collect_missed_traces(&recent_traces);
+
+    let stale_obs_cutoff = (Utc::now() - Duration::days(30)).to_rfc3339();
+    let inbox_summary = state
+        .store
+        .inbox_learning_summary(&stale_obs_cutoff, &ScopeFilter::All)?;
+    let (inbox_lrns, stale_obs_lrns) = state
+        .store
+        .list_prioritized_inbox_learnings(30, 20, &stale_obs_cutoff, 50)?;
+    let workstream_correction_candidates =
+        collect_workstream_correction_candidates(all_workstreams, &inbox_lrns, &signaled_turns);
+    let (inbox_learnings, stale_observations_to_archive) =
+        format_inbox_learnings(inbox_lrns, stale_obs_lrns);
+    let stale_memories = collect_stale_memories(graph, &recent_traces, now_dt);
+    let high_citation_deep_nodes = collect_high_citation_deep_nodes(graph);
+    let orphan_nodes = collect_orphan_nodes(graph);
+    let overloaded_routers = graph.overloaded_routers(
+        &ScopeFilter::All,
+        crate::auto_dream::OVERLOADED_ROUTER_MAX_LEAVES,
+    );
+    let view_taxonomy = crate::view_handlers::build_view_taxonomy_snapshot(&state.store);
+
+    let gather = json!({
+        "undreamed_sessions": sessions.undreamed_sessions,
+        "remote_unhydrated_sessions": sessions.remote_unhydrated_sessions,
+        "workstream_correction_candidates": workstream_correction_candidates,
+        "high_signal_slices": high_signal_slices,
+        "unpersisted_sessions": sessions.unpersisted_sessions,
+        "orphan_nodes": orphan_nodes,
+        "high_citation_deep_nodes": high_citation_deep_nodes,
+        "overloaded_routers": overloaded_routers,
+        "view_taxonomy": view_taxonomy,
+        "missed_traces": missed_traces,
+        "inbox_summary": inbox_summary,
+        "inbox_learnings": inbox_learnings,
+        "stale_observations_to_archive": stale_observations_to_archive,
+        "stale_memories": stale_memories,
+        "session_watermarks": sessions.session_watermarks,
+    });
+    Ok((gather, truncated))
+}
+
+fn json_char_count(v: &Value) -> usize {
+    v.to_string().chars().count()
+}
+
+/// Enforce the hard total Unicode character ceiling on the entire compiled `DreamPacket` (`P2-03`)
+/// by trimming lower-priority optional arrays from back to front (preserving chronological oldest
+/// prefixes of `high_signal_slices` so watermark clamping makes monotonic forward progress).
+fn enforce_packet_char_budget(packet: &mut Value, budget_chars: usize) -> bool {
+    if json_char_count(packet) <= budget_chars {
+        return false;
+    }
+    let trim_paths: &[(&str, &str)] = &[
+        ("gather", "stale_observations_to_archive"),
+        ("gather", "stale_memories"),
+        ("gather", "missed_traces"),
+        ("gather", "high_citation_deep_nodes"),
+        ("gather", "overloaded_routers"),
+        ("gather", "orphan_nodes"),
+        ("gather", "inbox_learnings"),
+        ("gather", "workstream_correction_candidates"),
+        ("gather", "unpersisted_sessions"),
+        ("gather", "high_signal_slices"),
+        ("orient", "active_workstreams"),
+        ("orient", "init_memories"),
+        ("gather", "undreamed_sessions"),
+    ];
+    for &(section, field) in trim_paths {
+        while json_char_count(packet) > budget_chars {
+            let popped = packet
+                .get_mut(section)
+                .and_then(|s| s.get_mut(field))
+                .and_then(|v| v.as_array_mut())
+                .and_then(Vec::pop)
+                .is_some();
+            if !popped {
+                break;
+            }
+        }
+        if json_char_count(packet) <= budget_chars {
+            return true;
+        }
+    }
+    if let Some(gather) = packet.get_mut("gather").and_then(|v| v.as_object_mut()) {
+        gather.insert("view_taxonomy".into(), json!({}));
+    }
+    if json_char_count(packet) > budget_chars {
+        if let Some(rubric) = packet.get_mut("rubric").and_then(|v| v.as_object_mut()) {
+            rubric.insert("phases".into(), json!(["1. Orient", "2. Gather", "3. Consolidate", "4. Prune"]));
+        }
+    }
+    true
+}
+
+/// Clamp prepared `session_watermarks` strictly below the earliest undreamed signaled turn omitted
+/// from the final emitted `high_signal_slices` (`P2-02`) so default completion never silently
+/// skips omitted high-signal turns while still advancing monotonically through covered prefixes.
+fn clamp_watermarks_to_emitted_slices(
+    state: &AppState,
+    sessions: &UndreamedSessionsGather,
+    packet: &mut Value,
+) -> Result<(BTreeMap<String, i64>, Vec<String>, i64, bool)> {
+    let mut max_emitted_turn: BTreeMap<String, i64> = BTreeMap::new();
+    if let Some(slices) = packet
+        .get("gather")
+        .and_then(|g| g.get("high_signal_slices"))
+        .and_then(|v| v.as_array())
+    {
+        for slice in slices {
+            if let Some(anchor) = slice.get("anchor_ref").and_then(|v| v.as_str()) {
+                if let Some((sid, idx_str)) = anchor.rsplit_once('#') {
+                    if let Ok(idx) = idx_str.parse::<i64>() {
+                        max_emitted_turn
+                            .entry(sid.to_string())
+                            .and_modify(|cur| *cur = (*cur).max(idx))
+                            .or_insert(idx);
+                    }
+                }
+            }
+        }
+    }
+    let mut clamped_wm = BTreeMap::new();
+    let mut covered = Vec::new();
+    let mut turns_scanned = 0i64;
+    let mut any_omitted = false;
+    for s in &sessions.undreamed_sessions {
+        let Some(&contig_max) = sessions.session_watermarks.get(&s.session_id) else {
+            continue;
+        };
+        let after_turn = max_emitted_turn
+            .get(&s.session_id)
+            .copied()
+            .unwrap_or(s.dreamed_up_to_turn);
+        let safe_wm = match state.store.earliest_undreamed_signaled_turn_after(
+            &s.session_id,
+            after_turn,
+            contig_max,
+        )? {
+            Some(first_omitted) => {
+                any_omitted = true;
+                (first_omitted - 1).min(contig_max)
+            }
+            None => contig_max,
+        };
+        if safe_wm > s.dreamed_up_to_turn {
+            turns_scanned += safe_wm - s.dreamed_up_to_turn;
+            clamped_wm.insert(s.session_id.clone(), safe_wm);
+            covered.push(s.session_id.clone());
+        }
+    }
+    if let Some(gather) = packet.get_mut("gather").and_then(|v| v.as_object_mut()) {
+        gather.insert("session_watermarks".into(), json!(&clamped_wm));
+    }
+    Ok((clamped_wm, covered, turns_scanned, any_omitted))
+}
+
+fn check_or_collect_superseded_leases(
+    state: &AppState,
+    now: &str,
+    force: bool,
+) -> Result<(Vec<OpPayload>, Vec<String>)> {
+    let active_runs = state.store.list_active_dream_leases(now)?;
+    if let Some(first) = active_runs.first() {
+        if !force {
+            return Err(anyhow!(
+                "CONFLICT: active dream lease held by '{}' until {} (run_id={}); pass force=true or abort it first",
+                first.executor,
+                first.lease_expires_at,
+                first.run_id
+            ));
+        }
+    }
+    let expected_ids: Vec<String> = active_runs.iter().map(|r| r.run_id.clone()).collect();
+    let abort_ops: Vec<OpPayload> = active_runs
+        .into_iter()
+        .map(|active| OpPayload::DreamRunUpsert {
+            run_id: active.run_id,
+            mode: active.mode,
+            status: "aborted".into(),
+            executor: active.executor,
+            lease_expires_at: String::new(),
+            sessions_covered: active.sessions_covered,
+            session_watermarks: BTreeMap::new(),
+            turns_scanned: active.turns_scanned,
+            proposals_created: 0,
+            notes: "superseded by force prepare".into(),
+            started_at: active.started_at,
+            completed_at: Some(now.to_string()),
+        })
+        .collect();
+    Ok((abort_ops, expected_ids))
+}
+
+fn commit_dream_prepare_lease(
+    state: &AppState,
+    actor: ActorRef,
+    mut ops: Vec<OpPayload>,
+    run_op: OpPayload,
+    expected_active_ids: &[String],
+) -> Result<()> {
+    ops.push(run_op);
+    let lease_check = kernel_store::RevisionCheck {
+        target: kernel_store::RevisionTarget::ActiveDreamLeaseSet,
+        expected_revision: expected_active_ids.join(","),
+    };
+    state
+        .store
+        .commit_scoped_ops_checked_many(
+            actor,
+            ops.into_iter()
+                .map(|op| (kernel_core::branding::DEFAULT_SCOPE_ID.to_string(), op))
+                .collect(),
+            &[lease_check],
+        )
+        .map_err(|err| {
+            if err.downcast_ref::<kernel_store::RevisionConflictError>().is_some() {
+                anyhow!("CONFLICT: concurrent active dream lease changed during prepare; retry prepare")
+            } else {
+                err
+            }
+        })?;
+    Ok(())
+}
+
+/// Phase 1 (Orient) + Phase 2 (Gather): acquire timed dream lease and compile a strictly bounded
+/// `DreamPacket` for the host agent (`/chaosfold-dream`) to reason over without overflowing context.
+pub fn prepare_dream(
+    state: &AppState,
+    actor: ActorRef,
+    executor: &str,
+    force: bool,
+    max_chars_override: Option<usize>,
+) -> Result<Value> {
+    let now_dt = Utc::now();
+    let now = now_dt.to_rfc3339();
+    let live_cfg = state.store.live_config();
+    let cfg = &live_cfg.dream;
+    let (superseded_abort_ops, expected_active_ids) =
+        check_or_collect_superseded_leases(state, &now, force)?;
+
+    let budget = max_chars_override
+        .unwrap_or(cfg.max_packet_chars)
+        .clamp(4_000, 120_000);
+    let graph = state.store.graph();
+    let all_workstreams = state.store.list_workstreams(None, &ScopeFilter::All)?;
+    let orient = build_orient_section(state, &graph, &all_workstreams, now_dt)?;
+    let sessions = gather_undreamed_sessions(state)?;
+
+    let run_id = format!("drm_{}", new_ulid());
+    let lease_expires_at = (now_dt + Duration::seconds(cfg.lease_ttl_secs as i64)).to_rfc3339();
+    let exec_name = if executor.trim().is_empty() { "host-agent" } else { executor.trim() };
+    let remote_unhydrated_sessions = sessions.remote_unhydrated_sessions;
+
+    let (gather, mut truncated) = build_gather_section(
+        state, &graph, &all_workstreams, &sessions, (budget * 65) / 100, now_dt,
+    )?;
+    let mut packet = json!({ "orient": orient, "gather": gather, "rubric": build_dream_rubric() });
+    truncated |= enforce_packet_char_budget(&mut packet, budget);
+    let (session_watermarks, sessions_covered, turns_scanned, omitted_signaled) =
+        clamp_watermarks_to_emitted_slices(state, &sessions, &mut packet)?;
+    truncated |= omitted_signaled;
+    let total_used = json_char_count(&packet);
+
+    let run_op = OpPayload::DreamRunUpsert {
+        run_id: run_id.clone(), mode: "host_cli".into(), status: "running".into(),
+        executor: exec_name.to_string(), lease_expires_at: lease_expires_at.clone(),
+        sessions_covered: sessions_covered.clone(), session_watermarks, turns_scanned,
+        proposals_created: 0, notes: "prepared bounded dream packet".into(),
+        started_at: now, completed_at: None,
+    };
+    commit_dream_prepare_lease(state, actor, superseded_abort_ops, run_op, &expected_active_ids)?;
+
+    Ok(json!({
+        "run_id": run_id, "executor": exec_name, "lease_expires_at": lease_expires_at,
+        "budget_chars": budget, "used_chars": total_used, "truncated": truncated,
+        "sessions_covered": sessions_covered,
+        "remote_unhydrated_sessions": remote_unhydrated_sessions,
+        "turns_scanned": turns_scanned, "packet": packet,
+    }))
+}

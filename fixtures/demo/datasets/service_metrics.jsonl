@@ -1,0 +1,6 @@
+{"service":"gateway","team":"platform-eng","rps":4280,"p50_ms":8.5,"p99_ms":28.5,"slo_ms":50.0,"err_pct":0.03}
+{"service":"checkout","team":"ops-core","rps":2640,"p50_ms":17.5,"p99_ms":61.5,"slo_ms":80.0,"err_pct":0.04}
+{"service":"ledger","team":"ops-core","rps":2190,"p50_ms":14.0,"p99_ms":54.5,"slo_ms":75.0,"err_pct":0.02}
+{"service":"inventory","team":"team-alpha","rps":3120,"p50_ms":11.0,"p99_ms":43.5,"slo_ms":60.0,"err_pct":0.05}
+{"service":"webhooks","team":"platform-eng","rps":1480,"p50_ms":22.0,"p99_ms":68.5,"slo_ms":100.0,"err_pct":0.08}
+{"service":"search","team":"team-alpha","rps":3890,"p50_ms":19.5,"p99_ms":73.5,"slo_ms":90.0,"err_pct":0.06}

@@ -1,0 +1,369 @@
+use super::args::Commands;
+use super::args_ops::{ConfigAction, SyncAction};
+use super::context::{ensure_http_ok, print_pretty_json, CliCtx};
+use crate::agent_cmds::{self, print_stdout_line};
+use anyhow::Result;
+use http::Method;
+use kernel_core::branding::DEFAULT_SPACE_ID;
+use kernel_core::config::{Config, SyncConfig, SyncEncryptionMode};
+use kernel_core::space::ResolvedSpace;
+use kernel_sync::crypto::{
+    derive_key_from_passphrase, generate_key_bytes, key_fingerprint, resolve_key_path,
+    write_key_file, SYNC_KEY_ENV,
+};
+use kernel_sync::{SyncEngine, SyncStatus};
+use serde_json::json;
+use std::path::Path;
+use std::sync::Arc;
+
+struct SyncInitGitArgs {
+    git: String,
+    branch: String,
+    interval: u64,
+    encrypt: bool,
+    no_initial_sync: bool,
+}
+
+struct SyncInitOpendalArgs {
+    mount: String,
+    provider: String,
+    bucket: String,
+    region: String,
+    endpoint: String,
+    root: String,
+    interval: u64,
+    encrypt: bool,
+    key_file: Option<String>,
+    no_initial_sync: bool,
+}
+
+pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
+    match cmd {
+        Commands::Sync { action } => run_sync(ctx, action).await?,
+        Commands::Config { action } => run_config(ctx, action)?,
+        _ => unreachable!("non-sync command routed to dispatch_sync"),
+    }
+    Ok(0)
+}
+
+async fn run_sync(ctx: &CliCtx, action: SyncAction) -> Result<()> {
+    let resolved_ns = ctx.resolve_space()?;
+    match action {
+        SyncAction::Init { git, branch, interval, encrypt, no_initial_sync } => {
+            let args = SyncInitGitArgs { git, branch, interval, encrypt, no_initial_sync };
+            run_sync_init_git(ctx, &resolved_ns, args).await
+        }
+        SyncAction::InitOpendal {
+            mount, provider, bucket, region, endpoint, root, interval, encrypt, key_file,
+            no_initial_sync,
+        } => {
+            let args = SyncInitOpendalArgs {
+                mount, provider, bucket, region, endpoint, root, interval, encrypt, key_file,
+                no_initial_sync,
+            };
+            run_sync_init_opendal(ctx, &resolved_ns, args).await
+        }
+        SyncAction::Status => run_sync_status(ctx, &resolved_ns).await,
+        SyncAction::Now { force } => {
+            print_pretty_json(&run_sync_now(&ctx.home, &resolved_ns, force).await?)
+        }
+        SyncAction::Compact { local_only, prune_now } => {
+            print_pretty_json(&run_sync_compact(&ctx.home, &resolved_ns, local_only, prune_now).await?)
+        }
+        SyncAction::Keygen { force, passphrase } => {
+            run_sync_keygen(ctx, &resolved_ns, force, passphrase)
+        }
+        SyncAction::Disable => run_sync_disable(ctx, &resolved_ns),
+    }
+}
+
+fn target_sync_mut<'a>(cfg: &'a mut Config, space: &str) -> &'a mut SyncConfig {
+    if space == DEFAULT_SPACE_ID {
+        &mut cfg.sync
+    } else {
+        &mut cfg.spaces.entry(space.to_string()).or_default().sync
+    }
+}
+
+fn configure_sync_encryption(
+    target_sync: &mut SyncConfig,
+    memory_dir: &Path,
+    encrypt: bool,
+) -> Result<bool> {
+    let mut key_generated = false;
+    if encrypt {
+        target_sync.encryption = SyncEncryptionMode::XChaCha20Poly1305;
+        let key_path = resolve_key_path(memory_dir, &target_sync.key_file);
+        let env_has_key = !std::env::var(SYNC_KEY_ENV)
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+        if !key_path.exists() && !env_has_key {
+            let key = generate_key_bytes();
+            write_key_file(&key_path, &key, false)?;
+            key_generated = true;
+        }
+    } else {
+        target_sync.encryption = SyncEncryptionMode::None;
+    }
+    Ok(key_generated)
+}
+
+async fn run_sync_init_git(
+    ctx: &CliCtx,
+    resolved_ns: &ResolvedSpace,
+    args: SyncInitGitArgs,
+) -> Result<()> {
+    let mut cfg = Config::load_strict(&ctx.home)?;
+    let target_sync = target_sync_mut(&mut cfg, &resolved_ns.space);
+    target_sync.enabled = true;
+    target_sync.backend = "git".into();
+    target_sync.interval_secs = args.interval;
+    target_sync.git.url = args.git;
+    target_sync.git.branch = args.branch;
+    let key_generated =
+        configure_sync_encryption(target_sync, &resolved_ns.memory_dir, args.encrypt)?;
+    let summary_sync = target_sync.clone();
+    cfg.save(&ctx.home)?;
+
+    let report = if args.no_initial_sync {
+        serde_json::Value::Null
+    } else {
+        run_sync_now(&ctx.home, resolved_ns, true).await?
+    };
+    print_pretty_json(&json!({
+        "ok": true,
+        "space": resolved_ns.space,
+        "enabled": summary_sync.enabled,
+        "backend": summary_sync.backend,
+        "remote_url": summary_sync.git.url,
+        "branch": summary_sync.git.branch,
+        "interval_secs": summary_sync.interval_secs,
+        "encryption": summary_sync.encryption.as_str(),
+        "key_generated": key_generated,
+        "sync": report,
+    }))
+}
+
+async fn run_sync_init_opendal(
+    ctx: &CliCtx,
+    resolved_ns: &ResolvedSpace,
+    args: SyncInitOpendalArgs,
+) -> Result<()> {
+    let mut cfg = Config::load_strict(&ctx.home)?;
+    let target_sync = target_sync_mut(&mut cfg, &resolved_ns.space);
+    target_sync.enabled = true;
+    target_sync.backend = "opendal".into();
+    target_sync.interval_secs = args.interval;
+    target_sync.opendal.mount_name = args.mount;
+    target_sync.opendal.provider = args.provider;
+    target_sync.opendal.bucket = args.bucket;
+    target_sync.opendal.region = args.region;
+    target_sync.opendal.endpoint = args.endpoint;
+    target_sync.opendal.root = args.root;
+    if let Some(kf) = args.key_file.filter(|s| !s.trim().is_empty()) {
+        target_sync.key_file = kf;
+    }
+    let key_generated =
+        configure_sync_encryption(target_sync, &resolved_ns.memory_dir, args.encrypt)?;
+    let summary_sync = target_sync.clone();
+    cfg.save(&ctx.home)?;
+
+    let report = if args.no_initial_sync {
+        serde_json::Value::Null
+    } else {
+        run_sync_now(&ctx.home, resolved_ns, true).await?
+    };
+    let (remote_url, branch) = summary_sync.display_target();
+    print_pretty_json(&json!({
+        "ok": true,
+        "space": resolved_ns.space,
+        "enabled": summary_sync.enabled,
+        "backend": summary_sync.backend,
+        "remote_url": remote_url,
+        "branch": branch,
+        "interval_secs": summary_sync.interval_secs,
+        "encryption": summary_sync.encryption.as_str(),
+        "key_file": summary_sync.key_file,
+        "key_generated": key_generated,
+        "sync": report,
+    }))
+}
+
+async fn run_sync_status(ctx: &CliCtx, resolved_ns: &ResolvedSpace) -> Result<()> {
+    let client = ctx.uds_client(&resolved_ns.space);
+    let out = if client.healthz().await {
+        let (_, v) = client
+            .request(Method::GET, "/api/v1/sync/status", None, None, None)
+            .await?;
+        v
+    } else {
+        let cfg = Config::load_or_default(&ctx.home)
+            .effective_for_space(&resolved_ns.space)
+            .sync;
+        json!(SyncStatus::from_config(&resolved_ns.memory_dir, &cfg))
+    };
+    print_pretty_json(&out)
+}
+
+fn run_sync_keygen(
+    ctx: &CliCtx,
+    resolved_ns: &ResolvedSpace,
+    force: bool,
+    passphrase: Option<String>,
+) -> Result<()> {
+    let cfg = Config::load_or_default(&ctx.home)
+        .effective_for_space(&resolved_ns.space)
+        .sync;
+    let key_path = resolve_key_path(&resolved_ns.memory_dir, &cfg.key_file);
+    let derived_from_passphrase = passphrase.is_some();
+    let key = match passphrase {
+        Some(p) => derive_key_from_passphrase(&p)?,
+        None => generate_key_bytes(),
+    };
+    write_key_file(&key_path, &key, force)?;
+    print_pretty_json(&json!({
+        "ok": true,
+        "space": resolved_ns.space,
+        "key_file": key_path.to_string_lossy(),
+        "fingerprint": key_fingerprint(&key),
+        "derived_from_passphrase": derived_from_passphrase,
+    }))
+}
+
+fn run_sync_disable(ctx: &CliCtx, resolved_ns: &ResolvedSpace) -> Result<()> {
+    let mut cfg = Config::load_strict(&ctx.home)?;
+    match cfg.spaces.get_mut(&resolved_ns.space) {
+        Some(ns_cfg) => ns_cfg.sync.enabled = false,
+        None => cfg.sync.enabled = false,
+    }
+    cfg.save(&ctx.home)?;
+    print_pretty_json(&json!({
+        "ok": true,
+        "space": resolved_ns.space,
+        "enabled": false,
+    }))
+}
+
+async fn run_sync_now(
+    home: &Path,
+    resolved_ns: &ResolvedSpace,
+    force: bool,
+) -> Result<serde_json::Value> {
+    let client = agent_cmds::uds_client_for_space(home, &resolved_ns.space);
+    if client.healthz().await {
+        let (status, v) = client
+            .request(
+                Method::POST,
+                "/api/v1/sync/now",
+                Some(json!({ "force": force })),
+                None,
+                None,
+            )
+            .await?;
+        ensure_http_ok(status, &v, "sync failed")?;
+        Ok(v)
+    } else {
+        let cfg = Config::load_or_default(home)
+            .effective_for_space(&resolved_ns.space)
+            .sync;
+        let store = Arc::new(agent_cmds::open_cli_store(home, resolved_ns)?);
+        let report = SyncEngine::new(store, cfg).sync_once(force)?;
+        Ok(json!({ "ok": true, "report": report }))
+    }
+}
+
+fn format_sync_compact_http_error(status: u16, body: &serde_json::Value) -> String {
+    body.get("error")
+        .and_then(|e| e.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("sync compact failed (HTTP {}): {}", status, body))
+}
+
+async fn run_sync_compact(
+    home: &Path,
+    resolved_ns: &ResolvedSpace,
+    local_only: bool,
+    prune_now: bool,
+) -> Result<serde_json::Value> {
+    let client = agent_cmds::uds_client_for_space(home, &resolved_ns.space);
+    if client.healthz().await {
+        let (status, v) = client
+            .request(
+                Method::POST,
+                "/api/v1/sync/compact",
+                Some(json!({
+                    "local_only": local_only,
+                    "prune_now": prune_now,
+                })),
+                None,
+                None,
+            )
+            .await?;
+        if status.as_u16() >= 400 {
+            anyhow::bail!("{}", format_sync_compact_http_error(status.as_u16(), &v));
+        }
+        Ok(v)
+    } else {
+        let cfg = Config::load_or_default(home)
+            .effective_for_space(&resolved_ns.space)
+            .sync;
+        let store = Arc::new(agent_cmds::open_cli_store(home, resolved_ns)?);
+        let report = SyncEngine::new(store, cfg).compact_once(local_only, prune_now)?;
+        Ok(json!({ "ok": true, "report": report }))
+    }
+}
+
+fn run_config(ctx: &CliCtx, action: ConfigAction) -> Result<()> {
+    match action {
+        ConfigAction::Export { passphrase, json } => {
+            let summary =
+                kernel_sync::bundle::export_config_bundle(&ctx.home, passphrase.as_deref())?;
+            if json {
+                print_stdout_line(&serde_json::to_string_pretty(&summary)?);
+            } else {
+                print_stdout_line(&summary.bundle);
+            }
+        }
+        ConfigAction::Import {
+            bundle,
+            file,
+            passphrase,
+            force,
+            device_label,
+        } => {
+            let raw = agent_cmds::read_text_arg(bundle, file, &mut std::io::stdin().lock())?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing config bundle string (pass `chaosfold config import <cfg1_...>` or `--file -`)"
+                    )
+                })?;
+            let summary = kernel_sync::bundle::import_config_bundle(
+                &ctx.home,
+                &raw,
+                passphrase.as_deref(),
+                force,
+                device_label.as_deref(),
+            )?;
+            print_stdout_line(&serde_json::to_string_pretty(&summary)?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod compact_cli_tests {
+    use super::*;
+
+    #[test]
+    fn format_sync_compact_http_error_preserves_message_or_status() {
+        assert_eq!(
+            format_sync_compact_http_error(400, &json!({ "error": "invalid backend" })),
+            "invalid backend"
+        );
+        assert_eq!(
+            format_sync_compact_http_error(500, &json!({ "_raw": "disk full" })),
+            r#"sync compact failed (HTTP 500): {"_raw":"disk full"}"#
+        );
+    }
+}

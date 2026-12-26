@@ -1,0 +1,205 @@
+# Chaosfold Configuration Template (~/.chaosfold/config.toml)
+#
+# Copy this file to ~/.chaosfold/config.toml and uncomment only the settings you want
+# to override. Core local-first defaults are shown active below, while advanced and
+# empty defaults stay commented out so copying this template avoids freezing future
+# default improvements.
+#
+# Machine-local secrets (S3/R2 keys, private release PATs) belong in
+# ~/.chaosfold/credentials.toml (mode 0600, hot-reloaded live) — never in config.toml.
+# Restart the local daemon after editing config.toml so changes take effect.
+#
+# Full field & environment variable reference: docs/configuration.md
+
+# ---------------------------------------------------------------------------
+# Top-Level Privacy, Daemon & Storage Settings
+# (Keep all top-level keys above the first [section] header in TOML.)
+# ---------------------------------------------------------------------------
+
+# Secret guard before persisting memories, todos, notes, and transcripts:
+#   "block" (default) — reject writes containing detected credentials
+#   "mask"            — replace detected credentials with redacted placeholders
+#   "off"             — disable secret scanning (not recommended)
+redact_mode = "block"
+
+# Localhost Workbench HTTP port (0 disables the TCP HTTP listener; UDS stays active)
+# http_port = 23653
+
+# Extra Host/Origin allowlist for remote Workbench access (e.g. Tailscale Serve)
+# allowed_hosts = ["workstation.example.ts.net", "100.64.0.42"]
+
+# Human-readable device name (defaults to HOSTNAME / COMPUTERNAME)
+# device_label = "demo-workstation"
+
+# GitHub repository ("owner/repo") for `chaosfold update` (default: chaosfold/chaosfold)
+# release_repo = "chaosfold/chaosfold"
+
+# Recall scope visibility: "layered" (current project + personal) | "unified" (all scopes)
+# scope_mode = "layered"
+
+# OpLog segment sealing thresholds & local hydration cache cap (min 1 GiB)
+# wal_seal_ops = 200
+# wal_seal_idle_secs = 300
+# max_cache_gb = 20
+
+# ---------------------------------------------------------------------------
+# Coding-Agent Hooks ([hooks])
+# ---------------------------------------------------------------------------
+[hooks]
+# End-of-turn Stop hook reminder policy:
+#   "edits_only" (default) — quiet on casual Q&A; nudge only on unpersisted edits,
+#                            memory retractions, or unlinked datasets/views
+#   "all"                  — strict nudges including deep discussions & exploration
+#   "off"                  — silence all Stop reminders (transcript ingest still runs)
+stop_nudge = "edits_only"
+
+# ---------------------------------------------------------------------------
+# Local Session Transcript Archiving ([transcripts])
+# ---------------------------------------------------------------------------
+[transcripts]
+# Archive local agent session transcripts into ~/.chaosfold for Daily Logs & local search
+enabled = true
+
+# Directory prefixes or glob patterns excluded from local transcript archiving
+# Example: ["/Users/demo/private-notes", "**/secrets/**"]
+exclude_paths = []
+
+# Advanced [transcripts] options (uncomment only if needed):
+# max_turn_chars = 32768
+# cursor_ssh_probe = false        # Opt-in SSH git-remote probing for Cursor Remote-SSH
+
+# [transcripts.custom_signal_cues]
+# retraction = []
+# correction = []
+# durable_rule = []
+# decision = []
+# preference = []
+
+# ---------------------------------------------------------------------------
+# Optional: Experimental Offline Consolidation ([dream])
+# ---------------------------------------------------------------------------
+# [dream]
+# nudge_min_sessions = 5
+# nudge_min_signal_turns = 10
+# lease_ttl_secs = 900
+# max_packet_chars = 36000
+# headless_runner = ""            # "" | "none" | "auto" | "/path/to/runner"
+
+# ---------------------------------------------------------------------------
+# Optional: Encrypted Multi-Device Sync ([sync]) — Off by Default
+# Prefer `chaosfold sync init` or `chaosfold sync init-opendal` to configure.
+# ---------------------------------------------------------------------------
+# [sync]
+# enabled = false
+# backend = "none"                # "none" | "git" | "opendal"
+# interval_secs = 60
+# encryption = "none"             # "none" | "xchacha20poly1305"
+# key_file = "sync.key"           # chmod 0600; create via `chaosfold sync keygen`
+# compact_min_segments = 200
+# compact_min_interval_secs = 86400
+# compact_gc_grace_secs = 600
+# compact_retention_days = 90
+# pull_concurrency = 16
+#
+# [sync.git]
+# url = "https://git.example.com/demo-lab/chaosfold-sync.git"
+# branch = "main"
+# author_name = "Chaosfold Sync"
+# author_email = "sync@chaosfold.local"
+# max_segment_mb = 10
+#
+# [sync.opendal]
+# mount_name = ""                 # Reference a named [mounts.<name>] or set fields inline
+# provider = ""                   # "s3" | "r2" | "fs" (local/cloud-synced folder)
+# bucket = ""
+# region = ""
+# endpoint = ""
+# root = ""                       # e.g. "control-plane" or "~/Dropbox/chaosfold-sync"
+# mount_sentinel = ""
+# access_key_id_env = ""
+# secret_access_key_env = ""
+# virtual_host_style = false
+# disable_write_with_if_match = false
+# single_writer = false           # Opt-in only when compacting from one machine on non-CAS `fs`
+
+# ---------------------------------------------------------------------------
+# Optional: Data Plane Remote Backup ([data_plane]) — Local Only by Default
+# ---------------------------------------------------------------------------
+# [data_plane]
+# mode = "local"                  # "local" | "opendal"
+# share_sync_opendal = true       # Reuse [sync.opendal] bucket/folder & credentials
+# mount_name = ""
+# root = ""
+# mount_sentinel = ""
+# sync_transcripts = false
+# transcript_encryption = "unset" # "unset" (blocks upload) | "xchacha20poly1305" | "none"
+# sync_tables = true
+# encrypt_tables = false
+# sync_todo_images = false
+# todo_image_encryption = "unset" # "unset" | "xchacha20poly1305" | "none"
+# max_cache_gb = 20
+
+# ---------------------------------------------------------------------------
+# Optional: External Zero-Copy Data Mounts ([mounts.<name>])
+# Put secret keys in ~/.chaosfold/credentials.toml or reference env vars below.
+# ---------------------------------------------------------------------------
+# [mounts.demo_s3]
+# backend = "s3"                  # "s3" | "r2" | "fs" | "http"
+# bucket = "demo-lab-telemetry"
+# region = "us-east-1"
+# endpoint = "https://s3.example.com"
+# root = "ops/"
+# access_mode = "read_only"       # "read_only" (default) | "read_write"
+# access_key_id_env = "DEMO_S3_ACCESS_KEY_ID"
+# secret_access_key_env = "DEMO_S3_SECRET_ACCESS_KEY"
+# virtual_host_style = false
+# disable_write_with_if_match = false
+
+# ---------------------------------------------------------------------------
+# Optional: Physically Isolated Storage Spaces ([spaces.<id>])
+# Named spaces keep separate OpLog, SQLite, Parquet tables, mounts, and sync.
+# They NEVER inherit top-level [mounts.*], [sync], [data_plane], or credentials.
+# Create via CLI: `chaosfold space init team-alpha --git-remote git.example.com/team-alpha`
+# ---------------------------------------------------------------------------
+# [spaces.team_alpha]
+# label = "Team Alpha"
+# priority = 10
+# git_remotes = ["git.example.com/team-alpha"]
+# paths = ["/Users/demo/workspace/team-alpha/**"]
+# root_dir = "~/.chaosfold/spaces/team_alpha"
+# memory_dir = ""
+# data_dir = ""
+# credentials_file = ""
+# redact_mode = "block"
+# scope_mode = "layered"
+#
+# [spaces.team_alpha.mounts.alpha_r2]
+# backend = "r2"
+# bucket = "team-alpha-memory"
+# region = "auto"
+# endpoint = "https://r2.example.com"
+# root = "chaosfold/"
+# access_mode = "read_write"
+#
+# [spaces.team_alpha.sync]
+# enabled = true
+# backend = "opendal"
+# interval_secs = 60
+# encryption = "xchacha20poly1305"
+# key_file = "sync.key"
+#
+# [spaces.team_alpha.sync.opendal]
+# mount_name = "alpha_r2"
+# provider = "r2"
+# root = "control-plane"
+#
+# [spaces.team_alpha.data_plane]
+# mode = "opendal"
+# share_sync_opendal = true
+# sync_transcripts = true
+# transcript_encryption = "xchacha20poly1305"
+# sync_tables = true
+# encrypt_tables = true
+# sync_todo_images = false
+# todo_image_encryption = "unset"
+# max_cache_gb = 20

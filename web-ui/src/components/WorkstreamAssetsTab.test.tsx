@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import {
   WorkstreamAssetsTab,
   isCollectionAsset,
@@ -445,5 +445,77 @@ describe('WorkstreamAssetsTab', () => {
     expect(
       (screen.getByRole('textbox', { name: 'Filter workstream assets' }) as HTMLInputElement).value
     ).toBe('');
+  });
+
+  it('drops stale picker catalog loads and stale link/unlink callbacks across close and workstream switch (P2-07)', async () => {
+    let resolveList1!: (val: { assets: AssetRecord[] }) => void;
+    let resolveList2!: (val: { assets: AssetRecord[] }) => void;
+    let resolveLink!: (val: { workstream: unknown }) => void;
+
+    const staleAsset = makeAsset({
+      id: 'ast_stale',
+      uri: 'dataset://s3/stale',
+      title: 'Stale Catalog Item',
+    });
+    const freshAsset = makeAsset({
+      id: 'ast_fresh',
+      uri: 'dataset://s3/fresh',
+      title: 'Fresh Catalog Item',
+    });
+
+    vi.spyOn(api, 'listAssets')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveList1 = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveList2 = resolve;
+          })
+      );
+    vi.spyOn(api, 'manageWorkstream').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLink = resolve as (val: { workstream: unknown }) => void;
+        }) as ReturnType<typeof api.manageWorkstream>
+    );
+    vi.spyOn(api, 'fetchAssetText').mockResolvedValue({ contentType: 'text/plain', text: 'ok' });
+
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <WorkstreamAssetsTab workstreamSlug="alpha" linkedAssets={[]} onChanged={onChanged} />
+    );
+
+    // 1. Open picker (#1 pending), close picker, reopen picker (#2 pending), resolve #2 then stale #1.
+    fireEvent.click(screen.getByRole('button', { name: /Link Asset/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close asset picker' }));
+    fireEvent.click(screen.getByRole('button', { name: /Link Asset/ }));
+
+    await act(async () => {
+      resolveList2({ assets: [freshAsset] });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('Fresh Catalog Item')).toBeInTheDocument());
+
+    await act(async () => {
+      resolveList1({ assets: [staleAsset] });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Fresh Catalog Item')).toBeInTheDocument();
+    expect(screen.queryByText('Stale Catalog Item')).not.toBeInTheDocument();
+
+    // 2. Start binding on workstream 'alpha', switch to workstream 'beta' before manageWorkstream resolves -> stale callback dropped!
+    fireEvent.click(screen.getByRole('button', { name: 'Bind Fresh Catalog Item' }));
+    rerender(
+      <WorkstreamAssetsTab workstreamSlug="beta" linkedAssets={[]} onChanged={onChanged} />
+    );
+    await act(async () => {
+      resolveLink({ workstream: {} });
+      await Promise.resolve();
+    });
+    expect(onChanged).not.toHaveBeenCalled();
   });
 });

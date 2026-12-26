@@ -1,0 +1,168 @@
+[
+  {
+    "session_id": "ses_demo_chk_01",
+    "host": "antigravity",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 71.2,
+        "role": "user",
+        "content": "Profile POST /checkout in staging and identify why p99 sits above 210ms."
+      },
+      {
+        "hours_ago": 70.6,
+        "role": "assistant",
+        "content": "Flamegraph isolates two primary stalls: synchronous ledger debit fsyncs (124ms p99) and cold-pod SKU pricing cache misses."
+      },
+      {
+        "hours_ago": 70.0,
+        "role": "assistant",
+        "content": "Captured baseline profile (215.4ms p99) and mapped the 3-wave execution DAG under checkout-latency-v2."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_chk_02",
+    "host": "codex",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 63.0,
+        "role": "user",
+        "content": "Continue checkout-latency-v2 and design idempotency fencing for write-behind batch ledger commits."
+      },
+      {
+        "hours_ago": 62.4,
+        "role": "assistant",
+        "content": "Pinned guardrail: commit the idempotency token synchronously before enqueueing 10ms micro-batch ledger debits."
+      },
+      {
+        "hours_ago": 61.8,
+        "role": "assistant",
+        "content": "Design approved; split Wave 1 into parallel sub-workstreams checkout-cache-warming and checkout-ledger-batching."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_chk_03",
+    "host": "claude-code",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 53.0,
+        "role": "user",
+        "content": "Kick off Wave 1 parallel sub-streams and track SKU pre-warming + micro-batch writer benchmarks."
+      },
+      {
+        "hours_ago": 52.3,
+        "role": "assistant",
+        "content": "Implemented 500-key parallel SKU snapshot readiness loader and wired 10ms micro-batch flush queue."
+      },
+      {
+        "hours_ago": 51.7,
+        "role": "assistant",
+        "content": "Unit tests green; queued staging warmup verification and DBA review of ledger lock contention."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_chk_04",
+    "host": "antigravity",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 41.5,
+        "role": "user",
+        "content": "Verify Wave 1 staging benchmark dataset and update the latency overview View."
+      },
+      {
+        "hours_ago": 40.8,
+        "role": "assistant",
+        "content": "Cold-pod warmup settled at 1.4s with 74ms cold-boot p99; waiting on DBA lock sign-off before unblocking Wave 2."
+      },
+      {
+        "hours_ago": 40.2,
+        "role": "assistant",
+        "content": "Saved versioned latency_bench Parquet table and verified all SQL view assertions."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_chk_05",
+    "host": "codex",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 19.0,
+        "role": "user",
+        "content": "DBA sign-off landed and Wave 1 is done. Launch Wave 2 2x peak staging soak."
+      },
+      {
+        "hours_ago": 18.3,
+        "role": "assistant",
+        "content": "Started 2x peak throughput soak on staging mirror; p99 holding steady at 61.2ms with 0.04% 5xx."
+      },
+      {
+        "hours_ago": 17.7,
+        "role": "assistant",
+        "content": "Verified automated rollback thresholds in canary config; checkout-canary-ramp unlocks once the staging soak gate clears."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_chk_06",
+    "host": "cursor",
+    "workstream_id": "ws_demo_checkout_v2",
+    "turns": [
+      {
+        "hours_ago": 3.8,
+        "role": "user",
+        "content": "Run Redis primary failover chaos test and confirm inventory lock TTL stays safe."
+      },
+      {
+        "hours_ago": 3.2,
+        "role": "assistant",
+        "content": "Injected primary failover mid-soak with 15s lock TTL; observed zero split-brain inventory reservations."
+      },
+      {
+        "hours_ago": 2.6,
+        "role": "assistant",
+        "content": "Canary rollout checklist ready once final chaos soak window closes."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_wh_01",
+    "host": "claude-code",
+    "workstream_id": "ws_demo_webhook_rel",
+    "turns": [
+      {
+        "hours_ago": 24.5,
+        "role": "user",
+        "content": "Implement constant-time raw-body HMAC verification and exponential retry worker."
+      },
+      {
+        "hours_ago": 23.3,
+        "role": "assistant",
+        "content": "Shipped raw-body HMAC-SHA256 guard with 5m timestamp skew window and verified zero duplicate webhook deliveries."
+      }
+    ]
+  },
+  {
+    "session_id": "ses_demo_ot_01",
+    "host": "codex",
+    "workstream_id": "ws_demo_otel_sampling",
+    "turns": [
+      {
+        "hours_ago": 16.0,
+        "role": "user",
+        "content": "Validate shadow tail-sampling policy against staging payment error alerts."
+      },
+      {
+        "hours_ago": 14.8,
+        "role": "assistant",
+        "content": "Shadow collector cut synthetic span ingestion by 63% while keeping 100% of 5xx and >100ms checkout traces."
+      }
+    ]
+  }
+]

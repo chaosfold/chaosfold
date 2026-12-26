@@ -71,27 +71,53 @@ impl SyncCipher {
         }
     }
 
-    pub fn remote_snapshot_manifest_name(&self, snapshot_id: &str) -> String {
-        match self {
-            Self::None => format!("{}.json", snapshot_id),
-            Self::XChaCha20Poly1305(_) => format!("{}.json.enc", snapshot_id),
+    pub fn plain_snapshot_manifest_name(&self, epoch: u64, snapshot_id: &str) -> Result<String> {
+        if epoch == 0 || snapshot_id.is_empty() {
+            return Err(anyhow!(
+                "invalid remote snapshot manifest naming inputs (epoch={}, snapshot_id={:?})",
+                epoch,
+                snapshot_id
+            ));
         }
+        Ok(format!("e{}-{}.json", epoch, snapshot_id))
     }
 
-    pub fn remote_chunk_name(&self, blake3_hash: &str) -> String {
-        match self {
-            Self::None => format!("{}.chunk.zst", blake3_hash),
-            Self::XChaCha20Poly1305(_) => format!("{}.chunk.zst.enc", blake3_hash),
-        }
+    pub fn remote_snapshot_manifest_name(&self, epoch: u64, snapshot_id: &str) -> Result<String> {
+        let plain = self.plain_snapshot_manifest_name(epoch, snapshot_id)?;
+        Ok(match self {
+            Self::None => plain,
+            Self::XChaCha20Poly1305(_) => format!("{}.enc", plain),
+        })
     }
 
-    pub fn local_chunk_hash<'a>(&self, remote_chunk_name: &'a str) -> Option<&'a str> {
-        let base = match self {
-            Self::None => remote_chunk_name,
-            Self::XChaCha20Poly1305(_) => remote_chunk_name.strip_suffix(".enc")?,
-        };
-        let hash = base.strip_suffix(".chunk.zst")?;
-        (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+    pub fn plain_chunk_name(
+        &self,
+        epoch: u64,
+        origin_snapshot_id: &str,
+        blake3_hash: &str,
+    ) -> Result<String> {
+        if epoch == 0 || origin_snapshot_id.is_empty() || blake3_hash.is_empty() {
+            return Err(anyhow!(
+                "invalid remote chunk naming inputs (epoch={}, origin={:?}, hash={:?})",
+                epoch,
+                origin_snapshot_id,
+                blake3_hash
+            ));
+        }
+        Ok(format!("e{}-{}-{}.chunk.zst", epoch, origin_snapshot_id, blake3_hash))
+    }
+
+    pub fn remote_chunk_name(
+        &self,
+        epoch: u64,
+        origin_snapshot_id: &str,
+        blake3_hash: &str,
+    ) -> Result<String> {
+        let plain = self.plain_chunk_name(epoch, origin_snapshot_id, blake3_hash)?;
+        Ok(match self {
+            Self::None => plain,
+            Self::XChaCha20Poly1305(_) => format!("{}.enc", plain),
+        })
     }
 
     pub fn encode_segment(&self, aad: &str, plain_zst: &[u8]) -> Result<Vec<u8>> {
@@ -107,6 +133,24 @@ impl SyncCipher {
             Self::XChaCha20Poly1305(key) => decrypt_segment(key, aad, wire_bytes),
         }
     }
+}
+
+pub fn parse_remote_snapshot_manifest_epoch(remote_name: &str) -> Option<u64> {
+    let plain = remote_name.strip_suffix(".enc").unwrap_or(remote_name);
+    let stem = plain.strip_suffix(".json")?;
+    parse_epoch_prefixed_stem(stem)
+}
+
+pub fn parse_remote_chunk_epoch(remote_name: &str) -> Option<u64> {
+    let plain = remote_name.strip_suffix(".enc").unwrap_or(remote_name);
+    let stem = plain.strip_suffix(".chunk.zst")?;
+    parse_epoch_prefixed_stem(stem)
+}
+
+fn parse_epoch_prefixed_stem(stem: &str) -> Option<u64> {
+    let (digits, rest) = stem.strip_prefix('e')?.split_once('-')?;
+    let epoch = digits.parse::<u64>().ok()?;
+    (epoch >= 1 && !rest.is_empty()).then_some(epoch)
 }
 
 pub fn generate_key_bytes() -> [u8; 32] {
@@ -168,15 +212,10 @@ pub fn write_key_file(path: &Path, key: &[u8; 32], overwrite: bool) -> Result<()
             path.display()
         ));
     }
-    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    let tmp = path.with_extension(format!("tmp-{}", ulid::Ulid::new()));
-    fs::write(&tmp, format!("{}\n", encode_key_base64(key)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path)?;
+    kernel_core::atomic_fs::atomic_write_bytes_secure(
+        path,
+        format!("{}\n", encode_key_base64(key)).as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -264,14 +303,34 @@ mod tests {
         assert_eq!(none.local_filename("000001-0123456789abcdef.seg.zst"), Some("000001-0123456789abcdef.seg.zst"));
         assert_eq!(none.local_filename("000001-0123456789abcdef.seg.zst.enc"), None);
         let h64 = "a".repeat(64);
-        assert_eq!(none.remote_snapshot_manifest_name("snap-1"), "snap-1.json");
-        assert_eq!(none.remote_chunk_name(&h64), format!("{}.chunk.zst", h64));
+        assert!(none.plain_snapshot_manifest_name(0, "snap-1").is_err());
+        assert!(none.remote_snapshot_manifest_name(1, "").is_err());
         assert_eq!(
-            none.local_chunk_hash(&format!("{}.chunk.zst", h64)),
-            Some(h64.as_str())
+            none.remote_snapshot_manifest_name(3, "snap-1").unwrap(),
+            "e3-snap-1.json"
         );
-        assert_eq!(none.local_chunk_hash("short.chunk.zst"), None);
-        assert_eq!(none.local_chunk_hash("bad.txt"), None);
+        assert!(none.plain_chunk_name(0, "snap-1", &h64).is_err());
+        assert!(none.remote_chunk_name(1, "", &h64).is_err());
+        assert!(none.remote_chunk_name(1, "snap-1", "").is_err());
+        assert_eq!(
+            none.remote_chunk_name(3, "snap-1", &h64).unwrap(),
+            format!("e3-snap-1-{}.chunk.zst", h64)
+        );
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json"), Some(3));
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-snap-1.json.enc"), Some(3));
+        assert_eq!(parse_remote_snapshot_manifest_epoch("snap-1.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e0-snap-1.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("e3-.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("ex-snap.json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch(".json"), None);
+        assert_eq!(parse_remote_snapshot_manifest_epoch("bad.txt"), None);
+        assert_eq!(
+            parse_remote_chunk_epoch(&format!("e7-snap-1-{}.chunk.zst.enc", h64)),
+            Some(7)
+        );
+        assert_eq!(parse_remote_chunk_epoch(&format!("{}.chunk.zst", h64)), None);
+        assert_eq!(parse_remote_chunk_epoch(".chunk.zst"), None);
+        assert_eq!(parse_remote_chunk_epoch("bad.txt"), None);
         let raw = b"plain zst bytes";
         assert_eq!(none.encode_segment("ops/r/s", raw).unwrap(), raw);
         assert_eq!(none.decode_segment("ops/r/s", raw).unwrap(), raw);
@@ -309,18 +368,13 @@ mod tests {
         );
         assert_eq!(enc.local_filename("000001-0123456789abcdef.seg.zst"), None);
         assert_eq!(
-            enc.remote_snapshot_manifest_name("snap-1"),
-            "snap-1.json.enc"
+            enc.remote_snapshot_manifest_name(4, "snap-1").unwrap(),
+            "e4-snap-1.json.enc"
         );
         assert_eq!(
-            enc.remote_chunk_name(&h64),
-            format!("{}.chunk.zst.enc", h64)
+            enc.remote_chunk_name(4, "snap-1", &h64).unwrap(),
+            format!("e4-snap-1-{}.chunk.zst.enc", h64)
         );
-        assert_eq!(
-            enc.local_chunk_hash(&format!("{}.chunk.zst.enc", h64)),
-            Some(h64.as_str())
-        );
-        assert_eq!(enc.local_chunk_hash(&format!("{}.chunk.zst", h64)), None);
 
         let ct = enc.encode_segment("ops/rep_1/000001-0123456789abcdef.seg.zst", raw).unwrap();
         assert_ne!(ct, raw);
@@ -355,6 +409,15 @@ mod tests {
         // Whitespace-only env var falls through to file; valid env var takes precedence
         std::env::set_var(SYNC_KEY_ENV, "   ");
         assert_eq!(load_key(dir.path(), &cfg).unwrap(), key);
+
+        // P2-19: key file created with 0o600 permissions directly; overwrite=false rejects existing target
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&rel_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "sync.key must have 0600 permissions");
+        }
+        assert!(write_key_file(&rel_path, &other_key, false).is_err());
 
         std::env::set_var(SYNC_KEY_ENV, encode_key_base64(&other_key));
         let loaded_from_env = load_key(dir.path(), &cfg).unwrap();

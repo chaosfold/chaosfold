@@ -555,4 +555,160 @@ describe('SystemStatusModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Switch' }));
     expect(onSelectSpace).toHaveBeenCalledWith('default');
   });
+
+  it('pins modal actions to activeSpace and discards stale in-flight results across space switches (P2-04)', async () => {
+    vi.spyOn(api, 'syncStatus').mockResolvedValue(enabledSync);
+    vi.spyOn(api, 'dataPlaneStatus').mockResolvedValue(readyDataPlane);
+    vi.spyOn(api, 'cacheStatus').mockResolvedValue(sampleCache);
+
+    let resolveSyncA!: (val: {
+      ok: boolean;
+      report: {
+        noop: boolean;
+        pushed_segments: number;
+        pulled_segments: number;
+        ops_applied: number;
+        graph_changed: boolean;
+        replica_rotated: boolean;
+        push_retries: number;
+        remote_head: string | null;
+        synced_at: string;
+      };
+      status: SyncStatus;
+    }) => void;
+    const syncNowSpy = vi.spyOn(api, 'syncNow').mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSyncA = res;
+        })
+    );
+
+    let resolveDoctorA!: (val: DoctorReport) => void;
+    const doctorSpy = vi.spyOn(api, 'doctor').mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveDoctorA = res;
+        })
+    );
+
+    const statusA: StatusResponse = { ...sampleStatus, space: 'space-a' };
+    const statusB: StatusResponse = { ...sampleStatus, space: 'space-b' };
+
+    const { rerender } = render(
+      <SystemStatusModal
+        open={true}
+        activeSpace="space-a"
+        status={statusA}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Sync Now/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Run Doctor/i }));
+    expect(syncNowSpy).toHaveBeenCalledWith(true, 'space-a');
+    expect(doctorSpy).toHaveBeenCalledWith('space-a');
+
+    // While status still lags on space-a after activeSpace switches to space-b, mutating actions stay disabled.
+    rerender(
+      <SystemStatusModal
+        open={true}
+        activeSpace="space-b"
+        status={statusA}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Run Doctor/i })).toBeDisabled();
+    });
+
+    // Once space-b status arrives, resolving stale space-a promises must NOT populate space-b UI.
+    rerender(
+      <SystemStatusModal
+        open={true}
+        activeSpace="space-b"
+        status={statusB}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Run Doctor/i })).toBeEnabled();
+    });
+
+    resolveSyncA({
+      ok: true,
+      report: {
+        noop: false,
+        pushed_segments: 9,
+        pulled_segments: 0,
+        ops_applied: 9,
+        graph_changed: false,
+        replica_rotated: false,
+        push_retries: 0,
+        remote_head: null,
+        synced_at: '2026-02-12T10:00:00Z',
+      },
+      status: enabledSync,
+    });
+    resolveDoctorA({
+      ok: true,
+      sealed_segments: 77,
+      total_ops_replayed: 777,
+      live_counts: {},
+      rebuilt_counts: {},
+      count_mismatches: [],
+      dangling_active_load_next: [],
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Synced: \+9 pushed/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/segments=77/)).not.toBeInTheDocument();
+    });
+  });
+
+  it('surfaces partial_success data_plane_error when Control Plane sync succeeds but Data Plane fails (P2-02)', async () => {
+    vi.spyOn(api, 'syncStatus').mockResolvedValue(enabledSync);
+    vi.spyOn(api, 'dataPlaneStatus').mockResolvedValue(readyDataPlane);
+    vi.spyOn(api, 'syncNow').mockResolvedValueOnce({
+      ok: false,
+      partial_success: true,
+      data_plane_error: 'bucket credentials expired',
+      report: {
+        noop: false,
+        pushed_segments: 1,
+        pulled_segments: 0,
+        ops_applied: 2,
+        graph_changed: false,
+        replica_rotated: false,
+        push_retries: 0,
+        remote_head: 'abc',
+        synced_at: '2026-02-12T10:00:00Z',
+      },
+      status: enabledSync,
+    });
+
+    render(
+      <SystemStatusModal
+        open={true}
+        activeSpace="personal"
+        status={sampleStatus}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Sync Now/i })).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Synced: \+1 pushed/)).toBeInTheDocument();
+      expect(screen.getByText(/Data Plane sync failed: bucket credentials expired/)).toBeInTheDocument();
+    });
+  });
 });

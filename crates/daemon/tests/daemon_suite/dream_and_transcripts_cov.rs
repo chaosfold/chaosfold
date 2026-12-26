@@ -3,7 +3,7 @@ use axum::http::{Request, StatusCode};
 use kernel_core::models::{new_ulid, now_utc_rfc3339};
 use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_daemon::dream::{
-    abort_dream, complete_dream, dream_status, prepare_dream, DreamProposalInput,
+    dream_status, prepare_dream,
 };
 use kernel_daemon::reflection::run_reflection_scan;
 use kernel_daemon::router::build_router;
@@ -11,13 +11,12 @@ use kernel_daemon::state::AppState;
 use kernel_hooks::{HookEventKind, HostKind, NormalizedHookInput};
 use kernel_store::Store;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tower::ServiceExt;
 
-async fn req_json(
+pub(crate) async fn req_json(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -42,7 +41,7 @@ async fn req_json(
     (status, parsed)
 }
 
-fn write_jsonl(path: &std::path::Path, lines: &[Value]) {
+pub(crate) fn write_jsonl(path: &std::path::Path, lines: &[Value]) {
     let mut s = String::new();
     for l in lines {
         s.push_str(&l.to_string());
@@ -85,6 +84,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
                     description: "Covers coveredword completely".into(),
                     body: "coveredword is already curated".into(),
                     base_op_id: String::new(),
+                    causality: None,
                     pattern_key: "cov".into(),
                     component: "core".into(),
                     kind: "workflow".into(),
@@ -108,6 +108,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
                     description: "Old code env rule".into(),
                     body: "Needs review".into(),
                     base_op_id: String::new(),
+                    causality: None,
                     pattern_key: "stale".into(),
                     component: "core".into(),
                     kind: "workflow".into(),
@@ -131,6 +132,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
                     description: "Skip inactive".into(),
                     body: "Inactive".into(),
                     base_op_id: String::new(),
+                    causality: None,
                     pattern_key: String::new(),
                     component: String::new(),
                     kind: String::new(),
@@ -487,17 +489,6 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
     .await;
     assert_eq!(c_conf, StatusCode::CONFLICT);
 
-    // Prepare with force=true WHILE run1 is still active -> overrides active lease!
-    let (c_p2, v_p2) = req_json(
-        &app,
-        "POST",
-        "/api/v1/dream/manage",
-        Some(json!({"action": "prepare", "executor": "antigravity", "force": true})),
-    )
-    .await;
-    assert_eq!(c_p2, StatusCode::OK);
-    let run2 = v_p2["run_id"].as_str().unwrap().to_string();
-
     // Abort run1 with blank notes -> succeeds without advancing watermarks
     let (c_ab1, v_ab1) = req_json(
         &app,
@@ -517,367 +508,104 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
     )
     .await;
     assert_eq!(c_ab_dup, StatusCode::BAD_REQUEST);
-    // Abort missing run_id -> 400; missing run in DB -> 400
-    assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "abort"})))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert!(abort_dream(&state, ActorRef::default(), "drm_missing", "x").is_err());
 
-    // read_transcript & search_transcripts via dream_manage (missing args, defaults, and explicit paging)
-    assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "read_transcript"})))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    let (c_rt_def, _) = req_json(
+    // Prepare run_superseded, then force=true atomically supersedes & aborts it!
+    let (c_p_pre, v_p_pre) = req_json(
         &app,
         "POST",
         "/api/v1/dream/manage",
-        Some(json!({"action": "read_transcript", "session_id": "ses_d1"})),
+        Some(json!({"action": "prepare", "executor": "codex"})),
     )
     .await;
-    assert_eq!(c_rt_def, StatusCode::OK);
-    let (c_rt, v_rt) = req_json(
+    assert_eq!(c_p_pre, StatusCode::OK);
+    let run_superseded = v_p_pre["run_id"].as_str().unwrap().to_string();
+
+    let (c_p2, v_p2) = req_json(
         &app,
         "POST",
         "/api/v1/dream/manage",
-        Some(json!({"action": "read_transcript", "session_id": "ses_d1", "from_turn": 1, "limit": 2})),
+        Some(json!({"action": "prepare", "executor": "antigravity", "force": true})),
     )
     .await;
-    assert_eq!(c_rt, StatusCode::OK);
-    assert_eq!(v_rt["turns"].as_array().unwrap().len(), 2);
-
+    assert_eq!(c_p2, StatusCode::OK);
+    let run2 = v_p2["run_id"].as_str().unwrap().to_string();
     assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "search_transcripts"})))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    let (c_st, v_st) = req_json(
-        &app,
-        "POST",
-        "/api/v1/dream/manage",
-        Some(json!({"action": "search_transcripts", "query": "repeatalpha", "session_id": "ses_d1", "limit": 5})),
-    )
-    .await;
-    assert_eq!(c_st, StatusCode::OK);
-    assert!(!v_st["hits"].as_array().unwrap().is_empty());
-
-    // Unknown action -> 400
-    assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "mystery"})))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
+        store.get_dream_run(&run_superseded).unwrap().unwrap().status,
+        "aborted"
     );
 
-    // complete_dream validation errors: missing run_id, unknown run, non-running run, bad kind, empty title
-    assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "complete"})))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert!(complete_dream(&state, ActorRef::default(), "drm_missing", vec![], None, "").is_err());
-    assert!(complete_dream(&state, ActorRef::default(), &run1, vec![], None, "").is_err());
-    let (c_bad_kind, _) = req_json(
-        &app,
-        "POST",
-        "/api/v1/dream/manage",
-        Some(json!({
-            "action": "complete",
-            "run_id": run2,
-            "proposals": [{"kind": "invalid_kind", "title": "t", "target_memory_key": "k"}]
-        })),
-    )
-    .await;
-    assert_eq!(c_bad_kind, StatusCode::BAD_REQUEST);
+    crate::dream_watermark_completion_cov::run_dream_watermark_completion(&app, &dir, &state, &store, &run1, &run2).await;
+}
 
-    assert!(complete_dream(
-        &state,
-        ActorRef::default(),
-        &run2,
-        vec![DreamProposalInput {
-            kind: "add_alias".into(),
-            title: "   ".into(),
-            rationale: String::new(),
-            target_memory_key: "workspace.covered".into(),
-            payload: Value::Null,
-            source_trace_ids: vec![],
-            source_learning_ids: vec![],
-            source_turn_refs: vec![],
-        }],
-        None,
-        ""
-    )
-    .is_err());
+#[tokio::test]
+async fn p2_05_dream_gather_paginates_past_50_gapped_sessions_without_starvation() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+    let app = build_router(state, false);
 
-    // Purge ses_d3 before completing run2 so auto-watermark skips purged/0-turn session!
-    let (c_del, v_del) = req_json(&app, "DELETE", "/api/v1/transcripts/ses_d3", None).await;
-    assert_eq!(c_del, StatusCode::OK);
-    assert_eq!(v_del["ok"], true);
+    // Seed 52 newer sessions with ONLY non-contiguous chunk [10..11] (gapped at turn 0 -> undreamable),
+    // PLUS 3 older sessions with contiguous [0..1] locally hydrated.
+    let mut ops = Vec::new();
+    for i in 0..52usize {
+        let sid = format!("ses_gap_{:03}", i);
+        let ts = format!("2026-02-20T10:{:02}:00Z", i);
+        ops.push(OpPayload::TranscriptChunkRecorded {
+            chunk_id: format!("tchk_gap_{:03}", i),
+            session_id: sid.clone(),
+            host: "generic".into(),
+            workstream_id: None,
+            cwd: "/work/demo".into(),
+            repo_root: "/work/demo".into(),
+            blob_rel_path: format!("blobs/transcripts/{sid}/000001-deadbeefdeadbeef.jsonl.zst"),
+            blake3_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+            start_turn_index: 10,
+            end_turn_index: 11,
+            turn_count: 2,
+            user_turn_count: 1,
+            signal_count: 0,
+            user_turn_bitmap: String::new(),
+            signal_turn_bitmap: String::new(),
+            first_ts: ts.clone(),
+            last_ts: ts.clone(),
+            timestamp: ts,
+        });
+    }
+    store.commit_ops(ActorRef::default(), None, ops).unwrap();
 
-    // Complete run2 with 3 proposals (one null payload, one duplicate, one non-null payload), auto watermarks
-    let (c_comp, v_comp) = req_json(
-        &app,
-        "POST",
-        "/api/v1/dream/manage",
-        Some(json!({
-            "action": "complete",
-            "run_id": run2,
-            "proposals": [
-                {
-                    "kind": "add_alias",
-                    "title": "Dream alias for covered",
-                    "rationale": "Consolidated from cold sessions",
-                    "target_memory_key": "workspace.covered",
-                    "payload": null,
-                    "source_turn_refs": ["ses_d1#1"]
-                },
-                {
-                    "kind": "add_alias",
-                    "title": "Dream alias for covered",
-                    "rationale": "Duplicate should be skipped",
-                    "target_memory_key": "workspace.covered",
-                    "payload": {"aliases": ["repeatalpha"]}
-                },
-                {
-                    "kind": "add_alias",
-                    "title": "Dream alias with payload",
-                    "rationale": "Non-null payload branch",
-                    "target_memory_key": "workspace.covered",
-                    "payload": {"aliases": ["repeatalpha"]},
-                    "source_turn_refs": ["ses_d1#1"]
-                }
-            ]
-        })),
-    )
-    .await;
-    assert_eq!(c_comp, StatusCode::OK);
-    assert_eq!(v_comp["proposals_created"], 2);
-    assert_eq!(v_comp["skipped_duplicates"], 1);
-    assert!(v_comp["watermarks_advanced"].as_u64().unwrap() >= 2);
-
-    // Prepare + complete with explicit session_watermarks & custom notes; also test uncovered-session & purged-covered guards
-    for (fname, sid) in [("s4.jsonl", "ses_d4"), ("s5.jsonl", "ses_d5")] {
-        let fp = dir.path().join(fname);
+    for i in 0..3usize {
+        let f = dir.path().join(format!("ready_{i}.jsonl"));
         write_jsonl(
-            &fp,
+            &f,
             &[
-                json!({"role":"user","timestamp":"2026-01-18T01:00:00Z","content": format!("Need explicit watermark coverage for {sid}.")}),
-                json!({"role":"assistant","timestamp":"2026-01-18T01:01:00Z","content": format!("Recorded explicit watermark test turn for {sid}.")}),
+                json!({"role": "user", "content": format!("Ready session {i} user turn"), "timestamp": format!("2026-02-10T10:0{i}:00Z")}),
+                json!({"role": "assistant", "content": format!("Ready session {i} assistant turn"), "timestamp": format!("2026-02-10T10:0{i}:05Z")}),
             ],
         );
-        let (c_ing, _) = req_json(
+        let (c, _) = req_json(
             &app,
             "POST",
             "/api/v1/transcripts/ingest",
-            Some(json!({"path": fp.to_string_lossy(), "session_id": sid, "cwd": "/work"})),
+            Some(json!({
+                "path": f.to_string_lossy(),
+                "host": "generic",
+                "session_id": format!("ses_ready_{i}"),
+                "cwd": "/work/demo"
+            })),
         )
         .await;
-        assert_eq!(c_ing, StatusCode::OK);
+        assert_eq!(c, StatusCode::OK);
     }
-    let prep3 = prepare_dream(&state, ActorRef::default(), "codex", false, None).unwrap();
-    let run3 = prep3["run_id"].as_str().unwrap().to_string();
-    // Omit covered ses_d5 from explicit_wm (covers partial override skip) and pass an uncovered rogue session (watermark guard)
-    let mut explicit_wm = BTreeMap::new();
-    explicit_wm.insert("ses_d4".into(), 7i64);
-    explicit_wm.insert("ses_uncovered_rogue".into(), 99i64);
-    let comp3 = complete_dream(
-        &state,
-        ActorRef::default(),
-        &run3,
-        vec![],
-        Some(explicit_wm),
-        "explicit watermark run",
+
+    let (code, body) = req_json(
+        &app,
+        "POST",
+        "/api/v1/dream/manage",
+        Some(json!({"action": "prepare", "executor": "codex"})),
     )
-    .unwrap();
-    assert_eq!(comp3["watermarks_advanced"], 1);
-    assert!(store.get_dream_run(&run3).unwrap().unwrap().session_watermarks.get("ses_uncovered_rogue").is_none());
-    assert!(store.get_dream_run(&run3).unwrap().unwrap().session_watermarks.get("ses_d5").is_none());
-
-    let prep4 = prepare_dream(&state, ActorRef::default(), "codex", false, None).unwrap();
-    let run4 = prep4["run_id"].as_str().unwrap().to_string();
-    let ab4 = abort_dream(&state, ActorRef::default(), &run4, "manual cancel").unwrap();
-    assert_eq!(ab4["status"], "aborted");
-
-    // Layer 0 Dream Watermark Guard:
-    // Record a remote-only session (no local transcript chunk blob on disk -> indexed_local = 0)
-    // Verify dream_status & prepare_dream report remote_unhydrated_sessions and complete_dream NEVER advances its watermark!
-    store
-        .commit_ops(
-            ActorRef::default(),
-            None,
-            vec![OpPayload::TranscriptChunkRecorded {
-                chunk_id: "tchk_remote_only".into(),
-                session_id: "ses_remote_only".into(),
-                host: "antigravity".into(),
-                workstream_id: None,
-                cwd: "/remote".into(),
-                repo_root: "/remote".into(),
-                blob_rel_path: "blobs/transcripts/ses_remote_only/000001-deadbeef.jsonl.zst".into(),
-                blake3_hash: "0000000000000000000000000000000000000000000000000000000000000000".into(),
-                start_turn_index: 0,
-                end_turn_index: 5,
-                turn_count: 6,
-                user_turn_count: 3,
-                signal_count: 2,
-                first_ts: "2026-01-18T00:00:00Z".into(),
-                last_ts: "2026-01-18T00:10:00Z".into(),
-                timestamp: "2026-01-18T00:10:00Z".into(),
-            }],
-        )
-        .unwrap();
-    let ds_remote = dream_status(&state).unwrap();
-    assert_eq!(ds_remote.remote_unhydrated_sessions, 1);
-
-    let prep_rem = prepare_dream(&state, ActorRef::default(), "antigravity", false, None).unwrap();
-    assert_eq!(prep_rem["remote_unhydrated_sessions"], 1);
-    assert!(!prep_rem["sessions_covered"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == "ses_remote_only"));
-    let run_rem = prep_rem["run_id"].as_str().unwrap().to_string();
-    let mut bad_override = BTreeMap::new();
-    bad_override.insert("ses_remote_only".into(), 5i64);
-    let comp_rem = complete_dream(
-        &state,
-        ActorRef::default(),
-        &run_rem,
-        vec![],
-        Some(bad_override),
-        "remote guard check",
-    )
-    .unwrap();
-    assert_eq!(comp_rem["watermarks_advanced"], 0);
-    assert_eq!(
-        store
-            .get_transcript_session("ses_remote_only")
-            .unwrap()
-            .unwrap()
-            .dreamed_up_to_turn,
-        -1
-    );
-
-    // Dream prepare/complete watermark cap: turns arriving AFTER prepare_dream MUST NOT be marked dreamed!
-    let tp_mid = dir.path().join("mid-dream.jsonl");
-    fs::write(
-        &tp_mid,
-        concat!(
-            r#"{"role":"user","content":"Initial turn before dream prepare","timestamp":"2026-02-12T08:00:00Z"}"#,
-            "\n",
-            r#"{"role":"assistant","content":"Initial reply","timestamp":"2026-02-12T08:01:00Z"}"#,
-            "\n"
-        ),
-    )
-    .unwrap();
-    store
-        .ingest_transcript_file(
-            &tp_mid,
-            "generic",
-            Some("ses_mid_dream"),
-            None,
-            "/ws",
-            "/ws",
-            ActorRef::default(),
-        )
-        .unwrap();
-    let prep_mid = prepare_dream(&state, ActorRef::default(), "host", true, None).unwrap();
-    let run_mid = prep_mid["run_id"].as_str().unwrap().to_string();
-
-    // New turn arrives mid-dream (turn_index = 2) AFTER prepare_dream!
-    let mut f_mid = fs::OpenOptions::new().append(true).open(&tp_mid).unwrap();
-    use std::io::Write;
-    writeln!(
-        f_mid,
-        r#"{{"role":"user","content":"New turn arriving mid-dream","timestamp":"2026-02-12T08:05:00Z"}}"#
-    )
-    .unwrap();
-    store
-        .ingest_transcript_file(
-            &tp_mid,
-            "generic",
-            Some("ses_mid_dream"),
-            None,
-            "/ws",
-            "/ws",
-            ActorRef::default(),
-        )
-        .unwrap();
-    assert_eq!(
-        store
-            .get_transcript_session("ses_mid_dream")
-            .unwrap()
-            .unwrap()
-            .turn_count,
-        3
-    );
-
-    // Even if caller passes a higher watermark (99) or None, complete_dream caps to prepared watermark (1)!
-    let mut inflated = BTreeMap::new();
-    inflated.insert("ses_mid_dream".into(), 99i64);
-    let comp_mid = complete_dream(
-        &state,
-        ActorRef::default(),
-        &run_mid,
-        vec![],
-        Some(inflated),
-        "mid-dream cap check",
-    )
-    .unwrap();
-    assert_eq!(comp_mid["watermarks_advanced"], 1);
-    assert_eq!(
-        store
-            .get_transcript_session("ses_mid_dream")
-            .unwrap()
-            .unwrap()
-            .dreamed_up_to_turn,
-        1,
-        "mid-dream turn_index=2 must remain undreamed!"
-    );
-    // And verify doctor_verify parity on dream_runs.session_watermarks_json
-    assert!(store.doctor_verify().unwrap().ok);
-
-    // Fault-injection 500 error paths for new handlers (corrupt cache/index.db & current.wal)
-    let index_db = dir.path().join("cache").join("index.db");
-    fs::remove_file(&index_db).unwrap();
-    fs::create_dir(&index_db).unwrap();
-    assert_eq!(
-        req_json(&app, "GET", "/api/v1/transcripts", None).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        req_json(&app, "GET", "/api/v1/transcripts/ses_d1", None).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        req_json(
-            &app,
-            "POST",
-            "/api/v1/transcripts/search",
-            Some(json!({"query": "repeatalpha"}))
-        )
-        .await
-        .0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        req_json(&app, "DELETE", "/api/v1/transcripts/ses_d1", None).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        req_json(&app, "GET", "/api/v1/dream/status", None).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        req_json(&app, "POST", "/api/v1/dream/manage", Some(json!({"action": "prepare"})))
-            .await
-            .0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+    .await;
+    assert_eq!(code, StatusCode::OK, "prepare failed: {body}");
+    let covered = body["sessions_covered"].as_array().unwrap();
+    assert_eq!(covered.len(), 3, "must paginate past 52 gapped sessions to find all 3 ready sessions");
+    assert!(body["remote_unhydrated_sessions"].as_u64().unwrap() >= 52);
 }

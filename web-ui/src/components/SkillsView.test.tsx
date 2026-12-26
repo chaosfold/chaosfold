@@ -672,4 +672,88 @@ describe('SkillsView & buildSkillFileTree', () => {
       );
     });
   });
+
+  it('guards SkillsView materialize/lifecycle async responses against stale cross-skill clobbering (P2-06)', async () => {
+    const skA = makeSkillSummary({ slug: 'skill-a', title: 'Skill Alpha' });
+    const skB = makeSkillSummary({
+      skill_id: 'ast_sk_b',
+      uri: 'skill://workspace/skill-b',
+      slug: 'skill-b',
+      title: 'Skill Beta',
+    });
+    vi.spyOn(api, 'listSkills').mockResolvedValue({
+      skills: [skA, skB],
+      total: 2,
+      active_scope: 'all',
+    });
+    vi.spyOn(api, 'inspectSkill').mockImplementation(async (slug, file) =>
+      makeInspect({
+        skill_id: slug === 'skill-b' ? 'ast_sk_b' : 'ast_sk_a',
+        slug,
+        title: slug === 'skill-b' ? 'Skill Beta' : 'Skill Alpha',
+        selected_file: file || 'SKILL.md',
+        content: slug === 'skill-b' ? '# Beta SOP Body' : '# Alpha SOP Body',
+      })
+    );
+
+    let resolveLifecycleA!: (v: {
+      status: string;
+      skill_id: string;
+      slug: string;
+      uri: string;
+      lifecycle_status: 'deprecated';
+      cache_purged: boolean;
+    }) => void;
+    let rejectMatA!: (e: unknown) => void;
+    vi.spyOn(api, 'setSkillLifecycle').mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveLifecycleA = r;
+        })
+    );
+    vi.spyOn(api, 'useSkill').mockImplementationOnce(
+      () =>
+        new Promise((_, rej) => {
+          rejectMatA = rej;
+        })
+    );
+
+    render(<SkillsView initialSkill="skill-a" refreshTick={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Skill Alpha' })).toBeInTheDocument();
+    });
+
+    // Start both materialize (will reject late) and deprecate lifecycle (will resolve late) on Skill A
+    fireEvent.click(screen.getByRole('button', { name: 'Materialize to Cache' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Deprecate' }));
+
+    // Switch immediately to Skill B and start typing a deprecation draft on Skill B
+    fireEvent.click(screen.getByRole('button', { name: /Skill Beta/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+    fireEvent.change(screen.getByLabelText('Deprecation reason'), {
+      target: { value: 'Beta unsaved draft' },
+    });
+
+    // Late Skill A responses settle -> MUST NOT clobber Skill B's detail, draft, or show Alpha error!
+    rejectMatA(new Error('late alpha materialize error'));
+    resolveLifecycleA({
+      status: 'ok',
+      skill_id: 'ast_sk_a',
+      slug: 'skill-a',
+      uri: 'skill://workspace/skill-a',
+      lifecycle_status: 'deprecated',
+      cache_purged: false,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
+      expect(screen.getByLabelText('Deprecation reason')).toHaveValue('Beta unsaved draft');
+    });
+    expect(screen.queryByText('late alpha materialize error')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Alpha SOP Body/)).not.toBeInTheDocument();
+  });
 });

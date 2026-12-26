@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { HEADERS } from '../branding';
 import {
   ApiError,
   api,
@@ -37,24 +38,25 @@ describe('api.ts', () => {
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 400,
-      json: async () => ({ error: 'bad input' }),
+      text: async () => JSON.stringify({ error: 'bad input' }),
     });
     await expect(api.status()).rejects.toThrow('bad input');
 
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 502,
-      json: async () => {
-        throw new Error('not json');
-      },
       text: async () => 'upstream error',
     });
-    await expect(api.status()).rejects.toThrow('HTTP 502');
+    await expect(api.status()).rejects.toMatchObject({
+      status: 502,
+      message: 'HTTP 502',
+      body: 'upstream error',
+    });
 
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 500,
-      json: async () => ({ detail: 'no error key' }),
+      text: async () => JSON.stringify({ detail: 'no error key' }),
     });
     await expect(api.status()).rejects.toThrow('HTTP 500');
   });
@@ -62,8 +64,11 @@ describe('api.ts', () => {
   it('handles exchangeToken and bootstrapAuthFromUrl across all URL shapes', async () => {
     fetchMock.mockResolvedValueOnce({ ok: true });
     expect(await exchangeToken('  tok123  ')).toBe(true);
-    expect(fetchMock).toHaveBeenCalledWith('/auth/exchange?token=tok123', {
+    expect(fetchMock).toHaveBeenCalledWith('/auth/exchange', {
+      method: 'POST',
       credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok123' }),
     });
 
     // No token in URL
@@ -285,15 +290,6 @@ describe('api.ts', () => {
         headers: expect.objectContaining({ 'X-Kernel-Scope': 'project:alpha/repo' }),
       })
     );
-    await api.runEvals({ full_suite: true });
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '/api/v1/evals/manage',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ action: 'run', full_suite: true, scope: 'project:alpha/repo' }),
-        headers: expect.objectContaining({ 'X-Kernel-Scope': 'project:alpha/repo' }),
-      })
-    );
     setActiveScopeFilter('all');
     setActiveScopeFilter('   ');
     await api.graphOverview();
@@ -364,7 +360,6 @@ describe('api.ts', () => {
     await api.archiveLearningsBatch({ ids: ['l1'], dry_run: true });
     await api.listEvals({});
     await api.listEvals({ q: 'q', status: 'active', limit: 15, offset: 3 });
-    await api.runEvals({ case_ids: ['CASE-1'] });
     await api.recordEval({
       case_id: 'CASE-2',
       question: 'Which API?',
@@ -429,7 +424,6 @@ describe('api.ts', () => {
     await api.registerAsset({ source_url: 'file:///tmp/a', virtual_path: 'Analytics/Raw' });
     await api.describeAsset({ asset_id: 'asset_1', when_to_use: 'Use for tests', virtual_path: 'Analytics/Raw' });
     await api.accessAsset('asset_1');
-    await api.listTables();
     await api.queryOrRecipe({ action: 'list_recipes' });
     await api.runSql('SELECT 1');
     await api.runSql('SELECT 1', 10);
@@ -642,5 +636,26 @@ describe('api.ts', () => {
       target: 'view://shared/ops/slo_monitor',
       reason: 'Manual retire',
     });
+  });
+
+  it('honors explicit space override on uploadTodoImage regardless of global activeSpace (P1-09)', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        attachment: { blob_file: 'a'.repeat(64) + '.png', filename: 'x.png', mime_type: 'image/png', byte_size: 4 },
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    setActiveSpace('team-alpha');
+    await api.uploadTodoImage('default-shot.png', 'iVBORw0KGgo=', { space: 'default' });
+    const headersDefault = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    expect(headersDefault[HEADERS.space]).toBeUndefined();
+
+    setActiveSpace('default');
+    await api.uploadTodoImage('alpha-shot.png', 'iVBORw0KGgo=', { space: 'team-alpha' });
+    const headersAlpha = fetchMock.mock.calls[1][1].headers as Record<string, string>;
+    expect(headersAlpha[HEADERS.space]).toBe('team-alpha');
   });
 });

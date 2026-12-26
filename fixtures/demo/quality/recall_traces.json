@@ -1,0 +1,34 @@
+[
+  {
+    "trace_id": "trc_demo_1",
+    "session_id": "ses_demo_soak",
+    "question": "What Postgres pool and backpressure bounds apply to checkout batch ledger commits?",
+    "step": {
+      "action": "navigate",
+      "hits": [
+        "checkout.architecture",
+        "checkout.pool-sizing-formula",
+        "checkout.backpressure-queue"
+      ]
+    },
+    "outcome": "helpful",
+    "notes": "Surfaced pool sizing bounds and queue cap before tuning Wave 2 soak.",
+    "day_offset": 1
+  },
+  {
+    "trace_id": "trc_demo_2",
+    "session_id": "ses_demo_canary",
+    "question": "What gates must pass before promoting checkout v2 canary past 5% traffic?",
+    "step": {
+      "action": "locate",
+      "hits": [
+        "platform.canary-rollback",
+        "platform.view-sql-assertions",
+        "checkout.redis-lock-ttl"
+      ]
+    },
+    "outcome": "helpful",
+    "notes": "Retrieved 0.15% 5xx threshold, 120ms p99 ceiling, and 15-minute soak gate.",
+    "day_offset": 0
+  }
+]

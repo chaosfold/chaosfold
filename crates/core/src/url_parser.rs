@@ -37,28 +37,125 @@ static S3_HOST_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^([a-z0-9.-]+)\.s3(?:\.([a-z0-9-]+))?\.amazonaws\.com$").unwrap()
 });
 
+fn parse_local_fs_path(trimmed: &str) -> ParsedAssetUrl {
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        format!("{}/{}", home, rest)
+    } else {
+        trimmed.to_string()
+    };
+    let is_prefix = expanded.ends_with('/') || std::path::Path::new(&expanded).is_dir();
+    ParsedAssetUrl {
+        backend: ExternalBackend::Fs,
+        bucket: String::new(),
+        region: String::new(),
+        endpoint: String::new(),
+        path: expanded,
+        is_prefix,
+        is_presigned: false,
+    }
+}
+
+fn is_sensitive_query_param(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "signature"
+            | "awsaccesskeyid"
+            | "googleaccessid"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "sig"
+            | "token"
+            | "access_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+    )
+}
+
+/// Strip sensitive signing/credential query parameters and embedded passwords from HTTP(S) URLs
+/// before persisting asset metadata into Control Plane OpLog, SQLite, or Snapshots.
+pub fn strip_presigned_url_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut url) = Url::parse(trimmed) else {
+        return raw.to_string();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return raw.to_string();
+    }
+    let has_sensitive_query = url
+        .query_pairs()
+        .any(|(k, _)| is_sensitive_query_param(&k));
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if !has_sensitive_query && !has_userinfo {
+        return raw.to_string();
+    }
+    if has_sensitive_query {
+        url.set_query(None);
+    }
+    if has_userinfo {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    url.to_string()
+}
+
+fn parse_http_url(url: &Url, trimmed: &str) -> ParsedAssetUrl {
+    let host = url.host_str().unwrap_or_default().to_lowercase();
+    let path = url.path().trim_start_matches('/').to_string();
+    let is_presigned = url
+        .query_pairs()
+        .any(|(k, _)| is_sensitive_query_param(&k));
+    if is_presigned {
+        return ParsedAssetUrl {
+            backend: ExternalBackend::Http,
+            bucket: host,
+            region: String::new(),
+            endpoint: format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
+            path: trimmed.to_string(),
+            is_prefix: false,
+            is_presigned: true,
+        };
+    }
+    if let Some(caps) = S3_HOST_RE.captures(&host) {
+        let bucket = caps[1].to_string();
+        let region = caps
+            .get(2)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let endpoint = format!("https://s3.{}.amazonaws.com", region);
+        return ParsedAssetUrl {
+            backend: ExternalBackend::S3,
+            bucket,
+            region,
+            endpoint,
+            is_prefix: path.is_empty() || path.ends_with('/'),
+            path,
+            is_presigned: false,
+        };
+    }
+    ParsedAssetUrl {
+        backend: ExternalBackend::Http,
+        bucket: host.clone(),
+        region: String::new(),
+        endpoint: format!("{}://{}", url.scheme(), host),
+        path: trimmed.to_string(),
+        is_prefix: false,
+        is_presigned: false,
+    }
+}
+
 pub fn parse_external_url(raw: &str) -> Result<ParsedAssetUrl, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidUrl("empty source_url".to_string()));
     }
     if trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("~/") {
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            format!("{}/{}", home, rest)
-        } else {
-            trimmed.to_string()
-        };
-        let is_prefix = expanded.ends_with('/') || std::path::Path::new(&expanded).is_dir();
-        return Ok(ParsedAssetUrl {
-            backend: ExternalBackend::Fs,
-            bucket: String::new(),
-            region: String::new(),
-            endpoint: String::new(),
-            path: expanded,
-            is_prefix,
-            is_presigned: false,
-        });
+        return Ok(parse_local_fs_path(trimmed));
     }
 
     let url = Url::parse(trimmed).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
@@ -95,64 +192,31 @@ pub fn parse_external_url(raw: &str) -> Result<ParsedAssetUrl, CoreError> {
                 is_presigned: false,
             })
         }
-        "http" | "https" => {
-            let host = url.host_str().unwrap_or_default().to_lowercase();
-            let path = url.path().trim_start_matches('/').to_string();
-            let query = url.query().unwrap_or_default();
-            let is_presigned =
-                query.contains("X-Amz-Signature=") || query.contains("Signature=");
-            if is_presigned {
-                return Ok(ParsedAssetUrl {
-                    backend: ExternalBackend::Http,
-                    bucket: host,
-                    region: String::new(),
-                    endpoint: format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()),
-                    path: trimmed.to_string(),
-                    is_prefix: false,
-                    is_presigned: true,
-                });
-            }
-            if let Some(caps) = S3_HOST_RE.captures(&host) {
-                let bucket = caps[1].to_string();
-                let region = caps
-                    .get(2)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_else(|| "us-east-1".to_string());
-                let endpoint = format!("https://s3.{}.amazonaws.com", region);
-                return Ok(ParsedAssetUrl {
-                    backend: ExternalBackend::S3,
-                    bucket,
-                    region,
-                    endpoint,
-                    is_prefix: path.is_empty() || path.ends_with('/'),
-                    path,
-                    is_presigned: false,
-                });
-            }
-            Ok(ParsedAssetUrl {
-                backend: ExternalBackend::Http,
-                bucket: host.clone(),
-                region: String::new(),
-                endpoint: format!("{}://{}", url.scheme(), host),
-                path: trimmed.to_string(),
-                is_prefix: false,
-                is_presigned: false,
-            })
-        }
+        "http" | "https" => Ok(parse_http_url(&url, trimmed)),
         other => Err(CoreError::InvalidUrl(format!("unsupported scheme: {}", other))),
     }
 }
 
 /// Derive a clean logical asset URI from a parsed external URL when caller omits `uri`.
 pub fn derive_asset_uri(parsed: &ParsedAssetUrl) -> String {
+    let clean_http_path;
+    let effective_path = if parsed.backend == ExternalBackend::Http {
+        let stripped = strip_presigned_url_query(&parsed.path);
+        clean_http_path = Url::parse(&stripped)
+            .ok()
+            .map(|u| u.path().trim_start_matches('/').to_string())
+            .unwrap_or(stripped);
+        clean_http_path.as_str()
+    } else {
+        parsed.path.as_str()
+    };
     let raw_slug = if parsed.backend == ExternalBackend::Fs {
-        std::path::Path::new(&parsed.path)
+        std::path::Path::new(effective_path)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "local-asset".to_string())
-    } else if !parsed.path.is_empty() {
-        parsed
-            .path
+    } else if !effective_path.is_empty() {
+        effective_path
             .trim_end_matches('/')
             .replace('/', "-")
             .chars()

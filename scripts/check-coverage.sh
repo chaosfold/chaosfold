@@ -2,15 +2,59 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+POLICY_FILE="$ROOT_DIR/scripts/coverage-policy.json"
 
-echo "==> [1/4] Rust workspace tests & 100% line/function coverage gate"
+echo "==> [1/5] Canonical fixtures, architecture policy, arch-guard self-test & map hygiene"
 cd "$ROOT_DIR"
+node "$ROOT_DIR/scripts/check-fixtures.mjs"
+node "$ROOT_DIR/scripts/check-architecture-policy.mjs" --self-test
+node "$ROOT_DIR/scripts/check-architecture-policy.mjs"
+python3 "$ROOT_DIR/scripts/check-rust-coverage.py" --self-test
+node "$ROOT_DIR/scripts/arch-guard.mjs" --self-test
+node "$ROOT_DIR/scripts/arch-guard.mjs" check-map
+
+echo "==> [2/5] Web UI tiered coverage (Vitest + V8), production build, single-pass Clippy ratchet & arch-guard"
+cd "$ROOT_DIR/web-ui"
+npm run test:cov
+npm run build
+cd "$ROOT_DIR"
+CLIPPY_JSON="$(mktemp "${TMPDIR:-/tmp}/cf-clippy-stream.XXXXXX")"
+COV_PROF_DIR=""
+cleanup_tmp() {
+  rm -f "$CLIPPY_JSON"
+  if [ -n "$COV_PROF_DIR" ]; then
+    rm -rf "$COV_PROF_DIR"
+  fi
+}
+trap cleanup_tmp EXIT
+node "$ROOT_DIR/scripts/check-size-ratchet.mjs" --dump-clippy-json "$CLIPPY_JSON"
+node "$ROOT_DIR/scripts/arch-guard.mjs" check --clippy-json "$CLIPPY_JSON"
+
+echo "==> [3/5] Rust workspace tests & tiered LLVM line/function coverage gate"
+cd "$ROOT_DIR"
+COV_PROF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cf-llvm-cov-prof.XXXXXX")"
+SUMMARY_JSON="$COV_PROF_DIR/summary.json"
+FAIL_FILES="$COV_PROF_DIR/fail_files.txt"
+
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
   if [ "${CHAOSFOLD_DISABLE_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
-    cargo llvm-cov nextest --workspace --fail-under-lines 100 --fail-under-functions 100 --summary-only
+    echo "    (using cargo-llvm-cov + cargo-nextest)"
+    KERNEL_REQUIRE_EMBEDDED_UI=1 cargo llvm-cov nextest \
+      --workspace \
+      --ignore-filename-regex '(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$|/tests\.rs$)' \
+      --json \
+      --summary-only \
+      --output-path "$SUMMARY_JSON"
   else
-    cargo llvm-cov --workspace --fail-under-lines 100 --fail-under-functions 100 --summary-only
+    echo "    (using cargo-llvm-cov)"
+    KERNEL_REQUIRE_EMBEDDED_UI=1 cargo llvm-cov \
+      --workspace \
+      --ignore-filename-regex '(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$|/tests\.rs$)' \
+      --json \
+      --summary-only \
+      --output-path "$SUMMARY_JSON"
   fi
+  python3 "$ROOT_DIR/scripts/check-rust-coverage.py" "$SUMMARY_JSON" "$ROOT_DIR" "$POLICY_FILE" "$FAIL_FILES"
 else
   SYSROOT="$(rustc --print sysroot)"
   HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
@@ -21,13 +65,12 @@ else
     exit 1
   fi
 
-  COV_PROF_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cf-llvm-cov-prof.XXXXXX")"
   COV_TARGET_DIR="${CHAOSFOLD_COV_TARGET_DIR:-${TMPDIR:-/tmp}/cf-llvm-cov-target}"
-  trap 'rm -rf "$COV_PROF_DIR"' EXIT
-
-  echo "    (using LLVM toolchain at $LLVM_BIN_DIR; target=$COV_TARGET_DIR)"
-  RUSTFLAGS="-C instrument-coverage" \
-    LLVM_PROFILE_FILE="$COV_PROF_DIR/build-%p-%m.profraw" \
+  COV_JOBS="${CHAOSFOLD_COV_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+  echo "    (using LLVM toolchain at $LLVM_BIN_DIR; target=$COV_TARGET_DIR; jobs=$COV_JOBS)"
+  KERNEL_REQUIRE_EMBEDDED_UI=1 \
+    RUSTFLAGS="-C instrument-coverage" \
+    LLVM_PROFILE_FILE="$COV_PROF_DIR/build-%4m.profraw" \
     CARGO_TARGET_DIR="$COV_TARGET_DIR" \
     cargo test --workspace --no-run --message-format=json > "$COV_PROF_DIR/build.jsonl"
 
@@ -35,18 +78,19 @@ else
 
   if [ "${CHAOSFOLD_DISABLE_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
     echo "    (running tests via cargo-nextest)"
-    RUSTFLAGS="-C instrument-coverage" \
-      LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%p-%m.profraw" \
+    KERNEL_REQUIRE_EMBEDDED_UI=1 \
+      RUSTFLAGS="-C instrument-coverage" \
+      LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%8m.profraw" \
       CARGO_TARGET_DIR="$COV_TARGET_DIR" \
       cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
   else
-    RUSTFLAGS="-C instrument-coverage" \
-      LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%p-%m.profraw" \
+    KERNEL_REQUIRE_EMBEDDED_UI=1 \
+      RUSTFLAGS="-C instrument-coverage" \
+      LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%8m.profraw" \
       CARGO_TARGET_DIR="$COV_TARGET_DIR" \
       cargo test --workspace -- --test-threads=4
   fi
 
-  # Collect all instrumented test & workspace binary executables (needed for subprocess CLI tests too)
   python3 - "$COV_PROF_DIR/build.jsonl" "$COV_PROF_DIR/objects.txt" <<'PY'
 import json, os, sys
 seen = set()
@@ -70,7 +114,7 @@ with open(sys.argv[2], 'w', encoding='utf-8') as out:
         out.write(o + '\n')
 PY
 
-  "$LLVM_BIN_DIR/llvm-profdata" merge -sparse "$COV_PROF_DIR"/run-*.profraw -o "$COV_PROF_DIR/merged.profdata"
+  "$LLVM_BIN_DIR/llvm-profdata" merge --num-threads="$COV_JOBS" -sparse "$COV_PROF_DIR"/run-*.profraw -o "$COV_PROF_DIR/merged.profdata"
 
   OBJ_ARGS=()
   while IFS= read -r obj; do
@@ -82,74 +126,52 @@ PY
     fi
   done < "$COV_PROF_DIR/objects.txt"
 
-  "$LLVM_BIN_DIR/llvm-cov" report \
-    --instr-profile="$COV_PROF_DIR/merged.profdata" \
-    --ignore-filename-regex='(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$)' \
-    "${OBJ_ARGS[@]}" "$ROOT_DIR/crates"
+  SRC_ROOT_ARGS=()
+  while IFS= read -r src_rel; do
+    [ -n "$src_rel" ] || continue
+    SRC_ROOT_ARGS+=("$ROOT_DIR/$src_rel")
+  done < <(node "$ROOT_DIR/scripts/workspace-inventory.mjs" --src-roots)
 
   "$LLVM_BIN_DIR/llvm-cov" export \
+    --num-threads="$COV_JOBS" \
     --summary-only \
     --instr-profile="$COV_PROF_DIR/merged.profdata" \
-    --ignore-filename-regex='(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$)' \
-    "${OBJ_ARGS[@]}" "$ROOT_DIR/crates" > "$COV_PROF_DIR/summary.json"
+    --ignore-filename-regex='(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$|/tests\.rs$)' \
+    "${OBJ_ARGS[@]}" "${SRC_ROOT_ARGS[@]}" > "$SUMMARY_JSON"
 
-  python3 - "$COV_PROF_DIR/summary.json" "$ROOT_DIR" "$COV_PROF_DIR/fail_files.txt" <<'PY'
-import json, sys
-with open(sys.argv[1], 'r', encoding='utf-8') as f:
-    data = json.load(f)
-root = sys.argv[2].rstrip('/') + '/crates/'
-entry = data['data'][0]
-totals = entry['totals']
-lines_not = totals['lines']['count'] - totals['lines']['covered']
-funcs_not = totals['functions']['count'] - totals['functions']['covered']
-lines_pct = totals['lines']['percent']
-funcs_pct = totals['functions']['percent']
-print(f"Rust LLVM coverage totals: lines={lines_pct:.2f}% ({totals['lines']['covered']}/{totals['lines']['count']}), functions={funcs_pct:.2f}% ({totals['functions']['covered']}/{totals['functions']['count']})")
-failed = []
-if lines_not > 0 or funcs_not > 0:
-    print("FAIL: Rust workspace coverage below 100%:", file=sys.stderr)
-    for fi in entry.get('files', []):
-        fn = fi['filename']
-        if not fn.startswith(root):
-            continue
-        ls = fi['summary']['lines']
-        fs = fi['summary']['functions']
-        if ls['covered'] < ls['count'] or fs['covered'] < fs['count']:
-            print(f"  {fn[len(sys.argv[2])+1:]}: lines={ls['covered']}/{ls['count']} ({ls['percent']:.2f}%), funcs={fs['covered']}/{fs['count']} ({fs['percent']:.2f}%)", file=sys.stderr)
-            failed.append(fn)
-with open(sys.argv[3], 'w', encoding='utf-8') as out:
-    for fn in failed:
-        out.write(fn + '\n')
-PY
-  if [ -s "$COV_PROF_DIR/fail_files.txt" ]; then
-    while IFS= read -r fpath; do
-      [ -n "$fpath" ] || continue
-      echo "  --- uncovered functions in ${fpath#$ROOT_DIR/} ---" >&2
-      "$LLVM_BIN_DIR/llvm-cov" report --show-functions \
-        --instr-profile="$COV_PROF_DIR/merged.profdata" \
-        "${OBJ_ARGS[@]}" "$fpath" | awk 'NR<=3 || ($6 ~ /^[1-9]/ && $7 != "0.00%")' >&2
-    done < "$COV_PROF_DIR/fail_files.txt"
+  if ! python3 "$ROOT_DIR/scripts/check-rust-coverage.py" "$SUMMARY_JSON" "$ROOT_DIR" "$POLICY_FILE" "$FAIL_FILES"; then
+    if [ -s "$FAIL_FILES" ]; then
+      FAIL_FILE_ARGS=()
+      while IFS= read -r fpath; do
+        [ -n "$fpath" ] || continue
+        FAIL_FILE_ARGS+=("$fpath")
+      done < "$FAIL_FILES"
+      if [ "${#FAIL_FILE_ARGS[@]}" -gt 0 ]; then
+        echo "  --- uncovered functions in ${#FAIL_FILE_ARGS[@]} file(s) ---" >&2
+        "$LLVM_BIN_DIR/llvm-cov" report --show-functions \
+          --num-threads="$COV_JOBS" \
+          --instr-profile="$COV_PROF_DIR/merged.profdata" \
+          "${OBJ_ARGS[@]}" "${FAIL_FILE_ARGS[@]}" \
+          | awk '/^File / || /^Name / || /^---/ || /^TOTAL / || ($6 ~ /^[1-9]/ && $7 != "0.00%")' >&2
+      fi
+    fi
     exit 1
   fi
 fi
 
-PROFRAWS="$(find "$ROOT_DIR" -maxdepth 4 -name '*.profraw' -not -path "$ROOT_DIR/target/*")"
+PROFRAWS="$(find "$ROOT_DIR" \( -path "$ROOT_DIR/.git" -o -path "$ROOT_DIR/target" -o -path "$ROOT_DIR/web-ui/node_modules" \) -prune -o -name '*.profraw' -print)"
 if [ -n "$PROFRAWS" ]; then
   echo "ERROR: Found stray .profraw files in workspace:" >&2
   echo "$PROFRAWS" >&2
   exit 1
 fi
 
-echo "==> [2/4] Web UI 100% stmts/branch/funcs/lines coverage gate (Vitest + V8)"
-cd "$ROOT_DIR/web-ui"
-npm run test:cov
-
-echo "==> [3/4] Web UI TypeScript + Vite production build"
-npm run build
-
-echo "==> [4/4] Real-server headless Chrome E2E smoke test"
+echo "==> [4/5] Real-server headless Chrome E2E smoke test"
 cd "$ROOT_DIR"
-cargo build -p kernel-cli --bin chaosfold
+KERNEL_REQUIRE_EMBEDDED_UI=1 cargo build -p kernel-cli --bin chaosfold
 CHAOSFOLD_BIN="$ROOT_DIR/target/debug/chaosfold" node "$ROOT_DIR/scripts/browser-smoke.mjs"
 
-echo "ALL COVERAGE, CONTRACT & BROWSER SMOKE GATES PASSED."
+echo "==> [5/5] Isolated embedded-UI delivery smoke check (no --ui-dir)"
+CHAOSFOLD_BIN="$ROOT_DIR/target/debug/chaosfold" node "$ROOT_DIR/scripts/verify-embedded-ui.mjs"
+
+echo "ALL TIERED COVERAGE, CONTRACT, EMBEDDED-UI & BROWSER SMOKE GATES PASSED."

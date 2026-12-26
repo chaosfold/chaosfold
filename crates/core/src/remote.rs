@@ -52,17 +52,8 @@ pub fn load_remote_state(home: &Path) -> Option<RemoteAccessState> {
 
 pub fn save_remote_state(home: &Path, state: &RemoteAccessState) -> Result<()> {
     let path = remote_state_path(home);
-    fs::create_dir_all(home.join("run"))?;
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_string_pretty(state).expect("serialize RemoteAccessState");
-    fs::write(&tmp, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::atomic_fs::atomic_write_bytes_secure(&path, body.as_bytes())
 }
 
 pub fn clear_remote_state(home: &Path) -> Result<()> {

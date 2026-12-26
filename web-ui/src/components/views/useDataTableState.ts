@@ -1,0 +1,157 @@
+import { useEffect, useMemo, useState } from 'react';
+import { copyTextWithFallback } from './viewFormatters';
+
+export interface ExplorerSortState {
+  column: string;
+  dir: 'asc' | 'desc';
+}
+
+export interface CategoricalColumn {
+  column: string;
+  options: string[];
+}
+
+export function formatExplorerCell(val: unknown): string {
+  if (val === null || val === undefined) return '—';
+  return String(val);
+}
+
+export function compareExplorerCells(a: unknown, b: unknown, dir: 'asc' | 'desc'): number {
+  const mul = dir === 'asc' ? 1 : -1;
+  if (a === b) return 0;
+  if (a === null || a === undefined || a === '') return 1;
+  if (b === null || b === undefined || b === '') return -1;
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb)) {
+    return (na - nb) * mul;
+  }
+  return String(a).localeCompare(String(b), undefined, { sensitivity: 'base' }) * mul;
+}
+
+export function escapeCsvCell(val: unknown): string {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function detectCategoricalColumns(
+  columns: string[],
+  rows: Record<string, unknown>[]
+): CategoricalColumn[] {
+  if (rows.length < 2) return [];
+  const found: CategoricalColumn[] = [];
+  for (const col of columns) {
+    if (found.length >= 3) break;
+    const distinct = new Set<string>();
+    let allNonNumeric = true;
+    for (const row of rows) {
+      const raw = row[col];
+      if (raw === null || raw === undefined) continue;
+      if (typeof raw === 'number' || typeof raw === 'boolean') {
+        allNonNumeric = false;
+        break;
+      }
+      const s = String(raw).trim();
+      if (s !== '') distinct.add(s);
+    }
+    if (allNonNumeric && distinct.size >= 2 && distinct.size <= 12 && distinct.size < rows.length) {
+      found.push({ column: col, options: Array.from(distinct).sort() });
+    }
+  }
+  return found;
+}
+
+export function filterExplorerRows(
+  rows: Record<string, unknown>[],
+  columns: string[],
+  search: string,
+  catFilters: Record<string, string>
+): Record<string, unknown>[] {
+  const needle = search.trim().toLowerCase();
+  return rows.filter((row) => {
+    for (const [col, val] of Object.entries(catFilters)) {
+      if (!val) continue;
+      if (String(row[col] ?? '').trim() !== val) return false;
+    }
+    if (!needle) return true;
+    return columns.some((c) =>
+      String(row[c] ?? '')
+        .toLowerCase()
+        .includes(needle)
+    );
+  });
+}
+
+function nextSortState(prev: ExplorerSortState | null, col: string): ExplorerSortState | null {
+  if (!prev || prev.column !== col) return { column: col, dir: 'asc' };
+  if (prev.dir === 'asc') return { column: col, dir: 'desc' };
+  return null;
+}
+
+function formatCsvText(columns: string[], rows: Record<string, unknown>[]): string {
+  const header = columns.map(escapeCsvCell).join(',');
+  const body = rows.map((r) => columns.map((c) => escapeCsvCell(r[c])).join(',')).join('\n');
+  return `${header}\n${body}`;
+}
+
+export function useDataTableState(
+  datasetKey: string,
+  columns: string[],
+  rows: Record<string, unknown>[],
+  sqlTable?: string
+) {
+  const [search, setSearch] = useState('');
+  const [sortState, setSortState] = useState<ExplorerSortState | null>(null);
+  const [catFilters, setCatFilters] = useState<Record<string, string>>({});
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
+  const [copiedKind, setCopiedKind] = useState<'csv' | 'sql' | null>(null);
+
+  // Reset interactive filter/sort/page ONLY on explicit dataset/version switch, NEVER on SSE rows refresh!
+  useEffect(() => {
+    setSearch('');
+    setSortState(null);
+    setCatFilters({});
+    setPage(0);
+    setCopiedKind(null);
+  }, [datasetKey]);
+
+  const categoricalCols = useMemo(() => detectCategoricalColumns(columns, rows), [columns, rows]);
+  const filteredRows = useMemo(
+    () => filterExplorerRows(rows, columns, search, catFilters),
+    [rows, columns, search, catFilters]
+  );
+  const sortedRows = useMemo(() => {
+    if (!sortState) return filteredRows;
+    return [...filteredRows].sort((a, b) =>
+      compareExplorerCells(a[sortState.column], b[sortState.column], sortState.dir)
+    );
+  }, [filteredRows, sortState]);
+
+  const totalPages = Math.max(1, Math.ceil(sortedRows.length / pageSize));
+  const safePage = Math.min(page, totalPages - 1);
+  const pageStart = safePage * pageSize;
+  const visibleRows = sortedRows.slice(pageStart, pageStart + pageSize);
+
+  const toggleSort = (col: string) => {
+    setPage(0);
+    setSortState((prev) => nextSortState(prev, col));
+  };
+  const handleCopyCsv = () => {
+    copyTextWithFallback(formatCsvText(columns, sortedRows));
+    setCopiedKind('csv');
+  };
+  const handleCopySql = () => {
+    copyTextWithFallback(`SELECT * FROM ${sqlTable} LIMIT 500;`);
+    setCopiedKind('sql');
+  };
+
+  return {
+    search, setSearch, sortState, catFilters, setCatFilters, pageSize, setPageSize,
+    setPage, copiedKind, categoricalCols, sortedRows, totalPages, safePage, pageStart,
+    visibleRows, toggleSort, handleCopyCsv, handleCopySql,
+  };
+}

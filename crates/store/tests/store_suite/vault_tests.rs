@@ -1,17 +1,15 @@
-use kernel_core::config::RedactMode;
 use kernel_core::models::{AssetDescriptor, EdgeKind, MemorySetField};
 use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_core::vault::{
-    VaultConflictPolicy, VaultExportManifest, VaultExportOptions, VaultFolderRouterMode,
-    VaultImportFormat, VaultImportOptions, VaultLinkStyle, VAULT_MANIFEST_FILENAME,
-    VAULT_MAX_MARKDOWN_BYTES,
+    VaultExportManifest, VaultExportOptions, VaultImportOptions, VaultLinkStyle, VAULT_MANIFEST_FILENAME,
 };
 use kernel_store::{export_vault, import_vault, Store};
 use serde_json::json;
 use std::fs;
 use tempfile::TempDir;
 
-fn test_actor() -> ActorRef {
+
+pub(super) fn test_actor() -> ActorRef {
     ActorRef {
         kind: "test".into(),
         client: "vault-test".into(),
@@ -19,7 +17,7 @@ fn test_actor() -> ActorRef {
     }
 }
 
-fn demo_asset_op() -> OpPayload {
+pub(super) fn demo_asset_op() -> OpPayload {
     OpPayload::AssetUpsert {
         id: "ast_1".into(),
         uri: "data://assets/report.parquet".into(),
@@ -46,6 +44,7 @@ fn demo_asset_op() -> OpPayload {
     }
 }
 
+
 #[test]
 fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean() {
     let home_a = TempDir::new().unwrap();
@@ -71,6 +70,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: "Top personal router".into(),
                         body: "Root overview body.".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: "pk.root".into(),
                         component: "core".into(),
                         kind: "router".into(),
@@ -97,6 +97,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: String::new(),
                         body: "## Deep Dive\nPure body content.".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -123,6 +124,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: String::new(),
                         body: String::new(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -157,6 +159,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: "Second non-init router".into(),
                         body: "Body b".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -183,6 +186,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: "Second alpha orphan".into(),
                         body: "Alpha body b".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -209,6 +213,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: String::new(),
                         body: "x".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -243,6 +248,7 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
                         description: "Unlinked alpha note".into(),
                         body: "Alpha body".into(),
                         base_op_id: String::new(),
+                        causality: None,
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
@@ -588,13 +594,18 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
     let wiki_root = fs::read_to_string(vault_dir.path().join("memories/personal.root.md")).unwrap();
     assert!(wiki_root.contains("[[domain_sub_leaf|Leaf   Detail]]"));
 
-    // Clean export on brand-new directory with no prior manifest & malformed manifest & empty store
+    // Clean export on brand-new directory with no prior manifest succeeds; corrupt manifest fails closed!
     let fresh_clean_dir = TempDir::new().unwrap();
     let fresh_rep = export_vault(&store_a, fresh_clean_dir.path(), &clean_opts).unwrap();
     assert_eq!(fresh_rep.files_removed, 0);
+    let idx_before_corrupt = fs::read_to_string(fresh_clean_dir.path().join("INDEX.md")).unwrap();
     fs::write(fresh_clean_dir.path().join(VAULT_MANIFEST_FILENAME), "{bad json").unwrap();
-    let corrupt_rep = export_vault(&store_a, fresh_clean_dir.path(), &clean_opts).unwrap();
-    assert_eq!(corrupt_rep.files_removed, 0);
+    let corrupt_err = export_vault(&store_a, fresh_clean_dir.path(), &clean_opts).unwrap_err();
+    assert!(corrupt_err.to_string().contains("corrupt"));
+    assert_eq!(
+        fs::read_to_string(fresh_clean_dir.path().join("INDEX.md")).unwrap(),
+        idx_before_corrupt
+    );
 
     let empty_home = TempDir::new().unwrap();
     let empty_store = Store::open(empty_home.path()).unwrap();
@@ -611,314 +622,11 @@ fn export_vault_roundtrip_preserves_memory_graph_edges_metadata_and_safe_clean()
 }
 
 #[test]
-fn import_obsidian_and_claude_memory_cover_routers_links_redaction_conflicts_and_errors() {
+fn vault_export_preserves_unmanaged_modified_v1_cross_space_and_symlink_targets() {
+    use kernel_core::vault::{VaultExportManifest, VAULT_MANIFEST_FORMAT_VERSION};
+
     let home = TempDir::new().unwrap();
     let store = Store::open(home.path()).unwrap();
-
-    // Error checks: missing dir & missing parent
-    assert!(import_vault(
-        &store,
-        &home.path().join("does-not-exist"),
-        &VaultImportOptions::default(),
-        test_actor()
-    )
-    .is_err());
-    assert!(import_vault(
-        &store,
-        home.path(),
-        &VaultImportOptions {
-            parent: Some("missing.router".into()),
-            ..VaultImportOptions::default()
-        },
-        test_actor()
-    )
-    .is_err());
-
-    // Build realistic external Obsidian Vault
-    let vault = TempDir::new().unwrap();
-    fs::create_dir_all(vault.path().join(".obsidian")).unwrap();
-    fs::write(vault.path().join(".obsidian/ignore.md"), "skip").unwrap();
-    fs::create_dir_all(vault.path().join("Templates")).unwrap();
-    fs::write(vault.path().join("Templates/tpl.md"), "{{date}}").unwrap();
-    fs::create_dir_all(vault.path().join("Tech/Rust")).unwrap();
-    fs::create_dir_all(vault.path().join("DupA")).unwrap();
-    fs::create_dir_all(vault.path().join("DupB")).unwrap();
-    fs::write(vault.path().join("chart.png"), b"\x89PNG").unwrap();
-    fs::write(vault.path().join("sketch.excalidraw.md"), "{}").unwrap();
-
-    // Folder note promotion (`Tech/README.md`) + custom frontmatter + wikilinks + relative links + embeds
-    fs::write(
-        vault.path().join("Tech/README.md"),
-        "---\ntitle: Tech Hub\nauthor: alice\nrating: 5\ntags: [tech/systems]\naliases: [tech-home, tech-home]\nis_init: true\n---\n\n\
-Overview of tech.\n\
-See [[Rust Guide#Borrowing|Rust]] and [[Tech/Rust/Rust Guide]] and [Macro](../DupA/Shared.md) and [Abs](/Tech/Rust/Rust Guide.md) and [[Shared]] and [[GhostNote]] and [BadRel](./missing.md).\n\
-Embeds: ![[chart.png]] ![[Rust Guide]] ![[MissingEmbedNote]]\n\
-Inline #tech/systems #extra_inline\n",
-    )
-    .unwrap();
-    fs::write(
-        vault.path().join("Tech/Rust/Rust Guide.md"),
-        "# Rust Ownership\n\nDetailed rust ownership rules.\nSee [[tech-home]] and [[ambig-alias]].\n",
-    )
-    .unwrap();
-    // Ambiguous stems (`DupA/Shared.md` and `DupB/Shared.md`) + ambiguous alias
-    fs::write(
-        vault.path().join("DupA/Shared.md"),
-        "---\naliases: [ambig-alias]\n---\nDup A body\n",
-    )
-    .unwrap();
-    fs::write(
-        vault.path().join("DupB/Shared.md"),
-        "---\naliases: [ambig-alias]\n---\nDup B body\n",
-    )
-    .unwrap();
-    // 3-way key collision (`Foo Bar.md`, `foo-bar.md`, `foo!bar.md`) + root-level embed & direct key link
-    fs::write(
-        vault.path().join("Foo Bar.md"),
-        "First collision note ![[root_img.png]] [[personal.hub]] [HubKey](./personal.hub.md)",
-    )
-    .unwrap();
-    fs::write(vault.path().join("foo-bar.md"), "Second collision note").unwrap();
-    fs::write(vault.path().join("foo!bar.md"), "Third collision note").unwrap();
-    // Oversized file (> 2 MiB)
-    fs::write(
-        vault.path().join("huge.md"),
-        "a".repeat((VAULT_MAX_MARKDOWN_BYTES + 10) as usize),
-    )
-    .unwrap();
-    // Secret file (duplicate secret kind across description & body covers dedup branch)
-    fs::write(
-        vault.path().join("secret_note.md"),
-        "---\ntitle: Secret AKIAIOSFODNN7EXAMPLE\ndescription: Key AKIAIOSFODNN7EXAMPLE\n---\nLeaked key: AKIAIOSFODNN7EXAMPLE\n",
-    )
-    .unwrap();
-
-    // Symlink escaping vault root
-    #[cfg(unix)]
-    {
-        let outside = TempDir::new().unwrap();
-        let ext_file = outside.path().join("escape.md");
-        fs::write(&ext_file, "outside").unwrap();
-        std::os::unix::fs::symlink(&ext_file, vault.path().join("escape_link.md")).unwrap();
-        std::os::unix::fs::symlink(vault.path().join("nonexistent_target"), vault.path().join("broken_link.md"))
-            .unwrap();
-
-        // 1. Dry-run with Block redaction (default)
-        let dry_opts = VaultImportOptions {
-            exclude: vec!["Templates/**".into()],
-            dry_run: true,
-            ..VaultImportOptions::default()
-        };
-        let dry = import_vault(&store, vault.path(), &dry_opts, test_actor()).unwrap();
-        assert!(dry.dry_run);
-        assert_eq!(dry.blocked_secrets.len(), 1);
-        assert!(dry.warnings.iter().any(|w| w.contains("oversized")));
-        assert!(dry.warnings.iter().any(|w| w.contains("escaping")));
-        assert!(dry.warnings.iter().any(|w| w.contains("unreadable")));
-        assert!(dry.warnings.iter().any(|w| w.contains("Key collision")));
-        assert!(dry.ambiguous_links.iter().any(|s| s.contains("Shared")));
-        assert!(dry.ambiguous_links.iter().any(|s| s.contains("ambig-alias")));
-        assert!(dry.unresolved_links.iter().any(|s| s.contains("GhostNote")));
-        assert!(dry.unresolved_links.iter().any(|s| s.contains("missing.md")));
-        assert!(dry.attachments_found.iter().any(|a| a.contains("chart.png")));
-        assert!(dry.attachments_found.iter().any(|a| a.contains("sketch.excalidraw.md")));
-        assert!(store.list_memories(true).unwrap().is_empty());
-
-        // 2. `--fail-on-secret` aborts cleanly
-        assert!(import_vault(
-            &store,
-            vault.path(),
-            &VaultImportOptions {
-                exclude: vec!["Templates".into()],
-                fail_on_secret: true,
-                ..VaultImportOptions::default()
-            },
-            test_actor()
-        )
-        .is_err());
-
-        // 3. Live import (skips secret note, commits all valid routers + notes + edges)
-        let live_opts = VaultImportOptions {
-            exclude: vec!["Templates/**".into()],
-            ..VaultImportOptions::default()
-        };
-        let live = import_vault(&store, vault.path(), &live_opts, test_actor()).unwrap();
-        assert!(!live.dry_run);
-        assert!(live.memories_created >= 6);
-        assert_eq!(live.blocked_secrets.len(), 1);
-
-        let tech_hub = store.get_memory("obsidian.tech.readme").unwrap().unwrap();
-        assert_eq!(tech_hub.layer, "abstract"); // promoted folder note!
-        assert!(!tech_hub.is_init); // forced false!
-        assert_eq!(tech_hub.provenance["frontmatter"]["author"], json!("alice"));
-        assert!(tech_hub.tags.contains(&"tech/systems".to_string()));
-        assert!(tech_hub
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Related && e.dst_id == "obsidian.tech.rust.rust-guide"));
-        assert!(tech_hub
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Related && e.dst_id == "obsidian.dupa.shared"));
-
-        // 4. Re-run with Skip vs Overwrite
-        let skipped = import_vault(&store, vault.path(), &live_opts, test_actor()).unwrap();
-        assert_eq!(skipped.memories_created, 0);
-        assert!(skipped.skipped_existing >= 6);
-
-        let overwrite = import_vault(
-            &store,
-            vault.path(),
-            &VaultImportOptions {
-                exclude: vec!["Templates".into()],
-                on_conflict: VaultConflictPolicy::Overwrite,
-                ..VaultImportOptions::default()
-            },
-            test_actor(),
-        )
-        .unwrap();
-        assert!(overwrite.memories_updated >= 6);
-
-        // 5. Flat mode attached under existing parent router + Mask redaction mode
-        let home_mask = TempDir::new().unwrap();
-        fs::write(home_mask.path().join("config.toml"), "redact_mode = \"mask\"\n").unwrap();
-        let store_mask = Store::open(home_mask.path()).unwrap();
-        assert_eq!(store_mask.config().redact_mode, RedactMode::Mask);
-        store_mask
-            .commit_ops(
-                test_actor(),
-                Some("personal"),
-                vec![OpPayload::MemoryUpsert {
-                    id: "p_root".into(),
-                    key: "personal.hub".into(),
-                    name: "personal.hub".into(),
-                    title: "Hub".into(),
-                    layer: "abstract".into(),
-                    status: "active".into(),
-                    is_init: true,
-                    freshness_profile: "conceptual".into(),
-                    description: "Hub".into(),
-                    body: String::new(),
-                    base_op_id: String::new(),
-                    pattern_key: String::new(),
-                    component: String::new(),
-                    kind: String::new(),
-                    stage: String::new(),
-                    actionability: String::new(),
-                    recurrence_count: 1,
-                    last_updated_at: "2026-04-01T10:00:00Z".into(),
-                    last_confirmed_at: None,
-                    verification_status: "verified".into(),
-                    provenance: json!({}),
-                }],
-            )
-            .unwrap();
-        let flat_rep = import_vault(
-            &store_mask,
-            vault.path(),
-            &VaultImportOptions {
-                scope_id: Some("personal".into()),
-                parent: Some("personal.hub".into()),
-                key_prefix: Some("custom".into()),
-                folder_routers: VaultFolderRouterMode::Flat,
-                exclude: vec!["Templates".into()],
-                ..VaultImportOptions::default()
-            },
-            test_actor(),
-        )
-        .unwrap();
-        assert_eq!(flat_rep.routers_planned, 0);
-        assert!(flat_rep.masked_secrets >= 1);
-        let masked_mem = store_mask.get_memory("custom.secret_note").unwrap().unwrap();
-        assert!(masked_mem.body.contains("[REDACTED:aws_access_key]"));
-    }
-
-    // 6. Claude Code memory format (`--format claude-memory`)
-    let claude_dir = TempDir::new().unwrap();
-    let claude_index_name = ["MEMORY", "md"].join(".");
-    fs::write(
-        claude_dir.path().join(&claude_index_name),
-        "# Memory Index\n- [Testing Rules](./testing.md) — Always run coverage\n- [Sprint Goal](sprint.md) - Ship vault\n- [EmptyDesc](plain.md)\nmalformed line\n- [Broken](no-close\n",
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.path().join("testing.md"),
-        "---\nname: Testing Rules\ntype: feedback\ntags: [claude-memory/feedback]\n---\nNever skip tests.\n",
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.path().join("sprint.md"),
-        "---\nname: Sprint Goal\ntype: project\n---\nDeliver this week.\n",
-    )
-    .unwrap();
-    fs::write(
-        claude_dir.path().join("plain.md"),
-        "---\nname: Plain\n---\nUntyped claude memory.\n",
-    )
-    .unwrap();
-
-    let claude_rep = import_vault(
-        &store,
-        claude_dir.path(),
-        &VaultImportOptions {
-            format: VaultImportFormat::ClaudeMemory,
-            ..VaultImportOptions::default()
-        },
-        test_actor(),
-    )
-    .unwrap();
-    assert_eq!(claude_rep.notes_scanned, 3); // index file skipped
-    let fb = store.get_memory("claude-memory.testing").unwrap().unwrap();
-    assert_eq!(fb.freshness_profile, "conceptual");
-    assert_eq!(fb.description, "Always run coverage");
-    assert!(fb.tags.contains(&"claude-memory/feedback".to_string()));
-    let prj = store.get_memory("claude-memory.sprint").unwrap().unwrap();
-    assert_eq!(prj.freshness_profile, "workflow");
-    assert_eq!(prj.description, "Ship vault");
-    assert!(prj.tags.contains(&"claude-memory/project".to_string()));
-}
-
-#[test]
-fn export_vault_exports_portable_skills_with_exec_bits_collision_fallback_clean_and_import_skip() {
-    let home = TempDir::new().unwrap();
-    let store = Store::open(home.path()).unwrap();
-
-    let make_skill = |id: &str,
-                      uri: &str,
-                      title: &str,
-                      desc: &str,
-                      when_to_use: &str,
-                      source_url: &str,
-                      schema: serde_json::Value,
-                      verification_status: &str| {
-        let mut descriptor = AssetDescriptor::default();
-        descriptor.when_to_use = when_to_use.into();
-        OpPayload::AssetUpsert {
-            id: id.into(),
-            uri: uri.into(),
-            title: title.into(),
-            description: desc.into(),
-            kind: "skill".into(),
-            storage_mode: "managed".into(),
-            source_url: source_url.into(),
-            mount_name: String::new(),
-            remote_prefix: String::new(),
-            local_blob_sha256: String::new(),
-            mime_type: "text/markdown".into(),
-            byte_size: 256,
-            object_count: 1,
-            etag: String::new(),
-            schema,
-            descriptor,
-            current_version: "v2".into(),
-            tags: vec![],
-            derived_from: vec![],
-            provenance: json!({}),
-            verification_status: verification_status.into(),
-            timestamp: "2026-02-03T03:00:00Z".into(),
-        }
-    };
-
     store
         .commit_scoped_ops(
             test_actor(),
@@ -926,598 +634,365 @@ fn export_vault_exports_portable_skills_with_exec_bits_collision_fallback_clean_
                 (
                     "personal".into(),
                     OpPayload::MemoryUpsert {
-                        id: "mem_sk_router".into(),
-                        key: "personal.skill-router".into(),
-                        name: "skill-router".into(),
-                        title: "Skill Router".into(),
-                        description: "Routes to demo skill".into(),
-                        body: "Use demo-skill.".into(),
-                        layer: "abstract".into(),
+                        id: "mem_safe_1".into(),
+                        key: "personal.alpha".into(),
+                        name: "personal-alpha".into(),
+                        title: "Alpha Note".into(),
+                        description: "Alpha desc".into(),
+                        body: "Alpha body".into(),
+                        layer: "detailed".into(),
                         status: "active".into(),
-                        is_init: true,
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
                         pattern_key: String::new(),
                         component: String::new(),
                         kind: String::new(),
                         stage: String::new(),
                         actionability: String::new(),
-                        freshness_profile: "conceptual".into(),
                         verification_status: "verified".into(),
-                        last_confirmed_at: None,
+                        last_confirmed_at: Some("2026-04-02T10:00:00Z".into()),
                         provenance: json!({}),
                         base_op_id: String::new(),
+                        causality: None,
                         recurrence_count: 1,
-                        last_updated_at: "2026-02-03T03:00:00Z".into(),
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
                     },
                 ),
                 (
-                    "personal".into(),
-                    OpPayload::EdgeAdd {
-                        src_id: "personal.skill-router".into(),
-                        kind: EdgeKind::RoutesSkill,
-                        dst_id: "skill://workspace/demo-skill".into(),
-                    },
-                ),
-                (
-                    "personal".into(),
-                    OpPayload::WorkstreamUpsert {
-                        id: "ws_sk_skip".into(),
-                        slug: "ws-sk-skip".into(),
-                        title: "WS Skip".into(),
+                    "project:beta".into(),
+                    OpPayload::MemoryUpsert {
+                        id: "mem_safe_2".into(),
+                        key: "Personal.Alpha".into(),
+                        name: "personal-alpha-case".into(),
+                        title: "Beta Case Note".into(),
+                        description: "Case collision test".into(),
+                        body: "Beta body".into(),
+                        layer: "detailed".into(),
                         status: "active".into(),
-                        goal: "Skip on root import".into(),
-                        current_state: "Active".into(),
-                        cautions: vec![],
-                        decisions: vec![],
-                        blockers: vec![],
-                        open_questions: vec![],
-                        next_steps: vec![],
-                        touched_files: vec![],
-                        provenance: json!({}),
-                        repo_refs: vec![],
-                        canvas_layout: json!({}),
-                        timestamp: "2026-02-03T03:00:00Z".into(),
-                    },
-                ),
-                (
-                    "personal".into(),
-                    OpPayload::TodoUpsert {
-                        id: "tod_sk_skip".into(),
-                        workstream_id: Some("ws_sk_skip".into()),
-                        title: "Skip todo".into(),
-                        description: String::new(),
-                        status: "inbox".into(),
-                        priority: 2,
-                        blocker_reason: String::new(),
-                        due_at: None,
-                        tags: vec![],
-                        source: "test".into(),
-                        attachments: vec![],
-                        timestamp: "2026-02-03T03:00:00Z".into(),
-                    },
-                ),
-                (
-                    "personal".into(),
-                    OpPayload::LearningCapture {
-                        id: "lrn_sk_skip".into(),
-                        external_dl_id: None,
-                        timestamp: "2026-02-03T03:00:00Z".into(),
-                        source_workstream_id: None,
-                        source_slug: String::new(),
-                        learning_type: "pattern".into(),
-                        summary: "Skip learning".into(),
-                        details: String::new(),
-                        why_reusable: String::new(),
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
                         pattern_key: String::new(),
-                        related_files: vec![],
-                        suggested_targets: vec![],
-                        see_also: String::new(),
-                        source_sections: String::new(),
-                        status: "inbox".into(),
-                        promoted_memory_ids: vec![],
+                        component: String::new(),
+                        kind: String::new(),
+                        stage: String::new(),
+                        actionability: String::new(),
+                        verification_status: "verified".into(),
+                        last_confirmed_at: Some("2026-04-02T10:00:00Z".into()),
+                        provenance: json!({}),
+                        base_op_id: String::new(),
+                        causality: None,
+                        recurrence_count: 1,
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
                     },
                 ),
                 (
-                    "personal".into(),
-                    OpPayload::TimelineAppend {
-                        id: "tml_sk_skip".into(),
-                        timestamp: "2026-02-03T03:00:00Z".into(),
-                        workstream_id: None,
-                        todo_id: None,
-                        kind: "milestone".into(),
-                        summary: "Skip timeline".into(),
-                        details: String::new(),
-                        files: vec![],
-                        commit_sha: String::new(),
-                        metadata: json!({}),
+                    "project:beta".into(),
+                    OpPayload::MemoryUpsert {
+                        id: "mem_safe_3".into(),
+                        key: "beta.stale".into(),
+                        name: "beta-stale".into(),
+                        title: "Beta Stale Note".into(),
+                        description: "Clean preservation test".into(),
+                        body: "Stale body".into(),
+                        layer: "detailed".into(),
+                        status: "active".into(),
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
+                        pattern_key: String::new(),
+                        component: String::new(),
+                        kind: String::new(),
+                        stage: String::new(),
+                        actionability: String::new(),
+                        verification_status: "verified".into(),
+                        last_confirmed_at: Some("2026-04-02T10:00:00Z".into()),
+                        provenance: json!({}),
+                        base_op_id: String::new(),
+                        causality: None,
+                        recurrence_count: 1,
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
                     },
-                ),
-                (
-                    "personal".into(),
-                    make_skill(
-                        "ast_sk_1",
-                        "skill://workspace/demo-skill",
-                        "Demo Skill",
-                        "Portable multi-file workflow skill",
-                        "Use demo skill for multi-file workflows",
-                        "",
-                        json!({
-                            "format": "skill_bundle",
-                            "files": {
-                                "SKILL.md": "---\nname: Demo Skill\ndescription: Portable multi-file workflow skill\n---\n# Demo Skill\n",
-                                "scripts/run.sh": "#!/usr/bin/env bash\necho ok\n",
-                                "references/guide.md": "# Guide\nRead me.\n"
-                            }
-                        }),
-                        "verified",
-                    ),
-                ),
-                // Colliding base slug `demo-skill`, without SKILL.md, empty description -> falls back to `when_to_use`
-                (
-                    "personal".into(),
-                    make_skill(
-                        "ast_sk_2",
-                        "skill://other/demo-skill",
-                        "Other Demo [Skill]",
-                        "",
-                        "Fallback when_to_use summary",
-                        "",
-                        json!({
-                            "format": "skill_bundle",
-                            "files": {
-                                "guide.md": "# Alternate Entry\n"
-                            }
-                        }),
-                        "verified",
-                    ),
-                ),
-                // Legacy external-only skill (no inline files) with description + source_url
-                (
-                    "personal".into(),
-                    make_skill(
-                        "ast_sk_3",
-                        "skill://external/ext-one",
-                        "External One",
-                        "External skill description",
-                        "",
-                        "file:///opt/skills/ext-one",
-                        json!({}),
-                        "verified",
-                    ),
-                ),
-                // Legacy external-only skill with empty description & empty source_url (covers empty-desc INDEX + fallback branches)
-                (
-                    "personal".into(),
-                    make_skill(
-                        "ast_sk_4",
-                        "skill://external/ext-bare",
-                        "External Bare",
-                        "",
-                        "",
-                        "",
-                        json!({}),
-                        "verified",
-                    ),
-                ),
-                // Disabled skill: excluded by default, included with `include_archived: true`
-                (
-                    "personal".into(),
-                    make_skill(
-                        "ast_sk_5",
-                        "skill://workspace/retired-skill",
-                        "Retired Skill",
-                        "Old workflow",
-                        "",
-                        "",
-                        json!({ "inline_markdown": "# Retired\n" }),
-                        "disabled",
-                    ),
                 ),
             ],
         )
         .unwrap();
 
-    // 1. Default Markdown export: 4 active skills (retired excluded), multi-file unpacked with exec bits + collision suffix
+    // 1. Pre-existing handwritten INDEX.md in an existing Obsidian directory:
+    //    export_vault MUST refuse BEFORE writing any files and leave INDEX.md untouched.
+    let existing_obsidian = TempDir::new().unwrap();
+    fs::write(existing_obsidian.path().join("INDEX.md"), "# Handwritten User Index\n").unwrap();
+    let err_idx = export_vault(&store, existing_obsidian.path(), &VaultExportOptions::default())
+        .unwrap_err();
+    assert!(err_idx.to_string().contains("unmanaged existing file 'INDEX.md'"));
+    assert_eq!(
+        fs::read_to_string(existing_obsidian.path().join("INDEX.md")).unwrap(),
+        "# Handwritten User Index\n"
+    );
+    assert!(!existing_obsidian.path().join("memories").exists());
+    assert!(!existing_obsidian.path().join(VAULT_MANIFEST_FILENAME).exists());
+
+    // 2. Clean v2 export disambiguates case-insensitive filename collisions & records per-file digests
     let out = TempDir::new().unwrap();
     let rep = export_vault(&store, out.path(), &VaultExportOptions::default()).unwrap();
-    assert!(rep.ok);
-    assert_eq!(rep.skills_exported, 4);
-    assert!(out.path().join("skills/demo-skill/guide.md").is_file()); // `skill://other/demo-skill` sorts before `skill://workspace/demo-skill`
-    let collided_hash = &blake3::hash(b"skill://workspace/demo-skill").to_hex()[..8];
-    let ws_skill_dir = out
-        .path()
-        .join(format!("skills/demo-skill-{}", collided_hash));
-    assert!(ws_skill_dir.join("SKILL.md").is_file());
-    assert!(ws_skill_dir.join("references/guide.md").is_file());
-    let run_sh = ws_skill_dir.join("scripts/run.sh");
-    assert!(run_sh.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&run_sh).unwrap().permissions().mode();
-        assert_ne!(mode & 0o111, 0, "exported skill script should preserve executable bit");
-    }
-
-    let ext_one_md = fs::read_to_string(out.path().join("skills/ext-one/SKILL.md")).unwrap();
-    assert!(ext_one_md.contains("External skill description"));
-    assert!(ext_one_md.contains("file:///opt/skills/ext-one"));
-    let ext_bare_md = fs::read_to_string(out.path().join("skills/ext-bare/SKILL.md")).unwrap();
-    assert!(ext_bare_md.contains("# External Bare"));
-    assert!(!ext_bare_md.contains("source_url:"));
-    assert!(!out.path().join("skills/retired-skill/SKILL.md").exists());
-
-    let idx_md = fs::read_to_string(out.path().join("INDEX.md")).unwrap();
-    assert!(idx_md.contains("## Skills"));
-    assert!(idx_md.contains(&format!(
-        "[Demo Skill](./skills/demo-skill-{}/SKILL.md)",
-        collided_hash
-    )));
-    assert!(idx_md.contains("[Other Demo \\[Skill\\]](./skills/demo-skill/guide.md)"));
-    assert!(idx_md.contains("Fallback when_to_use summary"));
-    assert!(idx_md.contains("[External Bare](./skills/ext-bare/SKILL.md)"));
-
-    // 2. Re-importing from full export root skips INDEX.md + workstreams/todos/learnings/timeline,
-    //    restores skills/<slug>/ as portable Chaosfold Skills (using manifest exact URIs & versions),
-    //    and atomically restores RoutesSkill edges!
-    let home_imp = TempDir::new().unwrap();
-    let store_imp = Store::open(home_imp.path()).unwrap();
-    let imp_rep =
-        import_vault(&store_imp, out.path(), &VaultImportOptions::default(), test_actor()).unwrap();
-    assert_eq!(imp_rep.notes_scanned, 1);
-    assert_eq!(imp_rep.skills_created, 3); // demo-skill (3 files), ext-one, ext-bare; guide-only warned
-    assert_eq!(imp_rep.skills_updated, 0);
-    assert_eq!(imp_rep.skills_skipped, 0);
-    assert_eq!(imp_rep.edges_created, 1);
-    assert!(imp_rep.warnings.iter().any(|w| w.contains("does not contain SKILL.md")));
-    assert!(imp_rep.attachments_found.is_empty());
-
-    let router_imp = store_imp.get_memory("personal.skill-router").unwrap().unwrap();
-    assert!(router_imp
-        .edges
-        .iter()
-        .any(|e| e.kind == EdgeKind::RoutesSkill && e.dst_id == "skill://workspace/demo-skill"));
-    let restored_skill = store_imp
-        .get_asset("skill://workspace/demo-skill")
-        .unwrap()
-        .expect("demo-skill restored with exact original URI");
-    assert_eq!(restored_skill.kind, "skill");
-    assert_eq!(restored_skill.current_version, "v2");
-    assert_eq!(
-        restored_skill.descriptor.when_to_use,
-        "Use demo skill for multi-file workflows"
-    );
-    let restored_files =
-        kernel_core::skill_bundle::extract_inline_skill_files(&restored_skill.schema).unwrap();
-    assert_eq!(restored_files.len(), 3);
-    assert!(restored_files.contains_key("scripts/run.sh"));
-    assert!(restored_files.contains_key("references/guide.md"));
-    assert!(store_imp.doctor_verify().unwrap().ok);
-
-    // 2b. Conflict Skip vs Overwrite (unchanged version preserved vs changed version bumped)
-    let skip_rep =
-        import_vault(&store_imp, out.path(), &VaultImportOptions::default(), test_actor()).unwrap();
-    assert_eq!(skip_rep.skills_skipped, 3);
-    assert_eq!(skip_rep.skills_created, 0);
-    assert_eq!(skip_rep.skills_updated, 0);
-
-    let same_ov = import_vault(
-        &store_imp,
-        out.path(),
-        &VaultImportOptions {
-            on_conflict: VaultConflictPolicy::Overwrite,
-            ..VaultImportOptions::default()
-        },
-        test_actor(),
-    )
-    .unwrap();
-    assert_eq!(same_ov.skills_updated, 3);
-    assert_eq!(
-        store_imp
-            .get_asset("skill://workspace/demo-skill")
-            .unwrap()
-            .unwrap()
-            .current_version,
-        "v2"
-    );
-
-    fs::write(
-        ws_skill_dir.join("SKILL.md"),
-        "---\nname: Demo Skill\ndescription: Updated multi-file workflow skill\n---\n# Demo Skill v3\n",
-    )
-    .unwrap();
-    let bumped_ov = import_vault(
-        &store_imp,
-        out.path(),
-        &VaultImportOptions {
-            on_conflict: VaultConflictPolicy::Overwrite,
-            ..VaultImportOptions::default()
-        },
-        test_actor(),
-    )
-    .unwrap();
-    assert_eq!(bumped_ov.skills_updated, 3);
-    assert_eq!(
-        store_imp
-            .get_asset("skill://workspace/demo-skill")
-            .unwrap()
-            .unwrap()
-            .current_version,
-        "v3"
-    );
-
-    // 2c. Standalone vault (no manifest) with standard skills/<slug>/SKILL.md, loose note, exclude, symlinks & secret guard
-    let standalone_dir = TempDir::new().unwrap();
-    fs::create_dir_all(standalone_dir.path().join("skills/my-standalone/scripts")).unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/my-standalone/SKILL.md"),
-        "---\nname: My Standalone\ndescription: Standard agent skill\n---\n# My Standalone\n",
-    )
-    .unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/my-standalone/scripts/helper.sh"),
-        "#!/usr/bin/env bash\necho hi\n",
-    )
-    .unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/loose-note.md"),
-        "# Loose Skill Note\nNot a skill bundle folder.\n",
-    )
-    .unwrap();
-    fs::create_dir_all(standalone_dir.path().join("skills/misc-folder")).unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/misc-folder/note.md"),
-        "# Misc Folder Note\nRegular subfolder under skills without SKILL.md.\n",
-    )
-    .unwrap();
-    fs::create_dir_all(standalone_dir.path().join("skills/excluded-skill")).unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/excluded-skill/SKILL.md"),
-        "---\nname: Excluded\n---\n# Excluded\n",
-    )
-    .unwrap();
-    fs::create_dir_all(standalone_dir.path().join("skills/secret-skill/scripts")).unwrap();
-    let aws_fake = format!("AKIA{}", "IOSFODNN7EXAMPLE");
-    fs::write(
-        standalone_dir.path().join("skills/secret-skill/SKILL.md"),
-        format!("---\nname: Secret Skill\n---\nkey = {}\n", aws_fake),
-    )
-    .unwrap();
-    fs::write(
-        standalone_dir.path().join("skills/secret-skill/scripts/leak.sh"),
-        format!("#!/usr/bin/env bash\necho {}\n", aws_fake),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        let outside = TempDir::new().unwrap();
-        fs::create_dir_all(outside.path().join("ext")).unwrap();
-        std::os::unix::fs::symlink(
-            outside.path().join("ext"),
-            standalone_dir.path().join("skills/escaped-skill"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            standalone_dir.path().join("skills/does-not-exist"),
-            standalone_dir.path().join("skills/dangling-skill"),
-        )
-        .unwrap();
-
-        let home_st = TempDir::new().unwrap();
-        let store_st = Store::open(home_st.path()).unwrap();
-        let st_rep = import_vault(
-            &store_st,
-            standalone_dir.path(),
-            &VaultImportOptions {
-                scope_id: Some("project:standalone".into()),
-                exclude: vec!["skills/excluded-skill".into()],
-                ..VaultImportOptions::default()
-            },
-            test_actor(),
-        )
-        .unwrap();
-        assert_eq!(st_rep.skills_created, 1);
-        assert_eq!(st_rep.notes_scanned, 2); // loose-note.md + misc-folder/note.md imported as memories, skill dirs skipped
-        assert_eq!(st_rep.blocked_secrets.len(), 1);
-        assert!(st_rep.warnings.iter().any(|w| w.contains("escaping vault root")));
-        assert!(st_rep.warnings.iter().any(|w| w.contains("unreadable skill entry")));
-        let st_skill = store_st
-            .get_asset("skill://workspace/my-standalone")
-            .unwrap()
-            .expect("standalone skill imported");
-        assert_eq!(st_skill.scope_id, "project:standalone");
-        assert_eq!(st_skill.current_version, "v1");
-        assert!(store_st.get_asset("skill://workspace/excluded-skill").unwrap().is_none());
-
-        // Mask mode redacts secret inside skill bundle instead of blocking
-        let home_mask = TempDir::new().unwrap();
-        let mut cfg_mask = kernel_core::config::Config::load_or_default(home_mask.path());
-        cfg_mask.redact_mode = RedactMode::Mask;
-        cfg_mask.save(home_mask.path()).unwrap();
-        let store_mask = Store::open(home_mask.path()).unwrap();
-        let mask_rep = import_vault(
-            &store_mask,
-            standalone_dir.path(),
-            &VaultImportOptions {
-                exclude: vec!["skills/excluded-skill".into()],
-                ..VaultImportOptions::default()
-            },
-            test_actor(),
-        )
-        .unwrap();
-        assert_eq!(mask_rep.skills_created, 2);
-        assert!(mask_rep.masked_secrets >= 1);
-        let masked_sk = store_mask
-            .get_asset("skill://workspace/secret-skill")
-            .unwrap()
+    assert_eq!(rep.memories_exported, 3);
+    let man: VaultExportManifest =
+        serde_json::from_str(&fs::read_to_string(out.path().join(VAULT_MANIFEST_FILENAME)).unwrap())
             .unwrap();
-        let masked_files =
-            kernel_core::skill_bundle::extract_inline_skill_files(&masked_sk.schema).unwrap();
-        assert!(!masked_files["SKILL.md"].contains(&aws_fake));
-    }
-
-    // 3. Wikilink + include_archived exports retired skill & wikilink skill entries in INDEX.md
-    let wiki_rep = export_vault(
-        &store,
-        out.path(),
-        &VaultExportOptions {
-            link_style: VaultLinkStyle::Wikilink,
-            include_archived: true,
-            clean: false,
-            ..VaultExportOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(wiki_rep.skills_exported, 5);
-    assert!(out.path().join("skills/retired-skill/SKILL.md").is_file());
-    let idx_wiki = fs::read_to_string(out.path().join("INDEX.md")).unwrap();
-    assert!(idx_wiki.contains("[[skills/retired-skill/SKILL|Retired Skill]]"));
-
-    // 4. `--clean` with `--memories-only` removes all exported skill files tracked in manifest
-    let clean_rep = export_vault(
-        &store,
-        out.path(),
-        &VaultExportOptions {
-            memories_only: true,
-            clean: true,
-            ..VaultExportOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(clean_rep.skills_exported, 0);
-    assert!(clean_rep.files_removed >= 7);
-    assert!(!ws_skill_dir.join("SKILL.md").exists());
-    assert!(!out.path().join("skills/retired-skill/SKILL.md").exists());
-}
-
-#[test]
-fn export_vault_and_markdown_are_unbounded_past_500_rows_and_collision_free() {
-    let home = TempDir::new().unwrap();
-    let store = Store::open(home.path()).unwrap();
-    let mut ops = Vec::new();
-    let ts = "2026-02-12T10:00:00Z".to_string();
-
-    // Two memories whose sanitized filenames collide (`domain:item` and `domain_item` -> `domain_item.md`)
-    for (id, key, title) in [
-        ("mem_col_1", "domain:item", "Colon Item"),
-        ("mem_col_2", "domain_item", "Underscore Item"),
-    ] {
-        ops.push((
-            "personal".to_string(),
-            OpPayload::MemoryUpsert {
-                id: id.into(),
-                key: key.into(),
-                name: key.into(),
-                title: title.into(),
-                layer: "detailed".into(),
-                status: "active".into(),
-                is_init: false,
-                freshness_profile: "conceptual".into(),
-                description: format!("Desc for {key}"),
-                body: format!("Body for {key}"),
-                base_op_id: String::new(),
-                pattern_key: String::new(),
-                component: String::new(),
-                kind: String::new(),
-                stage: String::new(),
-                actionability: String::new(),
-                recurrence_count: 1,
-                last_updated_at: ts.clone(),
-                last_confirmed_at: None,
-                verification_status: "verified".into(),
-                provenance: json!({}),
-            },
-        ));
-    }
-
-    // > 500 todos, learnings, and timeline events to prove exports are unbounded
-    for i in 0..505 {
-        ops.push((
-            "personal".to_string(),
-            OpPayload::TodoUpsert {
-                id: format!("tod_bulk_{i:04}"),
-                workstream_id: None,
-                title: format!("Bulk Todo {i:04}"),
-                description: String::new(),
-                status: "inbox".into(),
-                priority: 2,
-                due_at: None,
-                source: "user".into(),
-                blocker_reason: String::new(),
-                tags: vec![],
-                attachments: vec![],
-                timestamp: ts.clone(),
-            },
-        ));
-        ops.push((
-            "personal".to_string(),
-            OpPayload::LearningCapture {
-                id: format!("lrn_bulk_{i:04}"),
-                external_dl_id: None,
-                timestamp: ts.clone(),
-                source_workstream_id: None,
-                source_slug: String::new(),
-                source_sections: String::new(),
-                learning_type: "observation".into(),
-                pattern_key: String::new(),
-                summary: format!("Bulk Learning {i:04}"),
-                details: String::new(),
-                why_reusable: String::new(),
-                suggested_targets: vec![],
-                related_files: vec![],
-                see_also: String::new(),
-                status: "inbox".into(),
-                promoted_memory_ids: vec![],
-            },
-        ));
-        ops.push((
-            "personal".to_string(),
-            OpPayload::TimelineAppend {
-                id: format!("tml_bulk_{i:04}"),
-                timestamp: ts.clone(),
-                workstream_id: None,
-                todo_id: None,
-                kind: "note".into(),
-                summary: format!("Bulk Timeline {i:04}"),
-                details: String::new(),
-                files: vec![],
-                commit_sha: String::new(),
-                metadata: json!({}),
-            },
-        ));
-    }
-    store.commit_scoped_ops(test_actor(), ops).unwrap();
-
-    // 1. export_vault exports all 505 todos/learnings/timeline AND distinct files for colliding memories
-    let vault_dir = TempDir::new().unwrap();
-    let vrep = export_vault(&store, vault_dir.path(), &VaultExportOptions::default()).unwrap();
-    assert_eq!(vrep.memories_exported, 2);
-    assert_eq!(vrep.todos_exported, 505);
-    assert_eq!(vrep.learnings_exported, 505);
-    let mem_files: Vec<_> = fs::read_dir(vault_dir.path().join("memories"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+    assert_eq!(man.format_version, VAULT_MANIFEST_FORMAT_VERSION);
+    assert_eq!(man.space, "default");
+    assert_eq!(man.file_digests.len(), rep.files_written);
+    // All 3 memories exist under distinct case-folded paths (even Personal.Alpha vs personal.alpha)
+    let lower_mem_paths: std::collections::BTreeSet<String> = man
+        .files
+        .iter()
+        .filter(|p| p.starts_with("memories/"))
+        .map(|p| p.to_ascii_lowercase())
         .collect();
-    assert_eq!(mem_files.len(), 2, "colliding keys must produce 2 distinct files: {mem_files:?}");
-    let todo_md = fs::read_to_string(vault_dir.path().join("todos/todos.md")).unwrap();
-    assert!(todo_md.contains("Bulk Todo 0000"));
-    assert!(todo_md.contains("Bulk Todo 0504"));
-    let lrn_md = fs::read_to_string(vault_dir.path().join("learnings/all-learnings.md")).unwrap();
-    assert!(lrn_md.contains("Bulk Learning 0000"));
-    assert!(lrn_md.contains("Bulk Learning 0504"));
-    let tl_md = fs::read_to_string(vault_dir.path().join("timeline/timeline.md")).unwrap();
-    assert!(tl_md.contains("Bulk Timeline 0000"));
-    assert!(tl_md.contains("Bulk Timeline 0504"));
+    assert_eq!(lower_mem_paths.len(), 3);
 
-    // 2. export_markdown is also unbounded past 500 rows
-    let md_dir = TempDir::new().unwrap();
-    let mcount = kernel_store::export::export_markdown(&store, md_dir.path()).unwrap();
-    assert!(mcount >= 4);
-    let md_todo = fs::read_to_string(md_dir.path().join("todos/todos.md")).unwrap();
-    assert!(md_todo.contains("Bulk Todo 0000"));
-    assert!(md_todo.contains("Bulk Todo 0504"));
-    let md_lrn = fs::read_to_string(md_dir.path().join("learnings/all-learnings.md")).unwrap();
-    assert!(md_lrn.contains("Bulk Learning 0000"));
-    assert!(md_lrn.contains("Bulk Learning 0504"));
-    let md_tl = fs::read_to_string(md_dir.path().join("timeline/timeline.md")).unwrap();
-    assert!(md_tl.contains("Bulk Timeline 0000"));
-    assert!(md_tl.contains("Bulk Timeline 0504"));
+    // 3. Modifying a managed file blocks overwrite AND is preserved during narrowed --clean!
+    let stale_rel = "memories/beta.stale.md";
+    fs::write(out.path().join(stale_rel), "# User Edited After Export\n").unwrap();
+    let err_mod = export_vault(&store, out.path(), &VaultExportOptions::default()).unwrap_err();
+    assert!(err_mod.to_string().contains("modified externally"));
+    assert_eq!(
+        fs::read_to_string(out.path().join(stale_rel)).unwrap(),
+        "# User Edited After Export\n"
+    );
+
+    // Narrowed --clean exporting only project:beta removes unmodified personal.alpha-* while preserving user-modified beta.stale?
+    // Even better: narrow to `project:beta` would try to write beta.stale.md; narrow to `personal` with a distinct non-colliding scope:
+    let clean_dir = TempDir::new().unwrap();
+    let home_clean = TempDir::new().unwrap();
+    let store_clean = Store::open(home_clean.path()).unwrap();
+    store_clean
+        .commit_scoped_ops(
+            test_actor(),
+            vec![
+                (
+                    "personal".into(),
+                    OpPayload::MemoryUpsert {
+                        id: "mem_c1".into(),
+                        key: "personal.keep".into(),
+                        name: "personal-keep".into(),
+                        title: "Keep".into(),
+                        description: "Keep".into(),
+                        body: "Keep".into(),
+                        layer: "detailed".into(),
+                        status: "active".into(),
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
+                        pattern_key: String::new(),
+                        component: String::new(),
+                        kind: String::new(),
+                        stage: String::new(),
+                        actionability: String::new(),
+                        verification_status: "verified".into(),
+                        last_confirmed_at: None,
+                        provenance: json!({}),
+                        base_op_id: String::new(),
+                        causality: None,
+                        recurrence_count: 1,
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
+                    },
+                ),
+                (
+                    "project:beta".into(),
+                    OpPayload::MemoryUpsert {
+                        id: "mem_c2".into(),
+                        key: "beta.unmodified".into(),
+                        name: "beta-unmodified".into(),
+                        title: "Unmodified".into(),
+                        description: "Unmodified".into(),
+                        body: "Unmodified".into(),
+                        layer: "detailed".into(),
+                        status: "active".into(),
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
+                        pattern_key: String::new(),
+                        component: String::new(),
+                        kind: String::new(),
+                        stage: String::new(),
+                        actionability: String::new(),
+                        verification_status: "verified".into(),
+                        last_confirmed_at: None,
+                        provenance: json!({}),
+                        base_op_id: String::new(),
+                        causality: None,
+                        recurrence_count: 1,
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
+                    },
+                ),
+                (
+                    "project:beta".into(),
+                    OpPayload::MemoryUpsert {
+                        id: "mem_c3".into(),
+                        key: "beta.edited".into(),
+                        name: "beta-edited".into(),
+                        title: "Edited".into(),
+                        description: "Edited".into(),
+                        body: "Edited".into(),
+                        layer: "detailed".into(),
+                        status: "active".into(),
+                        is_init: false,
+                        freshness_profile: "conceptual".into(),
+                        pattern_key: String::new(),
+                        component: String::new(),
+                        kind: String::new(),
+                        stage: String::new(),
+                        actionability: String::new(),
+                        verification_status: "verified".into(),
+                        last_confirmed_at: None,
+                        provenance: json!({}),
+                        base_op_id: String::new(),
+                        causality: None,
+                        recurrence_count: 1,
+                        last_updated_at: "2026-04-02T10:00:00Z".into(),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    export_vault(&store_clean, clean_dir.path(), &VaultExportOptions::default()).unwrap();
+    fs::write(
+        clean_dir.path().join("memories/beta.edited.md"),
+        "# User Edited Stale File\n",
+    )
+    .unwrap();
+    let clean_personal = VaultExportOptions {
+        scope: "personal".into(),
+        memories_only: true,
+        clean: true,
+        ..VaultExportOptions::default()
+    };
+    let clean_rep = export_vault(&store_clean, clean_dir.path(), &clean_personal).unwrap();
+    assert_eq!(clean_rep.memories_exported, 1);
+    assert_eq!(clean_rep.files_removed, 1); // beta.unmodified.md removed, beta.edited.md preserved!
+    assert!(!clean_dir.path().join("memories/beta.unmodified.md").exists());
+    assert_eq!(
+        fs::read_to_string(clean_dir.path().join("memories/beta.edited.md")).unwrap(),
+        "# User Edited Stale File\n"
+    );
+
+    // 4. Legacy v1 manifest (no file_digests) MUST NOT authorize overwriting or deleting existing files
+    let v1_dir = TempDir::new().unwrap();
+    export_vault(&store, v1_dir.path(), &VaultExportOptions::default()).unwrap();
+    let mut v1_man: VaultExportManifest =
+        serde_json::from_str(&fs::read_to_string(v1_dir.path().join(VAULT_MANIFEST_FILENAME)).unwrap())
+            .unwrap();
+    v1_man.format_version = 1;
+    v1_man.file_digests.clear();
+    fs::write(
+        v1_dir.path().join(VAULT_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&v1_man).unwrap(),
+    )
+    .unwrap();
+    let err_v1 = export_vault(&store, v1_dir.path(), &VaultExportOptions::default()).unwrap_err();
+    assert!(err_v1.to_string().contains("no trusted digest"));
+
+    // 5. Cross-space export refuses to overwrite directory owned by another space
+    let cross_dir = TempDir::new().unwrap();
+    export_vault(&store, cross_dir.path(), &VaultExportOptions::default()).unwrap();
+    let mut other_man: VaultExportManifest = serde_json::from_str(
+        &fs::read_to_string(cross_dir.path().join(VAULT_MANIFEST_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    other_man.space = "other-space".into();
+    fs::write(
+        cross_dir.path().join(VAULT_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&other_man).unwrap(),
+    )
+    .unwrap();
+    let err_space = export_vault(&store, cross_dir.path(), &VaultExportOptions::default()).unwrap_err();
+    assert!(err_space.to_string().contains("belongs to space 'other-space'"));
+
+    // 6. Symlink output dir and symlink target file are rejected fail-closed
+    #[cfg(unix)]
+    {
+        let sym_root = TempDir::new().unwrap();
+        let real_target = sym_root.path().join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_out = sym_root.path().join("sym_out");
+        std::os::unix::fs::symlink(&real_target, &sym_out).unwrap();
+        let err_sym_dir = export_vault(&store, &sym_out, &VaultExportOptions::default()).unwrap_err();
+        assert!(err_sym_dir.to_string().contains("symlink"));
+
+        let sym_file_dir = TempDir::new().unwrap();
+        let secret = sym_root.path().join("outside.md");
+        fs::write(&secret, "sensitive").unwrap();
+        std::os::unix::fs::symlink(&secret, sym_file_dir.path().join("INDEX.md")).unwrap();
+        let err_sym_file =
+            export_vault(&store, sym_file_dir.path(), &VaultExportOptions::default()).unwrap_err();
+        assert!(err_sym_file.to_string().contains("symlink"));
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "sensitive");
+
+        let sym_parent_dir = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(&real_target, sym_parent_dir.path().join("memories")).unwrap();
+        let err_sym_parent =
+            export_vault(&store, sym_parent_dir.path(), &VaultExportOptions::default()).unwrap_err();
+        assert!(err_sym_parent.to_string().contains("symlink"));
+    }
+
+    // 7. Non-clean narrowed export carries forward unmodified managed digests (so subsequent full export succeeds)
+    let carry_dir = TempDir::new().unwrap();
+    export_vault(&store_clean, carry_dir.path(), &VaultExportOptions::default()).unwrap();
+    let narrow_no_clean = VaultExportOptions {
+        scope: "personal".into(),
+        memories_only: true,
+        clean: false,
+        ..VaultExportOptions::default()
+    };
+    let carry_rep = export_vault(&store_clean, carry_dir.path(), &narrow_no_clean).unwrap();
+    assert_eq!(carry_rep.files_removed, 0);
+    let carry_man: VaultExportManifest = serde_json::from_str(
+        &fs::read_to_string(carry_dir.path().join(VAULT_MANIFEST_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    assert!(carry_man.file_digests.contains_key("memories/beta.unmodified.md"));
+    export_vault(&store_clean, carry_dir.path(), &VaultExportOptions::default()).unwrap();
+
+    // 8. Structural path hazards, unsupported manifest versions, and mismatched opts.space fail closed
+    let hazard_root = TempDir::new().unwrap();
+    let file_as_out = hazard_root.path().join("file_not_dir");
+    fs::write(&file_as_out, "x").unwrap();
+    assert!(export_vault(&store, &file_as_out, &VaultExportOptions::default()).is_err());
+
+    let dir_as_man = hazard_root.path().join("dir_as_man");
+    fs::create_dir_all(dir_as_man.join(VAULT_MANIFEST_FILENAME)).unwrap();
+    assert!(export_vault(&store, &dir_as_man, &VaultExportOptions::default()).is_err());
+
+    let file_as_parent = hazard_root.path().join("file_as_parent");
+    fs::create_dir_all(&file_as_parent).unwrap();
+    fs::write(file_as_parent.join("memories"), "blocker").unwrap();
+    assert!(export_vault(&store, &file_as_parent, &VaultExportOptions::default()).is_err());
+
+    let dir_as_target = hazard_root.path().join("dir_as_target");
+    fs::create_dir_all(dir_as_target.join("INDEX.md")).unwrap();
+    assert!(export_vault(&store, &dir_as_target, &VaultExportOptions::default()).is_err());
+
+    for bad_ver in [0u32, VAULT_MANIFEST_FORMAT_VERSION + 5] {
+        let bad_ver_dir = hazard_root.path().join(format!("bad_ver_{bad_ver}"));
+        fs::create_dir_all(&bad_ver_dir).unwrap();
+        let bad_man = VaultExportManifest {
+            format_version: bad_ver,
+            space: "default".into(),
+            exported_at: "2026-04-02T10:00:00Z".into(),
+            link_style: "markdown".into(),
+            files: vec![],
+            file_digests: std::collections::BTreeMap::new(),
+            skills: vec![],
+        };
+        fs::write(
+            bad_ver_dir.join(VAULT_MANIFEST_FILENAME),
+            serde_json::to_string(&bad_man).unwrap(),
+        )
+        .unwrap();
+        assert!(export_vault(&store, &bad_ver_dir, &VaultExportOptions::default()).is_err());
+    }
+
+    let bad_space_opts = VaultExportOptions {
+        space: "other-space".into(),
+        ..VaultExportOptions::default()
+    };
+    assert!(export_vault(&store, &hazard_root.path().join("mismatch"), &bad_space_opts).is_err());
 }
+

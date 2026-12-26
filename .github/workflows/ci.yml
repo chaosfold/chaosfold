@@ -5,48 +5,179 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    name: Build & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-15]
+  verify-linux:
+    name: Full Gates (ubuntu-22.04)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust
+      - name: Setup Rust (with llvm-tools)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, llvm-tools-preview
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup Node.js
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 
-      - name: Canonical Fixture, Generic Hygiene & Installer Shell Check
-        run: |
-          node scripts/check-fixtures.mjs
-          sh -n scripts/install.sh
-
-      - name: Web UI 100% V8 Coverage & Production Build
+      - name: Web UI Tiered V8 Coverage & Production Build
         working-directory: web-ui
         run: |
           npm ci
           npm run test:cov
           npm run build
 
-      - name: Rust Workspace Tests
+      - name: Canonical Fixture, Architecture Policy, Arch-Guard, Shell & Structural Ratchet
+        run: |
+          node scripts/check-fixtures.mjs
+          node scripts/check-architecture-policy.mjs --self-test
+          node scripts/check-architecture-policy.mjs
+          python3 scripts/check-rust-coverage.py --self-test
+          node scripts/arch-guard.mjs --self-test
+          node scripts/arch-guard.mjs check-map
+          sh -n scripts/install.sh
+          CLIPPY_JSON="$(mktemp)"
+          trap 'rm -f "$CLIPPY_JSON"' EXIT
+          node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
+          node scripts/arch-guard.mjs check --clippy-json "$CLIPPY_JSON"
+
+      - name: Rust Tiered LLVM Coverage & Workspace Tests
+        run: |
+          COV_PROF_DIR="$(mktemp -d)"
+          trap 'rm -rf "$COV_PROF_DIR"' EXIT
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+          LLVM_BIN_DIR="$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin"
+          KERNEL_REQUIRE_EMBEDDED_UI=1 \
+            RUSTFLAGS="-C instrument-coverage" \
+            LLVM_PROFILE_FILE="$COV_PROF_DIR/build-%p-%m.profraw" \
+            cargo test --workspace --no-run --message-format=json > "$COV_PROF_DIR/build.jsonl"
+          rm -f "$COV_PROF_DIR"/build-*.profraw
+          KERNEL_REQUIRE_EMBEDDED_UI=1 \
+            RUSTFLAGS="-C instrument-coverage" \
+            LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%p-%m.profraw" \
+            cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
+          python3 - "$COV_PROF_DIR/build.jsonl" "$COV_PROF_DIR/objects.txt" <<'PY'
+          import json, os, sys
+          seen, objs = set(), []
+          for line in open(sys.argv[1], encoding="utf-8"):
+              line = line.strip()
+              if not line.startswith("{"): continue
+              try: msg = json.loads(line)
+              except Exception: continue
+              exe = msg.get("executable") if msg.get("reason") == "compiler-artifact" else None
+              if exe and os.path.isfile(exe) and exe not in seen:
+                  seen.add(exe); objs.append(exe)
+          open(sys.argv[2], "w", encoding="utf-8").write("\n".join(objs) + "\n")
+          PY
+          "$LLVM_BIN_DIR/llvm-profdata" merge -sparse "$COV_PROF_DIR"/run-*.profraw -o "$COV_PROF_DIR/merged.profdata"
+          OBJ_ARGS=()
+          while IFS= read -r obj; do
+            [ -n "$obj" ] || continue
+            if [ "${#OBJ_ARGS[@]}" -eq 0 ]; then OBJ_ARGS+=("$obj"); else OBJ_ARGS+=("-object" "$obj"); fi
+          done < "$COV_PROF_DIR/objects.txt"
+          SRC_ROOT_ARGS=()
+          while IFS= read -r src_rel; do
+            [ -n "$src_rel" ] || continue
+            SRC_ROOT_ARGS+=("$PWD/$src_rel")
+          done < <(node scripts/workspace-inventory.mjs --src-roots)
+          "$LLVM_BIN_DIR/llvm-cov" export \
+            --summary-only \
+            --instr-profile="$COV_PROF_DIR/merged.profdata" \
+            --ignore-filename-regex='(\.cargo|/rustc/|/tests/|/target/|_tests\.rs$|/tests\.rs$)' \
+            "${OBJ_ARGS[@]}" "${SRC_ROOT_ARGS[@]}" > "$COV_PROF_DIR/summary.json"
+          python3 scripts/check-rust-coverage.py "$COV_PROF_DIR/summary.json" "$PWD" scripts/coverage-policy.json
+
+      - name: Real-Browser Chrome E2E & Embedded-UI Smoke
+        run: |
+          KERNEL_REQUIRE_EMBEDDED_UI=1 cargo build -p kernel-cli --bin chaosfold
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROME_BIN"
+          CHROME_BIN="$CHROME_BIN" CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/browser-smoke.mjs
+          CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
+
+  verify-macos:
+    name: Platform Compatibility (macos-15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (with clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Build Embedded Web UI
+        working-directory: web-ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Rust Workspace Tests, Platform Arch-Guard & Embedded-UI Check
         env:
           KERNEL_REQUIRE_EMBEDDED_UI: "1"
-        run: cargo test --workspace
+        run: |
+          node scripts/arch-guard.mjs --self-test
+          node scripts/arch-guard.mjs check-map
+          CLIPPY_JSON="$(mktemp)"
+          trap 'rm -f "$CLIPPY_JSON"' EXIT
+          node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
+          node scripts/arch-guard.mjs check --clippy-json "$CLIPPY_JSON"
+          cargo test --workspace
+          cargo build -p kernel-cli --bin chaosfold
+          CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
+
+  supply-chain:
+    name: Supply-Chain Security (cargo-deny & npm audit)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust Dependency Advisories, Licenses & Sources (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features --locked
+          command-arguments: advisories licenses sources
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+
+      - name: Web UI Production Dependency Audit (npm audit)
+        working-directory: web-ui
+        run: npm audit --omit=dev --audit-level=high

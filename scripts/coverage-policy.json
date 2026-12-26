@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "description": "Authoritative tiered test coverage policy for Chaosfold (Rust LLVM + Web UI Vitest V8).",
+  "rust": {
+    "critical_100_prefixes": [
+      "crates/core/src/redact",
+      "crates/store/src/replay_guard",
+      "crates/sync/src/crypto",
+      "crates/daemon/src/security"
+    ],
+    "crate_floors": {
+      "core": { "lines": 98.0, "functions": 98.0 },
+      "remote": { "lines": 95.0, "functions": 95.0 },
+      "store": { "lines": 98.0, "functions": 98.0 },
+      "sync": { "lines": 98.0, "functions": 98.0 },
+      "daemon": { "lines": 90.0, "functions": 90.0 },
+      "cli": { "lines": 90.0, "functions": 90.0 },
+      "search": { "lines": 90.0, "functions": 90.0 },
+      "data": { "lines": 90.0, "functions": 90.0 },
+      "app": { "lines": 90.0, "functions": 90.0 },
+      "hooks": { "lines": 90.0, "functions": 90.0 },
+      "uds": { "lines": 90.0, "functions": 90.0 },
+      "chaosfold-arch-check": { "lines": 90.0, "functions": 90.0 }
+    }
+  },
+  "web_ui": {
+    "lines": 85,
+    "statements": 85,
+    "functions": 85,
+    "branches": 80
+  }
+}

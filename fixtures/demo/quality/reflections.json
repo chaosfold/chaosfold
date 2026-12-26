@@ -1,0 +1,44 @@
+[
+  {
+    "id": "refp_demo_pool_guard",
+    "kind": "update_memory",
+    "status": "pending",
+    "title": "Tighten Postgres pool ceiling from 32 to 24 connections in checkout.pool-sizing-formula",
+    "rationale": "Wave 2 soak profiling (`lrn_demo_pool_cap`) confirmed LWLock contention starts above 24 connections per pod under 2x peak load.",
+    "target_memory_key": "checkout.pool-sizing-formula",
+    "payload": {
+      "key": "checkout.pool-sizing-formula",
+      "proposed_description": "Cap per-pod primary Postgres pool at 16..24 connections with a 400ms acquire timeout to prevent LWLock contention.",
+      "source_learning": "lrn_demo_pool_cap"
+    },
+    "source_trace_ids": [
+      "trc_demo_1"
+    ],
+    "source_learning_ids": [
+      "lrn_demo_pool_cap"
+    ],
+    "day_offset": 0
+  },
+  {
+    "id": "refp_demo_caution_pin",
+    "kind": "promote_learning",
+    "status": "applied",
+    "title": "Promote Redis lock TTL >= 12s invariant and link to failover split-brain guardrail",
+    "rationale": "Recurred across two staging incidents; consolidated into checkout.caching router with explicit cross-link.",
+    "target_memory_key": "checkout.redis-lock-ttl",
+    "payload": {
+      "key": "checkout.redis-lock-ttl",
+      "parent": "checkout.caching",
+      "related": [
+        "checkout.failover-split-brain"
+      ]
+    },
+    "source_trace_ids": [
+      "trc_demo_2"
+    ],
+    "source_learning_ids": [
+      "lrn_demo_redis_ttl"
+    ],
+    "day_offset": 1
+  }
+]

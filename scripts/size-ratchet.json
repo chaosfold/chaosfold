@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "limits": {
+    "rust_prod_file_warn": 600,
+    "rust_prod_file_max": 1000,
+    "web_prod_file_max": 600,
+    "test_file_warn": 800,
+    "rust_fn": 70,
+    "ts_fn": 70,
+    "tsx_fn": 150
+  },
+  "declarative_allowlist": {
+    "files": {},
+    "rust_functions": {},
+    "ts_functions": {}
+  },
+  "ratchet": {
+    "files": {},
+    "rust_functions": {},
+    "ts_functions": {},
+    "allow_escapes": {}
+  }
+}

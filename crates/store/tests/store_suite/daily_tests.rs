@@ -243,6 +243,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
                     verification_status: "verified".into(),
                     provenance: json!({}),
                     base_op_id: String::new(),
+                    causality: None,
                     last_updated_at: wed_midday_ts.into(),
                     last_confirmed_at: None,
                 },
@@ -266,6 +267,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
                     verification_status: "verified".into(),
                     provenance: json!({ "imported_from": "/old/mem.md" }),
                     base_op_id: String::new(),
+                    causality: None,
                     last_updated_at: wed_midday_ts.into(),
                     last_confirmed_at: None,
                 },
@@ -434,6 +436,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
                     verification_status: "verified".into(),
                     provenance: json!({}),
                     base_op_id: String::new(),
+                    causality: None,
                     last_updated_at: tue_ts.into(),
                     last_confirmed_at: None,
                 },
@@ -496,15 +499,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
     )
     .unwrap();
     store
-        .ingest_transcript_file(
-            &t1,
-            "antigravity",
-            Some("conv_wed_1"),
-            Some(&ws_id),
-            "/workspace/app",
-            "/workspace/app",
-            ActorRef::default(),
-        )
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput { source_path: &t1, host_hint: "antigravity", session_id_override: Some("conv_wed_1"), workstream_id: Some(&ws_id), cwd: "/workspace/app", repo_root: "/workspace/app", actor: ActorRef::default() })
         .unwrap();
 
     let t2 = dir.path().join("wed-span.jsonl");
@@ -519,15 +514,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
     )
     .unwrap();
     store
-        .ingest_transcript_file(
-            &t2,
-            "generic",
-            Some("conv_span_2"),
-            None,
-            "/workspace/other",
-            "/workspace/other",
-            ActorRef::default(),
-        )
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput { source_path: &t2, host_hint: "generic", session_id_override: Some("conv_span_2"), workstream_id: None, cwd: "/workspace/other", repo_root: "/workspace/other", actor: ActorRef::default() })
         .unwrap();
 
     // Tuesday-only session with malformed first_ts (exercises first_ld fallback + date-range skip)
@@ -542,15 +529,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
     )
     .unwrap();
     store
-        .ingest_transcript_file(
-            &t3,
-            "generic",
-            Some("conv_tue_only"),
-            None,
-            "/workspace/tue",
-            "/workspace/tue",
-            ActorRef::default(),
-        )
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput { source_path: &t3, host_hint: "generic", session_id_override: Some("conv_tue_only"), workstream_id: None, cwd: "/workspace/tue", repo_root: "/workspace/tue", actor: ActorRef::default() })
         .unwrap();
 
     // Invalid date bounds error paths on daily_rollup / daily_detail
@@ -649,6 +628,7 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
             verification_status: "verified".into(),
             provenance: json!({ "imported_from": "/old.md" }),
             base_op_id: String::new(),
+            causality: None,
             last_updated_at: "2026-01-14T05:00:00Z".into(),
             last_confirmed_at: None,
         }],
@@ -672,4 +652,110 @@ fn daily_rollup_detail_notes_imported_filter_tz_and_doctor_golden_invariant() {
     let report = store.doctor_verify().unwrap();
     assert!(report.ok, "doctor failed: {:?}", report.count_mismatches);
     assert_eq!(report.live_counts.get("daily_notes"), Some(&2));
+}
+
+#[test]
+fn identical_hlc_daily_note_upserts_are_strictly_commutative_across_oplog_and_snapshot_merge() {
+    use kernel_core::hlc::Hlc;
+    use kernel_core::ops::OpEnvelope;
+    use kernel_store::replay_guard::diff_control_plane_state;
+    use kernel_store::SnapshotManager;
+    use std::collections::BTreeMap;
+
+    let hlc = Hlc::new(1_770_000_000_000, 7, "rep_same");
+    let mk_daily = |op_id: &str, scope: &str, headline: &str, summary: &str, ts: &str| OpEnvelope {
+        op_id: op_id.into(),
+        schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+        hlc: hlc.clone(),
+        replica_id: "rep_same".into(),
+        scope_id: scope.into(),
+        actor: ActorRef::default(),
+        payload: OpPayload::DailyNoteUpsert {
+            date: "2026-02-14".into(),
+            headline: headline.into(),
+            summary: summary.into(),
+            user_notes: String::new(),
+            highlights: vec![],
+            tags: vec![],
+            timestamp: ts.into(),
+        },
+    };
+
+    // Case (a): identical HLC, different body (tie-broken by revision)
+    // Case (b): identical HLC + body, different updated_at (tie-broken by updated_at)
+    // Case (c): identical HLC + body + updated_at, different raw_scope_id (tie-broken by raw_scope_id)
+    let cases = [
+        (
+            "diff-body",
+            mk_daily("op_a1", "personal", "Alpha", "Body Alpha", "2026-02-14T10:00:00Z"),
+            mk_daily("op_b1", "personal", "Beta", "Body Beta", "2026-02-14T10:00:00Z"),
+        ),
+        (
+            "diff-updated-at",
+            mk_daily("op_a2", "personal", "Same", "Same Body", "2026-02-14T10:00:00Z"),
+            mk_daily("op_b2", "personal", "Same", "Same Body", "2026-02-14T10:05:00Z"),
+        ),
+        (
+            "diff-raw-scope",
+            mk_daily("op_a3", "project:alpha", "Same", "Same Body", "2026-02-14T10:00:00Z"),
+            mk_daily("op_b3", "project:zeta", "Same", "Same Body", "2026-02-14T10:00:00Z"),
+        ),
+    ];
+
+    for (label, op_a, op_b) in cases {
+        let ab = crate::convergence_harness::replay_ops_one_per_tx(
+            &[op_a.clone(), op_b.clone()],
+            None,
+        );
+        let ba = crate::convergence_harness::replay_ops_one_per_tx(
+            &[op_b.clone(), op_a.clone()],
+            None,
+        );
+        let op_diffs = diff_control_plane_state(&ab, &ba, false).unwrap();
+        assert!(op_diffs.is_empty(), "[{label}] incremental AB != BA: {op_diffs:#?}");
+
+        // Snapshot merge commutativity: merge(snap(A), snap(B)) == merge(snap(B), snap(A)) == AB
+        let snap_dir = tempdir().unwrap();
+        let conn_a = crate::convergence_harness::replay_ops_one_per_tx(&[op_a], None);
+        let conn_b = crate::convergence_harness::replay_ops_one_per_tx(&[op_b], None);
+        let snap_a = SnapshotManager::write_staged_local_snapshot(
+            &conn_a,
+            snap_dir.path(),
+            BTreeMap::new(),
+            std::collections::BTreeSet::new(),
+            None,
+            64 * 1024,
+        )
+        .unwrap();
+        let snap_b = SnapshotManager::write_staged_local_snapshot(
+            &conn_b,
+            snap_dir.path(),
+            BTreeMap::new(),
+            std::collections::BTreeSet::new(),
+            None,
+            64 * 1024,
+        )
+        .unwrap();
+
+        let merge = |first: &kernel_store::SnapshotManifest,
+                     second: &kernel_store::SnapshotManifest| {
+            let mut c = rusqlite::Connection::open_in_memory().unwrap();
+            kernel_store::schema::configure_and_init(&c).unwrap();
+            let tx = c.transaction().unwrap();
+            SnapshotManager::restore_snapshot_in_tx(&tx, snap_dir.path(), None, first).unwrap();
+            SnapshotManager::merge_snapshot_in_tx(&tx, snap_dir.path(), None, second).unwrap();
+            tx.commit().unwrap();
+            c
+        };
+        let m_ab = merge(&snap_a, &snap_b);
+        let m_ba = merge(&snap_b, &snap_a);
+        assert!(
+            diff_control_plane_state(&m_ab, &m_ba, false).unwrap().is_empty(),
+            "[{label}] snapshot merge(A,B) != merge(B,A)"
+        );
+        assert!(
+            diff_control_plane_state(&ab, &m_ab, false).unwrap().is_empty(),
+            "[{label}] incremental replay != snapshot merge"
+        );
+    }
 }

@@ -138,6 +138,97 @@ impl UdsClient {
         .await
     }
 
+    fn spawn_daemon_if_needed(
+        &self,
+        daemon_exe: &Path,
+        run_dir: &Path,
+    ) -> Result<Option<std::process::Child>> {
+        if is_instance_lock_held(run_dir) {
+            return Ok(None);
+        }
+        let mut cmd = Command::new(daemon_exe);
+        cmd.arg("serve")
+            .arg("--home")
+            .arg(&self.home)
+            .stdin(Stdio::null());
+        if let Some((out_f, err_f)) = open_daemon_log_files(&self.home) {
+            cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn daemon binary {:?}", daemon_exe))?;
+        Ok(Some(child))
+    }
+
+    async fn wait_for_daemon_healthy(
+        &self,
+        daemon_exe: &Path,
+        run_dir: &Path,
+        mut spawned: Option<std::process::Child>,
+        total_timeout: Duration,
+        base_delay: Duration,
+        expected_version: &str,
+        expected_sha: &str,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + total_timeout;
+        let mut attempt = 0u64;
+        let mut last_stale_version: Option<String> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step_ms = base_delay
+                .as_millis()
+                .saturating_add((attempt * 25) as u128)
+                .min(250) as u64;
+            let sleep_dur =
+                Duration::from_millis(step_ms).min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_dur).await;
+            attempt += 1;
+            if let Some(val) = self.healthz_json_once(1500).await {
+                if !is_daemon_version_stale(&val, expected_version, expected_sha) {
+                    return Ok(());
+                }
+                last_stale_version = Some(format!(
+                    "version={:?}, git_sha={:?}",
+                    val.get("version").and_then(Value::as_str),
+                    val.get("git_sha").and_then(Value::as_str)
+                ));
+            }
+            if let Some(child) = spawned.as_mut() {
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    if !exit_status.success() && !is_instance_lock_held(run_dir) {
+                        return Err(anyhow!(
+                            "daemon {:?} exited with {} before becoming healthy on {:?}",
+                            daemon_exe,
+                            exit_status,
+                            self.sock_path
+                        ));
+                    }
+                    spawned = None;
+                }
+            }
+        }
+        if let Some(stale) = last_stale_version {
+            return Err(anyhow!(
+                "timed out waiting for replacement daemon {:?} ({}/{}) on {:?}; still observing stale {}",
+                daemon_exe,
+                expected_version,
+                expected_sha,
+                self.sock_path,
+                stale
+            ));
+        }
+        Err(anyhow!(
+            "timed out waiting for daemon {:?} to become healthy on {:?}",
+            daemon_exe,
+            self.sock_path
+        ))
+    }
+
     pub(crate) async fn ensure_daemon_running_with_expected(
         &self,
         daemon_exe: &Path,
@@ -155,12 +246,12 @@ impl UdsClient {
         let run_dir = self.home.join("run");
         std::fs::create_dir_all(&run_dir)?;
         let lock_path = run_dir.join("daemon.lock");
-        let open_lock_res = OpenOptions::new()
+        let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
-            .open(&lock_path);
-        let lock_file = open_lock_res.context("open daemon.lock")?;
+            .open(&lock_path)
+            .context("open daemon.lock")?;
         lock_file
             .lock_exclusive()
             .context("acquire flock on daemon.lock")?;
@@ -171,74 +262,44 @@ impl UdsClient {
                 let _ = lock_file.unlock();
                 return Ok(());
             }
-            if !stop_running_daemon(&self.home) || is_instance_lock_held(&run_dir) {
-                let _ = lock_file.unlock();
-                return Ok(());
+            let stop_home = self.home.clone();
+            let stop_timeout = total_timeout.min(Duration::from_secs(10));
+            let stop_res = tokio::task::spawn_blocking(move || {
+                stop_running_daemon_with_timeout(&stop_home, stop_timeout)
+            })
+            .await
+            .map_err(|e| anyhow!("daemon shutdown task failed: {e}"))?;
+            match stop_res {
+                Ok(true) if !is_instance_lock_held(&run_dir) => {}
+                Ok(_) => {
+                    let _ = lock_file.unlock();
+                    return Err(anyhow!(
+                        "failed to stop stale daemon for {} (instance lock still held or UDS shutdown did not complete)",
+                        self.home.display()
+                    ));
+                }
+                Err(err) => {
+                    let _ = lock_file.unlock();
+                    return Err(err.context("failed to stop stale daemon before hot-restart"));
+                }
             }
             let _ = std::fs::remove_file(&self.sock_path);
         }
 
-        // Only spawn a new daemon if no live daemon process currently holds `daemon.instance.lock`
-        let mut spawned = if !is_instance_lock_held(&run_dir) {
-            let mut cmd = Command::new(daemon_exe);
-            cmd.arg("serve")
-                .arg("--home")
-                .arg(&self.home)
-                .stdin(Stdio::null());
-            if let Some((out_f, err_f)) = open_daemon_log_files(&self.home) {
-                cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
-            } else {
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-            Some(
-                cmd.spawn()
-                    .with_context(|| format!("failed to spawn daemon binary {:?}", daemon_exe))?,
+        let spawned = self.spawn_daemon_if_needed(daemon_exe, &run_dir)?;
+        let res = self
+            .wait_for_daemon_healthy(
+                daemon_exe,
+                &run_dir,
+                spawned,
+                total_timeout,
+                base_delay,
+                expected_version,
+                expected_sha,
             )
-        } else {
-            None
-        };
-
-        let deadline = tokio::time::Instant::now() + total_timeout;
-        let mut attempt = 0u64;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step_ms = base_delay
-                .as_millis()
-                .saturating_add((attempt * 25) as u128)
-                .min(250) as u64;
-            let sleep_dur =
-                Duration::from_millis(step_ms).min(deadline.saturating_duration_since(now));
-            tokio::time::sleep(sleep_dur).await;
-            attempt += 1;
-            if self.healthz_once(1500).await {
-                let _ = lock_file.unlock();
-                return Ok(());
-            }
-            if let Some(child) = spawned.as_mut() {
-                if let Ok(Some(exit_status)) = child.try_wait() {
-                    if !exit_status.success() && !is_instance_lock_held(&run_dir) {
-                        let _ = lock_file.unlock();
-                        return Err(anyhow!(
-                            "daemon {:?} exited with {} before becoming healthy on {:?}",
-                            daemon_exe,
-                            exit_status,
-                            self.sock_path
-                        ));
-                    }
-                    spawned = None;
-                }
-            }
-        }
-
+            .await;
         let _ = lock_file.unlock();
-        Err(anyhow!(
-            "timed out waiting for daemon {:?} to become healthy on {:?}",
-            daemon_exe,
-            self.sock_path
-        ))
+        res
     }
 
     pub async fn request(
@@ -299,7 +360,7 @@ impl UdsClient {
     }
 }
 
-const MAX_DAEMON_LOG_BYTES: u64 = 5 * 1024 * 1024;
+use kernel_core::limits::MAX_DAEMON_LOG_BYTES;
 const DEFAULT_DAEMON_START_TIMEOUT_MS: u64 = 120_000;
 const MIN_DAEMON_START_TIMEOUT_MS: u64 = 1_000;
 const MAX_DAEMON_START_TIMEOUT_MS: u64 = 600_000;
@@ -390,46 +451,126 @@ pub fn is_daemon_version_stale(
         .is_some_and(|s| !s.is_empty())
 }
 
-/// Gracefully stop the running daemon for `home` via `SIGTERM` and wait until its
-/// `run/daemon.instance.lock` is released and process exits (up to 5 seconds).
-pub fn stop_running_daemon(home: &Path) -> bool {
-    let pid_path = home.join("run").join("daemon.pid");
-    let Ok(raw_pid) = std::fs::read_to_string(&pid_path) else {
-        return false;
-    };
-    let Ok(pid) = raw_pid.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid <= 1 || pid == std::process::id() {
-        return false;
-    }
-    let pid_arg = pid.to_string();
-    let killed = matches!(
-        Command::new("kill")
-            .args(["-TERM", &pid_arg])
-            .stderr(Stdio::null())
-            .status(),
-        Ok(st) if st.success()
+fn uds_http_response_sync(sock_path: &Path, method: &str, path: &str) -> Result<(u16, String)> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
+        .with_context(|| format!("connect UDS {:?}", sock_path))?;
+    let io_timeout = Some(Duration::from_millis(1500));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    if !killed {
+    stream.write_all(req.as_bytes())?;
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    let _ = stream.take(16 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status_line = head.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow!("invalid HTTP response over UDS: '{}'", status_line))?;
+    Ok((code, body.to_string()))
+}
+
+fn uds_http_status_sync(sock_path: &Path, method: &str, path: &str) -> Result<u16> {
+    uds_http_response_sync(sock_path, method, path).map(|(code, _)| code)
+}
+
+/// Synchronously verify that a live daemon on `sock_path` answers HTTP 200 to `GET /healthz`.
+pub fn is_uds_healthz_ok(sock_path: &Path) -> bool {
+    matches!(uds_http_status_sync(sock_path, "GET", "/healthz"), Ok(200))
+}
+
+/// Synchronously fetch `GET /healthz` over UDS and require POSITIVE build-identity equality for
+/// both `version` and (when non-empty) `git_sha` (`P1-06`). Rejects empty/incomplete payloads.
+pub fn is_uds_healthz_matching_identity(
+    sock_path: &Path,
+    expected_version: &str,
+    expected_sha: &str,
+) -> bool {
+    let Ok((200, body)) = uds_http_response_sync(sock_path, "GET", "/healthz") else {
+        return false;
+    };
+    let json_slice = body
+        .find('{')
+        .and_then(|s| body.rfind('}').map(|e| &body[s..=e]))
+        .unwrap_or(body.trim());
+    let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
+        return false;
+    };
+    let running_ver = val
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if running_ver != Some(expected_version) {
         return false;
     }
-    let mut polls = 0usize;
-    while polls < 250 && (is_daemon_running(home) || pid_is_alive(&pid_arg)) {
-        std::thread::sleep(Duration::from_millis(20));
-        polls += 1;
+    if !expected_sha.is_empty() {
+        let running_sha = val
+            .get("git_sha")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if running_sha != Some(expected_sha) {
+            return false;
+        }
     }
     true
 }
 
-fn pid_is_alive(pid_arg: &str) -> bool {
-    matches!(
-        Command::new("kill")
-            .args(["-0", pid_arg])
-            .stderr(Stdio::null())
-            .status(),
-        Ok(st) if st.success()
-    )
+/// Gracefully stop the live daemon bound to `home`'s own Unix Domain Socket via
+/// `POST /api/v1/admin/shutdown` and wait until BOTH `run/daemon.instance.lock` is released AND
+/// the UDS socket stops answering `/healthz` (`P1-06`). Never signals an unverified OS PID.
+/// Returns `Ok(true)` when a running daemon stopped cleanly, `Ok(false)` when no daemon was
+/// running, and `Err(...)` when shutdown failed, was refused, or timed out.
+pub fn stop_running_daemon_with_timeout(home: &Path, timeout: Duration) -> Result<bool> {
+    let sock_path = resolve_socket_path(home);
+    match uds_http_status_sync(&sock_path, "POST", "/api/v1/admin/shutdown") {
+        Ok(200) => {}
+        Ok(code) => {
+            return Err(anyhow!(
+                "daemon on {:?} rejected /api/v1/admin/shutdown with HTTP {}",
+                sock_path,
+                code
+            ));
+        }
+        Err(err) => {
+            if !is_daemon_running(home) {
+                return Ok(false);
+            }
+            return Err(anyhow!(
+                "daemon instance lock is held for {} but UDS shutdown socket {:?} is unreachable: {}",
+                home.display(),
+                sock_path,
+                err
+            ));
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !is_daemon_running(home) && !is_uds_healthz_ok(&sock_path) {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "timed out after {:?} waiting for daemon to exit and release run/daemon.instance.lock for {}",
+                timeout,
+                home.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Gracefully stop the running daemon for `home` via its own UDS admin shutdown endpoint and wait
+/// up to 10 seconds for verified `run/daemon.instance.lock` release.
+pub fn stop_running_daemon(home: &Path) -> bool {
+    stop_running_daemon_with_timeout(home, Duration::from_secs(10)).unwrap_or(false)
 }
 
 /// Return `true` when a live daemon or offline writer currently holds `<home>/run/daemon.instance.lock`.
