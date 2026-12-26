@@ -190,17 +190,11 @@ pub(crate) fn apply_asset_lifecycle_transition(
     guard_opt_mut(state, &mut clean_replaced)?;
 
     let asset_id = asset.id.clone();
-    let asset_uri = asset.uri.clone();
-    let mut cache_purged = false;
-    if kernel_core::models::is_asset_inactive(next_status) {
-        let mat_dir = resolve_materialized_skill_dir(state.store.cache_dir(), &asset_uri, &asset_id);
-        if mat_dir.exists() {
-            let _ = std::fs::remove_dir_all(&mat_dir);
-            cache_purged = true;
-        }
-    }
-
     let actor = actor_from_headers(headers, "api");
+    let _skill_guard = state
+        .skill_fs_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     super::request_ctx::commit_with_implicit_cas(None, |_| {
         let fresh = state
             .store
@@ -219,14 +213,72 @@ pub(crate) fn apply_asset_lifecycle_transition(
     })
     .map_err(|e| Box::new(err_resp(StatusCode::CONFLICT, e.to_string())))?;
     mark_persisted_from_headers(state, headers);
+    let updated = match state.store.get_asset(&asset_id) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            tracing::error!(
+                "lifecycle transition committed for '{}' but asset disappeared on reload; preserving cache",
+                asset_id
+            );
+            return Err(Box::new(err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "lifecycle transition committed for '{}' but post-commit reload found no record",
+                    asset_id
+                ),
+            )));
+        }
+        Err(err) => {
+            tracing::error!(
+                "lifecycle transition committed for '{}' but post-commit reload failed: {err}; preserving cache",
+                asset_id
+            );
+            return Err(Box::new(err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "lifecycle transition committed for '{}' but post-commit reload failed: {err}",
+                    asset_id
+                ),
+            )));
+        }
+    };
+    let cache_purged = maybe_purge_inactive_skill_cache(state, &updated);
     state.emit("asset_updated", &asset_id, None, None);
-    let updated = state
-        .store
-        .get_asset(&asset_id)
-        .ok()
-        .flatten()
-        .expect("reloaded asset after lifecycle update");
     Ok((updated, cache_purged))
+}
+
+fn maybe_purge_inactive_skill_cache(state: &AppState, updated: &AssetRecord) -> bool {
+    if !kernel_core::models::is_asset_inactive(&updated.verification_status)
+        || (updated.kind != "skill" && !updated.uri.starts_with("skill://"))
+    {
+        return false;
+    }
+    let mat_dir = resolve_materialized_skill_dir(state.store.cache_dir(), &updated.uri, &updated.id);
+    if !kernel_core::skill_bundle::is_owned_skill_cache_dir(&mat_dir, &updated.uri) {
+        return false;
+    }
+    match kernel_core::skill_bundle::ensure_skill_cache_writable(
+        state.store.cache_dir(),
+        &updated.uri,
+        &updated.id,
+        &updated.schema,
+    ) {
+        Ok(()) => std::fs::remove_dir_all(&mat_dir).is_ok(),
+        Err(err) => {
+            let reason = match err {
+                kernel_core::error::CoreError::Conflict(_) => "dirty_or_duplicate_cache",
+                kernel_core::error::CoreError::Validation(_) => "non_inline_skill",
+                _ => "io_error",
+            };
+            tracing::warn!(
+                "preserving local skill cache for '{}' during lifecycle transition to '{}' (reason={})",
+                updated.id,
+                updated.verification_status,
+                reason
+            );
+            false
+        }
+    }
 }
 
 pub(super) fn asset_link_edge_kind(kind: &str, uri: &str) -> EdgeKind {

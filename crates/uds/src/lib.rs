@@ -162,6 +162,30 @@ impl UdsClient {
         Ok(Some(child))
     }
 
+    fn format_daemon_start_timeout(
+        &self,
+        daemon_exe: &Path,
+        expected_version: &str,
+        expected_sha: &str,
+        last_stale_version: Option<String>,
+    ) -> anyhow::Error {
+        if let Some(stale) = last_stale_version {
+            return anyhow!(
+                "timed out waiting for replacement daemon {:?} ({}/{}) on {:?}; still observing stale {}",
+                daemon_exe,
+                expected_version,
+                expected_sha,
+                self.sock_path,
+                stale
+            );
+        }
+        anyhow!(
+            "timed out waiting for daemon {:?} to become healthy on {:?}",
+            daemon_exe,
+            self.sock_path
+        )
+    }
+
     async fn wait_for_daemon_healthy(
         &self,
         daemon_exe: &Path,
@@ -174,6 +198,7 @@ impl UdsClient {
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + total_timeout;
         let mut attempt = 0u64;
+        let mut spawn_attempts: usize = usize::from(spawned.is_some());
         let mut last_stale_version: Option<String> = None;
         loop {
             let now = tokio::time::Instant::now();
@@ -211,21 +236,25 @@ impl UdsClient {
                     spawned = None;
                 }
             }
+            // Reconsider spawning once if a transient offline CLI writer held
+            // `daemon.instance.lock` initially and exited without starting a daemon
+            // while readiness budget still remains.
+            if spawned.is_none()
+                && spawn_attempts == 0
+                && tokio::time::Instant::now() < deadline
+                && !is_instance_lock_held(run_dir)
+            {
+                spawned = self.spawn_daemon_if_needed(daemon_exe, run_dir)?;
+                if spawned.is_some() {
+                    spawn_attempts += 1;
+                }
+            }
         }
-        if let Some(stale) = last_stale_version {
-            return Err(anyhow!(
-                "timed out waiting for replacement daemon {:?} ({}/{}) on {:?}; still observing stale {}",
-                daemon_exe,
-                expected_version,
-                expected_sha,
-                self.sock_path,
-                stale
-            ));
-        }
-        Err(anyhow!(
-            "timed out waiting for daemon {:?} to become healthy on {:?}",
+        Err(self.format_daemon_start_timeout(
             daemon_exe,
-            self.sock_path
+            expected_version,
+            expected_sha,
+            last_stale_version,
         ))
     }
 
@@ -243,23 +272,12 @@ impl UdsClient {
             }
         }
 
+        let _startup_lock = lock_daemon_startup(&self.home)?;
         let run_dir = self.home.join("run");
-        std::fs::create_dir_all(&run_dir)?;
-        let lock_path = run_dir.join("daemon.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .context("open daemon.lock")?;
-        lock_file
-            .lock_exclusive()
-            .context("acquire flock on daemon.lock")?;
 
         // Double-checked locking after acquiring flock; hot-restart once if daemon build drifted.
         if let Some(val) = self.healthz_json_once(1500).await {
             if !is_daemon_version_stale(&val, expected_version, expected_sha) {
-                let _ = lock_file.unlock();
                 return Ok(());
             }
             let stop_home = self.home.clone();
@@ -272,34 +290,28 @@ impl UdsClient {
             match stop_res {
                 Ok(true) if !is_instance_lock_held(&run_dir) => {}
                 Ok(_) => {
-                    let _ = lock_file.unlock();
                     return Err(anyhow!(
                         "failed to stop stale daemon for {} (instance lock still held or UDS shutdown did not complete)",
                         self.home.display()
                     ));
                 }
                 Err(err) => {
-                    let _ = lock_file.unlock();
                     return Err(err.context("failed to stop stale daemon before hot-restart"));
                 }
             }
-            let _ = std::fs::remove_file(&self.sock_path);
         }
 
         let spawned = self.spawn_daemon_if_needed(daemon_exe, &run_dir)?;
-        let res = self
-            .wait_for_daemon_healthy(
-                daemon_exe,
-                &run_dir,
-                spawned,
-                total_timeout,
-                base_delay,
-                expected_version,
-                expected_sha,
-            )
-            .await;
-        let _ = lock_file.unlock();
-        res
+        self.wait_for_daemon_healthy(
+            daemon_exe,
+            &run_dir,
+            spawned,
+            total_timeout,
+            base_delay,
+            expected_version,
+            expected_sha,
+        )
+        .await
     }
 
     pub async fn request(
@@ -406,7 +418,19 @@ pub fn try_acquire_instance_lock(home: &Path) -> Result<std::fs::File> {
         .read(true)
         .write(true)
         .open(&path)?;
-    if file.try_lock_exclusive().is_err() {
+    let mut locked = file.try_lock_exclusive().is_ok();
+    if !locked {
+        // Brief bounded retry absorbs a transient shared flock held for microseconds by a
+        // concurrent `is_daemon_running()` probe without masking a live daemon or writer.
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if file.try_lock_exclusive().is_ok() {
+                locked = true;
+                break;
+            }
+        }
+    }
+    if !locked {
         anyhow::bail!(
             "{} daemon or another offline CLI writer is actively running for {} (holding run/daemon.instance.lock)",
             kernel_core::branding::APP_NAME,
@@ -567,6 +591,33 @@ pub fn stop_running_daemon_with_timeout(home: &Path, timeout: Duration) -> Resul
     }
 }
 
+/// Exclusive advisory lock guard on `<home>/run/daemon.lock` serializing daemon auto-start,
+/// installer restart (`serve --restart-if-running`), and self-update restarts.
+pub struct DaemonStartupLock(std::fs::File);
+
+impl Drop for DaemonStartupLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Acquire the shared exclusive startup/restart coordination lock (`run/daemon.lock`) for `home`.
+pub fn lock_daemon_startup(home: &Path) -> Result<DaemonStartupLock> {
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir)?;
+    let lock_path = run_dir.join("daemon.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .context("open daemon.lock")?;
+    lock_file
+        .lock_exclusive()
+        .context("acquire flock on daemon.lock")?;
+    Ok(DaemonStartupLock(lock_file))
+}
+
 /// Gracefully stop the running daemon for `home` via its own UDS admin shutdown endpoint and wait
 /// up to 10 seconds for verified `run/daemon.instance.lock` release.
 pub fn stop_running_daemon(home: &Path) -> bool {
@@ -580,10 +631,10 @@ pub fn is_daemon_running(home: &Path) -> bool {
 
 fn is_instance_lock_held(run_dir: &Path) -> bool {
     let path = run_dir.join("daemon.instance.lock");
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+    let Ok(file) = OpenOptions::new().read(true).open(path) else {
         return false;
     };
-    match file.try_lock_exclusive() {
+    match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
             false

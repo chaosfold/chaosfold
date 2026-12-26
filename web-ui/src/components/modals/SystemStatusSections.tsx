@@ -163,7 +163,7 @@ export function ControlPlaneSyncSection({
           <div className="text-[11px] text-[var(--ink-muted)]">
             {sync?.enabled
               ? `${sync.backend} (${sync.branch}) · ${sync.interval_secs}s poll · encryption: ${sync.encryption}`
-              : `Local-Only Mode — configure with \`${CLI_BIN} sync init --git <private-repo-url>\``}
+              : `Local-Only Mode — run \`${CLI_BIN} sync keygen --passphrase "<passphrase>"\` then \`${CLI_BIN} sync init --git <private-repo-url>\``}
           </div>
         </div>
         {sync?.enabled && (
@@ -244,7 +244,7 @@ export function DataPlaneSection({
           </div>
           <div className="text-[11px] text-[var(--ink-muted)]">
             {dataPlane.ready
-              ? `${dataPlane.bucket} · E2E key: ${dataPlane.encryption_key_ready ? 'ready' : 'missing'} · chunks local=${dataPlane.local_transcript_chunks} unhydrated=${dataPlane.remote_unhydrated_chunks}`
+              ? `${dataPlane.bucket || dataPlane.root || dataPlane.mount_name} · E2E key: ${dataPlane.encryption_key_ready ? 'ready' : 'missing'} · chunks local=${dataPlane.local_transcript_chunks} unhydrated=${dataPlane.remote_unhydrated_chunks}`
               : dataPlane.detail}
           </div>
         </div>

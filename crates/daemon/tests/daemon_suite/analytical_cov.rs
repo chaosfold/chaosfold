@@ -357,7 +357,7 @@ async fn unified_sql_materialize_to_local_and_data_plane_and_assertions_gate() {
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::Unset,
         sync_tables: true,
         encrypt_tables: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
             ..Default::default()
     };
     cfg.save(dir.path()).unwrap();

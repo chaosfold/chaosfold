@@ -218,6 +218,73 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     let _ = inst_lock_file.unlock();
     let _ = std::fs::remove_dir_all(&dir3);
 
+    // Offline-writer release guard: when a transient offline CLI holds
+    // `daemon.instance.lock` initially and releases it WITHOUT starting a daemon,
+    // `ensure_daemon_running_with_bin` MUST reconsider spawning once the lock clears instead
+    // of polling until timeout!
+    let dir_off = std::env::temp_dir().join(format!("cf-uds-offlock-{}", ulid::Ulid::new()));
+    let off_lock = try_acquire_instance_lock(&dir_off).unwrap();
+    let releaser_off = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(off_lock);
+    });
+    let client_off = UdsClient::new(&dir_off);
+    let err_off = client_off
+        .ensure_daemon_running_with_bin(
+            Path::new("/nonexistent/spawn-after-offline-release"),
+            Duration::from_millis(500),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap_err();
+    releaser_off.await.unwrap();
+    assert!(
+        err_off
+            .to_string()
+            .contains("failed to spawn daemon binary"),
+        "expected spawn attempt once offline writer released instance lock, got: {err_off}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_off);
+
+    // Single-spawn invariant: a deferred spawn that exits 0 without binding
+    // a socket MUST be invoked strictly once (never fork-bombing across remaining poll ticks).
+    let dir_once = std::env::temp_dir().join(format!("cf-uds-once-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir_once).unwrap();
+    let marker = dir_once.join("spawn-count.log");
+    let fake_bin = dir_once.join("exit0-daemon.sh");
+    std::fs::write(
+        &fake_bin,
+        format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let off_lock2 = try_acquire_instance_lock(&dir_once).unwrap();
+    let releaser_once = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(off_lock2);
+    });
+    let client_once = UdsClient::new(&dir_once);
+    let err_once = client_once
+        .ensure_daemon_running_with_bin(
+            &fake_bin,
+            Duration::from_millis(2500),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap_err();
+    releaser_once.await.unwrap();
+    assert!(err_once.to_string().contains("timed out"));
+    let count = std::fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(count, 1, "deferred spawn must run strictly once, got {count}");
+    let _ = std::fs::remove_dir_all(&dir_once);
+
     // `is_daemon_running` & `healthz_with_retry`:
     // 1) Unlocked home -> `is_daemon_running` is false and `healthz_with_retry` returns false without retrying
     let dir_retry = std::env::temp_dir().join(format!("cf-uds-hretry-{}", ulid::Ulid::new()));
@@ -342,6 +409,22 @@ fn try_acquire_instance_lock_enforces_exclusive_ownership_until_dropped() {
     assert!(!is_daemon_running(&dir));
     let guard2 = try_acquire_instance_lock(&dir).unwrap();
     drop(guard2);
+
+    // Transient shared lock (as held briefly by a concurrent `is_daemon_running` probe)
+    // is absorbed by bounded retry without falsely aborting acquisition.
+    let probe_path = dir.join("run").join("daemon.instance.lock");
+    let shared_probe = std::fs::OpenOptions::new().read(true).open(&probe_path).unwrap();
+    fs2::FileExt::try_lock_shared(&shared_probe).unwrap();
+    // Directly assert shared-probe coexistence (reverts to `try_lock_exclusive` fail here).
+    assert!(!is_daemon_running(&dir));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        let _ = fs2::FileExt::unlock(&shared_probe);
+    });
+    let guard3 = try_acquire_instance_lock(&dir).expect("transient shared probe must not fail lock");
+    drop(guard3);
+    releaser.join().unwrap();
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

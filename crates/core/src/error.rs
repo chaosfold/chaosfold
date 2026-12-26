@@ -10,6 +10,8 @@ pub enum CoreError {
     SecretDetected(Vec<String>),
     #[error("revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict { expected: String, actual: String },
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("validation error: {0}")]

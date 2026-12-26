@@ -46,6 +46,7 @@ pub(super) struct SpaceSlot {
     pub(super) data_plane: Arc<DataPlaneRuntime>,
     pub(super) data_put_lock: Arc<tokio::sync::Mutex<()>>,
     pub(super) ws_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) skill_fs_lock: Arc<Mutex<()>>,
     pub(super) citations: Arc<DailyCitationBuffer>,
     pub(super) cue_tracker: Arc<SessionCueTracker>,
 }
@@ -57,6 +58,7 @@ impl SpaceSlot {
         let hydrated_cache = Arc::new(HydratedCacheManager::new());
         let data_put_lock = Arc::new(tokio::sync::Mutex::new(()));
         let ws_write_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let skill_fs_lock = Arc::new(Mutex::new(()));
         let data_plane =
             Arc::new(DataPlaneRuntime::new_with_commit_lock(Arc::clone(&data_put_lock)));
         let citations = Arc::new(DailyCitationBuffer::new());
@@ -70,6 +72,7 @@ impl SpaceSlot {
             data_plane,
             data_put_lock,
             ws_write_lock,
+            skill_fs_lock,
             citations,
             cue_tracker,
         }
@@ -80,6 +83,29 @@ impl SpaceSlot {
 struct PairCodeEntry {
     expires_at: Option<std::time::Instant>,
     reusable: bool,
+}
+
+#[derive(Default)]
+struct BgTaskTracker {
+    shutting_down: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    active_blocking: usize,
+}
+
+struct BlockingTaskGuard {
+    tracker: Arc<Mutex<BgTaskTracker>>,
+    active_tx: watch::Sender<usize>,
+}
+
+impl Drop for BlockingTaskGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_blocking = guard.active_blocking.saturating_sub(1);
+        self.active_tx.send_replace(guard.active_blocking);
+    }
 }
 
 pub struct SpaceRegistry {
@@ -95,6 +121,10 @@ pub struct SpaceRegistry {
     last_good_config: RwLock<Config>,
     pair_codes: Mutex<HashMap<String, PairCodeEntry>>,
     local_compact_retry_after: Mutex<HashMap<String, std::time::Instant>>,
+    scheduled_sync_last_run: Mutex<HashMap<String, std::time::Instant>>,
+    bg_tasks: Arc<Mutex<BgTaskTracker>>,
+    bg_blocking_tx: watch::Sender<usize>,
+    bg_blocking_rx: watch::Receiver<usize>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -155,6 +185,7 @@ impl SpaceRegistry {
             .unwrap_or_else(|_| default_slot.store.config().clone());
         let session_routes = SessionRouteIndex::load(default_slot.store.run_dir());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (bg_blocking_tx, bg_blocking_rx) = watch::channel(0usize);
         let mut slots = HashMap::new();
         slots.insert(default_slot.space.clone(), default_slot.clone());
         Arc::new(Self {
@@ -170,6 +201,10 @@ impl SpaceRegistry {
             last_good_config: RwLock::new(initial_config),
             pair_codes: Mutex::new(HashMap::new()),
             local_compact_retry_after: Mutex::new(HashMap::new()),
+            scheduled_sync_last_run: Mutex::new(HashMap::new()),
+            bg_tasks: Arc::new(Mutex::new(BgTaskTracker::default())),
+            bg_blocking_tx,
+            bg_blocking_rx,
             shutdown_tx,
             shutdown_rx,
         })
@@ -279,11 +314,82 @@ impl SpaceRegistry {
     }
 
     pub fn notify_shutdown(&self) {
+        self.bg_tasks
+            .lock()
+            .expect("bg_tasks lock poisoned")
+            .shutting_down = true;
         let _ = self.shutdown_tx.send(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown_rx.borrow()
+    }
+
+    /// Track a background task holding daemon state so shutdown drains it strictly before
+    /// sealing WALs and releasing `store.writer.lock` / `daemon.instance.lock`.
+    pub fn spawn_background_task<F>(&self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut tracker = self.bg_tasks.lock().expect("bg_tasks lock poisoned");
+        if tracker.shutting_down || self.is_shutting_down() {
+            return false;
+        }
+        tracker.handles.retain(|h| !h.is_finished());
+        tracker.handles.push(tokio::spawn(fut));
+        true
+    }
+
+    /// Run a blocking closure holding daemon/store handles so shutdown drains it even if
+    /// the originating HTTP request handler is cancelled mid-flight.
+    pub fn spawn_blocking_tracked<F, T>(&self, f: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        {
+            let mut tracker = self.bg_tasks.lock().expect("bg_tasks lock poisoned");
+            tracker.active_blocking += 1;
+            self.bg_blocking_tx.send_replace(tracker.active_blocking);
+        }
+        let guard = BlockingTaskGuard {
+            tracker: Arc::clone(&self.bg_tasks),
+            active_tx: self.bg_blocking_tx.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            // Keep `_guard` declared first so `f` (and any captured `AppState`/`Arc<Store>`)
+            // drops strictly BEFORE `active_blocking` decrements.
+            let _guard = guard;
+            f()
+        })
+    }
+
+    /// Wait for every tracked background task and in-flight blocking task (even from cancelled
+    /// HTTP handlers) to drop its `AppState` / `Arc<Store>` clones before shutdown releases locks.
+    /// Uses level-triggered `watch::Receiver::wait_for` so a completion between lock release and
+    /// `.await` can never lose a wakeup.
+    pub async fn drain_background_tasks(&self) {
+        let mut blocking_rx = self.bg_blocking_rx.clone();
+        loop {
+            let handles = {
+                let mut tracker = self.bg_tasks.lock().expect("bg_tasks lock poisoned");
+                tracker.shutting_down = true;
+                std::mem::take(&mut tracker.handles)
+            };
+            for h in handles {
+                let _ = h.await;
+            }
+            let (remaining_handles, remaining_blocking) = {
+                let tracker = self.bg_tasks.lock().expect("bg_tasks lock poisoned");
+                (tracker.handles.len(), tracker.active_blocking)
+            };
+            if remaining_handles == 0 && remaining_blocking == 0 {
+                break;
+            }
+            if remaining_blocking > 0 {
+                let _ = blocking_rx.wait_for(|&active| active == 0).await;
+            }
+        }
     }
 
     /// Wait for every active sync/compaction worker across all loaded spaces to release its gate
@@ -396,6 +502,7 @@ impl SpaceRegistry {
             data_plane: slot.data_plane,
             data_put_lock: slot.data_put_lock,
             ws_write_lock: slot.ws_write_lock,
+            skill_fs_lock: slot.skill_fs_lock,
             citations: slot.citations,
             cue_tracker: slot.cue_tracker,
             registry: Arc::clone(self),
@@ -738,5 +845,89 @@ impl SpaceRegistry {
             self.run_scheduled_sync_for_space(&sp_id, &cfg, failure_backoff)
                 .await;
         }
+    }
+
+    /// Compute how long the daemon sync loop should sleep before the next space's configured
+    /// `sync.interval_secs` deadline arrives (capped at 60s so live config edits take effect).
+    pub fn next_scheduled_sync_sleep(&self) -> std::time::Duration {
+        self.next_scheduled_sync_sleep_at(std::time::Instant::now())
+    }
+
+    pub fn next_scheduled_sync_sleep_at(&self, now: std::time::Instant) -> std::time::Duration {
+        let cfg = self.load_live_global_config();
+        let mut ids = vec![DEFAULT_SPACE_ID.to_string()];
+        ids.extend(cfg.spaces.keys().cloned());
+        let guard = self
+            .scheduled_sync_last_run
+            .lock()
+            .expect("scheduled_sync_last_run lock poisoned");
+        let mut min_wait = std::time::Duration::from_secs(60);
+        for sp_id in ids {
+            let interval = std::time::Duration::from_secs(
+                cfg.effective_for_space(&sp_id).sync.interval_secs.max(1),
+            );
+            let wait = match guard.get(&sp_id) {
+                Some(&last_run) => interval.saturating_sub(now.saturating_duration_since(last_run)),
+                None => std::time::Duration::ZERO,
+            };
+            if wait < min_wait {
+                min_wait = wait;
+            }
+        }
+        min_wait
+    }
+
+    pub async fn run_due_scheduled_syncs(self: &Arc<Self>) {
+        let _ = self
+            .run_due_scheduled_syncs_at(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(LOCAL_COMPACT_FAILURE_BACKOFF_SECS),
+            )
+            .await;
+    }
+
+    /// Run scheduled sync strictly for spaces whose effective `sync.interval_secs` deadline has
+    /// elapsed since their last run at `now`, returning the space IDs that were due and executed.
+    pub async fn run_due_scheduled_syncs_at(
+        self: &Arc<Self>,
+        now: std::time::Instant,
+        failure_backoff: std::time::Duration,
+    ) -> Vec<String> {
+        let cfg = self.load_live_global_config();
+        let mut ids = vec![DEFAULT_SPACE_ID.to_string()];
+        ids.extend(cfg.spaces.keys().cloned());
+        let active_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let due_ids: Vec<String> = {
+            let mut guard = self
+                .scheduled_sync_last_run
+                .lock()
+                .expect("scheduled_sync_last_run lock poisoned");
+            guard.retain(|k, _| active_set.contains(k.as_str()));
+            let mut due_now = Vec::new();
+            for sp_id in &ids {
+                let interval = std::time::Duration::from_secs(
+                    cfg.effective_for_space(sp_id).sync.interval_secs.max(1),
+                );
+                let is_due = match guard.get(sp_id) {
+                    Some(&last_run) => now.saturating_duration_since(last_run) >= interval,
+                    None => true,
+                };
+                if is_due {
+                    guard.insert(sp_id.clone(), now);
+                    due_now.push(sp_id.clone());
+                }
+            }
+            due_now
+        };
+        let mut ran = Vec::new();
+        for sp_id in due_ids {
+            if self.is_shutting_down() {
+                break;
+            }
+            self.run_scheduled_sync_for_space(&sp_id, &cfg, failure_backoff)
+                .await;
+            ran.push(sp_id);
+        }
+        ran
     }
 }

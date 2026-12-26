@@ -90,7 +90,7 @@ brew upgrade chaosfold
 chaosfold update
 ```
 
-> Host hooks and interactive `chaosfold` commands (such as `ws`, `navigate`, `locate`, and `ui`) start the local background daemon automatically on demand; read-only inspection commands like `status` also work offline, or you can run `chaosfold serve` in the foreground.
+> Host hooks and interactive `chaosfold` commands (such as `ws status`, `memory`, `todo`, and `ui`) start the local background daemon automatically on demand; inspection commands like `status`, `navigate`, and `locate` also work offline directly without starting the daemon (note `locate` may record conceptual recall metadata locally), or you can run `chaosfold serve` in the foreground.
 
 ---
 
@@ -126,7 +126,7 @@ Coding agents produce two kinds of durable work: **working context** (goals, dec
 ### 4. Local-First by Default, Portable Everywhere
 - **Live Local Workbench**: Explore your Memory Graph, Workstreams, Todos, Daily Logs, Tables, and Views in a local web UI (`chaosfold ui --open`)—plus optional private mobile/iPad access over Tailscale.
 - **No Lock-In**: Export any Space to standard Markdown / Obsidian (`chaosfold export`) or import existing Obsidian vaults and Claude memory folders (`chaosfold import`).
-- **Optional Encrypted Multi-Device Sync**: Keep everything on one machine by default, or enable optional end-to-end encrypted personal sync across your devices over a private Git repo, a local synced cloud folder (Dropbox / Google Drive / iCloud Drive), or S3/R2.
+- **Optional Encrypted Multi-Device Sync**: Keep everything on one machine by default, or enable optional end-to-end encrypted (`XChaCha20-Poly1305`) personal Control Plane sync across your devices over a private Git repo, a local synced cloud folder (Dropbox / Google Drive / iCloud Drive), or S3/R2 (optional Data Plane Parquet table encryption is configurable via `encrypt_tables = true`).
 
 ---
 

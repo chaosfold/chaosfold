@@ -63,6 +63,56 @@ function DailyRollupCard({
   );
 }
 
+function DailySyncControls({
+  demoMode,
+  statusPending,
+  syncing,
+  syncMessage,
+  syncError,
+  onSyncSessions,
+}: {
+  demoMode?: boolean;
+  statusPending?: boolean;
+  syncing: boolean;
+  syncMessage: string | null;
+  syncError: string | null;
+  onSyncSessions: () => void;
+}) {
+  const syncTitle = demoMode
+    ? 'Host chat sync is disabled in Sandbox Demo so your real chats stay isolated.'
+    : statusPending
+      ? 'Waiting for daemon status before syncing local host chats.'
+      : undefined;
+  return (
+    <>
+      <div className="flex items-center justify-end gap-2 text-[11px]">
+        <button
+          onClick={onSyncSessions}
+          disabled={syncing || demoMode || statusPending}
+          title={syncTitle}
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:border-indigo-400 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
+          <span>Sync Chats</span>
+        </button>
+      </div>
+      {syncMessage && (
+        <div className="rounded-lg bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-700 dark:text-emerald-300">
+          {syncMessage}
+        </div>
+      )}
+      {syncError && (
+        <div
+          role="alert"
+          className="rounded-lg bg-rose-500/10 px-2 py-1 text-[10px] text-rose-700 dark:text-rose-300"
+        >
+          {syncError}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function DailySidebar({
   mobileShowDays,
   rangeDays,
@@ -71,8 +121,11 @@ export function DailySidebar({
   todayStr,
   yesterdayStr,
   maxDayEvents,
+  demoMode,
+  statusPending,
   syncing,
   syncMessage,
+  syncError,
   onSelectRangeDays,
   onSelectDate,
   onCloseMobileDays,
@@ -85,8 +138,11 @@ export function DailySidebar({
   todayStr: string;
   yesterdayStr: string;
   maxDayEvents: number;
+  demoMode?: boolean;
+  statusPending?: boolean;
   syncing: boolean;
   syncMessage: string | null;
+  syncError: string | null;
   onSelectRangeDays: (days: number) => void;
   onSelectDate: (date: string) => void;
   onCloseMobileDays: () => void;
@@ -160,21 +216,14 @@ export function DailySidebar({
           className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs"
         />
 
-        <div className="flex items-center justify-end gap-2 text-[11px]">
-          <button
-            onClick={onSyncSessions}
-            disabled={syncing}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] hover:border-indigo-400 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3 w-3 ${syncing ? 'animate-spin' : ''}`} />
-            <span>Sync Chats</span>
-          </button>
-        </div>
-        {syncMessage && (
-          <div className="rounded-lg bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-700 dark:text-emerald-300">
-            {syncMessage}
-          </div>
-        )}
+        <DailySyncControls
+          demoMode={demoMode}
+          statusPending={statusPending}
+          syncing={syncing}
+          syncMessage={syncMessage}
+          syncError={syncError}
+          onSyncSessions={onSyncSessions}
+        />
       </div>
 
       <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5">

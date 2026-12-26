@@ -10,12 +10,15 @@ mod materialize;
 
 pub use crate::protocol::SKILL_BUNDLE_MANIFEST_FILE as BUNDLE_MANIFEST_FILE;
 pub use exposure::{
-    detach_host_skill_exposure, find_git_root, find_host_skill_exposures, infer_host_user_home,
-    is_host_auto_skill_entry,
+    detach_host_skill_exposure, detach_verified_host_skill_exposure, find_git_root,
+    find_host_skill_exposures, infer_host_user_home, is_host_auto_skill_entry,
+    verify_host_exposure_safe_to_detach, HostDetachSafety,
 };
 pub use materialize::{
-    is_within_skills_cache, materialize_skill_bundle, resolve_materialized_skill_dir,
-    sync_bundle_manifest,
+    ensure_no_dual_skill_cache_dirs, ensure_skill_cache_writable, inspect_skill_cache_manifest,
+    is_owned_skill_cache_dir, is_within_skills_cache, materialize_skill_bundle,
+    read_skill_cache_manifest_hash, resolve_materialized_skill_dir, sync_bundle_manifest,
+    SkillManifestStatus,
 };
 
 pub use crate::limits::{MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES};
@@ -158,6 +161,11 @@ pub fn parse_skill_frontmatter_summary(raw: &str) -> (Option<String>, Option<Str
     (name, desc)
 }
 
+/// Return true iff `s` is a canonical 64-character ASCII hex BLAKE3 digest.
+pub fn is_valid_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Deterministic BLAKE3 digest over sorted `(rel_path, utf8_content)` pairs.
 pub fn compute_skill_bundle_hash(files: &BTreeMap<String, String>) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -237,17 +245,88 @@ fn collect_single_skill_file(
             "single-file skill bundle requires SKILL.md".into(),
         ));
     }
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Validation(
+            "single-file skill bundle SKILL.md must be a regular non-symlink file".into(),
+        ));
+    }
     if meta.len() > MAX_SKILL_FILE_BYTES {
         return Err(CoreError::Validation(format!(
             "SKILL.md exceeds {} KiB inline limit",
             MAX_SKILL_FILE_BYTES / 1024
         )));
     }
-    let content = fs::read_to_string(path)?;
+    let bytes = fs::read(path)?;
+    if bytes.contains(&0) {
+        return Err(CoreError::Validation(
+            "SKILL.md contains binary NUL bytes".into(),
+        ));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| CoreError::Validation("SKILL.md must be valid UTF-8".into()))?;
     let len = content.len();
     files.insert("SKILL.md".to_string(), content);
     Ok(len)
+}
+
+pub(crate) fn normalize_os_rel_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+fn collect_skill_dir_file(
+    entry_path: &Path,
+    rel_lossy: &str,
+    meta_len: u64,
+    slug: &str,
+    total_bytes: &mut usize,
+    files: &mut BTreeMap<String, String>,
+    skipped_files: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let rel = sanitize_bundle_rel_path(rel_lossy)?;
+    if rel != rel_lossy {
+        return Err(CoreError::Validation(format!(
+            "unsupported non-canonical skill filename '{}'",
+            rel_lossy
+        )));
+    }
+    if meta_len > MAX_SKILL_FILE_BYTES {
+        skipped_files.push(rel);
+        return Ok(());
+    }
+    let bytes = fs::read(entry_path)?;
+    if bytes.contains(&0) {
+        skipped_files.push(rel);
+        return Ok(());
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        skipped_files.push(rel);
+        return Ok(());
+    };
+    if *total_bytes + text.len() > MAX_SKILL_BUNDLE_BYTES {
+        return Err(CoreError::Validation(format!(
+            "skill bundle '{}' exceeds {} MiB inline limit",
+            slug,
+            MAX_SKILL_BUNDLE_BYTES / (1024 * 1024)
+        )));
+    }
+    if files.contains_key(&rel) {
+        return Err(CoreError::Validation(format!(
+            "duplicate normalized skill path '{}'",
+            rel
+        )));
+    }
+    *total_bytes += text.len();
+    files.insert(rel, text);
+    Ok(())
 }
 
 fn collect_skill_dir(
@@ -259,9 +338,10 @@ fn collect_skill_dir(
     let mut total_bytes = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        let mut entries: Vec<PathBuf> = fs::read_dir(&cur)?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .collect();
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&cur)? {
+            entries.push(entry?.path());
+        }
         entries.sort();
         for entry_path in entries {
             let name = entry_path
@@ -270,11 +350,7 @@ fn collect_skill_dir(
                 .unwrap_or_default()
                 .to_string();
             let meta = fs::symlink_metadata(&entry_path)?;
-            let rel_lossy = entry_path
-                .strip_prefix(root)
-                .unwrap_or(&entry_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel_lossy = normalize_os_rel_path(entry_path.strip_prefix(root).unwrap_or(&entry_path));
             if meta.file_type().is_symlink() {
                 skipped_files.push(rel_lossy);
                 continue;
@@ -288,29 +364,15 @@ fn collect_skill_dir(
             if is_ignored_file(&name) {
                 continue;
             }
-            let rel = sanitize_bundle_rel_path(&rel_lossy)?;
-            if meta.len() > MAX_SKILL_FILE_BYTES {
-                skipped_files.push(rel);
-                continue;
-            }
-            let bytes = fs::read(&entry_path)?;
-            if bytes.contains(&0) {
-                skipped_files.push(rel);
-                continue;
-            }
-            let Ok(text) = String::from_utf8(bytes) else {
-                skipped_files.push(rel);
-                continue;
-            };
-            if total_bytes + text.len() > MAX_SKILL_BUNDLE_BYTES {
-                return Err(CoreError::Validation(format!(
-                    "skill bundle '{}' exceeds {} MiB inline limit",
-                    slug,
-                    MAX_SKILL_BUNDLE_BYTES / (1024 * 1024)
-                )));
-            }
-            total_bytes += text.len();
-            files.insert(rel, text);
+            collect_skill_dir_file(
+                &entry_path,
+                &rel_lossy,
+                meta.len(),
+                slug,
+                &mut total_bytes,
+                files,
+                skipped_files,
+            )?;
         }
     }
     Ok(total_bytes)
@@ -398,4 +460,17 @@ pub fn extract_inline_skill_files(schema: &Value) -> Option<BTreeMap<String, Str
 
 pub fn has_inline_skill_content(schema: &Value) -> bool {
     extract_inline_skill_files(schema).is_some()
+}
+
+/// Authoritative BLAKE3 digest for a persisted skill asset schema: returns the validated stored
+/// `bundle_blake3` when present, or computes it from normalized inline `files` otherwise.
+pub fn effective_skill_bundle_hash(schema: &Value) -> Option<String> {
+    if let Some(h) = schema
+        .get("bundle_blake3")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_blake3_hex(s))
+    {
+        return Some(h.to_string());
+    }
+    extract_inline_skill_files(schema).map(|files| compute_skill_bundle_hash(&files))
 }

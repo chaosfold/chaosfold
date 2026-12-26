@@ -39,6 +39,7 @@ export interface StatusResponse {
   memory_dir?: string;
   data_dir?: string;
   http_port: number;
+  demo_mode?: boolean;
   replica: ReplicaIdentity;
   counts: Record<string, number>;
   active_sessions: SessionRecord[];

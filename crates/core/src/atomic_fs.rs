@@ -94,9 +94,46 @@ pub fn atomic_write_bytes_preserving_permissions(path: &Path, bytes: &[u8]) -> i
     atomic_write_bytes_inner(path, bytes, false, existing_perms)
 }
 
+/// Open (or create with mode `0600` on Unix) `path` and acquire an exclusive advisory file lock.
+/// Dropping the returned `File` releases the lock.
+pub fn acquire_exclusive_file_lock(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let lock_file = opts.open(path)?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquire_exclusive_file_lock_blocks_competing_handle_until_dropped() {
+        let root = std::env::temp_dir().join(format!("cf-flock-{}", crate::models::new_ulid()));
+        let lock_path = root.join("run").join("exclusive.lock");
+        let guard = acquire_exclusive_file_lock(&lock_path).unwrap();
+        let competing = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(competing.try_lock().is_err());
+        drop(guard);
+        competing.try_lock().unwrap();
+        drop(competing);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn atomic_write_bytes_and_secure_mode_and_cleanup() {

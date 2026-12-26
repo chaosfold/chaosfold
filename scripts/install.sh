@@ -144,53 +144,8 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 mv -f "$TMP_BIN" "${INSTALL_DIR}/chaosfold"
 
-# Verify live PID identity before signaling or assuming a daemon is running (avoid stale PID reuse).
-is_chaosfold_pid() {
-  _pid="$1"
-  [ -n "$_pid" ] && [ "$_pid" -gt 1 ] 2>/dev/null || return 1
-  kill -0 "$_pid" 2>/dev/null || return 1
-  _cmd="$(ps -p "$_pid" -o args= 2>/dev/null || true)"
-  if [ -z "$_cmd" ]; then
-    _cmd="$(ps -p "$_pid" -o comm= 2>/dev/null || true)"
-  fi
-  case "$_cmd" in
-    *chaosfold*) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-# Restart running local daemon after new signed binary is in place
-PID_FILE="${CF_HOME}/run/daemon.pid"
-WAS_RUNNING=0
-if [ -f "$PID_FILE" ]; then
-  OLD_PID="$(tr -d '[:space:]' < "$PID_FILE" || true)"
-  if is_chaosfold_pid "$OLD_PID"; then
-    if kill -TERM "$OLD_PID" 2>/dev/null; then
-      WAS_RUNNING=1
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if ! is_chaosfold_pid "$OLD_PID"; then
-          break
-        fi
-        sleep 0.5
-      done
-    fi
-  fi
-fi
-if [ "$WAS_RUNNING" -eq 1 ]; then
-  mkdir -p "${CF_HOME}/logs"
-  NEED_START=1
-  if [ -f "$PID_FILE" ]; then
-    CUR_PID="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if is_chaosfold_pid "$CUR_PID"; then
-      NEED_START=0
-    fi
-  fi
-  if [ "$NEED_START" -eq 1 ]; then
-    nohup "${INSTALL_DIR}/chaosfold" serve --home "$CF_HOME" >>"${CF_HOME}/logs/daemon.log" 2>&1 </dev/null &
-  fi
-fi
-
 # Persist optional enterprise mirror repo/token into ~/.chaosfold/credentials.toml (mode 0600)
+# before restarting any live daemon so mirror credentials survive an older-daemon restart error.
 if [ -n "$TOKEN" ]; then
   mkdir -p "$CF_HOME"
   chmod 0700 "$CF_HOME"
@@ -198,28 +153,38 @@ if [ -n "$TOKEN" ]; then
   SAFE_REPO="$(escape_toml_str "$REPO")"
   SAFE_TOKEN="$(escape_toml_str "$TOKEN")"
   if [ ! -f "$CRED_FILE" ]; then
-    umask 077
-    printf 'release_repo = "%s"\nrelease_token = "%s"\n' "$SAFE_REPO" "$SAFE_TOKEN" > "$CRED_FILE"
+    (
+      umask 077
+      printf 'release_repo = "%s"\nrelease_token = "%s"\n' "$SAFE_REPO" "$SAFE_TOKEN" > "$CRED_FILE"
+    )
   elif ! grep -q '^release_token[[:space:]]*=' "$CRED_FILE" 2>/dev/null; then
     TMP_CRED="${TMP_DIR}/credentials.toml"
-    umask 077
-    {
-      if ! grep -q '^release_repo[[:space:]]*=' "$CRED_FILE" 2>/dev/null; then
-        printf 'release_repo = "%s"\n' "$SAFE_REPO"
-      fi
-      printf 'release_token = "%s"\n' "$SAFE_TOKEN"
-      cat "$CRED_FILE"
-    } > "$TMP_CRED"
+    (
+      umask 077
+      {
+        if ! grep -q '^release_repo[[:space:]]*=' "$CRED_FILE" 2>/dev/null; then
+          printf 'release_repo = "%s"\n' "$SAFE_REPO"
+        fi
+        printf 'release_token = "%s"\n' "$SAFE_TOKEN"
+        cat "$CRED_FILE"
+      } > "$TMP_CRED"
+    )
     chmod 0600 "$TMP_CRED"
     mv "$TMP_CRED" "$CRED_FILE"
   fi
 fi
 
-echo "==> Installed $("${INSTALL_DIR}/chaosfold" --version)"
+# Safely stop and restart any running daemon bound to CF_HOME via verified UDS shutdown & /healthz identity check
+if "${INSTALL_DIR}/chaosfold" serve --help 2>&1 | grep -q -- '--restart-if-running'; then
+  "${INSTALL_DIR}/chaosfold" --home "$CF_HOME" serve --restart-if-running
+fi
+
+INSTALLED_VERSION="$("${INSTALL_DIR}/chaosfold" --version)"
+echo "==> Installed ${INSTALLED_VERSION}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *)
     echo "Note: add ${INSTALL_DIR} to your PATH (e.g. export PATH=\"${INSTALL_DIR}:\$PATH\")."
     ;;
 esac
-echo "Next: run 'chaosfold demo' to explore a disposable Workbench, 'chaosfold install' to connect coding agents, or 'chaosfold update' anytime to upgrade."
+echo "Next: run 'chaosfold demo' to explore a disposable Workbench, 'chaosfold install --claude --codex --cursor --antigravity' (picking only the agents you use) to connect coding agents, or 'chaosfold update' anytime to upgrade."

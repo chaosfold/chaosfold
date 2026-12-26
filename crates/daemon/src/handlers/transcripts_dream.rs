@@ -178,7 +178,7 @@ pub struct DreamManageBody {
     pub proposals: Vec<DreamProposalInput>,
     pub session_watermarks: Option<BTreeMap<String, i64>>,
     #[serde(default)]
-    pub notes: String,
+    pub notes: Option<String>,
 }
 
 fn dream_action_prepare(state: &AppState, actor: ActorRef, req: &DreamManageBody) -> Response {
@@ -246,7 +246,7 @@ fn dream_action_complete(
         &run_id,
         req.proposals,
         req.session_watermarks,
-        &req.notes,
+        req.notes.as_deref().unwrap_or(""),
     ) {
         Ok(v) => {
             mark_persisted_from_headers(state, headers);
@@ -276,7 +276,7 @@ pub async fn dream_manage(
             let Some(run_id) = req.run_id.filter(|s| !s.trim().is_empty()) else {
                 return err_resp(StatusCode::BAD_REQUEST, "run_id is required for abort");
             };
-            match abort_dream(&state, actor, &run_id, &req.notes) {
+            match abort_dream(&state, actor, &run_id, req.notes.as_deref().unwrap_or("")) {
                 Ok(v) => Json(v).into_response(),
                 Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
             }

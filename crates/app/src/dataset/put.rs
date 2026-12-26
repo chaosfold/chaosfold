@@ -253,7 +253,7 @@ fn guard_unchanged_encrypt_without_upload_plane(
                 .unwrap_or_else(|| ex.remote_prefix.ends_with(".enc"));
             if !prev_enc {
                 return Err(DatasetError::BadRequest(format!(
-                    "cannot mark existing plaintext remote artifact '{}' as encrypted while data_plane.sync_tables is disabled; enable sync_tables or run `chaosfold storage sync --rekey`",
+                    "cannot mark existing plaintext remote artifact '{}' as encrypted while data_plane.sync_tables is disabled; enable sync_tables or run `chaosfold data-plane sync --tables-only --rekey`",
                     p.parsed.base_uri
                 )));
             }

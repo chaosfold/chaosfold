@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+pub(crate) use install_ops::restart_updated_daemon_verified_locked;
 pub use install_ops::{restart_updated_daemon, restart_updated_daemon_verified};
 pub use progress::{
     format_bytes, format_download_progress, format_eta, format_progress_abort_newline,

@@ -1,7 +1,7 @@
 use super::args::Commands;
 use super::args_ops::{ConfigAction, SyncAction};
 use super::context::{ensure_http_ok, print_pretty_json, CliCtx};
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds;
 use anyhow::Result;
 use http::Method;
 use kernel_core::branding::DEFAULT_SPACE_ID;
@@ -63,7 +63,9 @@ async fn run_sync(ctx: &CliCtx, action: SyncAction) -> Result<()> {
         }
         SyncAction::Status => run_sync_status(ctx, &resolved_ns).await,
         SyncAction::Now { force } => {
-            print_pretty_json(&run_sync_now(&ctx.home, &resolved_ns, force).await?)
+            let report = run_sync_now(&ctx.home, &resolved_ns, force).await?;
+            print_pretty_json(&report)?;
+            ensure_sync_outcome_complete(&report, "sync")
         }
         SyncAction::Compact { local_only, prune_now } => {
             print_pretty_json(&run_sync_compact(&ctx.home, &resolved_ns, local_only, prune_now).await?)
@@ -105,6 +107,44 @@ fn require_sync_encryption_key(target_sync: &mut SyncConfig, memory_dir: &Path) 
     Ok(key_fingerprint(&key))
 }
 
+fn sync_outcome_incomplete_reason(v: &serde_json::Value, label: &str) -> Option<String> {
+    if v.is_null() {
+        return None;
+    }
+    if let Some(dp_err) = v
+        .get("data_plane_error")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(format!("{label} incomplete (Data Plane error: {dp_err})"));
+    }
+    let ok_false = v.get("ok").and_then(|b| b.as_bool()) == Some(false);
+    let partial = v.get("partial_success").and_then(|b| b.as_bool()) == Some(true);
+    let dp_incomplete = v
+        .pointer("/data_plane/incomplete")
+        .and_then(|b| b.as_bool())
+        == Some(true)
+        || v.pointer("/report/incomplete").and_then(|b| b.as_bool()) == Some(true);
+    let missing = v
+        .pointer("/data_plane/skipped_missing_blobs")
+        .or_else(|| v.pointer("/report/skipped_missing_blobs"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    if !(ok_false || partial || dp_incomplete || missing > 0) {
+        return None;
+    }
+    Some(format!(
+        "{label} incomplete (partial_success={partial}, skipped_missing_blobs={missing})"
+    ))
+}
+
+fn ensure_sync_outcome_complete(v: &serde_json::Value, label: &str) -> Result<()> {
+    if let Some(reason) = sync_outcome_incomplete_reason(v, label) {
+        anyhow::bail!(reason);
+    }
+    Ok(())
+}
+
 async fn run_sync_init_git(
     ctx: &CliCtx,
     resolved_ns: &ResolvedSpace,
@@ -126,8 +166,10 @@ async fn run_sync_init_git(
     } else {
         run_sync_now(&ctx.home, resolved_ns, true).await?
     };
+    let incomplete_reason = sync_outcome_incomplete_reason(&report, "initial sync");
     print_pretty_json(&json!({
-        "ok": true,
+        "ok": incomplete_reason.is_none(),
+        "partial_success": incomplete_reason.is_some(),
         "space": resolved_ns.space,
         "enabled": summary_sync.enabled,
         "backend": summary_sync.backend,
@@ -137,7 +179,11 @@ async fn run_sync_init_git(
         "encryption": summary_sync.encryption.as_str(),
         "key_fingerprint": fp,
         "sync": report,
-    }))
+    }))?;
+    if let Some(reason) = incomplete_reason {
+        anyhow::bail!(reason);
+    }
+    Ok(())
 }
 
 async fn run_sync_init_opendal(
@@ -168,9 +214,11 @@ async fn run_sync_init_opendal(
     } else {
         run_sync_now(&ctx.home, resolved_ns, true).await?
     };
+    let incomplete_reason = sync_outcome_incomplete_reason(&report, "initial sync");
     let (remote_url, branch) = summary_sync.display_target();
     print_pretty_json(&json!({
-        "ok": true,
+        "ok": incomplete_reason.is_none(),
+        "partial_success": incomplete_reason.is_some(),
         "space": resolved_ns.space,
         "enabled": summary_sync.enabled,
         "backend": summary_sync.backend,
@@ -181,15 +229,20 @@ async fn run_sync_init_opendal(
         "key_file": summary_sync.key_file,
         "key_fingerprint": fp,
         "sync": report,
-    }))
+    }))?;
+    if let Some(reason) = incomplete_reason {
+        anyhow::bail!(reason);
+    }
+    Ok(())
 }
 
 async fn run_sync_status(ctx: &CliCtx, resolved_ns: &ResolvedSpace) -> Result<()> {
     let client = ctx.uds_client(&resolved_ns.space);
     let out = if client.healthz().await {
-        let (_, v) = client
+        let (status, v) = client
             .request(Method::GET, "/api/v1/sync/status", None, None, None)
             .await?;
+        ensure_http_ok(status, &v, "sync status failed")?;
         v
     } else {
         let cfg = Config::load_or_default(&ctx.home)
@@ -320,9 +373,9 @@ fn run_config(ctx: &CliCtx, action: ConfigAction) -> Result<()> {
             let summary =
                 kernel_sync::bundle::export_config_bundle(&ctx.home, passphrase.as_deref())?;
             if json {
-                print_stdout_line(&serde_json::to_string_pretty(&summary)?);
+                agent_cmds::try_print_stdout_line(&serde_json::to_string_pretty(&summary)?)?;
             } else {
-                print_stdout_line(&summary.bundle);
+                agent_cmds::try_print_stdout_line(&summary.bundle)?;
             }
         }
         ConfigAction::Import {
@@ -345,7 +398,7 @@ fn run_config(ctx: &CliCtx, action: ConfigAction) -> Result<()> {
                 force,
                 device_label.as_deref(),
             )?;
-            print_stdout_line(&serde_json::to_string_pretty(&summary)?);
+            agent_cmds::try_print_stdout_line(&serde_json::to_string_pretty(&summary)?)?;
         }
     }
     Ok(())
@@ -365,5 +418,69 @@ mod compact_cli_tests {
             format_sync_compact_http_error(500, &json!({ "_raw": "disk full" })),
             r#"sync compact failed (HTTP 500): {"_raw":"disk full"}"#
         );
+    }
+
+    #[test]
+    fn sync_outcome_incomplete_reason_detects_partial_and_error_states() {
+        assert!(ensure_sync_outcome_complete(&serde_json::Value::Null, "sync").is_ok());
+        assert!(ensure_sync_outcome_complete(&json!({ "ok": true }), "sync").is_ok());
+
+        let err_str = ensure_sync_outcome_complete(
+            &json!({
+                "ok": false,
+                "partial_success": true,
+                "data_plane_error": "bucket 403"
+            }),
+            "sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_str.contains("Data Plane error: bucket 403"));
+
+        let err_missing = ensure_sync_outcome_complete(
+            &json!({
+                "ok": false,
+                "partial_success": true,
+                "data_plane": { "incomplete": true, "skipped_missing_blobs": 2 },
+                "data_plane_error": null
+            }),
+            "initial sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_missing.contains("initial sync incomplete"));
+        assert!(err_missing.contains("skipped_missing_blobs=2"));
+
+        let err_report_only = ensure_sync_outcome_complete(
+            &json!({
+                "report": { "incomplete": true, "skipped_missing_blobs": 1 }
+            }),
+            "sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_report_only.contains("skipped_missing_blobs=1"));
+
+        let err_standalone_missing = ensure_sync_outcome_complete(
+            &json!({
+                "ok": true,
+                "data_plane": { "skipped_missing_blobs": 2 }
+            }),
+            "sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_standalone_missing.contains("skipped_missing_blobs=2"));
+
+        let err_standalone_dp_err = ensure_sync_outcome_complete(
+            &json!({
+                "ok": true,
+                "data_plane_error": "timeout"
+            }),
+            "sync",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_standalone_dp_err.contains("Data Plane error: timeout"));
     }
 }

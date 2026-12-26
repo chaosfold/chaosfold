@@ -556,3 +556,692 @@ async fn skill_manage_and_pure_asset_filtering_full_lifecycle() {
 
     crate::skill_lifecycle_transitions_cov::run_skill_lifecycle_transitions(&app, &store, &sk_dir, &ext_asset).await;
 }
+
+#[tokio::test]
+async fn skill_detach_host_refuses_unbundled_preserves_divergent_and_protects_dirty_cache() {
+    let home = tempdir().unwrap();
+    let store = Arc::new(Store::open(home.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+    let app = kernel_daemon::router::build_router(state, false);
+
+    let ws_cwd = home.path().join("workspace-detach-safety");
+    let claude_unbundled = ws_cwd.join(".claude/skills/doc-bundle");
+    fs::create_dir_all(&claude_unbundled).unwrap();
+    fs::write(claude_unbundled.join("SKILL.md"), "# Doc Bundle\n").unwrap();
+    fs::write(claude_unbundled.join("spec.pdf"), b"%PDF-1.7 keep me").unwrap();
+
+    // 1. `--detach-host` on a host dir containing an unbundled binary file MUST fail with 409
+    //    and leave every file on disk untouched.
+    let (st, err_body) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": claude_unbundled.to_string_lossy(),
+            "slug": "doc-bundle",
+            "detach_host": true
+        })),
+        &[(kernel_core::protocol::HEADER_CWD, &ws_cwd.to_string_lossy())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(err_body["error"].as_str().unwrap().contains("spec.pdf"));
+    assert!(claude_unbundled.join("spec.pdf").is_file());
+    assert!(claude_unbundled.join("SKILL.md").is_file());
+
+    // 2. Saving without `--detach-host` succeeds, leaves host dir intact, and returns `skipped_files`
+    let (st, ok_body) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": claude_unbundled.to_string_lossy(),
+            "slug": "doc-bundle"
+        })),
+        &[(kernel_core::protocol::HEADER_CWD, &ws_cwd.to_string_lossy())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ok_body["skipped_files"].is_array());
+    assert!(claude_unbundled.join("spec.pdf").is_file());
+
+    // 3. Verified source host dir detaches cleanly while a divergent same-slug host copy is preserved
+    let claude_clean = ws_cwd.join(".claude/skills/dual-host");
+    let codex_divergent = ws_cwd.join(".codex/skills/dual-host");
+    fs::create_dir_all(&claude_clean).unwrap();
+    fs::create_dir_all(&codex_divergent).unwrap();
+    fs::write(claude_clean.join("SKILL.md"), "# Canonical Dual Host\n").unwrap();
+    fs::write(codex_divergent.join("SKILL.md"), "# Divergent Local Codex Copy\n").unwrap();
+    let (st, det) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": claude_clean.to_string_lossy(),
+            "slug": "dual-host",
+            "detach_host": true
+        })),
+        &[(kernel_core::protocol::HEADER_CWD, &ws_cwd.to_string_lossy())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!claude_clean.exists(), "verified source copy should detach");
+    assert!(
+        codex_divergent.join("SKILL.md").is_file(),
+        "divergent same-slug host copy must never be deleted"
+    );
+    assert_eq!(det["detached_host_paths"].as_array().unwrap().len(), 1);
+    assert_eq!(det["skipped_host_detaches"].as_array().unwrap().len(), 1);
+    assert!(det["host_pollution_warning"].is_string());
+
+    // 4. Local edits inside materialized cache must not be wiped when stored version advances
+    let (st, used) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "dual-host" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let local_dir = std::path::PathBuf::from(used["local_dir"].as_str().unwrap());
+    fs::write(local_dir.join("SKILL.md"), "# Unpushed Cache Edit\n").unwrap();
+
+    let ext_v2 = home.path().join("ext-v2");
+    fs::create_dir_all(&ext_v2).unwrap();
+    fs::write(ext_v2.join("SKILL.md"), "# Remote V2\n").unwrap();
+    let (st, pushed) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "dual-host",
+            "path": ext_v2.to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pushed["pushed"], true);
+    assert!(
+        !ext_v2.join(kernel_core::skill_bundle::BUNDLE_MANIFEST_FILE).exists(),
+        "push --path outside skills cache must not drop manifest files into user dirs"
+    );
+
+    let (st, conflict) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "dual-host" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(conflict["error"].as_str().unwrap().contains("unpushed")
+        || conflict["error"].as_str().unwrap().contains("modified"));
+    assert_eq!(
+        fs::read_to_string(local_dir.join("SKILL.md")).unwrap(),
+        "# Unpushed Cache Edit\n"
+    );
+
+    // 5. Dirty cache preflight on `save --detach-host` MUST fail BEFORE committing to Store!
+    let preflight_host = ws_cwd.join(".claude/skills/dual-host");
+    fs::create_dir_all(&preflight_host).unwrap();
+    fs::write(preflight_host.join("SKILL.md"), "# Attempted V3 Over Dirty Cache\n").unwrap();
+    let before_asset = store.get_asset("skill://workspace/dual-host").unwrap().unwrap();
+    let (st, pre_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": preflight_host.to_string_lossy(),
+            "slug": "dual-host",
+            "detach_host": true
+        })),
+        &[(kernel_core::protocol::HEADER_CWD, &ws_cwd.to_string_lossy())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(pre_err["error"].as_str().unwrap().contains("modified"));
+    let after_asset = store.get_asset("skill://workspace/dual-host").unwrap().unwrap();
+    assert_eq!(
+        after_asset.revision, before_asset.revision,
+        "preflight dirty-cache 409 must occur BEFORE committing AssetUpsert to Store"
+    );
+    assert_eq!(
+        after_asset.source_url, "./skills/dual-host",
+        "managed inline skill metadata must store portable relative path, never absolute host paths"
+    );
+    assert!(preflight_host.join("SKILL.md").is_file());
+
+    // 6. No-op `skill push` refreshes a stale cache manifest without deadlock!
+    fs::write(local_dir.join("SKILL.md"), "# Remote V2\n").unwrap();
+    let (st, noop_push) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "push", "target": "dual-host" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(noop_push["pushed"], false);
+    let (st, ok_use) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "dual-host" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_use["cache_hit"], true);
+
+    // 7. First-time save directly from unmanifested ~/.chaosfold/cache/skills/<slug> with
+    //    `--detach-host` succeeds (200 OK) and detaches matching host copy.
+    let fresh_cache_dir = store.cache_dir().join("skills/authored-cache");
+    fs::create_dir_all(&fresh_cache_dir).unwrap();
+    fs::write(fresh_cache_dir.join("SKILL.md"), "# Authored In Cache\n").unwrap();
+    let fresh_host_copy = ws_cwd.join(".claude/skills/authored-cache");
+    fs::create_dir_all(&fresh_host_copy).unwrap();
+    fs::write(fresh_host_copy.join("SKILL.md"), "# Authored In Cache\n").unwrap();
+    let (st, save_fresh) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": fresh_cache_dir.to_string_lossy(),
+            "detach_host": true
+        })),
+        &[(kernel_core::protocol::HEADER_CWD, &ws_cwd.to_string_lossy())],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unexpected error: {save_fresh}");
+    assert!(!fresh_host_copy.exists());
+    assert!(fresh_cache_dir.join("SKILL.md").is_file());
+
+    // 8. Disabling a skill commits under skill_fs_lock, purges cache, and blocks subsequent
+    //    `skill use` and `asset access --materialize` with 409 Conflict.
+    let (st, dis) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "disable", "target": "authored-cache", "reason": "retired" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dis["cache_purged"], true);
+    assert!(!fresh_cache_dir.exists());
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "authored-cache" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({
+            "action": "access",
+            "uri": "skill://workspace/authored-cache",
+            "materialize": true
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 9. Disabling a skill with unpushed local cache edits MUST preserve the dirty dir!
+    let dirty_src = home.path().join("dirty-disable-src");
+    fs::create_dir_all(&dirty_src).unwrap();
+    fs::write(dirty_src.join("SKILL.md"), "# Saved V1\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": dirty_src.to_string_lossy(), "slug": "dirty-disable" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, used_dd) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "dirty-disable" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dd_dir = std::path::PathBuf::from(used_dd["local_dir"].as_str().unwrap());
+    fs::write(dd_dir.join("SKILL.md"), "# Unpushed Draft Kept Safe\n").unwrap();
+    let (st, dis_dirty) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "disable", "target": "dirty-disable" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dis_dirty["cache_purged"], false);
+    assert_eq!(
+        fs::read_to_string(dd_dir.join("SKILL.md")).unwrap(),
+        "# Unpushed Draft Kept Safe\n"
+    );
+
+    // 10. Stale materialized cache, malformed non-ASCII manifest, missing manifest, SKILL.md
+    //     file path push, and skipped tracked file guards.
+    let stale_src = home.path().join("stale-push-src");
+    fs::create_dir_all(stale_src.join("scripts")).unwrap();
+    fs::write(stale_src.join("SKILL.md"), "# Version A\n").unwrap();
+    fs::write(stale_src.join("scripts/check.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": stale_src.to_string_lossy(), "slug": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, used_sp) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sp_mat_dir = std::path::PathBuf::from(used_sp["local_dir"].as_str().unwrap());
+    fs::write(stale_src.join("SKILL.md"), "# Version B Newer\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": stale_src.to_string_lossy(), "slug": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, stale_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "push", "target": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "stale push must be rejected: {stale_err}");
+    assert!(stale_err["error"].as_str().unwrap().contains("stale"));
+
+    // Non-ASCII malformed manifest (exact 64 bytes with byte 12 inside 'α') must return 409 without panic
+    let bad_utf8_hash = "0123456789aαbcdef0123456789abcdef0123456789abcdef0123456789abcd";
+    assert_eq!(bad_utf8_hash.len(), 64);
+    assert!(!bad_utf8_hash.is_char_boundary(12));
+    fs::write(
+        sp_mat_dir.join(kernel_core::skill_bundle::BUNDLE_MANIFEST_FILE),
+        format!(
+            "{{\"uri\":\"skill://workspace/stale-push\",\"bundle_blake3\":\"{}\",\"file_count\":2}}",
+            bad_utf8_hash
+        ),
+    )
+    .unwrap();
+    let (st, bad_m_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "push", "target": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "malformed manifest must be 409: {bad_m_err}");
+
+    // Missing manifest on implicit cache push must return 409 instead of bypassing stale guard
+    fs::remove_file(sp_mat_dir.join(kernel_core::skill_bundle::BUNDLE_MANIFEST_FILE)).unwrap();
+    let (st, miss_m_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "push", "target": "stale-push" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "missing manifest must be 409: {miss_m_err}");
+
+    // Multi-file skill rejects `--path <dir>/SKILL.md` so companion scripts cannot be silently dropped
+    fs::write(stale_src.join("SKILL.md"), "# Version C Via Entry\n").unwrap();
+    let (st, entry_reject) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "stale-push",
+            "path": stale_src.join("SKILL.md").to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "multi-file SKILL.md push must be 400: {entry_reject}");
+
+    // Single-file skill `--path <dir>/SKILL.md` collects ONLY SKILL.md (never unrelated sibling files)
+    let single_src = home.path().join("single-file-skill");
+    fs::create_dir_all(&single_src).unwrap();
+    fs::write(single_src.join("SKILL.md"), "# Single V1\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": single_src.to_string_lossy(), "slug": "single-only" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let foreign_dir = home.path().join("foreign-entry-dir");
+    fs::create_dir_all(&foreign_dir).unwrap();
+    fs::write(foreign_dir.join("SKILL.md"), "# Single V2\n").unwrap();
+    fs::write(foreign_dir.join("unrelated-notes.md"), "Do not sweep me\n").unwrap();
+    let (st, single_push) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "single-only",
+            "path": foreign_dir.join("SKILL.md").to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "single-file push failed: {single_push}");
+    assert_eq!(single_push["file_count"], 1);
+
+    // Pushing a single-file skill via `--path <cache>/SKILL.md` refreshes manifest and enforces ownership/stale checks
+    let (st, used_single) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "single-only" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let single_cache_dir = std::path::PathBuf::from(used_single["local_dir"].as_str().unwrap());
+    fs::write(single_cache_dir.join("SKILL.md"), "# Single V3 Cached\n").unwrap();
+    let (st, push_cached_entry) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "single-only",
+            "path": single_cache_dir.join("SKILL.md").to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cached single-file push failed: {push_cached_entry}");
+    // Manifest must have been refreshed so a follow-up implicit edit + push succeeds cleanly
+    fs::write(single_cache_dir.join("SKILL.md"), "# Single V4 Followup\n").unwrap();
+    let (st, push_followup) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "push", "target": "single-only" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "follow-up implicit push failed: {push_followup}");
+
+    // File-only no-op push must NOT overwrite a distinct stale parent manifest when parent dir
+    // contains extra obsolete files
+    let prior_hash = push_cached_entry["bundle_blake3"].as_str().unwrap().to_string();
+    let current_hash = push_followup["bundle_blake3"].as_str().unwrap().to_string();
+    assert_ne!(prior_hash, current_hash);
+    fs::write(
+        single_cache_dir.join(kernel_core::skill_bundle::BUNDLE_MANIFEST_FILE),
+        format!(
+            "{{\"uri\":\"skill://workspace/single-only\",\"bundle_blake3\":\"{}\",\"file_count\":1}}",
+            prior_hash
+        ),
+    )
+    .unwrap();
+    fs::write(single_cache_dir.join("obsolete.txt"), "stale companion\n").unwrap();
+    let (st, noop_file_push) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "single-only",
+            "path": single_cache_dir.join("SKILL.md").to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(noop_file_push["pushed"], false);
+    assert_eq!(
+        kernel_core::skill_bundle::read_skill_cache_manifest_hash(
+            &single_cache_dir,
+            "skill://workspace/single-only"
+        )
+        .unwrap(),
+        prior_hash
+    );
+    fs::remove_file(single_cache_dir.join("obsolete.txt")).unwrap();
+    // Restore current manifest after testing stale-file-noop preservation
+    fs::write(
+        single_cache_dir.join(kernel_core::skill_bundle::BUNDLE_MANIFEST_FILE),
+        format!(
+            "{{\"uri\":\"skill://workspace/single-only\",\"bundle_blake3\":\"{}\",\"file_count\":1}}",
+            current_hash
+        ),
+    )
+    .unwrap();
+
+    // Symlinked single-file `--path .../SKILL.md` and trailing-slash dir symlink must be rejected
+    #[cfg(unix)]
+    {
+        let sym_entry_dir = home.path().join("sym-entry-push");
+        fs::create_dir_all(&sym_entry_dir).unwrap();
+        let secret_target = home.path().join("unrelated-target.txt");
+        fs::write(&secret_target, "# Do not publish\n").unwrap();
+        std::os::unix::fs::symlink(&secret_target, sym_entry_dir.join("SKILL.md")).unwrap();
+        let (st, sym_entry_err) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/skills/manage",
+            Some(json!({
+                "action": "push",
+                "target": "single-only",
+                "path": sym_entry_dir.join("SKILL.md").to_string_lossy()
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "symlinked SKILL.md push must be 409: {sym_entry_err}");
+
+        let real_dir_src = home.path().join("real-dir-target");
+        fs::create_dir_all(&real_dir_src).unwrap();
+        fs::write(real_dir_src.join("SKILL.md"), "# Symlink Dir\n").unwrap();
+        let sym_dir_link = home.path().join("sym-dir-link");
+        std::os::unix::fs::symlink(&real_dir_src, &sym_dir_link).unwrap();
+        let (st, sym_dir_err) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/skills/manage",
+            Some(json!({
+                "action": "push",
+                "target": "single-only",
+                "path": format!("{}/", sym_dir_link.display())
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "trailing-slash symlink dir must be 409: {sym_dir_err}");
+    }
+
+    // No-op push against another skill's cache dir (or its SKILL.md) MUST return 409 and never hijack its manifest
+    let twin_src = home.path().join("single-twin-src");
+    fs::create_dir_all(&twin_src).unwrap();
+    fs::write(twin_src.join("SKILL.md"), "# Single V4 Followup\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": twin_src.to_string_lossy(), "slug": "single-twin" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, used_twin) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "single-twin" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let twin_dir = std::path::PathBuf::from(used_twin["local_dir"].as_str().unwrap());
+    for bad_path in [twin_dir.clone(), twin_dir.join("SKILL.md")] {
+        let (st, hijack_err) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/skills/manage",
+            Some(json!({
+                "action": "push",
+                "target": "single-only",
+                "path": bad_path.to_string_lossy()
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "cross-skill push must be 409: {hijack_err}");
+    }
+    assert!(kernel_core::skill_bundle::is_owned_skill_cache_dir(
+        &twin_dir,
+        "skill://workspace/single-twin"
+    ));
+
+    // Symlinked subdirectory replacing tracked `scripts/` must be rejected on push
+    #[cfg(unix)]
+    {
+        let sym_src = home.path().join("sym-scripts-src");
+        fs::create_dir_all(&sym_src).unwrap();
+        fs::write(sym_src.join("SKILL.md"), "# Version C Sym\n").unwrap();
+        let real_scripts = home.path().join("external-scripts-target");
+        fs::create_dir_all(&real_scripts).unwrap();
+        fs::write(real_scripts.join("check.sh"), "#!/bin/sh\necho sym\n").unwrap();
+        std::os::unix::fs::symlink(&real_scripts, sym_src.join("scripts")).unwrap();
+        let (st, sym_err) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/skills/manage",
+            Some(json!({
+                "action": "push",
+                "target": "stale-push",
+                "path": sym_src.to_string_lossy()
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "symlinked tracked subdir must be rejected: {sym_err}");
+        assert!(sym_err["error"].as_str().unwrap().contains("scripts/check.sh"));
+    }
+
+    // Turning a previously tracked file into a binary file must reject push instead of silent drop
+    fs::write(stale_src.join("scripts/check.sh"), [0x00, 0xff, 0x01]).unwrap();
+    let (st, skip_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "push",
+            "target": "stale-push",
+            "path": stale_src.to_string_lossy()
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "skipped tracked file must be rejected: {skip_err}");
+    assert!(skip_err["error"].as_str().unwrap().contains("scripts/check.sh"));
+
+    // 11. Duplicate short slug across URIs emits canonical URI hints/access_recipe (in ANY save order)
+    //     and rejects ambiguous short slugs!
+    let col_a = home.path().join("col-a");
+    let col_b = home.path().join("col-b");
+    fs::create_dir_all(&col_a).unwrap();
+    fs::create_dir_all(&col_b).unwrap();
+    fs::write(col_a.join("SKILL.md"), "# Workspace Review\n").unwrap();
+    fs::write(col_b.join("SKILL.md"), "# Team Review\n").unwrap();
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": col_a.to_string_lossy(), "uri": "skill://workspace/collide" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, saved_team) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "save", "path": col_b.to_string_lossy(), "uri": "skill://team/collide" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved_team["slug"], "collide");
+    assert!(saved_team["next_hint"].as_str().unwrap().contains("skill://team/collide"));
+    let ws_asset = store.get_asset("skill://workspace/collide").unwrap().unwrap();
+    assert_eq!(
+        ws_asset.descriptor.access_recipe,
+        "chaosfold skill use skill://workspace/collide"
+    );
+    let (st, used_team) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "skill://team/collide" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(used_team["next_hint"].as_str().unwrap().contains("skill://team/collide"));
+    let (st, ambig_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": "collide" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(ambig_err["error"].as_str().unwrap().contains("ambiguous"));
+    let (st, asset_ambig_err) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "disable", "uri": "collide" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(asset_ambig_err["error"].as_str().unwrap().contains("ambiguous"));
+}

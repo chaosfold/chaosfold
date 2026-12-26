@@ -99,7 +99,7 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Resolve a `skill` asset by exact ID, `skill://...` URI, or short slug.
+    /// Resolve a `skill` asset by exact ID, `skill://...` URI, or unambiguous short slug.
     pub fn resolve_skill_asset(
         &self,
         id_uri_or_slug: &str,
@@ -115,19 +115,24 @@ impl Store {
         if key.contains("://") {
             return Ok(None);
         }
-        if let Some(a) = self
-            .get_asset(&format!("skill://workspace/{}", key))?
-            .filter(|a| a.kind == "skill" && scope.matches(&a.scope_id))
-        {
-            return Ok(Some(a));
-        }
         for filt in [scope, &ScopeFilter::All] {
-            let found = self
-                .list_assets_filtered(None, Some("skill"), 500, filt, true)?
+            let mut matches: Vec<AssetRecord> = self
+                .list_all_assets_of_kind_in_scope("skill", filt, true)?
                 .into_iter()
-                .find(|a| kernel_core::skill_bundle::derive_skill_cache_slug(&a.uri, &a.id) == key);
-            if found.is_some() {
-                return Ok(found);
+                .filter(|a| kernel_core::skill_bundle::derive_skill_cache_slug(&a.uri, &a.id) == key)
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches.pop());
+            }
+            if matches.len() > 1 {
+                matches.sort_by(|a, b| a.uri.cmp(&b.uri));
+                let uris: Vec<&str> = matches.iter().map(|a| a.uri.as_str()).collect();
+                return Err(kernel_core::error::CoreError::Conflict(format!(
+                    "ambiguous skill slug '{}': matches [{}]; pass the exact skill:// URI or skill_id",
+                    key,
+                    uris.join(", ")
+                ))
+                .into());
             }
         }
         Ok(None)

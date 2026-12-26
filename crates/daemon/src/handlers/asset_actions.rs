@@ -304,19 +304,34 @@ async fn access_materialize_asset(
         return err_resp(StatusCode::CONFLICT, msg);
     }
     if has_inline_skill_content(&asset.schema) {
-        let mat = match materialize_skill_bundle(
-            state.store.cache_dir(),
-            &asset.uri,
-            &asset.id,
-            &asset.schema,
-            clean_sub,
-        ) {
-            Ok(m) => m,
+        let locked_res = {
+            let _skill_guard = state
+                .skill_fs_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(fresh) = state.store.get_asset(&asset.id).ok().flatten() else {
+                return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", asset.id));
+            };
+            if let Some(msg) = inactive_asset_error_message(&fresh) {
+                return err_resp(StatusCode::CONFLICT, msg);
+            }
+            materialize_skill_bundle(
+                state.store.cache_dir(),
+                &fresh.uri,
+                &fresh.id,
+                &fresh.schema,
+                clean_sub,
+            )
+            .map(|mat| (fresh, mat))
+        };
+        let (fresh_asset, mat) = match locked_res {
+            Ok(pair) => pair,
             Err(CoreError::NotFound(msg)) => return err_resp(StatusCode::NOT_FOUND, msg),
+            Err(CoreError::Conflict(msg)) => return err_resp(StatusCode::CONFLICT, msg),
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
         };
         return Json(json!({
-            "asset": asset,
+            "asset": fresh_asset,
             "local_path": mat.local_path,
             "local_dir": mat.local_dir,
             "entry_path": mat.entry_path,
@@ -426,13 +441,17 @@ pub(super) fn asset_action_lifecycle(
     if key.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "asset_id or uri is required");
     }
-    let asset = state.store.get_asset(key).ok().flatten().or_else(|| {
-        state
-            .store
-            .resolve_skill_asset(key, &ScopeFilter::All)
-            .ok()
-            .flatten()
-    });
+    let asset = match state.store.get_asset(key) {
+        Ok(Some(a)) => Some(a),
+        Ok(None) => match state.store.resolve_skill_asset(key, &ScopeFilter::All) {
+            Ok(opt) => opt,
+            Err(e) if matches!(e.downcast_ref::<kernel_core::error::CoreError>(), Some(kernel_core::error::CoreError::Conflict(_))) => {
+                return err_resp(StatusCode::CONFLICT, e.to_string());
+            }
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let Some(asset) = asset else {
         return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", key));
     };

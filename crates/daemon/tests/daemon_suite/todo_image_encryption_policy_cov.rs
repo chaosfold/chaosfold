@@ -82,7 +82,7 @@ fn make_fs_dp_config(dp_root: &Path) -> Config {
         encrypt_tables: false,
         sync_todo_images: false,
         todo_image_encryption: TranscriptEncryptionMode::Unset,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     cfg

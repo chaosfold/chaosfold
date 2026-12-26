@@ -35,7 +35,7 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
             transcript_encryption: TranscriptEncryptionMode::None,
             sync_tables: true,
             encrypt_tables: enc_tables,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
                     ..Default::default()
         };
         cfg

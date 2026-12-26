@@ -858,11 +858,83 @@ async fn security_middleware_all_host_origin_bypass_and_auth_branches() {
     assert!(state_ts.registry.consume_pair_code(&non_demo_code));
     assert!(!state_ts.registry.consume_pair_code(&non_demo_code));
 
+    let status_non_demo = app_ts
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::AUTHORIZATION, format!("Bearer {}", state_ts.auth_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_non_demo.status(), StatusCode::OK);
+    let status_non_demo_body = axum::body::to_bytes(status_non_demo.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let status_non_demo_json: serde_json::Value =
+        serde_json::from_slice(&status_non_demo_body).unwrap();
+    assert_eq!(status_non_demo_json["demo_mode"], serde_json::json!(false));
+
     // Demo-mode daemon allows process-lifetime reusable pair code across multiple fresh browsers
     let dir_demo = tempdir().unwrap();
     let store_demo = Arc::new(Store::open(dir_demo.path()).unwrap());
     let state_demo = AppState::new_demo(store_demo, 23653, None).unwrap();
     let app_demo = kernel_daemon::router::build_router(state_demo.clone(), true);
+    let status_demo = app_demo
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", state_demo.auth_token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_demo.status(), StatusCode::OK);
+    let status_demo_body = axum::body::to_bytes(status_demo.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let status_demo_json: serde_json::Value = serde_json::from_slice(&status_demo_body).unwrap();
+    assert_eq!(status_demo_json["demo_mode"], serde_json::json!(true));
+
+    // Demo-mode daemon MUST NOT scan or ingest real host agent transcripts on Sync Chats.
+    let demo_sync_local = app_demo
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/transcripts/sync-local")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::ORIGIN, "http://127.0.0.1:23653")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", state_demo.auth_token),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(demo_sync_local.status(), StatusCode::OK);
+    let demo_sync_body = axum::body::to_bytes(demo_sync_local.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let demo_sync_json: serde_json::Value = serde_json::from_slice(&demo_sync_body).unwrap();
+    assert_eq!(demo_sync_json["ok"], serde_json::json!(true));
+    assert_eq!(demo_sync_json["demo_mode"], serde_json::json!(true));
+    assert_eq!(demo_sync_json["scanned"], serde_json::json!(0));
+    assert_eq!(demo_sync_json["ingested_sessions"], serde_json::json!(0));
     let pair_demo_resp = app_demo
         .clone()
         .oneshot(

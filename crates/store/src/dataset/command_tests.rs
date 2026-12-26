@@ -722,3 +722,64 @@ fn dataset_command_update_location_publish_and_promote_contracts() {
     assert_eq!(d_fpq.granularity, "collection");
     assert!(d_fpq.access_recipe.contains("SELECT * FROM cmd_test"));
 }
+
+#[test]
+fn publication_join_fallback_fills_empty_primary_fields_and_stays_commutative() {
+    let h1 = "c".repeat(64);
+    let prov_sparse = json!({
+        "head_publication_id": "pub_fb",
+        "versions": [{
+            "publication_id": "pub_fb",
+            "version": "v1",
+            "kind": "structured_dataset",
+            "mime_type": "   ",
+            "blake3": h1,
+            "row_count": null,
+            "columns": null,
+            "schema": null,
+            "note": "   ",
+            "custom_tag": "   ",
+            "hlc_sort": "0001700000010000-00000000-ra",
+            "op_id": "op_a"
+        }]
+    });
+    let prov_rich = json!({
+        "head_publication_id": "pub_fb",
+        "versions": [{
+            "publication_id": "pub_fb",
+            "version": "v1",
+            "kind": "structured_dataset",
+            "mime_type": "application/vnd.apache.parquet",
+            "blake3": h1,
+            "row_count": 42,
+            "columns": ["id", "p99_ms"],
+            "schema": {"cols": ["id", "p99_ms"]},
+            "note": "filled from secondary",
+            "custom_tag": "team-alpha",
+            "secondary_only": 7,
+            "hlc_sort": "0001700000020000-00000000-rb",
+            "op_id": "op_b"
+        }]
+    });
+    let st_a =
+        super::codec::decode_dataset_content_state(&prov_sparse, "structured_dataset", "managed")
+            .unwrap();
+    let st_b =
+        super::codec::decode_dataset_content_state(&prov_rich, "structured_dataset", "managed")
+            .unwrap();
+    let ab = st_a.join(&st_b);
+    let ba = st_b.join(&st_a);
+    assert_eq!(ab, ba);
+    let AssetContentState::Published(set) = ab else {
+        panic!("expected published");
+    };
+    let pub_id = PublicationId::new("pub_fb").unwrap();
+    let joined = set.get(&pub_id).expect("joined publication");
+    assert_eq!(joined.mime_type(), "application/vnd.apache.parquet");
+    assert_eq!(joined.note(), Some("filled from secondary"));
+    assert_eq!(joined.row_count(), Some(&json!(42)));
+    assert_eq!(joined.columns(), Some(&json!(["id", "p99_ms"])));
+    assert_eq!(joined.schema(), Some(&json!({"cols": ["id", "p99_ms"]})));
+    assert_eq!(joined.extra.get("custom_tag"), Some(&json!("team-alpha")));
+    assert_eq!(joined.extra.get("secondary_only"), Some(&json!(7)));
+}

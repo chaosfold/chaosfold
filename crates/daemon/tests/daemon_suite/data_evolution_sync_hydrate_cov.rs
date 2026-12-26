@@ -339,7 +339,7 @@ pub(crate) async fn run_data_evolution_sync_hydrate(
             transcript_encryption: TranscriptEncryptionMode::None,
             sync_tables: true,
             encrypt_tables: enc_tables,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
                     ..Default::default()
         };
         c
@@ -380,10 +380,16 @@ pub(crate) async fn run_data_evolution_sync_hydrate(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(enc_put["storage_backend"], "personal_storage");
     assert_eq!(enc_put["remote_synced"], true);
-    assert!(enc_put["remote_url"]
-        .as_str()
-        .unwrap()
-        .starts_with("fs://personal-bkt/"));
+    let expected_fs_prefix = format!(
+        "fs://{}/",
+        remote_dp.path().to_string_lossy().trim_end_matches('/')
+    );
+    let enc_remote_url = enc_put["remote_url"].as_str().unwrap();
+    assert!(
+        enc_remote_url.starts_with(&expected_fs_prefix),
+        "expected fs canonical root URL prefix '{expected_fs_prefix}', got '{enc_remote_url}'"
+    );
+    assert!(!enc_remote_url.contains("personal-bkt"));
 
     // Plaintext put with empty-bucket `fs` Data Plane exercises `fs://...` URL + BAD_GATEWAY on write error
     let mut fs_no_bkt = mk_dp_cfg(false);

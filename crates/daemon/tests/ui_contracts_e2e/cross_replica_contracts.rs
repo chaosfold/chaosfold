@@ -43,7 +43,7 @@ async fn contract_cross_replica_zero_local_blobs_full_ui_parity_and_edge_branche
                 transcript_encryption: tx_enc,
                 sync_tables: true,
                 encrypt_tables: tbl_enc,
-                max_cache_gb: 2,
+                max_cache_gb: Some(2),
                             ..Default::default()
             };
         }

@@ -6,8 +6,10 @@ use crate::state::{AppState, SpaceState};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
+use kernel_core::scope::ScopeFilter;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SkillManageBody {
@@ -46,6 +48,41 @@ pub(crate) fn bump_version_label(prev: Option<&str>, changed: bool) -> String {
                 .unwrap_or(1);
             format!("v{}", n + 1)
         }
+    }
+}
+
+pub(super) fn resolve_bundle_target_dir(raw_path: &str) -> PathBuf {
+    let p = Path::new(raw_path);
+    if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+        p.parent().unwrap_or(p).to_path_buf()
+    } else {
+        p.to_path_buf()
+    }
+}
+
+pub(super) fn paths_same_location(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+}
+
+pub(super) fn canonical_skill_cli_target(
+    state: &AppState,
+    asset_id: &str,
+    uri: &str,
+    slug: &str,
+) -> String {
+    if uri == format!("skill://workspace/{}", slug)
+        && matches!(
+            state.store.resolve_skill_asset(slug, &ScopeFilter::All),
+            Ok(Some(ref r)) if r.id == asset_id
+        )
+    {
+        slug.to_string()
+    } else {
+        uri.to_string()
     }
 }
 

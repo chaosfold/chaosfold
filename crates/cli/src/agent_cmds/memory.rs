@@ -139,12 +139,14 @@ pub async fn run_memory_action(
     let mut stdin = std::io::stdin();
     match action {
         MemoryAction::Get { id_or_key } => {
-            let path = format!("/api/v1/memories/{}", id_or_key);
+            let encoded = super::encode_uri_path_segment(&id_or_key);
+            let path = format!("/api/v1/memories/{}", encoded);
             ctx.call(None, None, Method::GET, &path, None).await
         }
         MemoryAction::Upsert(args) => {
             let (key, payload) = build_memory_upsert_payload(*args, &mut stdin)?;
-            let path = format!("/api/v1/memories/{}", key);
+            let encoded = super::encode_uri_path_segment(&key);
+            let path = format!("/api/v1/memories/{}", encoded);
             ctx.call(None, None, Method::PUT, &path, Some(payload)).await
         }
         MemoryAction::Orphans { scope } => {

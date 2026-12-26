@@ -206,7 +206,7 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
                     credentials_file: Some("corp-creds.toml".into()),
                     git_remotes: vec!["git.example.com/ai".into()],
                     paths: vec![corp_repo.to_string_lossy().to_string()],
-                    priority: 10,
+                    priority: Some(10),
                 },
             },
         })
@@ -214,6 +214,34 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
         .unwrap(),
         0
     );
+
+    // Re-running `space init` without `--priority` must preserve existing priority (10)
+    assert_eq!(
+        run_cli(Cli {
+            home: Some(home.clone()),
+            space: None,
+            session_id: None,
+            command: Commands::Space {
+                action: kernel_cli::SpaceAction::Init {
+                    name: "corp".into(),
+                    label: Some("Corp Vault v2".into()),
+                    root_dir: None,
+                    memory_dir: None,
+                    data_dir: None,
+                    credentials_file: None,
+                    git_remotes: vec![],
+                    paths: vec![],
+                    priority: None,
+                },
+            },
+        })
+        .await
+        .unwrap(),
+        0
+    );
+    let reloaded_cfg = kernel_core::config::Config::load_strict(&home).unwrap();
+    assert_eq!(reloaded_cfg.spaces["corp"].priority, 10);
+    assert_eq!(reloaded_cfg.spaces["corp"].label, "Corp Vault v2");
 
     // Invalid namespace ID and colliding memory_dir are rejected
     assert!(run_cli(Cli {
@@ -230,7 +258,7 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
                 credentials_file: None,
                 git_remotes: vec![],
                 paths: vec![],
-                priority: 0,
+                priority: None,
             },
         },
     })
@@ -250,7 +278,7 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
                 credentials_file: None,
                 git_remotes: vec![],
                 paths: vec![],
-                priority: 0,
+                priority: None,
             },
         },
     })
@@ -273,7 +301,7 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
                     credentials_file: None,
                     git_remotes: vec![],
                     paths: vec![],
-                    priority: 0,
+                    priority: None,
                 },
             },
         })

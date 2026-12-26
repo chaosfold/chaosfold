@@ -98,6 +98,18 @@ async fn seed_demo_workspace_with_clock(home: &Path, clock: DemoClock) -> Result
     })
 }
 
+async fn fetch_verified_demo_http_port(client: &UdsClient) -> Option<u16> {
+    let (status, val) = client
+        .request(http::Method::GET, "/api/v1/status", None, None, None)
+        .await
+        .ok()?;
+    if !status.is_success() {
+        return None;
+    }
+    let port = val.get("http_port").and_then(|v| v.as_u64())?;
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
 async fn mint_demo_pair_code(client: &UdsClient) -> Option<String> {
     client
         .request(
@@ -109,13 +121,15 @@ async fn mint_demo_pair_code(client: &UdsClient) -> Option<String> {
         )
         .await
         .ok()
+        .filter(|(st, _)| st.is_success())
         .and_then(|(_, v)| v.get("code").and_then(|c| c.as_str()).map(String::from))
 }
 
-/// Poll the disposable daemon UDS health endpoint and announce the URL once ready.
+/// Poll the disposable daemon UDS health endpoint, verify the daemon's bound HTTP listener port,
+/// and announce the URL once ready.
 pub async fn wait_and_announce_demo(
     home: std::path::PathBuf,
-    bind_port: u16,
+    _requested_port: u16,
     no_open: bool,
     attempts: usize,
     poll_interval: Duration,
@@ -123,9 +137,16 @@ pub async fn wait_and_announce_demo(
     let client = UdsClient::new(&home);
     for _ in 0..attempts {
         if client.healthz().await {
-            let pair_code = mint_demo_pair_code(&client).await;
-            announce_demo_ready_with_pair_code(&home, bind_port, pair_code.as_deref(), no_open);
-            return true;
+            if let Some(effective_port) = fetch_verified_demo_http_port(&client).await {
+                let pair_code = mint_demo_pair_code(&client).await;
+                announce_demo_ready_with_pair_code(
+                    &home,
+                    effective_port,
+                    pair_code.as_deref(),
+                    no_open,
+                );
+                return true;
+            }
         }
         tokio::time::sleep(poll_interval).await;
     }
@@ -183,16 +204,16 @@ pub async fn run_demo_command(port: u16, no_open: bool, seed_only: bool) -> Resu
         return Ok(());
     }
 
-    let bind_port = resolve_demo_port(port)?;
-    let announce = tokio::spawn(wait_and_announce_demo(
-        tmp.path().to_path_buf(),
-        bind_port,
-        no_open,
-        80,
-        Duration::from_millis(50),
-    ));
+    let announce_home = tmp.path().to_path_buf();
+    let announce = tokio::spawn(async move {
+        if !wait_and_announce_demo(announce_home, port, no_open, 80, Duration::from_millis(50))
+            .await
+        {
+            eprintln!("Warning: demo daemon did not report a ready HTTP port in time; press Ctrl-C to stop.");
+        }
+    });
 
-    let serve_res = kernel_daemon::run_demo_daemon(tmp.path(), bind_port).await;
+    let serve_res = kernel_daemon::run_demo_daemon(tmp.path(), port).await;
     announce.abort();
     serve_res
 }

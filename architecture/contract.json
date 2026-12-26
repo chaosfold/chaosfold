@@ -343,6 +343,15 @@
           "purpose": "Atomic publisher temp-file creation with explicit permissions."
         },
         {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::acquire_exclusive_file_lock",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Reusable mode-0600 exclusive OS file lock helper for cross-process configuration mutations."
+        },
+        {
           "package": "kernel-store",
           "file": "crates/store/src/oplog/wal.rs",
           "item": "kernel_store::oplog::wal::recover_and_read_wal",
@@ -381,11 +390,11 @@
         {
           "package": "kernel-uds",
           "file": "crates/uds/src/lib.rs",
-          "item": "kernel_uds::UdsClient::ensure_daemon_running_with_expected",
+          "item": "kernel_uds::lock_daemon_startup",
           "callee": "std::fs::OpenOptions::new",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Daemon auto-start coordination lock file."
+          "purpose": "Shared daemon startup/restart coordination lock file (run/daemon.lock)."
         },
         {
           "package": "kernel-uds",

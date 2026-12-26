@@ -137,7 +137,19 @@ fn acquire_daemon_instance_lock(home: &Path) -> Result<InstanceLockGuard> {
         .read(true)
         .write(true)
         .open(&instance_lock_path)?;
-    if instance_lock.try_lock_exclusive().is_err() {
+    let mut locked = instance_lock.try_lock_exclusive().is_ok();
+    if !locked {
+        // Brief bounded retry absorbs a transient shared flock held for microseconds by a
+        // concurrent `is_daemon_running()` / `healthz()` probe without masking a live daemon.
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if instance_lock.try_lock_exclusive().is_ok() {
+                locked = true;
+                break;
+            }
+        }
+    }
+    if !locked {
         anyhow::bail!(
             "{} daemon is already running for {}",
             kernel_core::branding::APP_NAME,
@@ -145,6 +157,18 @@ fn acquire_daemon_instance_lock(home: &Path) -> Result<InstanceLockGuard> {
         );
     }
     Ok(InstanceLockGuard(instance_lock))
+}
+
+async fn bind_required_demo_tcp_listener(requested_port: u16) -> Result<(Option<TcpListener>, u16)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
+    let listener = bind_tcp_with_retry(addr).await.with_context(|| {
+        format!(
+            "demo mode requires localhost HTTP port {} to be available",
+            requested_port
+        )
+    })?;
+    let actual_port = listener.local_addr()?.port();
+    Ok((Some(listener), actual_port))
 }
 
 async fn bind_optional_tcp_listener(requested_port: u16) -> (Option<TcpListener>, u16) {
@@ -202,21 +226,23 @@ fn spawn_background_daemon_tasks(
 
     let sync_registry = state.registry.clone();
     let mut sync_rx = state.registry.subscribe_shutdown();
-    let sync_secs = store.config().sync.interval_secs.max(1);
     let sync_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(sync_secs));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let delay = sync_registry.next_scheduled_sync_sleep();
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = sync_rx.changed() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if sync_registry.is_shutting_down() {
+                break;
+            }
             tokio::select! {
                 biased;
                 _ = sync_rx.changed() => break,
-                _ = interval.tick() => {
-                    tokio::select! {
-                        biased;
-                        _ = sync_rx.changed() => break,
-                        _ = sync_registry.run_scheduled_syncs() => {}
-                    }
-                }
+                _ = sync_registry.run_due_scheduled_syncs() => {}
             }
         }
     });
@@ -265,7 +291,11 @@ async fn run_daemon_inner(
     let store = Arc::new(Store::open(home)?);
     let requested_port = http_port_override.unwrap_or(store.config().http_port);
     let ui_dir = ui::resolve_ui_dir(ui_dir_override);
-    let (tcp_listener_opt, effective_port) = bind_optional_tcp_listener(requested_port).await;
+    let (tcp_listener_opt, effective_port) = if demo_mode {
+        bind_required_demo_tcp_listener(requested_port).await?
+    } else {
+        bind_optional_tcp_listener(requested_port).await
+    };
 
     let state = if demo_mode {
         state::AppState::new_demo(store.clone(), effective_port, ui_dir)?
@@ -304,15 +334,20 @@ async fn run_daemon_inner(
 
     state.registry.notify_shutdown();
     shutdown_task.abort();
+    let _ = shutdown_task.await;
     if let Some(t) = tcp_task {
         let _ = t.await;
     }
     let _ = seal_task.await;
     let _ = sync_task.await;
     state.registry.drain_all_syncs().await;
+    state.registry.drain_background_tasks().await;
     state.registry.flush_and_seal_all_wals();
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_file(&pid_path);
+    // Release every `store.writer.lock` strictly before unlocking `daemon.instance.lock`.
+    drop(state);
+    drop(store);
     drop(_instance_lock);
     Ok(())
 }

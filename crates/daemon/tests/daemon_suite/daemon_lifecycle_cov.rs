@@ -254,3 +254,370 @@ async fn daemon_run_uds_tcp_bind_conflict_disabled_and_clean_shutdown() {
     let _ = tx3.send(());
     handle3.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_releases_store_writer_lock_before_instance_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+
+    // Continuously hammer `is_daemon_running()` in parallel to prove lock probes can never abort
+    // a booting daemon's `acquire_daemon_instance_lock()` (`flock` probe-vs-acquire race).
+    struct ProbeThreadGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for ProbeThreadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                if std::thread::panicking() {
+                    let _ = h.join();
+                } else {
+                    h.join().expect("probe thread panicked");
+                }
+            }
+        }
+    }
+    let stop_probe = Arc::new(AtomicBool::new(false));
+    let probe_flag = Arc::clone(&stop_probe);
+    let probe_home = home.clone();
+    let _probe_guard = ProbeThreadGuard {
+        stop: stop_probe,
+        handle: Some(std::thread::spawn(move || {
+            while !probe_flag.load(Ordering::Relaxed) {
+                let _ = kernel_uds::is_daemon_running(&probe_home);
+                std::thread::yield_now();
+            }
+        })),
+    };
+
+    for cycle in 0..5 {
+        let (_tx, rx) = oneshot::channel::<()>();
+        let home_srv = home.clone();
+        let handle = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_srv, Some(0), None, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let client = UdsClient::new(&home);
+        for _ in 0..400 {
+            if client.healthz().await {
+                break;
+            }
+            if handle.is_finished() {
+                panic!(
+                    "daemon exited early on cycle {cycle}: {:?}",
+                    handle.await
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(client.healthz().await, "daemon did not become healthy on cycle {cycle}");
+
+        let home_stop = home.clone();
+        let stopped = tokio::task::spawn_blocking(move || {
+            kernel_uds::stop_running_daemon_with_timeout(&home_stop, Duration::from_secs(10))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(stopped);
+
+        // Immediately after `daemon.instance.lock` is released, `store.writer.lock` MUST already
+        // be free so a hot-restarting replacement daemon never fails `Store::open`.
+        let reopened = kernel_store::Store::open(&home)
+            .expect("Store::open must succeed immediately once daemon.instance.lock is released");
+        drop(reopened);
+
+        handle.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_in_flight_background_transcript_ingest_before_releasing_instance_lock() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let transcript_path = dir.path().join("bg_drain_session.jsonl");
+    let mut lines = String::new();
+    for i in 0..80 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        lines.push_str(&format!(
+            "{{\"role\":\"{role}\",\"content\":\"Background drain turn {i} payload\",\"timestamp\":\"2026-02-12T10:{:02}:{:02}Z\"}}\n",
+            i / 60,
+            i % 60
+        ));
+    }
+    fs::write(&transcript_path, &lines).unwrap();
+
+    let (_tx, rx) = oneshot::channel::<()>();
+    let home_srv = home.clone();
+    let handle = tokio::spawn(async move {
+        run_daemon_with_shutdown(&home_srv, Some(0), None, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    let client = UdsClient::new(&home);
+    for _ in 0..240 {
+        if client.healthz().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(client.healthz().await);
+
+    // Trigger hook-spawned background transcript ingestion right before shutting down via UDS.
+    let (status, _) = client
+        .request(
+            http::Method::POST,
+            "/api/v1/hooks",
+            Some(serde_json::json!({
+                "host": "claude",
+                "event": "stop",
+                "session_id": "ses_bg_drain",
+                "cwd": dir.path().to_string_lossy(),
+                "transcript_path": transcript_path.to_string_lossy(),
+            })),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+
+    let home_stop = home.clone();
+    let stopped = tokio::task::spawn_blocking(move || {
+        kernel_uds::stop_running_daemon_with_timeout(&home_stop, Duration::from_secs(10))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(stopped);
+
+    // Once `daemon.instance.lock` is released, the background ingest MUST have drained cleanly
+    // (dropping its `Arc<Store>` and persisting all 80 turns before WAL seal).
+    let reopened = kernel_store::Store::open(&home)
+        .expect("Store::open must succeed immediately after background transcript ingest drains");
+    let turns = reopened.read_transcript_turns("ses_bg_drain", 0, 200).unwrap();
+    assert_eq!(turns.len(), 80);
+    drop(reopened);
+
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_background_tasks_waits_for_cancelled_spawn_blocking_and_rejects_post_shutdown_spawns() {
+    let dir = tempdir().unwrap();
+    let store = std::sync::Arc::new(kernel_store::Store::open(dir.path()).unwrap());
+    let state = kernel_daemon::state::AppState::new(store, 0).unwrap();
+    let registry = state.registry.clone();
+
+    // 1. Tracked blocking task whose caller drops its JoinHandle (simulating a cancelled HTTP request).
+    let (blk_started_tx, blk_started_rx) = std::sync::mpsc::channel::<()>();
+    let (blk_release_tx, blk_release_rx) = std::sync::mpsc::channel::<()>();
+    let blk_handle = registry.spawn_blocking_tracked(move || {
+        let _ = blk_started_tx.send(());
+        let _ = blk_release_rx.recv();
+    });
+    blk_started_rx.recv().unwrap();
+    drop(blk_handle);
+
+    // 2. Tracked async background task holding an overlap gate.
+    let (bg_started_tx, bg_started_rx) = oneshot::channel::<()>();
+    let (bg_release_tx, bg_release_rx) = oneshot::channel::<()>();
+    assert!(registry.spawn_background_task(async move {
+        let _ = bg_started_tx.send(());
+        let _ = bg_release_rx.await;
+    }));
+    bg_started_rx.await.unwrap();
+
+    // 3. Notify shutdown: new background spawns are rejected; drain stays pending until BOTH tasks finish.
+    registry.notify_shutdown();
+    assert!(!registry.spawn_background_task(async {}));
+
+    let drain_reg = registry.clone();
+    let mut drain_fut = Box::pin(async move { drain_reg.drain_background_tasks().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut drain_fut)
+            .await
+            .is_err(),
+        "drain must stay pending while async background task and cancelled blocking task run"
+    );
+
+    let _ = bg_release_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut drain_fut)
+            .await
+            .is_err(),
+        "drain must still stay pending while cancelled spawn_blocking_tracked holds its guard"
+    );
+
+    let _ = blk_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), drain_fut)
+        .await
+        .expect("drain must complete promptly once all tracked tasks finish");
+
+    // 4. Stress-test level-triggered drain: immediate blocking completions racing drain without
+    // pre-polling must never hang on a lost wakeup.
+    for _ in 0..200 {
+        let h = registry.spawn_blocking_tracked(|| {});
+        drop(h);
+        tokio::time::timeout(Duration::from_secs(2), registry.drain_background_tasks())
+            .await
+            .expect("drain_background_tasks must never lose wakeup on immediate blocking completion");
+    }
+}
+
+#[tokio::test]
+async fn per_space_scheduled_sync_honors_individual_intervals_and_live_config_reload() {
+    let dir = tempdir().unwrap();
+    let mut cfg = kernel_core::config::Config::default();
+    cfg.sync.interval_secs = 60;
+    let mut fast_sp = kernel_core::config::SpaceConfig::default();
+    fast_sp.sync.interval_secs = 15;
+    let mut hourly_sp = kernel_core::config::SpaceConfig::default();
+    hourly_sp.sync.interval_secs = 3600;
+    cfg.spaces.insert("fast".into(), fast_sp);
+    cfg.spaces.insert("hourly".into(), hourly_sp);
+    cfg.save(dir.path()).unwrap();
+
+    let store = std::sync::Arc::new(kernel_store::Store::open(dir.path()).unwrap());
+    let state = kernel_daemon::state::AppState::new(store, 0).unwrap();
+    let reg = state.registry.clone();
+    let t0 = std::time::Instant::now();
+
+    // First tick: all spaces due immediately.
+    assert_eq!(reg.next_scheduled_sync_sleep_at(t0), Duration::ZERO);
+    let ran0 = reg
+        .run_due_scheduled_syncs_at(t0, Duration::from_secs(60))
+        .await;
+    assert_eq!(ran0.len(), 3);
+
+    // 5s later: nothing due yet; shortest wait is 10s (for `fast`).
+    assert_eq!(
+        reg.next_scheduled_sync_sleep_at(t0 + Duration::from_secs(5)),
+        Duration::from_secs(10)
+    );
+    assert!(reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(5), Duration::from_secs(60))
+        .await
+        .is_empty());
+
+    // 16s later: ONLY `fast` runs; `default` (60s) and `hourly` (3600s) do NOT run.
+    let ran1 = reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(16), Duration::from_secs(60))
+        .await;
+    assert_eq!(ran1, vec!["fast".to_string()]);
+
+    // 61s later: `default` and `fast` are due; `hourly` is still skipped.
+    let ran2 = reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(61), Duration::from_secs(60))
+        .await;
+    assert!(ran2.contains(&"default".to_string()));
+    assert!(ran2.contains(&"fast".to_string()));
+    assert!(!ran2.contains(&"hourly".to_string()));
+
+    // Live config edit lowering `hourly` interval from 3600s to 5s makes `hourly` immediately due
+    // (62s elapsed since t0 > 5s) and executes it cleanly on the next tick.
+    cfg.spaces.get_mut("hourly").unwrap().sync.interval_secs = 5;
+    cfg.save(dir.path()).unwrap();
+    assert_eq!(
+        reg.next_scheduled_sync_sleep_at(t0 + Duration::from_secs(62)),
+        Duration::ZERO
+    );
+    let ran3 = reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(62), Duration::from_secs(60))
+        .await;
+    assert_eq!(ran3, vec!["hourly".to_string()]);
+    // Subsequent wait for `hourly` is now 5s (until t0 + 67s), and it runs again at t0 + 67s!
+    assert_eq!(
+        reg.next_scheduled_sync_sleep_at(t0 + Duration::from_secs(63)),
+        Duration::from_secs(4)
+    );
+    let ran4 = reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(67), Duration::from_secs(60))
+        .await;
+    assert_eq!(ran4, vec!["hourly".to_string()]);
+
+    // Extreme `interval_secs = i64::MAX as u64` (max TOML int) must saturate cleanly without Instant overflow panic.
+    let mut cfg_extreme = kernel_core::config::Config::load_strict(dir.path()).unwrap();
+    cfg_extreme.sync.interval_secs = i64::MAX as u64;
+    for sp in cfg_extreme.spaces.values_mut() {
+        sp.sync.interval_secs = i64::MAX as u64;
+    }
+    cfg_extreme.save(dir.path()).unwrap();
+    assert_eq!(
+        reg.next_scheduled_sync_sleep_at(t0 + Duration::from_secs(68)),
+        Duration::from_secs(60)
+    );
+    let ran_extreme = reg
+        .run_due_scheduled_syncs_at(t0 + Duration::from_secs(68), Duration::from_secs(60))
+        .await;
+    assert!(ran_extreme.is_empty());
+}
+
+#[tokio::test]
+async fn demo_daemon_fails_fast_when_requested_http_port_is_occupied() {
+    let dir = tempdir().unwrap();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let err = kernel_daemon::run_demo_daemon(dir.path(), occupied_port)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&occupied_port.to_string()),
+        "expected occupied port in error, got: {err}"
+    );
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn dream_manage_complete_accepts_null_and_omitted_notes() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let dir = tempdir().unwrap();
+    let store = std::sync::Arc::new(kernel_store::Store::open(dir.path()).unwrap());
+    let state = kernel_daemon::state::AppState::new(store, 0).unwrap();
+    let app = kernel_daemon::router::build_router(state, false);
+
+    for payload_notes in [Some(serde_json::Value::Null), None] {
+        let prep_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/dream/manage")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "action": "prepare", "force": true }).to_string(),
+            ))
+            .unwrap();
+        let prep_resp = app.clone().oneshot(prep_req).await.unwrap();
+        assert_eq!(prep_resp.status(), StatusCode::OK);
+        let prep_bytes = axum::body::to_bytes(prep_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let prep_val: serde_json::Value = serde_json::from_slice(&prep_bytes).unwrap();
+        let run_id = prep_val["run_id"].as_str().unwrap().to_string();
+
+        let mut comp_body = serde_json::Map::new();
+        comp_body.insert("action".into(), serde_json::json!("complete"));
+        comp_body.insert("run_id".into(), serde_json::json!(run_id));
+        if let Some(n) = payload_notes {
+            comp_body.insert("notes".into(), n);
+        }
+        let comp_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/dream/manage")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::Value::Object(comp_body).to_string()))
+            .unwrap();
+        let comp_resp = app.clone().oneshot(comp_req).await.unwrap();
+        assert_eq!(comp_resp.status(), StatusCode::OK);
+    }
+}

@@ -9,7 +9,9 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use daemon_client::{print_stderr_line, print_stdout_line};
+pub(crate) use daemon_client::{
+    encode_uri_path_segment, print_stderr_line, print_stdout_line, try_print_stdout_line,
+};
 pub use daemon_client::{
     call_daemon_json, merge_json_reader, open_cli_store, parse_todo_priority, read_text_arg,
     resolve_cli_session_id, resolve_cli_session_id_with, resolve_cli_space, uds_client_for_space,

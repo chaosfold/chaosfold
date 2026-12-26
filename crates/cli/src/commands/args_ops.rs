@@ -137,7 +137,7 @@ pub enum CacheAction {
 pub enum DataPlaneAction {
     /// Show Personal Data Plane configuration, encryption key readiness, and hydration counts
     Status,
-    /// Sync encrypted Layer 0 cold transcripts and managed Parquet datasets
+    /// Sync Layer 0 cold transcripts and managed Parquet datasets (configurable E2EE)
     Sync {
         #[arg(long, conflicts_with = "tables_only")]
         transcripts_only: bool,
@@ -205,7 +205,7 @@ pub enum SpaceAction {
         /// Optional dedicated Control Plane (memory/OpLog/index) directory
         #[arg(long)]
         memory_dir: Option<String>,
-        /// Optional dedicated Data Panel (blobs/tables/hydrated cache) directory
+        /// Optional dedicated Data Plane (blobs/tables/hydrated cache) directory
         #[arg(long)]
         data_dir: Option<String>,
         /// Optional explicit credentials file path (mode 0600); defaults to partitioned global credentials.toml
@@ -217,9 +217,9 @@ pub enum SpaceAction {
         /// Local workspace path rule(s) to route into this space (repeatable, e.g. ~/work/corp/**)
         #[arg(long = "path")]
         paths: Vec<String>,
-        /// Tie-break priority when rules have equal specificity
-        #[arg(long, default_value_t = 0)]
-        priority: i32,
+        /// Tie-break priority when rules have equal specificity (defaults to 0 on new spaces; preserved on updates when omitted)
+        #[arg(long)]
+        priority: Option<i32>,
     },
 }
 

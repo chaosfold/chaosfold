@@ -710,5 +710,179 @@ describe('SystemStatusModal', () => {
       expect(screen.getByText(/Synced: \+1 pushed/)).toBeInTheDocument();
       expect(screen.getByText(/Data Plane sync failed: bucket credentials expired/)).toBeInTheDocument();
     });
+
+    // Incomplete Data Plane sync (HTTP 200 ok=false, partial_success=true, NO data_plane_error string)
+    vi.spyOn(api, 'syncNow').mockResolvedValueOnce({
+      ok: false,
+      partial_success: true,
+      data_plane: { incomplete: true, skipped_missing_blobs: 2 },
+      data_plane_error: null,
+      report: {
+        noop: false,
+        pushed_segments: 0,
+        pulled_segments: 0,
+        ops_applied: 0,
+        graph_changed: false,
+        replica_rotated: false,
+        push_retries: 0,
+        remote_head: 'abc',
+        synced_at: '2026-02-12T10:01:00Z',
+      },
+      status: enabledSync,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Data Plane sync incomplete: 2 missing blob\(s\) skipped/)
+      ).toBeInTheDocument();
+    });
+
+    // Incomplete Data Plane sync with 0 skipped_missing_blobs and no error string
+    vi.spyOn(api, 'syncNow').mockResolvedValueOnce({
+      ok: false,
+      partial_success: true,
+      data_plane: { incomplete: true, skipped_missing_blobs: 0 },
+      data_plane_error: null,
+      report: {
+        noop: false,
+        pushed_segments: 0,
+        pulled_segments: 0,
+        ops_applied: 0,
+        graph_changed: false,
+        replica_rotated: false,
+        push_retries: 0,
+        remote_head: 'abc',
+        synced_at: '2026-02-12T10:02:00Z',
+      },
+      status: enabledSync,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Sync completed partially — Data Plane sync incomplete/)
+      ).toBeInTheDocument();
+    });
+
+    // Standalone skipped_missing_blobs > 0 with ok=true still warns on Sync Now
+    vi.spyOn(api, 'syncNow').mockResolvedValueOnce({
+      ok: true,
+      data_plane: { skipped_missing_blobs: 3 },
+      data_plane_error: null,
+      report: {
+        noop: false,
+        pushed_segments: 0,
+        pulled_segments: 0,
+        ops_applied: 0,
+        graph_changed: false,
+        replica_rotated: false,
+        push_retries: 0,
+        remote_head: 'abc',
+        synced_at: '2026-02-12T10:03:00Z',
+      },
+      status: enabledSync,
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Data Plane sync incomplete: 3 missing blob\(s\) skipped/)
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('surfaces incomplete status on standalone Sync Data Plane button when ok=false or incomplete=true with 0 missing blobs', async () => {
+    vi.spyOn(api, 'dataPlaneStatus').mockResolvedValue(readyDataPlane);
+    vi.spyOn(api, 'cacheStatus').mockResolvedValueOnce(sampleCache);
+    vi.spyOn(api, 'dataPlaneSync')
+      .mockResolvedValueOnce({
+        ok: false,
+        report: {
+          synced_at: '2026-02-12T10:04:00Z',
+          transcripts_pushed: 0,
+          transcripts_hydrated: 0,
+          turns_hydrated: 0,
+          tables_pushed: 1,
+          tables_pulled: 0,
+          skipped_missing_blobs: 0,
+          incomplete: false,
+          bytes_uploaded: 128,
+          bytes_downloaded: 0,
+          skipped: false,
+          notes: [],
+        },
+        status: readyDataPlane,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        report: {
+          synced_at: '2026-02-12T10:05:00Z',
+          transcripts_pushed: 0,
+          transcripts_hydrated: 0,
+          turns_hydrated: 0,
+          tables_pushed: 0,
+          tables_pulled: 0,
+          skipped_missing_blobs: 0,
+          incomplete: true,
+          bytes_uploaded: 0,
+          bytes_downloaded: 0,
+          skipped: false,
+          notes: [],
+        },
+        status: readyDataPlane,
+      });
+
+    render(
+      <SystemStatusModal
+        open={true}
+        activeSpace="personal"
+        status={sampleStatus}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Sync Data Plane/i })).toBeInTheDocument();
+    });
+    // 1. ok=false alone (incomplete=false, skipped_missing_blobs=0)
+    fireEvent.click(screen.getByRole('button', { name: /Sync Data Plane/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Data Plane sync incomplete \(transcripts \+0\/↓0 · tables \+1\/↓0\)/)
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Personal Data Plane up to date/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Data Plane synced:/i)).not.toBeInTheDocument();
+
+    // 2. report.incomplete=true alone (ok=true, skipped_missing_blobs=0)
+    fireEvent.click(screen.getByRole('button', { name: /Sync Data Plane/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Data Plane sync incomplete \(transcripts \+0\/↓0 · tables \+0\/↓0\)/)
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Personal Data Plane up to date/i)).not.toBeInTheDocument();
+  });
+
+  it('displays resolved root instead of empty bucket for ready fs Data Plane', async () => {
+    vi.spyOn(api, 'dataPlaneStatus').mockResolvedValueOnce({
+      ...readyDataPlane,
+      provider: 'fs',
+      mount_name: 'demo_fs',
+      bucket: '',
+      root: '/Volumes/DemoDrive/dp',
+    });
+    vi.spyOn(api, 'cacheStatus').mockResolvedValueOnce(sampleCache);
+
+    render(
+      <SystemStatusModal
+        open={true}
+        activeSpace="default"
+        status={sampleStatus}
+        sseConnected={true}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/\/Volumes\/DemoDrive\/dp · E2E key: ready/)).toBeInTheDocument();
+    });
   });
 });

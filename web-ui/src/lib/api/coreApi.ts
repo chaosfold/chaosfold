@@ -43,6 +43,10 @@ export const coreApi = {
       ok: boolean;
       partial_success?: boolean;
       report: SyncReport;
+      data_plane?: {
+        incomplete?: boolean;
+        skipped_missing_blobs?: number;
+      } | null;
       data_plane_error?: string | null;
       status: SyncStatus;
     }>('/api/v1/sync/now', {

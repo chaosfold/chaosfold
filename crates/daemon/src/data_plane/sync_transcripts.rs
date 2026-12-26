@@ -44,17 +44,42 @@ pub(super) fn mint_unique_transcript_remote_key(
     )
 }
 
+/// Collect all non-confirmed remote transcript object receipts across a set of equivalent
+/// destination IDs (canonical + legacy pre-normalization `fs` spellings), deduplicated and
+/// sorted newest-first (`updated_at DESC, remote_key DESC`).
+fn list_remote_objects_for_chunk_across_dests(
+    store: &Store,
+    dest_ids: &[String],
+    chunk_id: &str,
+) -> Result<Vec<TranscriptRemoteObjectRecord>> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dest_id in dest_ids {
+        for r in store.list_remote_objects_for_chunk(dest_id, chunk_id)? {
+            if seen.insert((r.destination_id.clone(), r.remote_key.clone())) {
+                rows.push(r);
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.remote_key.cmp(&a.remote_key))
+    });
+    Ok(rows)
+}
+
 /// Single semantic authority for listing all verified remote transcript object receipts:
-/// ONLY selects rows in `state == 'uploaded'` matching exact `(destination_id, chunk_id,
+/// ONLY selects rows in `state == 'uploaded'` matching `(dest_ids, chunk_id,
 /// blake3_hash, encrypted, key_fingerprint)`.
 pub(super) fn list_verified_remote_transcript_objects(
     store: &Store,
-    dest_id: &str,
+    dest_ids: &[String],
     chunk: &TranscriptChunkSyncRecord,
     encrypted: bool,
     key_fp: &str,
 ) -> Result<Vec<TranscriptRemoteObjectRecord>> {
-    let candidates = store.list_remote_objects_for_chunk(dest_id, &chunk.chunk_id)?;
+    let candidates = list_remote_objects_for_chunk_across_dests(store, dest_ids, &chunk.chunk_id)?;
     Ok(candidates
         .into_iter()
         .filter(|r| {
@@ -91,11 +116,11 @@ pub async fn hydrate_transcript_session_on_demand(store: &Store, session_id: &st
     };
     let encrypted = tx_key.is_some();
     let key_fp = tx_key.as_ref().map(key_fingerprint).unwrap_or_default();
-    let dest_id = dp.destination_id();
+    let dest_ids = dp.accepted_destination_ids();
     let mut hydrated_turns = 0usize;
     for chunk in pending {
         let Ok(receipts) =
-            list_verified_remote_transcript_objects(store, &dest_id, &chunk, encrypted, &key_fp)
+            list_verified_remote_transcript_objects(store, &dest_ids, &chunk, encrypted, &key_fp)
         else {
             continue;
         };
@@ -133,7 +158,7 @@ pub async fn hydrate_transcript_session_on_demand(store: &Store, session_id: &st
 
 fn collect_superseded_retire_ops(
     store: &Store,
-    dest_id: &str,
+    dest_ids: &[String],
     chunk_id: &str,
     new_remote_key: &str,
     encrypted: bool,
@@ -141,8 +166,8 @@ fn collect_superseded_retire_ops(
     rekey: bool,
 ) -> Result<Vec<kernel_store::MonotonicOp>> {
     let my_rep_marker = format!("-r{}-", replica_short_tag(&store.replica().replica_id));
-    let mut superseded: Vec<(TranscriptRemoteObjectRecord, RemoteObjectState)> = store
-        .list_remote_objects_for_chunk(dest_id, chunk_id)?
+    let mut superseded: Vec<(TranscriptRemoteObjectRecord, RemoteObjectState)> =
+        list_remote_objects_for_chunk_across_dests(store, dest_ids, chunk_id)?
         .into_iter()
         .filter_map(|r| {
             if r.remote_key == new_remote_key {
@@ -313,14 +338,14 @@ enum VerifySkipOutcome {
 async fn try_skip_verified_and_heal_retire(
     store: &Store,
     dp: &ResolvedDataPlane,
-    dest_id: &str,
+    dest_ids: &[String],
     chunk: &TranscriptChunkSyncRecord,
     encrypted: bool,
     key_fp: &str,
     verify_live: bool,
 ) -> Result<VerifySkipOutcome> {
     let verified_list =
-        list_verified_remote_transcript_objects(store, dest_id, chunk, encrypted, key_fp)?;
+        list_verified_remote_transcript_objects(store, dest_ids, chunk, encrypted, key_fp)?;
     if verified_list.is_empty() {
         return Ok(VerifySkipOutcome::NeedUpload {
             missing_receipts: Vec::new(),
@@ -328,7 +353,7 @@ async fn try_skip_verified_and_heal_retire(
     }
     let primary = &verified_list[0];
     let retire_ops = collect_superseded_retire_ops(
-        store, dest_id, &chunk.chunk_id, &primary.remote_key, encrypted, key_fp, false,
+        store, dest_ids, &chunk.chunk_id, &primary.remote_key, encrypted, key_fp, false,
     )?;
     if !verify_live && retire_ops.is_empty() {
         return Ok(VerifySkipOutcome::Skipped);
@@ -337,7 +362,7 @@ async fn try_skip_verified_and_heal_retire(
     for cand in verified_list {
         if dp.stat_optional(&cand.remote_key).await?.is_some() {
             let mut ops = collect_superseded_retire_ops(
-                store, dest_id, &chunk.chunk_id, &cand.remote_key, encrypted, key_fp, false,
+                store, dest_ids, &chunk.chunk_id, &cand.remote_key, encrypted, key_fp, false,
             )?;
             let now = now_utc_rfc3339();
             for dead in missing {
@@ -365,11 +390,12 @@ async fn push_transcript_chunk(
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
     let dest_id = dp.destination_id();
+    let dest_ids = dp.accepted_destination_ids();
     let encrypted = tx_key.is_some();
     let key_fp = tx_key.as_ref().map(key_fingerprint).unwrap_or_default();
     let missing_receipts = if !rekey {
         match try_skip_verified_and_heal_retire(
-            store, dp, &dest_id, &chunk, encrypted, &key_fp, verify_live,
+            store, dp, &dest_ids, &chunk, encrypted, &key_fp, verify_live,
         )
         .await?
         {
@@ -416,7 +442,7 @@ async fn push_transcript_chunk(
         &chunk, &dest_id, &remote_key, encrypted, TX_OBJ_STATE_UPLOADED, &key_fp,
     )];
     final_ops.extend(collect_superseded_retire_ops(
-        store, &dest_id, &chunk.chunk_id, &remote_key, encrypted, &key_fp, rekey,
+        store, &dest_ids, &chunk.chunk_id, &remote_key, encrypted, &key_fp, rekey,
     )?);
     let now = now_utc_rfc3339();
     for dead in missing_receipts {
@@ -493,8 +519,9 @@ async fn hydrate_transcript_chunk(
     let encrypted = tx_key.is_some();
     let key_fp = tx_key.as_ref().map(key_fingerprint).unwrap_or_default();
     let dest_id = dp.destination_id();
+    let dest_ids = dp.accepted_destination_ids();
     let receipts =
-        list_verified_remote_transcript_objects(store, &dest_id, &chunk, encrypted, &key_fp)?;
+        list_verified_remote_transcript_objects(store, &dest_ids, &chunk, encrypted, &key_fp)?;
     if receipts.is_empty() {
         report.skipped_missing_blobs += 1;
         report.notes.push(format!(

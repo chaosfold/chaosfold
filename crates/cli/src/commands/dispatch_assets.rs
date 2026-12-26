@@ -1,6 +1,8 @@
 use super::args::Commands;
 use super::args_data::AssetAction;
-use super::context::{current_cwd_string, print_pretty_json, CliCtx};
+use super::context::{
+    current_cwd_string, ensure_http_ok, print_pretty_json, resolve_cli_fs_path, CliCtx,
+};
 use crate::agent_cmds;
 use anyhow::Result;
 use http::Method;
@@ -46,16 +48,26 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
     Ok(0)
 }
 
+fn resolve_asset_source_url(raw: String) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with('~') {
+        return Ok(raw);
+    }
+    let resolved = resolve_cli_fs_path(std::path::PathBuf::from(trimmed))?;
+    Ok(resolved.to_string_lossy().to_string())
+}
+
 async fn run_asset_register(ctx: &CliCtx, args: AssetRegisterArgs) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
+    let source_url = resolve_asset_source_url(args.source_url)?;
     client.ensure_daemon_running().await?;
-    let (_, val) = client
+    let (status, val) = client
         .request(
             Method::POST,
             "/api/v1/assets/register",
             Some(json!({
-                "source_url": args.source_url,
+                "source_url": source_url,
                 "uri": args.uri,
                 "title": args.title,
                 "description": args.description,
@@ -66,6 +78,7 @@ async fn run_asset_register(ctx: &CliCtx, args: AssetRegisterArgs) -> Result<()>
             None,
         )
         .await?;
+    ensure_http_ok(status, &val, "asset-register failed")?;
     print_pretty_json(&val)
 }
 
@@ -140,7 +153,18 @@ fn build_asset_card_body(action: AssetAction) -> Result<serde_json::Value> {
                 "inline_bundle": inline_bundle,
                 "scope_id": scope,
             });
-            agent_cmds::merge_json_reader(base, json_stdin, &mut stdin)
+            let mut merged = agent_cmds::merge_json_reader(base, json_stdin, &mut stdin)?;
+            if let Some(raw_src) = merged
+                .get("source_url")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+            {
+                let resolved_src = resolve_asset_source_url(raw_src)?;
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("source_url".into(), json!(resolved_src));
+                }
+            }
+            Ok(merged)
         }
         AssetAction::Describe {
             asset_id,

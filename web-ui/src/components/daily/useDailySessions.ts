@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { DailyDetailResponse, DailySessionSummary } from '../../types';
+import type {
+  DailyDetailResponse,
+  DailySessionSummary,
+  SyncLocalTranscriptsReport,
+} from '../../types';
 import { fetchTurnsInRange, type CachedTurnSlice } from './dailyActivity';
 
 export interface DailySessionsState {
@@ -11,6 +15,8 @@ export interface DailySessionsState {
   daySessionTurns: Record<string, CachedTurnSlice>;
   fullSessionTurns: Record<string, CachedTurnSlice>;
   syncMessage: string | null;
+  syncError: string | null;
+  demoBlocked: boolean;
   syncing: boolean;
   resetForDate: () => void;
   handleSyncSessions: () => Promise<void>;
@@ -114,25 +120,59 @@ function useSessionTurnLoaders(selectedDate: string) {
   return { daySessionTurns, fullSessionTurns, loadDayTurnsForSession, loadFullTurnsForSession };
 }
 
+function formatTranscriptSyncOutcome(rep: SyncLocalTranscriptsReport): {
+  notice: string | null;
+  err: string | null;
+} {
+  if (rep.demo_mode) {
+    return {
+      notice: 'Host chat sync is disabled in Sandbox Demo.',
+      err: null,
+    };
+  }
+  const deferred =
+    (rep.deferred_remote_sessions ?? 0) + (rep.deferred_unattributed_sessions ?? 0);
+  const deferredSuffix = deferred > 0 ? `, ${deferred} deferred` : '';
+  const summary = `Scanned ${rep.scanned} local chats · +${rep.new_turns} turns (${rep.ingested_sessions} updated${deferredSuffix})`;
+  const errs = rep.errors ?? [];
+  if (!rep.ok || errs.length > 0) {
+    const errText = errs.length > 0 ? errs.join('; ') : 'Local transcript sync failed';
+    return {
+      notice:
+        rep.ingested_sessions > 0 || rep.new_turns > 0 || deferred > 0 ? summary : null,
+      err: errText,
+    };
+  }
+  return { notice: summary, err: null };
+}
+
 function useSessionSyncAction(reloadAll: () => Promise<void>) {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [demoBlocked, setDemoBlocked] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   const handleSyncSessions = async () => {
     setSyncing(true);
     setSyncMessage(null);
+    setSyncError(null);
     try {
       const rep = await api.syncLocalTranscripts();
-      setSyncMessage(
-        `Scanned ${rep.scanned} local chats · +${rep.new_turns} turns (${rep.ingested_sessions} updated)`
-      );
-      await reloadAll();
+      if (rep.demo_mode) setDemoBlocked(true);
+      const outcome = formatTranscriptSyncOutcome(rep);
+      setSyncMessage(outcome.notice);
+      setSyncError(outcome.err);
+      if (!rep.demo_mode && (rep.ok || rep.ingested_sessions > 0 || rep.new_turns > 0)) {
+        await reloadAll();
+      }
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : 'Local transcript sync failed');
     } finally {
       setSyncing(false);
     }
   };
 
-  return { syncMessage, syncing, handleSyncSessions };
+  return { syncMessage, syncError, demoBlocked, syncing, handleSyncSessions };
 }
 
 function useSessionViewFlags() {
@@ -223,6 +263,8 @@ export function useDailySessions({
     daySessionTurns,
     fullSessionTurns,
     syncMessage: sync.syncMessage,
+    syncError: sync.syncError,
+    demoBlocked: sync.demoBlocked,
     syncing: sync.syncing,
     resetForDate: flags.resetForDate,
     handleSyncSessions: sync.handleSyncSessions,

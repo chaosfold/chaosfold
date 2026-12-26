@@ -105,10 +105,16 @@ export interface DailyDetailResponse {
 
 export interface SyncLocalTranscriptsReport {
   ok: boolean;
-  brain_dir: string;
+  demo_mode?: boolean;
+  brain_dir?: string;
+  codex_sessions_dir?: string;
+  claude_projects_dir?: string;
+  cursor_projects_dir?: string;
   scanned: number;
   ingested_sessions: number;
   new_turns: number;
   skipped: number;
+  deferred_remote_sessions?: number;
+  deferred_unattributed_sessions?: number;
   errors: string[];
 }

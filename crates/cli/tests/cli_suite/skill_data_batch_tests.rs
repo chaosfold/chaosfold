@@ -39,7 +39,7 @@ async fn cli_skill_and_data_commands_roundtrip() {
         .await;
     });
     let uds = UdsClient::new(&home_path);
-    for _ in 0..80 {
+    for _ in 0..240 {
         if uds.healthz().await {
             break;
         }

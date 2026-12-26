@@ -183,7 +183,7 @@ async fn fetch_cloud_preview_bytes(
     cache_ctx: Option<(&Store, &HydratedCacheManager)>,
 ) -> Result<Vec<u8>> {
     if let Some((store, cache)) = cache_ctx {
-        let max_bytes = config.data_plane.max_cache_bytes();
+        let max_bytes = config.effective_max_cache_bytes();
         cache
             .get_or_fetch(
                 store,

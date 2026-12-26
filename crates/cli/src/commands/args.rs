@@ -47,6 +47,9 @@ pub enum Commands {
         /// Override built web UI directory (default: auto-discover web-ui/dist)
         #[arg(long)]
         ui_dir: Option<PathBuf>,
+        /// Gracefully stop any running daemon bound to this home via UDS and restart it with this binary (no-op if not running)
+        #[arg(long, conflicts_with_all = ["http_port", "ui_dir"])]
+        restart_if_running: bool,
     },
     /// Launch a disposable demo Workbench with synthetic sample data (never touches ~/.chaosfold or host hooks)
     Demo {
@@ -232,7 +235,7 @@ pub enum Commands {
     Import(ImportArgs),
     /// Verify segment BLAKE3 integrity and Golden Invariant cache rebuild parity
     Doctor,
-    /// Manage multi-machine Control Plane sync (Private Git mirror)
+    /// Manage encrypted multi-machine Control Plane sync (Git, S3/R2, or synced folder)
     Sync {
         #[command(subcommand)]
         action: SyncAction,
@@ -242,7 +245,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Inspect and sync the OpenDAL Data Plane (encrypted transcripts & tables)
+    /// Inspect and sync the OpenDAL Data Plane (transcripts & tables; configurable E2EE)
     DataPlane {
         #[command(subcommand)]
         action: DataPlaneAction,

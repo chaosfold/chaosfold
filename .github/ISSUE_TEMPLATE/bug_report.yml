@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Environment
-      placeholder: "macOS 15 arm64, chaosfold 0.1.0 (abc1234)"
+      placeholder: "macOS 15 arm64, chaosfold 0.2.0 (abc1234)"
     validations:
       required: true
   - type: checkboxes

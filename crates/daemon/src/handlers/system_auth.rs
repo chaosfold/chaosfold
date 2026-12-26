@@ -50,6 +50,7 @@ pub async fn status(SpaceState(state): SpaceState) -> Response {
         "memory_dir": state.store.home(),
         "data_dir": state.store.data_dir(),
         "http_port": state.http_port,
+        "demo_mode": state.registry.is_demo_mode(),
         "replica": state.store.replica(),
         "counts": counts,
         "active_sessions": sessions,

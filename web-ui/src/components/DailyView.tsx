@@ -14,6 +14,8 @@ import { useDailySessions } from './daily/useDailySessions';
 
 interface Props {
   initialDate?: string | null;
+  demoMode?: boolean;
+  statusPending?: boolean;
   refreshTick: number;
   onDateChange?: (date: string) => void;
   onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
@@ -79,6 +81,8 @@ function DailyDossierHeader({
 
 export function DailyView({
   initialDate,
+  demoMode,
+  statusPending,
   refreshTick,
   onDateChange,
   onOpenWorkstream,
@@ -131,8 +135,11 @@ export function DailyView({
         todayStr={daily.todayStr}
         yesterdayStr={daily.yesterdayStr}
         maxDayEvents={daily.maxDayEvents}
+        demoMode={demoMode || sessionsState.demoBlocked}
+        statusPending={statusPending}
         syncing={sessionsState.syncing}
         syncMessage={sessionsState.syncMessage}
+        syncError={sessionsState.syncError}
         onSelectRangeDays={daily.setRangeDays}
         onSelectDate={daily.setSelectedDate}
         onCloseMobileDays={() => setMobileShowDays(false)}

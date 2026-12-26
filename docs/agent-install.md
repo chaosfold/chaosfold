@@ -69,7 +69,7 @@ chaosfold install --claude --codex --cursor --antigravity
 
 ## Step 3 — Verify Live Local Daemon & CLI
 
-Run a non-destructive read check from the current workspace directory (`ws status` and `navigate` start the local background daemon on demand over `~/.chaosfold/run/daemon.sock`, and `status` then confirms it is live):
+Run a non-destructive read check from the current workspace directory (`ws status` starts the local background daemon on demand over `~/.chaosfold/run/daemon.sock`, `navigate` verifies Memory Graph recall, and `status` confirms the daemon is live):
 
 ```bash
 chaosfold ws status

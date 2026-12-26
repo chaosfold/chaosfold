@@ -131,7 +131,7 @@ pub async fn sync_compact(SpaceState(state): SpaceState, body: axum::body::Bytes
 }
 
 pub async fn cache_status(SpaceState(state): SpaceState) -> Response {
-    let max_bytes = state.store.live_config().data_plane.max_cache_bytes();
+    let max_bytes = state.store.live_config().effective_max_cache_bytes();
     json_or_500(state.hydrated_cache.status(&state.store, max_bytes))
 }
 
@@ -173,7 +173,7 @@ pub async fn cache_prune(
     body: Option<Json<CachePruneBody>>,
 ) -> Response {
     let force_unpinned = body.map(|b| b.force_unpinned).unwrap_or(false);
-    let max_bytes = state.store.live_config().data_plane.max_cache_bytes();
+    let max_bytes = state.store.live_config().effective_max_cache_bytes();
     json_or_500(
         state
             .hydrated_cache

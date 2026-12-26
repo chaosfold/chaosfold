@@ -123,6 +123,31 @@ fn collect_and_materialize_multi_file_skill_bundle_with_self_heal_and_collision(
     fs::create_dir_all(target_seed.join("old_dir")).unwrap();
     fs::write(target_seed.join("old_dir/stale.txt"), "old").unwrap();
     fs::write(target_seed.join("stale_root.txt"), "old").unwrap();
+    // Non-empty directory without an ownership manifest MUST be refused (protects user-authored
+    // local skills in `cache/skills/<slug>` before first save).
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/cluster-ops",
+            "ast_1",
+            &schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    // Once stamped with a valid prior ownership manifest matching disk, stale files clean up safely.
+    let prior_files = std::collections::BTreeMap::from([
+        ("old_dir/stale.txt".to_string(), "old".to_string()),
+        ("stale_root.txt".to_string(), "old".to_string()),
+    ]);
+    let prior_hash = compute_skill_bundle_hash(&prior_files);
+    sync_bundle_manifest(
+        &target_seed,
+        "skill://workspace/cluster-ops",
+        &prior_hash,
+        &prior_files,
+    )
+    .unwrap();
 
     let mat1 = materialize_skill_bundle(
         &cache_dir,
@@ -210,7 +235,20 @@ fn collect_and_materialize_multi_file_skill_bundle_with_self_heal_and_collision(
     .unwrap();
     assert!(!mat_heal_perm.cache_hit);
 
+    // Deleting a tracked file in an active materialized cache is treated as an unpushed local edit
+    // (protected from silent overwrite); removing the cache dir cleanly re-materializes it.
     fs::remove_file(mat1.local_dir.join("references/arch.md")).unwrap();
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/cluster-ops",
+            "ast_1",
+            &schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    fs::remove_dir_all(&mat1.local_dir).unwrap();
     let mat_heal_missing = materialize_skill_bundle(
         &cache_dir,
         "skill://workspace/cluster-ops",
@@ -410,6 +448,365 @@ fn collect_and_materialize_error_paths_are_covered() {
     assert!(cache_target.join("SKILL.md").is_file());
     assert!(detach_host_skill_exposure(&claude_copy).unwrap());
     assert!(!claude_copy.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verified_host_detach_preserves_unbundled_and_divergent_files_and_cache_protects_local_edits() {
+    let root = unique_tmp_dir("safe-detach-and-dirty-cache");
+    let claude_unbundled = root.join(".claude/skills/doc-skill");
+    fs::create_dir_all(&claude_unbundled).unwrap();
+    fs::write(claude_unbundled.join("SKILL.md"), "# Doc Skill\n").unwrap();
+    fs::write(claude_unbundled.join("manual.pdf"), b"%PDF-1.7 binary").unwrap();
+    let bundle = collect_skill_bundle(&claude_unbundled).unwrap();
+    assert!(matches!(
+        verify_host_exposure_safe_to_detach(&claude_unbundled, &bundle.files).unwrap(),
+        HostDetachSafety::Unsafe(ref r) if r.contains("manual.pdf")
+    ));
+    assert!(detach_verified_host_skill_exposure(&claude_unbundled, &bundle.files)
+        .unwrap()
+        .is_err());
+    assert!(claude_unbundled.join("manual.pdf").is_file());
+
+    // Symlink inside host skill dir is also unsafe to detach
+    let claude_nested_link = root.join(".claude/skills/link-skill");
+    fs::create_dir_all(&claude_nested_link).unwrap();
+    fs::write(claude_nested_link.join("SKILL.md"), "# Doc Skill\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            claude_nested_link.join("SKILL.md"),
+            claude_nested_link.join("alias.md"),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_host_exposure_safe_to_detach(&claude_nested_link, &bundle.files).unwrap(),
+            HostDetachSafety::Unsafe(ref r) if r.contains("symlink")
+        ));
+    }
+
+    // Divergent content & missing file & single-file mismatch are refused
+    let codex_divergent = root.join(".codex/skills/doc-skill");
+    fs::create_dir_all(&codex_divergent).unwrap();
+    fs::write(codex_divergent.join("SKILL.md"), "# Independent Codex Edits\n").unwrap();
+    assert!(matches!(
+        verify_host_exposure_safe_to_detach(&codex_divergent, &bundle.files).unwrap(),
+        HostDetachSafety::Unsafe(ref r) if r.contains("differs")
+    ));
+    let claude_subset = root.join(".claude/skills/subset-skill");
+    fs::create_dir_all(&claude_subset).unwrap();
+    assert!(matches!(
+        verify_host_exposure_safe_to_detach(&claude_subset, &bundle.files).unwrap(),
+        HostDetachSafety::Unsafe(ref r) if r.contains("file set differs")
+    ));
+    let single_file = root.join(".claude/skills/file-skill");
+    fs::write(&single_file, "# Not SKILL.md\n").unwrap();
+    assert!(matches!(
+        verify_host_exposure_safe_to_detach(&single_file, &bundle.files).unwrap(),
+        HostDetachSafety::Unsafe(_)
+    ));
+
+    // Exact byte-for-byte copy + top-level symlink detach cleanly
+    let clean_copy = root.join(".claude/skills/clean-skill");
+    fs::create_dir_all(&clean_copy).unwrap();
+    fs::write(clean_copy.join("SKILL.md"), "# Doc Skill\n").unwrap();
+    fs::write(clean_copy.join(".DS_Store"), b"junk").unwrap();
+    assert_eq!(
+        verify_host_exposure_safe_to_detach(&clean_copy, &bundle.files).unwrap(),
+        HostDetachSafety::SafeVerifiedCopy
+    );
+    assert_eq!(
+        detach_verified_host_skill_exposure(&clean_copy, &bundle.files).unwrap(),
+        Ok(true)
+    );
+    assert!(!clean_copy.exists());
+    assert_eq!(
+        detach_verified_host_skill_exposure(&root.join("outside-dir"), &bundle.files).unwrap(),
+        Ok(false)
+    );
+
+    // Materialize v1 -> edit locally -> rematerializing v2 MUST return CoreError::Conflict
+    let cache_dir = root.join("cache");
+    let v1_schema = json!({
+        "format": "skill_bundle",
+        "files": { "SKILL.md": "# V1\n", "scripts/run.sh": "echo v1\n" }
+    });
+    let v2_schema = json!({
+        "format": "skill_bundle",
+        "files": { "SKILL.md": "# V2\n", "scripts/run.sh": "echo v2\n" }
+    });
+    let mat1 = materialize_skill_bundle(
+        &cache_dir,
+        "skill://workspace/editable-skill",
+        "ast_ed",
+        &v1_schema,
+        "",
+    )
+    .unwrap();
+    fs::write(mat1.local_dir.join("SKILL.md"), "# Local Unpushed Edit\n").unwrap();
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(mat1.local_dir.join("SKILL.md")).unwrap(),
+        "# Local Unpushed Edit\n"
+    );
+
+    // Same-version self-heal must also refuse to clobber an edited file when another file is missing
+    fs::remove_file(mat1.local_dir.join("scripts/run.sh")).unwrap();
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v1_schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    // Untracked local file & binary local file also trigger Conflict
+    fs::write(mat1.local_dir.join("SKILL.md"), "# V1\n").unwrap();
+    fs::write(mat1.local_dir.join("notes.bin"), [0xff, 0x00, 0xfe]).unwrap();
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v1_schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Corrupt manifest JSON -> Conflict; symlinked cache root -> Conflict; matching v2 files with
+    // stale v1 manifest -> self-heals manifest without deadlock!
+    fs::remove_file(mat1.local_dir.join("notes.bin")).unwrap();
+    fs::write(mat1.local_dir.join(BUNDLE_MANIFEST_FILE), "{corrupt").unwrap();
+    assert!(matches!(
+        ensure_skill_cache_writable(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    let v1_files = extract_inline_skill_files(&v1_schema).unwrap();
+    let v1_hash = compute_skill_bundle_hash(&v1_files);
+    fs::write(mat1.local_dir.join("scripts/run.sh"), "echo v1\n").unwrap();
+    sync_bundle_manifest(
+        &mat1.local_dir,
+        "skill://workspace/editable-skill",
+        &v1_hash,
+        &v1_files,
+    )
+    .unwrap();
+    fs::write(mat1.local_dir.join("SKILL.md"), "# V2\n").unwrap();
+    fs::write(mat1.local_dir.join("scripts/run.sh"), "echo v2\n").unwrap();
+    ensure_skill_cache_writable(
+        &cache_dir,
+        "skill://workspace/editable-skill",
+        "ast_ed",
+        &v2_schema,
+    )
+    .unwrap();
+    let healed = materialize_skill_bundle(
+        &cache_dir,
+        "skill://workspace/editable-skill",
+        "ast_ed",
+        &v2_schema,
+        "",
+    )
+    .unwrap();
+    assert!(!healed.cache_hit);
+
+    // Same-version in-place edit OR missing tracked file MUST fail with Conflict!
+    fs::write(healed.local_dir.join("scripts/run.sh"), "echo edited-in-place\n").unwrap();
+    assert!(matches!(
+        materialize_skill_bundle(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+            "",
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    fs::remove_file(healed.local_dir.join("scripts/run.sh")).unwrap();
+    assert!(matches!(
+        ensure_skill_cache_writable(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    fs::write(healed.local_dir.join("scripts/run.sh"), "echo v2\n").unwrap();
+
+    // Non-canonical leading-space filenames must not collide with or mask tracked files
+    fs::write(healed.local_dir.join(" SKILL.md"), "# Unpushed Draft\n").unwrap();
+    assert!(matches!(
+        ensure_skill_cache_writable(
+            &cache_dir,
+            "skill://workspace/editable-skill",
+            "ast_ed",
+            &v2_schema,
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        collect_skill_bundle(&healed.local_dir),
+        Err(CoreError::Validation(_))
+    ));
+    fs::remove_file(healed.local_dir.join(" SKILL.md")).unwrap();
+
+    // Secondary collision directory stays stable after removing the primary skill's cache directory
+    let pri_mat = materialize_skill_bundle(
+        &cache_dir,
+        "skill://workspace/stable-col",
+        "ast_c1",
+        &v1_schema,
+        "",
+    )
+    .unwrap();
+    let sec_mat = materialize_skill_bundle(
+        &cache_dir,
+        "skill://team/stable-col",
+        "ast_c2",
+        &v2_schema,
+        "",
+    )
+    .unwrap();
+    assert_ne!(pri_mat.local_dir, sec_mat.local_dir);
+    fs::remove_dir_all(&pri_mat.local_dir).unwrap();
+    assert_eq!(
+        resolve_materialized_skill_dir(&cache_dir, "skill://team/stable-col", "ast_c2"),
+        sec_mat.local_dir
+    );
+    // If both primary and suffixed directories claim the same URI, fail closed with Conflict
+    fs::create_dir_all(&pri_mat.local_dir).unwrap();
+    fs::copy(
+        sec_mat.local_dir.join(BUNDLE_MANIFEST_FILE),
+        pri_mat.local_dir.join(BUNDLE_MANIFEST_FILE),
+    )
+    .unwrap();
+    assert!(matches!(
+        ensure_no_dual_skill_cache_dirs(&cache_dir, "skill://team/stable-col", "ast_c2"),
+        Err(CoreError::Conflict(_))
+    ));
+    fs::remove_dir_all(&pri_mat.local_dir).unwrap();
+
+    // Typed manifest inspection catches non-ASCII / invalid hashes, wrong URIs, and missing dirs
+    assert_eq!(
+        inspect_skill_cache_manifest(&root.join("missing-manifest-dir"), "skill://workspace/x"),
+        SkillManifestStatus::Missing
+    );
+    let bad_utf8_dir = root.join("bad-utf8-manifest");
+    fs::create_dir_all(&bad_utf8_dir).unwrap();
+    let bad_utf8_hash = "0123456789aαbcdef0123456789abcdef0123456789abcdef0123456789abcd";
+    assert_eq!(bad_utf8_hash.len(), 64);
+    assert!(!bad_utf8_hash.is_char_boundary(12));
+    fs::write(
+        bad_utf8_dir.join(BUNDLE_MANIFEST_FILE),
+        format!(
+            "{{\"uri\":\"skill://workspace/x\",\"bundle_blake3\":\"{}\",\"file_count\":1}}",
+            bad_utf8_hash
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        inspect_skill_cache_manifest(&bad_utf8_dir, "skill://workspace/x"),
+        SkillManifestStatus::Malformed(_)
+    ));
+    // Single-file collector rejects NUL bytes, invalid UTF-8, and symlinks
+    let single_bad_dir = root.join("single-bad");
+    fs::create_dir_all(&single_bad_dir).unwrap();
+    let nul_skill = single_bad_dir.join("SKILL.md");
+    fs::write(&nul_skill, b"# Bad\0Nul\n").unwrap();
+    assert!(matches!(collect_skill_bundle(&nul_skill), Err(CoreError::Validation(_))));
+    fs::write(&nul_skill, [0xff, 0xfe, 0x01]).unwrap();
+    assert!(matches!(collect_skill_bundle(&nul_skill), Err(CoreError::Validation(_))));
+    #[cfg(unix)]
+    {
+        let sym_single_dir = root.join("single-sym");
+        fs::create_dir_all(&sym_single_dir).unwrap();
+        let target_md = root.join("real-target.md");
+        fs::write(&target_md, "# Real\n").unwrap();
+        let sym_md = sym_single_dir.join("SKILL.md");
+        std::os::unix::fs::symlink(&target_md, &sym_md).unwrap();
+        assert!(matches!(collect_skill_bundle(&sym_md), Err(CoreError::Validation(_))));
+    }
+    assert!(effective_skill_bundle_hash(&v2_schema).is_some());
+
+    // Unmanifested authoring cache dir matching incoming bundle is safe to stamp; divergent is rejected.
+    let authored_dir = cache_dir.join("skills/authored-fresh");
+    fs::create_dir_all(authored_dir.join("scripts")).unwrap();
+    fs::write(authored_dir.join("SKILL.md"), "# V2\n").unwrap();
+    fs::write(authored_dir.join("scripts/run.sh"), "echo v2\n").unwrap();
+    ensure_skill_cache_writable(
+        &cache_dir,
+        "skill://workspace/authored-fresh",
+        "ast_af",
+        &v2_schema,
+    )
+    .unwrap();
+    fs::write(authored_dir.join("SKILL.md"), "# Divergent Draft\n").unwrap();
+    assert!(matches!(
+        ensure_skill_cache_writable(
+            &cache_dir,
+            "skill://workspace/authored-fresh",
+            "ast_af",
+            &v2_schema,
+        ),
+        Err(CoreError::Conflict(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let real_user_dir = root.join("real-user-skill");
+        fs::create_dir_all(real_user_dir.join("scripts")).unwrap();
+        fs::write(real_user_dir.join("SKILL.md"), "# V1\n").unwrap();
+        fs::write(real_user_dir.join("scripts/run.sh"), "echo v1\n").unwrap();
+        sync_bundle_manifest(
+            &real_user_dir,
+            "skill://workspace/linked-skill",
+            &v1_hash,
+            &v1_files,
+        )
+        .unwrap();
+        let sym_cache_dir = cache_dir.join("skills/linked-skill");
+        std::os::unix::fs::symlink(&real_user_dir, &sym_cache_dir).unwrap();
+        assert!(matches!(
+            materialize_skill_bundle(
+                &cache_dir,
+                "skill://workspace/linked-skill",
+                "ast_ln",
+                &v1_schema,
+                "",
+            ),
+            Err(CoreError::Conflict(_))
+        ));
+        assert!(real_user_dir.join("SKILL.md").is_file());
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

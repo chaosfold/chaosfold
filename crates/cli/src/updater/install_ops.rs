@@ -20,12 +20,7 @@ impl Drop for TempFileCleanup {
     }
 }
 
-fn spawn_updated_daemon(
-    home: &Path,
-    dst_bin: &Path,
-    sock_path: &Path,
-) -> Option<std::process::Child> {
-    let _ = fs::remove_file(sock_path);
+fn spawn_updated_daemon(home: &Path, dst_bin: &Path) -> Option<std::process::Child> {
     let logs_dir = home.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
     let log_path = logs_dir.join(format!("{}.log", DAEMON_LOG_NAME));
@@ -56,12 +51,13 @@ fn healthz_matches_expected(
     }
 }
 
-pub fn restart_updated_daemon_verified(
+pub(crate) fn restart_updated_daemon_verified_locked(
     home: &Path,
     dst_bin: &Path,
     expected_identity: Option<(&str, &str)>,
     max_polls: usize,
     poll_ms: u64,
+    _startup_lock: &kernel_uds::DaemonStartupLock,
 ) -> bool {
     let sock_path = kernel_core::config::resolve_socket_path(home);
     let mut spawned: Option<std::process::Child> = None;
@@ -71,7 +67,7 @@ pub fn restart_updated_daemon_verified(
             return true;
         }
         if spawned.is_none() && !kernel_uds::is_daemon_running(home) {
-            spawned = spawn_updated_daemon(home, dst_bin, &sock_path);
+            spawned = spawn_updated_daemon(home, dst_bin);
         }
         std::thread::sleep(std::time::Duration::from_millis(poll_ms));
         if let Some(ref mut child) = spawned {
@@ -81,6 +77,26 @@ pub fn restart_updated_daemon_verified(
         }
     }
     healthz_matches_expected(&sock_path, expected_identity)
+}
+
+pub fn restart_updated_daemon_verified(
+    home: &Path,
+    dst_bin: &Path,
+    expected_identity: Option<(&str, &str)>,
+    max_polls: usize,
+    poll_ms: u64,
+) -> bool {
+    let Ok(startup_lock) = kernel_uds::lock_daemon_startup(home) else {
+        return false;
+    };
+    restart_updated_daemon_verified_locked(
+        home,
+        dst_bin,
+        expected_identity,
+        max_polls,
+        poll_ms,
+        &startup_lock,
+    )
 }
 
 pub fn restart_updated_daemon(
@@ -250,6 +266,8 @@ pub(super) fn restart_and_refresh_hosts(
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(bool, bool, Vec<String>, Vec<String>)> {
     let dirs = resolve_host_config_dirs(user_home, env_lookup);
+    let startup_lock =
+        kernel_uds::lock_daemon_startup(home).context("acquire daemon startup lock")?;
     let daemon_stopped =
         kernel_uds::stop_running_daemon_with_timeout(home, std::time::Duration::from_secs(10))
             .context(
@@ -258,7 +276,14 @@ pub(super) fn restart_and_refresh_hosts(
     let (daemon_restarted, (refreshed_hosts, hooks_changed_hosts)) = std::thread::scope(|s| {
         let h_hosts = s.spawn(|| refresh_installed_global_hosts(home, user_home, dst_bin, &dirs));
         let restarted = if daemon_stopped {
-            restart_updated_daemon_verified(home, dst_bin, Some(expected_identity), 400, 25)
+            restart_updated_daemon_verified_locked(
+                home,
+                dst_bin,
+                Some(expected_identity),
+                400,
+                25,
+                &startup_lock,
+            )
         } else {
             false
         };

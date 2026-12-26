@@ -88,7 +88,30 @@ bucket = "bkt"
     assert_eq!(loaded.sync.git.author_email, kernel_core::branding::SYNC_GIT_EMAIL);
     assert!(loaded.data_plane.sync_tables);
     assert!(!loaded.data_plane.encrypt_tables);
-    assert_eq!(loaded.data_plane.max_cache_bytes(), 20 * 1024 * 1024 * 1024);
+    assert_eq!(loaded.effective_max_cache_bytes(), 20 * 1024 * 1024 * 1024);
+
+    // Top-level `max_cache_gb` applies when `[data_plane] max_cache_gb` is unset,
+    // while explicit `[data_plane]` / per-space `max_cache_gb` (even 20) takes precedence.
+    let cfg_top: Config = toml::from_str("max_cache_gb = 1\n").unwrap();
+    assert_eq!(cfg_top.effective_max_cache_bytes(), 1024 * 1024 * 1024);
+    assert_eq!(
+        cfg_top.effective_for_space("work").effective_max_cache_bytes(),
+        1024 * 1024 * 1024
+    );
+    let cfg_override: Config = toml::from_str(
+        "max_cache_gb = 5\n[data_plane]\nmax_cache_gb = 20\n[spaces.work.data_plane]\nmax_cache_gb = 2\n",
+    )
+    .unwrap();
+    assert_eq!(cfg_override.effective_max_cache_bytes(), 20 * 1024 * 1024 * 1024);
+    assert_eq!(
+        cfg_override.effective_for_space("work").effective_max_cache_bytes(),
+        2 * 1024 * 1024 * 1024
+    );
+    // Relative space `root_dir` resolves deterministically against `global_home`, never CWD.
+    let cfg_rel_sp: Config = toml::from_str("[spaces.rel]\nroot_dir = \"custom-rel\"\n").unwrap();
+    let rel_paths = kernel_core::space::resolve_space_paths(&base, &cfg_rel_sp, "rel").unwrap();
+    assert_eq!(rel_paths.memory_dir, base.join("custom-rel"));
+    assert_eq!(rel_paths.data_dir, base.join("custom-rel"));
     assert_eq!(loaded.sync.git.max_segment_mb, 10);
     assert_eq!(loaded.data_plane.mode, "local");
     assert!(loaded.data_plane.share_sync_opendal);

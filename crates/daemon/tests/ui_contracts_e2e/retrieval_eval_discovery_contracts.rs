@@ -158,7 +158,7 @@ async fn retrieval_eval_workstream_discovery_regression_contracts() {
         assert_eq!(empty_res["total"], 0);
     }
 
-    // Removed legacy 60% bag-of-words `run` action until dual-channel LLM eval ships in v0.2.0
+    // Legacy bag-of-words `run` action is rejected cleanly
     let (st, _) = call_json(
         &app,
         Method::POST,

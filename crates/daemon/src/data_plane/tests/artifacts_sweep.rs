@@ -19,7 +19,7 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
         encrypt_tables: false,
         sync_todo_images: true,
         todo_image_encryption: TranscriptEncryptionMode::None,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     write_config(home.path(), &cfg);

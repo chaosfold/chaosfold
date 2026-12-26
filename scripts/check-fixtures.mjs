@@ -382,24 +382,18 @@ function checkContent(rel, content) {
 }
 
 function validateReleaseDocParity() {
-  let releaseYml = null;
-  try {
-    releaseYml = readTargetContent('.github/workflows/release.yml');
-  } catch {
-    const abs = path.join(ROOT, '.github/workflows/release.yml');
-    if (fs.existsSync(abs)) releaseYml = fs.readFileSync(abs, 'utf8');
-  }
+  const releaseYml = readRepoText('.github/workflows/release.yml');
   if (!releaseYml) return;
   const formulaHasService = /^\s*service\s+do\b/m.test(releaseYml);
   if (formulaHasService) return;
-  for (const rel of ['README.md', 'docs/configuration.md', 'docs/features.md']) {
-    let text = null;
-    try {
-      text = readTargetContent(rel);
-    } catch {
-      const abs = path.join(ROOT, rel);
-      if (fs.existsSync(abs)) text = fs.readFileSync(abs, 'utf8');
-    }
+  for (const rel of [
+    'README.md',
+    'docs/configuration.md',
+    'docs/features.md',
+    'docs/agent-install.md',
+    'crates/cli/src/installer/agent_doctor_skill.md',
+  ]) {
+    const text = readRepoText(rel);
     if (!text) continue;
     if (/\bbrew\s+services\b/.test(text)) {
       fail(
@@ -409,8 +403,63 @@ function validateReleaseDocParity() {
   }
 }
 
+function readRepoText(rel) {
+  if (stagedOnly) {
+    try {
+      return readTargetContent(rel);
+    } catch {
+      return null;
+    }
+  }
+  const abs = path.join(ROOT, rel);
+  return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+}
+
+function validateProtocolDocParity() {
+  const specs = [
+    ['SYNC_PROTOCOL_VERSION', 'crates/sync/src/transport.rs'],
+    ['SNAPSHOT_FORMAT_VERSION', 'crates/store/src/snapshot/mod.rs'],
+    ['OPLOG_SCHEMA_VERSION', 'crates/core/src/branding.rs'],
+  ];
+  const archText = readRepoText('docs/architecture.md');
+  if (!archText || !archText.trim()) {
+    fail('docs/architecture.md: required protocol parity document is missing or empty');
+    return;
+  }
+  for (const [constName, srcRel] of specs) {
+    const srcText = readRepoText(srcRel);
+    if (!srcText || !srcText.trim()) {
+      fail(`${srcRel}: required protocol authority file is missing or empty`);
+      continue;
+    }
+    const cm = srcText.match(
+      new RegExp(`^\\s*pub\\s+const\\s+${constName}\\s*:\\s*u\\d+\\s*=\\s*(\\d+);`, 'm')
+    );
+    if (!cm) {
+      fail(`${srcRel}: unable to locate authoritative constant ${constName}`);
+      continue;
+    }
+    const expected = cm[1];
+    const docRe = new RegExp(`\\b${constName}\\s*=\\s*(\\d+)`, 'g');
+    let dm;
+    let found = 0;
+    while ((dm = docRe.exec(archText)) !== null) {
+      found += 1;
+      if (dm[1] !== expected) {
+        fail(
+          `docs/architecture.md: documents ${constName}=${dm[1]} but ${srcRel} defines ${constName}=${expected}`
+        );
+      }
+    }
+    if (found === 0) {
+      fail(`docs/architecture.md: missing ${constName}=${expected} parity reference`);
+    }
+  }
+}
+
 validateCanonicalFixtures();
 validateReleaseDocParity();
+validateProtocolDocParity();
 const allFiles = listAllTrackedFiles();
 validateLockfiles(allFiles);
 validatePngMetadata(allFiles);

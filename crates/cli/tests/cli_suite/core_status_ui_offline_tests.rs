@@ -15,9 +15,12 @@ use crate::cli_harness::{cli_bin, short_tempdir, spawn_mock_uds_server};
 async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
     let home = short_tempdir();
     let home_str = home.path().to_str().unwrap().to_string();
+    let daemon_cwd = short_tempdir();
+    let cli_cwd = short_tempdir();
 
-    // Start `chaosfold --home <tmp> daemon --http-port 0` as a real subprocess
+    // Start `chaosfold --home <tmp> daemon --http-port 0` in its own working directory
     let mut daemon_child = Command::new(cli_bin())
+        .current_dir(daemon_cwd.path())
         .args(["--home", &home_str, "daemon", "--http-port", "0"])
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
@@ -145,7 +148,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
             "asset-register",
             &file_url,
             "--uri",
-            "data://test/sample",
+            "dataset://test/sample",
             "--title",
             "Sample Dataset",
             "--description",
@@ -201,6 +204,26 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         .output()
         .unwrap();
     assert!(live_ing.status.success());
+
+    // Online `ingest-transcript` with nonexistent file MUST fail non-zero (matching offline parity).
+    let missing_t = fake_bin_dir.path().join("does-not-exist.jsonl");
+    let live_ing_err = Command::new(cli_bin())
+        .args([
+            "--home",
+            &home_str,
+            "ingest-transcript",
+            missing_t.to_str().unwrap(),
+            "--session-id",
+            "ses_live_missing",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !live_ing_err.status.success(),
+        "online ingest-transcript on missing file must exit non-zero (stdout={}, stderr={})",
+        String::from_utf8_lossy(&live_ing_err.stdout),
+        String::from_utf8_lossy(&live_ing_err.stderr)
+    );
     let live_st = Command::new(cli_bin())
         .args(["--home", &home_str, "dream", "status"])
         .output()
@@ -224,6 +247,433 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         .unwrap();
     assert!(live_purge.status.success());
 
+    // 6b. Online `ingest-transcript` with a relative path MUST resolve against the CLI's CWD,
+    // never the daemon's CWD.
+    fs::write(
+        daemon_cwd.path().join("conversation.jsonl"),
+        format!("{}\n", json!({"role": "user", "content": "DAEMON_CWD_PRIVATE_WRONG"})),
+    )
+    .unwrap();
+    fs::write(
+        cli_cwd.path().join("conversation.jsonl"),
+        format!("{}\n", json!({"role": "user", "content": "CLI_CWD_EXPECTED_CONTENT"})),
+    )
+    .unwrap();
+    let rel_ing = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "ingest-transcript",
+            "conversation.jsonl",
+            "--session-id",
+            "review",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rel_ing.status.success(),
+        "relative online ingest failed: {}",
+        String::from_utf8_lossy(&rel_ing.stderr)
+    );
+
+    // 6c. Online `purge-transcript` MUST percent-encode session IDs containing URI delimiters
+    // (e.g. `review?draft`) so purging `review?draft` never deletes `review`.
+    let draft_t = cli_cwd.path().join("draft.jsonl");
+    fs::write(
+        &draft_t,
+        format!("{}\n", json!({"role": "user", "content": "DRAFT_TO_BE_PURGED"})),
+    )
+    .unwrap();
+    let draft_ing = Command::new(cli_bin())
+        .args([
+            "--home",
+            &home_str,
+            "ingest-transcript",
+            draft_t.to_str().unwrap(),
+            "--session-id",
+            "review?draft",
+        ])
+        .output()
+        .unwrap();
+    assert!(draft_ing.status.success());
+
+    let purge_draft = Command::new(cli_bin())
+        .args(["--home", &home_str, "purge-transcript", "review?draft"])
+        .output()
+        .unwrap();
+    assert!(
+        purge_draft.status.success(),
+        "purge-transcript 'review?draft' failed: {}",
+        String::from_utf8_lossy(&purge_draft.stderr)
+    );
+
+    // 6d. Relative `skill save` and `skill push --path` resolve against CLI CWD, never daemon CWD.
+    fs::create_dir_all(daemon_cwd.path().join("rel-skill")).unwrap();
+    fs::write(
+        daemon_cwd.path().join("rel-skill/SKILL.md"),
+        "# WRONG DAEMON CWD SKILL\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cli_cwd.path().join("rel-skill")).unwrap();
+    fs::write(
+        cli_cwd.path().join("rel-skill/SKILL.md"),
+        "# CLI_CWD_SKILL_V1\n",
+    )
+    .unwrap();
+    let sk_save = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args(["--home", &home_str, "skill", "save", "./rel-skill"])
+        .output()
+        .unwrap();
+    assert!(
+        sk_save.status.success(),
+        "relative skill save failed: {}",
+        String::from_utf8_lossy(&sk_save.stderr)
+    );
+    let sk_insp_v1 = Command::new(cli_bin())
+        .args(["--home", &home_str, "skill", "inspect", "rel-skill", "--file", "SKILL.md"])
+        .output()
+        .unwrap();
+    assert!(sk_insp_v1.status.success());
+    let sk_insp_v1_out = String::from_utf8_lossy(&sk_insp_v1.stdout);
+    assert!(sk_insp_v1_out.contains("CLI_CWD_SKILL_V1"), "got: {sk_insp_v1_out}");
+    assert!(!sk_insp_v1_out.contains("WRONG DAEMON CWD SKILL"));
+
+    fs::write(
+        cli_cwd.path().join("rel-skill/SKILL.md"),
+        "# CLI_CWD_SKILL_V2\n",
+    )
+    .unwrap();
+    let sk_push = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "skill",
+            "push",
+            "rel-skill",
+            "--path",
+            "./rel-skill",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sk_push.status.success(),
+        "relative skill push failed: {}",
+        String::from_utf8_lossy(&sk_push.stderr)
+    );
+    let sk_insp = Command::new(cli_bin())
+        .args(["--home", &home_str, "skill", "inspect", "rel-skill", "--file", "SKILL.md"])
+        .output()
+        .unwrap();
+    assert!(sk_insp.status.success());
+    let sk_insp_out = String::from_utf8_lossy(&sk_insp.stdout);
+    assert!(sk_insp_out.contains("CLI_CWD_SKILL_V2"), "got: {sk_insp_out}");
+    assert!(!sk_insp_out.contains("WRONG DAEMON CWD SKILL"));
+
+    // 6e. Online `dream complete` without `--notes` succeeds; invalid dream/cache/asset-register
+    //     calls return non-zero exit codes instead of swallowing daemon HTTP 4xx/5xx responses.
+    let d_prep = Command::new(cli_bin())
+        .args(["--home", &home_str, "dream", "prepare", "--force"])
+        .output()
+        .unwrap();
+    assert!(d_prep.status.success());
+    let prep_json: serde_json::Value = serde_json::from_slice(&d_prep.stdout).unwrap();
+    let run_id = prep_json["run_id"].as_str().unwrap();
+    let d_comp = Command::new(cli_bin())
+        .args(["--home", &home_str, "dream", "complete", "--run-id", run_id])
+        .output()
+        .unwrap();
+    assert!(
+        d_comp.status.success(),
+        "dream complete without --notes failed: {}",
+        String::from_utf8_lossy(&d_comp.stderr)
+    );
+    let d_bad = Command::new(cli_bin())
+        .args(["--home", &home_str, "dream", "complete", "--run-id", "nonexistent-run"])
+        .output()
+        .unwrap();
+    assert!(!d_bad.status.success(), "invalid dream complete must exit non-zero");
+
+    let bad_asset_reg = Command::new(cli_bin())
+        .args(["--home", &home_str, "asset-register", "/nonexistent-cli-asset-xyz"])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_asset_reg.status.success(),
+        "asset-register on missing file must exit non-zero"
+    );
+
+    // 6f. `wait_and_announce_demo` MUST refuse to announce when daemon reports `http_port: 0`.
+    let demo_announced = kernel_cli::demo::wait_and_announce_demo(
+        home.path().to_path_buf(),
+        23653,
+        true,
+        3,
+        std::time::Duration::from_millis(20),
+    )
+    .await;
+    assert!(
+        !demo_announced,
+        "wait_and_announce_demo must not announce when daemon has http_port == 0"
+    );
+
+    // 6g. `space init` resolves relative `--root-dir` to absolute path and preserves `--priority`
+    //     on subsequent label-only updates.
+    let sp_home = short_tempdir();
+    let sp_home_str = sp_home.path().to_str().unwrap();
+    let sp_init_1 = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            sp_home_str,
+            "space",
+            "init",
+            "beta",
+            "--root-dir",
+            "./team-storage",
+            "--path",
+            "/projects/shared",
+            "--priority",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sp_init_1.status.success(),
+        "space init failed: {}",
+        String::from_utf8_lossy(&sp_init_1.stderr)
+    );
+    let sp_init_2 = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args(["--home", sp_home_str, "space", "init", "beta", "--label", "Updated Beta"])
+        .output()
+        .unwrap();
+    assert!(sp_init_2.status.success());
+    let sp_cfg = kernel_core::config::Config::load_strict(sp_home.path()).unwrap();
+    let beta_cfg = &sp_cfg.spaces["beta"];
+    assert_eq!(beta_cfg.label, "Updated Beta");
+    assert_eq!(beta_cfg.priority, 10, "label-only update must preserve priority");
+    assert!(
+        std::path::Path::new(&beta_cfg.root_dir).is_absolute(),
+        "relative root_dir must be persisted as absolute path, got: {}",
+        beta_cfg.root_dir
+    );
+
+    // 6h. `daily sync-transcripts --codex-sessions-dir ./sessions` resolves against CLI CWD,
+    //     rejects blank or missing explicit overrides, and ingests the exact fixture session.
+    let rel_codex_dir = cli_cwd.path().join("rel-codex-sessions");
+    let empty_brain_dir = cli_cwd.path().join("empty-brain");
+    let empty_claude_dir = cli_cwd.path().join("empty-claude");
+    let empty_cursor_dir = cli_cwd.path().join("empty-cursor");
+    fs::create_dir_all(&rel_codex_dir).unwrap();
+    fs::create_dir_all(&empty_brain_dir).unwrap();
+    fs::create_dir_all(&empty_claude_dir).unwrap();
+    fs::create_dir_all(&empty_cursor_dir).unwrap();
+    fs::write(
+        rel_codex_dir.join("rollout-2026-01-01-rel.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"ses_rel_cli_cwd\",\"cwd\":\"/tmp\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello from cli cwd\"}]}}\n",
+    )
+    .unwrap();
+    let sync_rel = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "daily",
+            "sync-transcripts",
+            "--brain-dir",
+            "./empty-brain",
+            "--codex-sessions-dir",
+            "./rel-codex-sessions",
+            "--claude-projects-dir",
+            "./empty-claude",
+            "--cursor-projects-dir",
+            "./empty-cursor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_rel.status.success(),
+        "relative sync-transcripts failed: {}",
+        String::from_utf8_lossy(&sync_rel.stderr)
+    );
+    let sync_rel_json: serde_json::Value = serde_json::from_slice(&sync_rel.stdout).unwrap();
+    assert_eq!(
+        sync_rel_json["scanned"].as_u64(),
+        Some(1),
+        "expected exactly the isolated relative codex session to be scanned: {sync_rel_json}"
+    );
+    let sync_blank = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "daily",
+            "sync-transcripts",
+            "--codex-sessions-dir",
+            "",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sync_blank.status.success(),
+        "blank explicit --codex-sessions-dir must exit non-zero"
+    );
+    let sync_missing = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "daily",
+            "sync-transcripts",
+            "--codex-sessions-dir",
+            "./does-not-exist-sessions",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !sync_missing.status.success(),
+        "missing explicit --codex-sessions-dir must exit non-zero"
+    );
+
+    // 6i. `view check` exits non-zero (1) when error-level assertions fail (`ok: false`),
+    //     while still printing the structured JSON report.
+    let ds_file = cli_cwd.path().join("metrics_check.jsonl");
+    fs::write(&ds_file, "{\"svc\":\"api\",\"p99\":12}\n").unwrap();
+    let ds_put = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args([
+            "--home",
+            &home_str,
+            "data",
+            "put",
+            "data://shared/ops/check_metrics",
+            "--format",
+            "jsonl",
+            "--file",
+            "./metrics_check.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ds_put.status.success(),
+        "data put failed: {}",
+        String::from_utf8_lossy(&ds_put.stderr)
+    );
+    let bad_view = cli_cwd.path().join("failing_view.json");
+    fs::write(
+        &bad_view,
+        serde_json::json!({
+            "schema_v": 1,
+            "inputs": { "m": "data://shared/ops/check_metrics" },
+            "queries": {
+                "summary": {
+                    "sql": "SELECT svc, p99 FROM m",
+                    "assertions": [{
+                        "id": "need_100_rows",
+                        "severity": "error",
+                        "rule": { "type": "min_rows", "value": 100 }
+                    }]
+                }
+            },
+            "blocks": [{ "id": "b", "type": "assertion_banner", "query": "summary" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let v_chk = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args(["--home", &home_str, "view", "check", "--file", "./failing_view.json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        v_chk.status.code(),
+        Some(1),
+        "view check with failed error-level assertion must exit 1, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&v_chk.stdout),
+        String::from_utf8_lossy(&v_chk.stderr)
+    );
+    let v_chk_json: serde_json::Value = serde_json::from_slice(&v_chk.stdout).unwrap();
+    assert_eq!(v_chk_json["ok"], serde_json::Value::Bool(false));
+    assert_eq!(v_chk_json["mode"], "draft_check");
+
+    let ok_view = cli_cwd.path().join("passing_view.json");
+    fs::write(
+        &ok_view,
+        serde_json::json!({
+            "schema_v": 1,
+            "inputs": { "m": "data://shared/ops/check_metrics" },
+            "queries": {
+                "summary": {
+                    "sql": "SELECT svc, p99 FROM m",
+                    "assertions": [{
+                        "id": "need_1_row",
+                        "severity": "error",
+                        "rule": { "type": "min_rows", "value": 1 }
+                    }]
+                }
+            },
+            "blocks": [{ "id": "b", "type": "assertion_banner", "query": "summary" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let v_ok = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
+        .args(["--home", &home_str, "view", "check", "--file", "./passing_view.json"])
+        .output()
+        .unwrap();
+    assert!(
+        v_ok.status.success(),
+        "passing view check must exit 0, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&v_ok.stdout),
+        String::from_utf8_lossy(&v_ok.stderr)
+    );
+    let v_ok_json: serde_json::Value = serde_json::from_slice(&v_ok.stdout).unwrap();
+    assert_eq!(v_ok_json["ok"], serde_json::Value::Bool(true));
+
+    // 6j. `write_line_safe` treats BrokenPipe as Ok(()) and propagates write AND flush I/O errors.
+    struct MockWriter {
+        write_err: Option<std::io::ErrorKind>,
+        flush_err: Option<std::io::ErrorKind>,
+    }
+    impl std::io::Write for MockWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(kind) = self.write_err {
+                return Err(std::io::Error::new(kind, "mock write error"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if let Some(kind) = self.flush_err {
+                return Err(std::io::Error::new(kind, "mock flush error"));
+            }
+            Ok(())
+        }
+    }
+    assert!(kernel_cli::agent_cmds::write_line_safe(
+        &mut MockWriter { write_err: Some(std::io::ErrorKind::BrokenPipe), flush_err: None },
+        "ok"
+    )
+    .is_ok());
+    assert!(kernel_cli::agent_cmds::write_line_safe(
+        &mut MockWriter { write_err: Some(std::io::ErrorKind::WriteZero), flush_err: None },
+        "fail"
+    )
+    .is_err());
+    assert!(kernel_cli::agent_cmds::write_line_safe(
+        &mut MockWriter { write_err: None, flush_err: Some(std::io::ErrorKind::BrokenPipe) },
+        "ok-flush"
+    )
+    .is_ok());
+    assert!(kernel_cli::agent_cmds::write_line_safe(
+        &mut MockWriter { write_err: None, flush_err: Some(std::io::ErrorKind::WriteZero) },
+        "fail-flush"
+    )
+    .is_err());
+
     // 7. Gracefully stop `chaosfold daemon` via SIGINT so it flushes coverage and exits 0
     let pid = daemon_child.id();
     let kill_status = Command::new("kill")
@@ -237,6 +687,15 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         "daemon exited with {:?}",
         daemon_status
     );
+
+    // Verify both invariants directly against the persisted Store after clean daemon exit:
+    let store_check = Store::open(home.path()).unwrap();
+    let review_turns = store_check.read_transcript_turns("review", 0, 10).unwrap();
+    assert_eq!(review_turns.len(), 1, "session `review` must survive purging `review?draft`");
+    assert!(review_turns[0].content.contains("CLI_CWD_EXPECTED_CONTENT"));
+    assert!(!review_turns[0].content.contains("DAEMON_CWD_PRIVATE_WRONG"));
+    let draft_sess = store_check.get_transcript_session("review?draft").unwrap().unwrap();
+    assert!(draft_sess.purged, "session `review?draft` must be purged");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

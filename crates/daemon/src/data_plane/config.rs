@@ -145,7 +145,7 @@ pub fn data_plane_status(store: &Store) -> Result<DataPlaneStatusReport> {
     let outcome = resolve_data_plane(&cfg, &creds);
     let (uploaded_objects, uploaded_bytes) = match &outcome {
         ResolveOutcome::Ready(dp) => {
-            store.count_data_plane_uploads_for_destination(&dp.destination_id())?
+            store.count_data_plane_uploads_for_destinations(&dp.accepted_destination_ids())?
         }
         _ => store.count_data_plane_uploads()?,
     };
@@ -175,7 +175,7 @@ pub fn data_plane_status(store: &Store) -> Result<DataPlaneStatusReport> {
         todo_image_encryption,
         todo_image_decision_required,
         encryption_key_ready,
-        max_cache_bytes: cfg.data_plane.max_cache_bytes(),
+        max_cache_bytes: cfg.effective_max_cache_bytes(),
         local_transcript_chunks,
         remote_unhydrated_chunks,
         uploaded_objects,

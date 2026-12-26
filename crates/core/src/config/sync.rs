@@ -253,18 +253,12 @@ pub struct DataPlaneConfig {
     pub sync_todo_images: bool,
     #[serde(default)]
     pub todo_image_encryption: TranscriptEncryptionMode,
-    #[serde(default = "default_max_cache_gb")]
-    pub max_cache_gb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_gb: Option<u64>,
 }
 
 fn default_data_plane_mode() -> String {
     "local".to_string()
-}
-
-impl DataPlaneConfig {
-    pub fn max_cache_bytes(&self) -> u64 {
-        self.max_cache_gb.max(1).saturating_mul(1024 * 1024 * 1024)
-    }
 }
 
 impl Default for DataPlaneConfig {
@@ -281,7 +275,7 @@ impl Default for DataPlaneConfig {
             encrypt_tables: false,
             sync_todo_images: false,
             todo_image_encryption: TranscriptEncryptionMode::Unset,
-            max_cache_gb: default_max_cache_gb(),
+            max_cache_gb: None,
         }
     }
 }

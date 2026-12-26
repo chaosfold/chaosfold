@@ -50,7 +50,7 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
         transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
         sync_tables: false,
         encrypt_tables: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
             ..Default::default()
     };
     cfg.spaces.insert(

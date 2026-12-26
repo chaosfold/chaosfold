@@ -32,7 +32,7 @@ fn make_fs_dp_cfg(dp_root: &std::path::Path, tx_enc: TranscriptEncryptionMode) -
         encrypt_tables: false,
         sync_todo_images: false,
         todo_image_encryption: TranscriptEncryptionMode::None,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     cfg
@@ -104,7 +104,7 @@ async fn p01_intent_without_put_crash_is_retried_by_ordinary_sync_and_ignored_by
 
     // `list_verified_remote_transcript_objects` MUST NOT select the `intent`-only row!
     assert!(
-        list_verified_remote_transcript_objects(&store, &dest_id, &chunk, false, "")
+        list_verified_remote_transcript_objects(&store, std::slice::from_ref(&dest_id), &chunk, false, "")
             .unwrap()
             .is_empty()
     );
@@ -114,7 +114,7 @@ async fn p01_intent_without_put_crash_is_retried_by_ordinary_sync_and_ignored_by
         .await
         .unwrap();
     assert_eq!(rep.transcripts_pushed, 1);
-    let verified = list_verified_remote_transcript_objects(&store, &dest_id, &chunk, false, "")
+    let verified = list_verified_remote_transcript_objects(&store, std::slice::from_ref(&dest_id), &chunk, false, "")
         .unwrap()
         .into_iter()
         .next()
@@ -291,7 +291,7 @@ async fn p03_durable_receipt_offline_purge_survives_cache_wipe_and_rejects_unfin
         )
         .unwrap();
     assert!(
-        list_verified_remote_transcript_objects(&store, &dest_id, &chunk, true, "0123456789abcdef")
+        list_verified_remote_transcript_objects(&store, std::slice::from_ref(&dest_id), &chunk, true, "0123456789abcdef")
             .unwrap()
             .is_empty(),
         "empty key_fingerprint receipt must never match an encrypted key lookup in v2"
@@ -365,7 +365,7 @@ async fn p04_same_mode_different_key_rekey_retires_old_copy_and_cold_peer_select
         .await
         .unwrap();
     assert_eq!(r1.transcripts_pushed, 1);
-    let obj_k1 = list_verified_remote_transcript_objects(&store_a, &dest_id, &chunk, true, &fp1)
+    let obj_k1 = list_verified_remote_transcript_objects(&store_a, std::slice::from_ref(&dest_id), &chunk, true, &fp1)
         .unwrap()
         .into_iter()
         .next()
@@ -388,7 +388,7 @@ async fn p04_same_mode_different_key_rekey_retires_old_copy_and_cold_peer_select
     .unwrap();
     assert_eq!(r2.transcripts_pushed, 1);
     assert!(!r2.incomplete);
-    let obj_k2 = list_verified_remote_transcript_objects(&store_a, &dest_id, &chunk, true, &fp2)
+    let obj_k2 = list_verified_remote_transcript_objects(&store_a, std::slice::from_ref(&dest_id), &chunk, true, &fp2)
         .unwrap()
         .into_iter()
         .next()

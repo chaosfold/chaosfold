@@ -270,6 +270,22 @@ pub(crate) async fn run_agent_parity_entities(
                 limit: 5,
             },
         },
+    ] {
+        assert_eq!(
+            run_cli(Cli {
+                home: Some(home_path.clone()),
+                space: None,
+                session_id: None,
+                command: cmd,
+            })
+            .await
+            .unwrap(),
+            0
+        );
+    }
+
+    // Missing transcript session / nonexistent dream run MUST propagate daemon HTTP 4xx as Err
+    for bad_dream in [
         Commands::Dream {
             action: DreamAction::ReadTranscript {
                 session_id: "missing_ses".into(),
@@ -285,16 +301,16 @@ pub(crate) async fn run_agent_parity_entities(
             },
         },
     ] {
-        assert_eq!(
+        assert!(
             run_cli(Cli {
                 home: Some(home_path.clone()),
                 space: None,
-            session_id: None,
-                command: cmd,
+                session_id: None,
+                command: bad_dream,
             })
             .await
-            .unwrap(),
-            0
+            .is_err(),
+            "online dream error responses must return Err instead of exit code 0"
         );
     }
 

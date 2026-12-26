@@ -33,7 +33,8 @@ pub fn spawn_bg_transcript_ingest(
     if !path_buf.is_file() {
         return;
     }
-    tokio::spawn(async move {
+    let registry = state.registry.clone();
+    registry.spawn_background_task(async move {
         if state
             .registry
             .owner_space_for_session(&session_id)
@@ -83,18 +84,20 @@ pub async fn sync_local_transcripts(
     let home = std::env::var("HOME").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let claude_home = std::env::var("CLAUDE_CONFIG_DIR").ok();
-    let result = tokio::task::spawn_blocking(move || {
-        run_sync_local_transcripts(
-            &state,
-            &headers,
-            req,
-            home.as_deref(),
-            codex_home.as_deref(),
-            claude_home.as_deref(),
-        )
-    })
-    .await
-    .expect("sync_local_transcripts blocking task");
+    let registry = state.registry.clone();
+    let result = registry
+        .spawn_blocking_tracked(move || {
+            run_sync_local_transcripts(
+                &state,
+                &headers,
+                req,
+                home.as_deref(),
+                codex_home.as_deref(),
+                claude_home.as_deref(),
+            )
+        })
+        .await
+        .expect("sync_local_transcripts blocking task");
     Json(result).into_response()
 }
 
@@ -290,6 +293,21 @@ pub fn run_sync_local_transcripts_with_ssh_bin(
     claude_home: Option<&str>,
     ssh_bin: &str,
 ) -> serde_json::Value {
+    // Isolate Sandbox Demo daemons strictly from host coding-agent chat directories so
+    // clicking "Sync Chats" during a demo can never import private host transcripts.
+    if state.registry.is_demo_mode() {
+        return json!({
+            "ok": true,
+            "demo_mode": true,
+            "scanned": 0,
+            "ingested_sessions": 0,
+            "new_turns": 0,
+            "skipped": 0,
+            "deferred_remote_sessions": 0,
+            "deferred_unattributed_sessions": 0,
+            "errors": [],
+        });
+    }
     let cfg = match Config::load_strict(state.registry.global_home()) {
         Ok(cfg) => cfg,
         Err(err) => {

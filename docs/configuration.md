@@ -15,13 +15,13 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 | `sync.key` | Base64-encoded 32-byte `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (share via `chaosfold config export --passphrase "<passphrase>"` or `chaosfold sync keygen --passphrase "<passphrase>"`) |
 | `store/` | Append-only ZSTD OpLog segments & baseline snapshots (authoritative Control Plane state) | Replicated when `[sync]` is enabled |
 | `cache/index.db` | Derived SQLite + FTS5 index | Disposable — 100% rebuildable from `store/` (`chaosfold doctor`) |
-| `cache/skills/` | Materialized portable domain skill bundles (`skill://...`) | Disposable local cache |
+| `cache/skills/` | Materialized portable domain skill bundles (`skill://...`) | Local materialized cache (safe to delete once local edits are pushed or intentionally discarded) |
 | `cache/hydrated/` | Bounded L3 hydration cache for remote Parquet/CSV/JSONL assets | Disposable LRU cache (capped by `max_cache_gb`) |
 | `spaces/<id>/` | Isolated Control Plane & Data Plane root for each named `[spaces.<id>]` | Strictly isolated per space |
-| `run/` | Runtime files: `daemon.pid`, `daemon.sock`, `daemon.lock`, `daemon.instance.lock`, `remote.state.json` | Ephemeral runtime state |
+| `run/` | Runtime files: `auth.token` (`chmod 0600`), `daemon.pid`, `daemon.sock`, `daemon.lock`, `daemon.instance.lock`, `remote.state.json` | Ephemeral runtime state |
 | `logs/daemon.log` | Auto-rotated daemon diagnostic log (`daemon.log.1` above 5 MiB) | Local diagnostics |
 
-> **Applying config changes**: `credentials.toml` hot-reloads live for secret redaction and sync credentials. After editing `config.toml` (ports, hooks, sync, or space layout), restart the local daemon by stopping the running PID (`kill -TERM "$(cat ~/.chaosfold/run/daemon.pid)"`); the next host hook or interactive `chaosfold` command (such as `ws status`, `navigate`, or `ui`) automatically starts a fresh daemon (or run `chaosfold serve` directly).
+> **Applying config changes**: `credentials.toml` hot-reloads live for secret redaction and sync credentials. After editing `config.toml` (ports, hooks, sync, or space layout), restart a running daemon cleanly via verified UDS shutdown with `chaosfold serve --restart-if-running` (or `chaosfold --home "$CHAOSFOLD_HOME" serve --restart-if-running` for a custom home). If no daemon is running yet, the next host hook or interactive `chaosfold` command (such as `ws status` or `ui`) automatically starts a fresh daemon (or run `chaosfold serve` directly).
 
 ---
 
@@ -39,7 +39,7 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 | `scope_mode` | `"layered"` | Default recall scope visibility: `"layered"` (active project scope + `personal`) or `"unified"` (all scopes together). |
 | `wal_seal_ops` | `200` | Maximum OpLog operations buffered before sealing a segment. |
 | `wal_seal_idle_secs` | `300` | Idle seconds before sealing an open OpLog segment. |
-| `max_cache_gb` | `20` | Global L3 disk hydration cache cap in GiB (clamped to `>= 1`). |
+| `max_cache_gb` | `20` | Default L3 disk hydration cache cap in GiB (clamped to `>= 1`; overridden when `[data_plane] max_cache_gb` or `[spaces.<id>.data_plane] max_cache_gb` is set explicitly). |
 
 ### `[hooks]`
 
@@ -81,10 +81,10 @@ Control Plane replication (OpLog segments and baseline snapshots):
 | `compact_min_segments` | `200` | Minimum sealed OpLog segments before auto-compaction into a snapshot. |
 | `compact_min_interval_secs` | `86400` | Minimum interval (seconds) between automatic compactions. |
 | `compact_gc_grace_secs` | `600` | Grace period before pruning superseded remote segments after compaction. |
-| `compact_retention_days` | `90` | Retention window (days) for historical segments. |
+| `compact_retention_days` | `90` | Age-based compaction retention window (days, applies during automatic local compaction too even when remote sync is off): prunes historical recall traces (excluding `missed`/`stale`), non-inbox learnings, and non-pending reflection proposals older than this window. Set `0` to disable age-based pruning (memories, workstreams, todos, views, and datasets are never pruned; covered OpLog segments are reclaimed separately once captured in a snapshot). |
 | `pull_concurrency` | `16` | Parallel download concurrency during remote pulls. |
 | `git.{url,branch,author_name,author_email,max_segment_mb}` | `""`, `"main"`, `"Chaosfold Sync"`, `"sync@chaosfold.local"`, `10` | Private Git mirror settings when `backend = "git"`. Configured via `chaosfold sync keygen --passphrase ...` followed by `chaosfold sync init --git <url>`. |
-| `opendal.{mount_name,provider,bucket,region,endpoint,root,mount_sentinel,access_key_id_env,secret_access_key_env,virtual_host_style,disable_write_with_if_match,single_writer}` | `""` / `false` | Gitless object-storage or synced-folder sync (`provider`: `"s3"`, `"r2"`, or `"fs"`, including local Dropbox / Google Drive / iCloud Drive folders marked offline-available). Can reference a named `[mounts.<name>]` via `mount_name` or specify inline fields. Set `single_writer = true` only when permitting remote compaction from a single primary writer on a non-CAS backend (such as `fs`). Configured via `chaosfold sync init-opendal`. |
+| `opendal.{mount_name,provider,bucket,region,endpoint,root,mount_sentinel,access_key_id_env,secret_access_key_env,virtual_host_style,disable_write_with_if_match,single_writer}` | `""` / `false` | Gitless object-storage or synced-folder sync (`provider`: `"s3"`, `"r2"`, or `"fs"`, including local Dropbox / Google Drive / iCloud Drive folders marked offline-available). Can reference a named `[mounts.<name>]` via `mount_name` or specify inline fields. Set `single_writer = true` only when permitting remote compaction (or publishing an initial baseline snapshot from an already-locally-compacted workspace) from a single primary writer on a non-CAS backend (such as `fs`). Configured via `chaosfold sync init-opendal`. |
 
 ### `[data_plane]`
 
@@ -101,7 +101,7 @@ Versioned Parquet datasets, crystallized tables, and optional encrypted cold tra
 | `encrypt_tables` | `false` | Encrypt synced Parquet tables with `sync.key` (`XChaCha20-Poly1305`). |
 | `sync_todo_images` | `false` | Sync committed Todo image attachments to the Data Plane when `mode = "opendal"`. |
 | `todo_image_encryption` | `"unset"` | Explicit-consent guardrail for Todo attachments: `"unset"` blocks plaintext upload unless encryption is already active (enabled Control Plane sync, `encrypt_tables`, or `transcript_encryption`), or you explicitly set `"xchacha20poly1305"` / `"none"`. |
-| `max_cache_gb` | `20` | L3 local hydration cache cap in GiB (minimum effective value: 1 GiB). |
+| `max_cache_gb` | inherited (`20`) | Optional per-Data-Plane L3 local hydration cache cap in GiB; overrides top-level `max_cache_gb` when explicitly set (remove an explicit nested `max_cache_gb` to inherit top-level `max_cache_gb`; minimum effective value: 1 GiB). |
 
 ### `[mounts.<name>]`
 
@@ -120,7 +120,7 @@ Named storage backends shared by zero-copy external Data Assets (`chaosfold asse
 
 Physical multi-space isolation (for example, separating personal/open-source repos from work repos).
 
-> **Strict isolation guarantee**: A named space (`[spaces.<id>]`) **never** inherits top-level `[mounts.*]`, `[sync]`, `[data_plane]`, or top-level `[mounts.*]` from `credentials.toml`. It only inherits global daemon/UX settings (`http_port`, `allowed_hosts`, `device_label`, `hooks`, `transcripts`, `dream`) and optionally overrides `redact_mode` and `scope_mode`.
+> **Strict isolation guarantee**: A named space (`[spaces.<id>]`) **never** inherits top-level `[mounts.*]`, `[sync]`, `[data_plane]` remotes/buckets, or top-level credential entries from `credentials.toml`. It only inherits global daemon/UX settings (`http_port`, `allowed_hosts`, `device_label`, `max_cache_gb`, `hooks`, `transcripts`, `dream`) and optionally overrides `redact_mode`, `scope_mode`, and `[spaces.<id>.data_plane] max_cache_gb`.
 
 | Key | Default | Values / Description |
 | :--- | :--- | :--- |
@@ -128,9 +128,9 @@ Physical multi-space isolation (for example, separating personal/open-source rep
 | `priority` | `0` | Tie-break priority (higher wins) when two routing rules have equal prefix specificity. |
 | `git_remotes` | `[]` | Normalized Git remote prefixes routed to this space (e.g. `["git.example.com/team-alpha"]`). |
 | `paths` | `[]` | Local workspace path patterns routed to this space (e.g. `["/Users/demo/workspace/team-alpha/**"]`). |
-| `root_dir` | `~/.chaosfold/spaces/<id>` | Unified root directory (used as default for both `memory_dir` and `data_dir`). |
+| `root_dir` | `~/.chaosfold/spaces/<id>` | Unified root directory (used as default for both `memory_dir` and `data_dir`). Relative paths in `config.toml` resolve against `CHAOSFOLD_HOME`; `chaosfold space init` resolves relative `--root-dir`/`--memory-dir`/`--data-dir` arguments against your current working directory. |
 | `memory_dir`, `data_dir` | `""` | Optional split directories for Control Plane vs Data Plane storage. Two spaces cannot share the same physical `memory_dir`, and changing `data_dir` on an already-active space requires restarting the daemon (hot-rebind returns `409 Conflict`). |
-| `credentials_file` | `""` | Optional dedicated `0600` credentials TOML file for this space (otherwise uses `[spaces.<id>.mounts.*]` in global `credentials.toml`). |
+| `credentials_file` | `""` | Optional dedicated `0600` credentials TOML file for this space (relative paths resolve against `CHAOSFOLD_HOME`; otherwise uses `[spaces.<id>.mounts.*]` in global `credentials.toml`). |
 | `redact_mode`, `scope_mode` | inherited | Optional per-space overrides for secret redaction and scope visibility. |
 | `mounts`, `sync`, `data_plane` | isolated empty/local | Per-space mount, sync, and Data Plane sub-tables with the exact same schema as top-level. |
 

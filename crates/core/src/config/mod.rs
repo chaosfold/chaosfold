@@ -357,6 +357,17 @@ impl Config {
         crate::atomic_fs::atomic_write_bytes(&home.join("config.toml"), body.as_bytes())
     }
 
+    /// Authoritative L3 local hydration cache limit in bytes: `[data_plane] max_cache_gb` (or a
+    /// named space's `[spaces.<id>.data_plane] max_cache_gb`) takes precedence when explicitly
+    /// configured, otherwise falls back to top-level `max_cache_gb` (clamped to `>= 1 GiB`).
+    pub fn effective_max_cache_bytes(&self) -> u64 {
+        self.data_plane
+            .max_cache_gb
+            .unwrap_or(self.max_cache_gb)
+            .max(1)
+            .saturating_mul(1024 * 1024 * 1024)
+    }
+
     pub fn normalized_allowed_hosts(&self) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for raw in &self.allowed_hosts {

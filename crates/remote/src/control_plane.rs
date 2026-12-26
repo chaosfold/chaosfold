@@ -80,7 +80,7 @@ impl ControlPlaneObjectStore {
 
         let (op, key_prefix) = match resolved.provider.as_str() {
             "fs" => (
-                build_hardened_fs_operator(&od.root, &od.mount_sentinel)?,
+                build_hardened_fs_operator(&od.root, &od.mount_sentinel)?.0,
                 String::new(),
             ),
             "s3" | "r2" => build_control_plane_s3(&resolved, &od.root, cred, cred_lookup_key)?,

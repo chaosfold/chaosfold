@@ -169,14 +169,35 @@ impl Store {
         .map_err(Into::into)
     }
 
-    pub fn count_data_plane_uploads_for_destination(&self, dest_id: &str) -> Result<(i64, i64)> {
+    pub fn count_data_plane_uploads_for_destinations(
+        &self,
+        dest_ids: &[String],
+    ) -> Result<(i64, i64)> {
+        if dest_ids.is_empty() {
+            return Ok((0, 0));
+        }
         let conn = self.open_read_conn()?;
-        let pat = format!("%:{}:%", dest_id);
-        conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM data_plane_uploads WHERE local_key LIKE ?1",
-            [pat],
-            map_i64_pair_row,
-        )
-        .map_err(Into::into)
+        let clauses: Vec<String> = (1..=dest_ids.len())
+            .map(|i| format!("local_key LIKE ?{i}"))
+            .collect();
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM (
+                SELECT remote_key, MAX(byte_size) AS byte_size
+                FROM data_plane_uploads
+                WHERE {}
+                GROUP BY remote_key
+            )",
+            clauses.join(" OR ")
+        );
+        let pats: Vec<String> = dest_ids.iter().map(|id| format!("%:{}:%", id)).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> =
+            pats.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+        stmt.query_row(param_refs.as_slice(), map_i64_pair_row)
+            .map_err(Into::into)
+    }
+
+    pub fn count_data_plane_uploads_for_destination(&self, dest_id: &str) -> Result<(i64, i64)> {
+        self.count_data_plane_uploads_for_destinations(&[dest_id.to_string()])
     }
 }

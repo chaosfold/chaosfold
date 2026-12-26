@@ -213,7 +213,7 @@ pub async fn run_learning_action(
                 .await
         }
         LearningAction::Get { id } => {
-            let path = format!("/api/v1/learnings/{}", id);
+            let path = format!("/api/v1/learnings/{}", super::encode_uri_path_segment(&id));
             ctx.call(None, None, Method::GET, &path, None).await
         }
         LearningAction::List {

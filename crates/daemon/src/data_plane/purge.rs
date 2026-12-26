@@ -58,9 +58,8 @@ pub(super) async fn execute_remote_transcript_purge(
     if !targets.is_empty() {
         let (cfg, creds) = store.live_config_and_credentials();
         if let ResolveOutcome::Ready(dp) = resolve_data_plane(&cfg, &creds) {
-            let cur_dest = dp.destination_id();
             for rec in targets {
-                if rec.destination_id != cur_dest {
+                if !dp.matches_destination_id(&rec.destination_id) {
                     retained_other_destinations += 1;
                     continue;
                 }
@@ -117,17 +116,19 @@ pub async fn purge_transcript_session_with_remote(
 async fn has_live_surviving_remote_copy(
     store: &Store,
     dp: &ResolvedDataPlane,
-    dest_id: &str,
+    dest_ids: &[String],
     chunk_id: &str,
     retiring_key: &str,
 ) -> Result<bool> {
-    let siblings = store.list_remote_objects_for_chunk(dest_id, chunk_id)?;
-    for other in siblings {
-        if other.remote_key != retiring_key
-            && other.state == TX_OBJ_STATE_UPLOADED
-            && dp.exists(&other.remote_key).await
-        {
-            return Ok(true);
+    for dest_id in dest_ids {
+        let siblings = store.list_remote_objects_for_chunk(dest_id, chunk_id)?;
+        for other in siblings {
+            if other.remote_key != retiring_key
+                && other.state == TX_OBJ_STATE_UPLOADED
+                && dp.exists(&other.remote_key).await
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -136,6 +137,7 @@ async fn has_live_surviving_remote_copy(
 async fn should_defer_retiring_delete(
     store: &Store,
     dp: &ResolvedDataPlane,
+    dest_ids: &[String],
     rec: &kernel_store::store::TranscriptRemoteObjectRecord,
     report: &mut DataPlaneSyncReport,
 ) -> Result<bool> {
@@ -149,7 +151,7 @@ async fn should_defer_retiring_delete(
         || has_live_surviving_remote_copy(
             store,
             dp,
-            &rec.destination_id,
+            dest_ids,
             &rec.chunk_id,
             &rec.remote_key,
         )
@@ -206,14 +208,14 @@ pub(super) async fn sweep_pending_transcript_cleanup(
     if pending.is_empty() {
         return Ok(());
     }
-    let cur_dest = dp.destination_id();
+    let dest_ids = dp.accepted_destination_ids();
     let mut deleted_ops: Vec<kernel_store::MonotonicOp> = Vec::new();
 
     for rec in pending {
-        if rec.destination_id != cur_dest {
+        if !dest_ids.iter().any(|id| id == &rec.destination_id) {
             continue;
         }
-        if should_defer_retiring_delete(store, dp, &rec, report).await? {
+        if should_defer_retiring_delete(store, dp, &dest_ids, &rec, report).await? {
             continue;
         }
         if rec.state == TX_OBJ_STATE_DELETE_RECHECK {

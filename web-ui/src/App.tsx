@@ -3,6 +3,7 @@ import { STORAGE_KEYS } from './branding';
 import { MemoryInspector } from './components/MemoryInspector';
 import { SystemStatusModal } from './components/SystemStatusModal';
 import { BootingScreen, LockedScreen, OfflineScreen } from './app/AuthScreens';
+import { DemoModeBanner } from './app/DemoModeBanner';
 import { MainTabContent } from './app/MainTabContent';
 import { TopNavBar } from './app/TopNavBar';
 import { useDaemonSession } from './app/useDaemonSession';
@@ -11,6 +12,7 @@ import { useNavigationHistory } from './app/useNavigationHistory';
 export function App() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [systemOpen, setSystemOpen] = useState(false);
+  const [demoBannerDismissed, setDemoBannerDismissed] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
   const [dark, setDark] = useState<boolean>(() => {
     const saved = localStorage.getItem(STORAGE_KEYS.theme);
@@ -90,6 +92,10 @@ export function App() {
         onOpenSystem={() => setSystemOpen(true)}
         onToggleDark={() => setDark((d) => !d)}
       />
+
+      {session.status?.demo_mode && !demoBannerDismissed && (
+        <DemoModeBanner onDismiss={() => setDemoBannerDismissed(true)} />
+      )}
 
       {session.connErr && (
         <div

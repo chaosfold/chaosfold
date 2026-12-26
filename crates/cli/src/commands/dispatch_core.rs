@@ -16,8 +16,16 @@ use std::path::Path;
 
 pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
     match cmd {
-        Commands::Serve { http_port, ui_dir } => {
-            kernel_daemon::run_daemon_with_ui(&ctx.home, http_port, ui_dir.as_deref()).await?;
+        Commands::Serve {
+            http_port,
+            ui_dir,
+            restart_if_running,
+        } => {
+            if restart_if_running {
+                run_restart_if_running(&ctx.home).await?;
+            } else {
+                kernel_daemon::run_daemon_with_ui(&ctx.home, http_port, ui_dir.as_deref()).await?;
+            }
         }
         Commands::Demo {
             port,
@@ -47,8 +55,43 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
     Ok(0)
 }
 
+async fn run_restart_if_running(home: &Path) -> Result<()> {
+    let home_buf = home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let startup_lock = kernel_uds::lock_daemon_startup(&home_buf)?;
+        let stopped = kernel_uds::stop_running_daemon_with_timeout(
+            &home_buf,
+            std::time::Duration::from_secs(10),
+        )?;
+        if !stopped {
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        let expected = (
+            kernel_core::branding::APP_VERSION,
+            kernel_core::branding::BUILD_GIT_SHA,
+        );
+        if !crate::updater::restart_updated_daemon_verified_locked(
+            &home_buf,
+            &exe,
+            Some(expected),
+            400,
+            25,
+            &startup_lock,
+        ) {
+            anyhow::bail!(
+                "stopped previous daemon, but replacement daemon did not become healthy with expected release {} ({})",
+                expected.0,
+                expected.1
+            );
+        }
+        Ok(())
+    })
+    .await?
+}
+
 async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, String)> {
-    let (_, pair_resp) = client
+    let (status, pair_resp) = client
         .request(
             Method::POST,
             "/api/v1/auth/pair",
@@ -57,6 +100,7 @@ async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, St
             None,
         )
         .await?;
+    super::context::ensure_http_ok(status, &pair_resp, "failed to create UI pairing code")?;
     let port = pair_resp
         .get("http_port")
         .and_then(|v| v.as_u64())
@@ -67,6 +111,9 @@ async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, St
         .unwrap_or("")
         .trim()
         .to_string();
+    if code.is_empty() {
+        anyhow::bail!("daemon returned empty pairing code");
+    }
     Ok((port, code))
 }
 
@@ -100,9 +147,10 @@ async fn run_status(ctx: &CliCtx) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
     let val = if client.healthz().await {
-        let (_, val) = client
+        let (status, val) = client
             .request(Method::GET, "/api/v1/status", None, None, None)
             .await?;
+        super::context::ensure_http_ok(status, &val, "status request failed")?;
         val
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
@@ -184,9 +232,10 @@ async fn run_doctor(ctx: &CliCtx) -> Result<i32> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
     let (ok, val) = if client.healthz().await {
-        let (_, v) = client
+        let (status, v) = client
             .request(Method::POST, "/api/v1/doctor", None, None, None)
             .await?;
+        super::context::ensure_http_ok(status, &v, "doctor failed")?;
         let is_ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
         (is_ok, v)
     } else {
@@ -202,15 +251,17 @@ async fn run_history(ctx: &CliCtx, entity_id: String, limit: usize) -> Result<()
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
     let out = if client.healthz().await {
-        let (_, v) = client
+        let encoded_id = super::context::encode_uri_path_segment(&entity_id);
+        let (status, v) = client
             .request(
                 Method::GET,
-                &format!("/api/v1/history/{}?limit={}", entity_id, limit),
+                &format!("/api/v1/history/{}?limit={}", encoded_id, limit),
                 None,
                 None,
                 None,
             )
             .await?;
+        super::context::ensure_http_ok(status, &v, "history request failed")?;
         v
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;

@@ -173,7 +173,7 @@ async fn two_replica_encrypted_transcript_and_table_sync_roundtrip() {
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
             sync_tables: true,
             encrypt_tables,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
                     ..Default::default()
         };
         cfg

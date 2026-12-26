@@ -111,7 +111,7 @@ Classify every finding into **Auto-Fixable** vs **Manual User Action**:
      - Global host repair: `chaosfold install --<host>` (pass `--bin <stable_bin>` if PATH is shadowed; use `env -u <HOST_ENV_VAR>` only when the user intends to repair the default GUI dir).
      - Project-local repair: `chaosfold install --<host> --project <project_dir>` (add `--write-agents-md` only if project rules file is already managed).
    - Running daemon binary mismatch or stale dead PID/socket:
-     - Stop the stale daemon gracefully (`kill -TERM <pid>` and wait up to 5s), then run `chaosfold status` to start the matching binary cleanly.
+     - Restart a running daemon cleanly via its verified UDS endpoint: `chaosfold serve --restart-if-running` (or `chaosfold --home "$CHAOSFOLD_HOME" serve --restart-if-running` for a custom home; never send `kill -TERM` to an unverified PID from `daemon.pid`). If no daemon is running, run `chaosfold ws status` to auto-spawn the matching binary cleanly, then verify `"daemon_running": true` via `chaosfold status`.
 2. **Manual user steps (report clearly, never fake)**:
    - Codex Desktop: restart Codex Desktop, open **Settings -> Hooks**, and verify/trust the Chaosfold hooks.
    - Antigravity: start a new conversation (or restart Antigravity if context injection still does not appear).

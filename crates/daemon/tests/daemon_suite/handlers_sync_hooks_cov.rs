@@ -373,7 +373,7 @@ async fn cache_and_data_plane_endpoints() {
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::XChaCha20Poly1305,
         sync_tables: true,
         encrypt_tables: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
             ..Default::default()
     };
     cfg.save(dir.path()).unwrap();

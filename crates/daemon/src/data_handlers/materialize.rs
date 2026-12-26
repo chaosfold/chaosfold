@@ -259,7 +259,7 @@ async fn fetch_and_decrypt_artifact_remote(
     dp: &ReadDataPlane,
 ) -> Result<Vec<u8>> {
     let cfg = state.store.live_config();
-    let max_cache_bytes = cfg.data_plane.max_cache_bytes();
+    let max_cache_bytes = cfg.effective_max_cache_bytes();
     let expected_full_hash = meta.blake3_hash.to_string();
     let obj_key_owned = meta.object_key.to_string();
     let encrypted = meta.encrypted;

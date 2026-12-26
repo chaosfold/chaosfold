@@ -98,7 +98,7 @@ exclude_paths = []
 # compact_min_segments = 200
 # compact_min_interval_secs = 86400
 # compact_gc_grace_secs = 600
-# compact_retention_days = 90
+# compact_retention_days = 90     # Days before compaction prunes old non-inbox learnings, settled proposals, and non-missed/non-stale recall traces (0 = keep all)
 # pull_concurrency = 16
 #
 # [sync.git]
@@ -120,7 +120,7 @@ exclude_paths = []
 # secret_access_key_env = ""
 # virtual_host_style = false
 # disable_write_with_if_match = false
-# single_writer = false           # Opt-in only when compacting from one machine on non-CAS `fs`
+# single_writer = false           # Opt-in for single-writer compaction (and baseline publish from an already-compacted store) on non-CAS `fs`
 
 # ---------------------------------------------------------------------------
 # Optional: Data Plane Remote Backup ([data_plane]) — Local Only by Default

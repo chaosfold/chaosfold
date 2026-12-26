@@ -39,28 +39,31 @@ pub fn resolve_space_paths_with_home(
         return Err(format!("unknown space '{}'", trimmed));
     };
 
+    let resolve_anchored = |raw: &str| {
+        let p = expand_tilde_with_home(raw, user_home);
+        if p.is_absolute() {
+            p
+        } else {
+            global_home.join(p)
+        }
+    };
     let base_dir = if !sp.root_dir.trim().is_empty() {
-        expand_tilde_with_home(&sp.root_dir, user_home)
+        resolve_anchored(&sp.root_dir)
     } else {
         global_home.join("spaces").join(trimmed)
     };
     let memory_dir = if !sp.memory_dir.trim().is_empty() {
-        expand_tilde_with_home(&sp.memory_dir, user_home)
+        resolve_anchored(&sp.memory_dir)
     } else {
         base_dir.clone()
     };
     let data_dir = if !sp.data_dir.trim().is_empty() {
-        expand_tilde_with_home(&sp.data_dir, user_home)
+        resolve_anchored(&sp.data_dir)
     } else {
         base_dir
     };
     let credentials_file = if !sp.credentials_file.trim().is_empty() {
-        let p = expand_tilde_with_home(&sp.credentials_file, user_home);
-        Some(if p.is_absolute() {
-            p
-        } else {
-            global_home.join(p)
-        })
+        Some(resolve_anchored(&sp.credentials_file))
     } else {
         None
     };

@@ -63,6 +63,8 @@ export function MainTabContent({
         <DailyView
           key={activeSpace}
           initialDate={route.dailyDate}
+          demoMode={Boolean(status?.demo_mode)}
+          statusPending={status == null}
           refreshTick={refreshTick}
           onDateChange={(d) => replaceNav({ dailyDate: d })}
           onOpenWorkstream={(slug, mode = 'overview') =>

@@ -2,7 +2,7 @@ use super::daemon_client::{
     insert_non_empty_vec, insert_opt_json, insert_opt_str, merge_json_reader, push_opt_qs_encoded,
     read_text_arg, DaemonCallCtx,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use http::Method;
 use serde_json::{json, Map, Value};
@@ -139,18 +139,58 @@ fn build_daily_note_payload(input: DailyNoteInput, stdin: &mut dyn Read) -> Resu
     merge_json_reader(Value::Object(m), input.json_stdin, stdin)
 }
 
+fn resolve_cli_transcript_dir_override(flag: &str, raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw_val) = raw else {
+        return Ok(None);
+    };
+    if raw_val.trim().is_empty() {
+        anyhow::bail!("{} must not be empty", flag);
+    }
+    let expanded = kernel_core::space::expand_tilde(&raw_val);
+    let resolved = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .context("failed to resolve current directory for relative transcript dir override")?
+            .join(expanded)
+    };
+    if !resolved.is_dir() {
+        anyhow::bail!(
+            "{} directory does not exist or is not a directory: {}",
+            flag,
+            resolved.display()
+        );
+    }
+    let resolved_utf8 = resolved
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{} path is not valid UTF-8: {}", flag, resolved.display()))?;
+    Ok(Some(resolved_utf8.to_string()))
+}
+
 fn build_daily_sync_payload(
     brain_dir: Option<String>,
     codex_sessions_dir: Option<String>,
     claude_projects_dir: Option<String>,
     cursor_projects_dir: Option<String>,
-) -> Value {
+) -> Result<Value> {
     let mut m = Map::new();
-    insert_opt_str(&mut m, "brain_dir", brain_dir);
-    insert_opt_str(&mut m, "codex_sessions_dir", codex_sessions_dir);
-    insert_opt_str(&mut m, "claude_projects_dir", claude_projects_dir);
-    insert_opt_str(&mut m, "cursor_projects_dir", cursor_projects_dir);
-    Value::Object(m)
+    insert_opt_str(&mut m, "brain_dir", resolve_cli_transcript_dir_override("--brain-dir", brain_dir)?);
+    insert_opt_str(
+        &mut m,
+        "codex_sessions_dir",
+        resolve_cli_transcript_dir_override("--codex-sessions-dir", codex_sessions_dir)?,
+    );
+    insert_opt_str(
+        &mut m,
+        "claude_projects_dir",
+        resolve_cli_transcript_dir_override("--claude-projects-dir", claude_projects_dir)?,
+    );
+    insert_opt_str(
+        &mut m,
+        "cursor_projects_dir",
+        resolve_cli_transcript_dir_override("--cursor-projects-dir", cursor_projects_dir)?,
+    );
+    Ok(Value::Object(m))
 }
 
 pub async fn run_daily_action(
@@ -204,7 +244,7 @@ pub async fn run_daily_action(
                 codex_sessions_dir,
                 claude_projects_dir,
                 cursor_projects_dir,
-            );
+            )?;
             ctx.call(
                 None,
                 None,

@@ -541,4 +541,147 @@ describe('App', () => {
     });
     expect(localStorage.getItem(STORAGE_KEYS.space)).toBe('default');
   });
+
+  it('shows dismissible Sandbox Demo banner with install copy action only when status.demo_mode is true', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    try {
+      // Non-demo status hides the banner
+      const first = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+      });
+      expect(screen.queryByRole('region', { name: 'Sandbox demo notice' })).not.toBeInTheDocument();
+      first.unmount();
+
+      // Demo status renders the onboarding banner, copies install command, and stays dismissed across SSE refresh
+      vi.mocked(api.status).mockResolvedValue({ ...sampleStatus, demo_mode: true });
+      const { unmount } = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByRole('region', { name: 'Sandbox demo notice' })).toBeInTheDocument();
+      });
+      expect(screen.getByText('Sandbox Demo')).toBeInTheDocument();
+      expect(screen.getByText('Ctrl-C')).toBeInTheDocument();
+      expect(screen.getByText('chaosfold ui --open')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Copy install' }));
+      expect(writeText).toHaveBeenCalledWith(
+        'chaosfold install --claude --codex --cursor --antigravity'
+      );
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument();
+      });
+
+      // Clicking copy again resets existing feedback timer cleanly, and timer expiry restores button text
+      let capturedResetCb: (() => void) | null = null;
+      const setTimeoutSpy = vi.spyOn(window, 'setTimeout').mockImplementation(((cb: TimerHandler) => {
+        if (typeof cb === 'function') capturedResetCb = cb as () => void;
+        return 777 as unknown as number;
+      }) as typeof window.setTimeout);
+      try {
+        fireEvent.click(screen.getByRole('button', { name: 'Copied' }));
+        expect(writeText).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(capturedResetCb).not.toBeNull();
+        act(() => {
+          capturedResetCb?.();
+        });
+        expect(screen.getByRole('button', { name: 'Copy install' })).toBeInTheDocument();
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
+
+      // Rejected clipboard permission surfaces explicit failure feedback (no false "Copied")
+      writeText.mockRejectedValueOnce(new Error('Clipboard permission denied'));
+      fireEvent.click(screen.getByRole('button', { name: 'Copy install' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Copy failed' })).toBeInTheDocument();
+      });
+
+      // Dismiss while an active feedback timer is pending exercises unmount timer cleanup
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss sandbox demo banner' }));
+      expect(screen.queryByRole('region', { name: 'Sandbox demo notice' })).not.toBeInTheDocument();
+
+      await act(async () => {
+        sseOnEvent?.({ event_type: 'todo_updated', entity_id: 'tod_demo_1' } as ServerEvent);
+      });
+      await waitFor(() => {
+        expect(api.status).toHaveBeenCalledTimes(3);
+      });
+      expect(screen.queryByRole('region', { name: 'Sandbox demo notice' })).not.toBeInTheDocument();
+      unmount();
+
+      // Overlapping clipboard attempts ignore stale out-of-order settlement
+      let resolveFirstCopy!: () => void;
+      let rejectSecondCopy!: (err: Error) => void;
+      writeText
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveFirstCopy = resolve;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_, reject) => {
+              rejectSecondCopy = reject;
+            })
+        );
+      const overlapDemo = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Copy install' })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Copy install' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Copy install' }));
+      await act(async () => {
+        rejectSecondCopy(new Error('Second copy failed'));
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Copy failed' })).toBeInTheDocument();
+      });
+      await act(async () => {
+        resolveFirstCopy();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('button', { name: 'Copy failed' })).toBeInTheDocument();
+      overlapDemo.unmount();
+
+      // Unmount while clipboard promise is still pending schedules no feedback timer
+      let resolvePendingCopy!: () => void;
+      writeText.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvePendingCopy = resolve;
+          })
+      );
+      const pendingDemo = render(<App />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Copy install' })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Copy install' }));
+      pendingDemo.unmount();
+      const postUnmountTimeoutSpy = vi.spyOn(window, 'setTimeout');
+      try {
+        await act(async () => {
+          resolvePendingCopy();
+          await Promise.resolve();
+        });
+        expect(postUnmountTimeoutSpy).not.toHaveBeenCalled();
+      } finally {
+        postUnmountTimeoutSpy.mockRestore();
+      }
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: prevClipboard,
+        configurable: true,
+      });
+    }
+  });
 });

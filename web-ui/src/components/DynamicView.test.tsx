@@ -311,7 +311,7 @@ describe('DynamicView & DynamicViewCanvas', () => {
     expect(runSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back to hidden textarea execCommand copy in non-HTTPS contexts where navigator.clipboard is undefined', () => {
+  it('falls back to hidden textarea execCommand copy in non-HTTPS contexts where navigator.clipboard is undefined', async () => {
     const prevClipboard = navigator.clipboard;
     const prevExecCommand = document.execCommand;
     const execSpy = vi.fn().mockReturnValue(true);
@@ -325,8 +325,15 @@ describe('DynamicView & DynamicViewCanvas', () => {
     });
 
     try {
-      copyTextWithFallback('Tailscale HTTP copy payload');
+      await expect(copyTextWithFallback('Tailscale HTTP copy payload')).resolves.toBe(true);
       expect(execSpy).toHaveBeenCalledWith('copy');
+      expect(document.querySelectorAll('textarea').length).toBe(0);
+
+      // Throwing execCommand still cleans up the hidden textarea and resolves false
+      execSpy.mockImplementationOnce(() => {
+        throw new Error('execCommand blocked');
+      });
+      await expect(copyTextWithFallback('Blocked payload')).resolves.toBe(false);
       expect(document.querySelectorAll('textarea').length).toBe(0);
     } finally {
       Object.defineProperty(navigator, 'clipboard', {

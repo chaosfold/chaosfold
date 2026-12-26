@@ -1,9 +1,9 @@
 use super::args::Commands;
 use super::args_data::{SkillAction, ViewAction};
 use super::context::{
-    build_view_classify_body, print_pretty_json, read_data_put_input, CliCtx,
+    build_view_classify_body, print_pretty_json, read_data_put_input, resolve_cli_fs_path, CliCtx,
 };
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds;
 use anyhow::Result;
 use http::Method;
 use serde_json::json;
@@ -35,14 +35,17 @@ struct SkillSaveFields {
 
 pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
     match cmd {
-        Commands::View { action } => run_view(ctx, action).await?,
-        Commands::Skill { action } => run_skill(ctx, action).await?,
+        Commands::View { action } => run_view(ctx, action).await,
+        Commands::Skill { action } => {
+            run_skill(ctx, action).await?;
+            Ok(0)
+        }
         _ => unreachable!("non-view/skill command routed to dispatch_views"),
     }
-    Ok(0)
 }
 
-async fn run_view(ctx: &CliCtx, action: ViewAction) -> Result<()> {
+async fn run_view(ctx: &CliCtx, action: ViewAction) -> Result<i32> {
+    let is_check = matches!(action, ViewAction::Check { .. });
     let mut stdin = std::io::stdin();
     let (body, scope_opt, raw_spec_only) = build_view_request(action, &mut stdin)?;
     let val = agent_cmds::call_daemon_json(
@@ -64,7 +67,14 @@ async fn run_view(ctx: &CliCtx, action: ViewAction) -> Result<()> {
     } else {
         print_pretty_json(&val)?;
     }
-    Ok(())
+    if is_check {
+        return match val.get("ok").and_then(serde_json::Value::as_bool) {
+            Some(true) => Ok(0),
+            Some(false) => Ok(1),
+            None => anyhow::bail!("unexpected view check response: missing boolean `ok` field"),
+        };
+    }
+    Ok(0)
 }
 
 fn build_view_put_request(
@@ -203,7 +213,7 @@ fn build_view_lifecycle_request(action: ViewAction) -> (serde_json::Value, Optio
 }
 
 async fn run_skill(ctx: &CliCtx, action: SkillAction) -> Result<()> {
-    let (body, scope_opt, path_only, has_subpath) = build_skill_request(action);
+    let (body, scope_opt, path_only, has_subpath) = build_skill_request(action)?;
     let val = agent_cmds::call_daemon_json(
         &ctx.home,
         agent_cmds::DaemonCallHeaders {
@@ -220,18 +230,21 @@ async fn run_skill(ctx: &CliCtx, action: SkillAction) -> Result<()> {
     if path_only {
         let key = if has_subpath { "local_path" } else { "local_dir" };
         let out_path = val.get(key).and_then(|v| v.as_str()).unwrap_or_default();
-        print_stdout_line(out_path);
+        agent_cmds::try_print_stdout_line(out_path)?;
     } else {
         print_pretty_json(&val)?;
     }
     Ok(())
 }
 
-fn build_skill_save_request(fields: SkillSaveFields) -> (serde_json::Value, Option<String>, bool, bool) {
-    (
+fn build_skill_save_request(
+    fields: SkillSaveFields,
+) -> Result<(serde_json::Value, Option<String>, bool, bool)> {
+    let abs_path = resolve_cli_fs_path(fields.path)?;
+    Ok((
         json!({
             "action": "save",
-            "path": fields.path.to_string_lossy(),
+            "path": abs_path.to_string_lossy(),
             "slug": fields.slug,
             "uri": fields.uri,
             "title": fields.title,
@@ -244,48 +257,13 @@ fn build_skill_save_request(fields: SkillSaveFields) -> (serde_json::Value, Opti
         fields.scope,
         false,
         false,
-    )
+    ))
 }
 
-fn build_skill_request(action: SkillAction) -> (serde_json::Value, Option<String>, bool, bool) {
+fn build_skill_lifecycle_request(
+    action: SkillAction,
+) -> (serde_json::Value, Option<String>, bool, bool) {
     match action {
-        SkillAction::Ls { query, scope, limit, include_inactive } => (
-            json!({
-                "action": "list",
-                "query": query,
-                "scope": scope,
-                "limit": limit,
-                "include_inactive": include_inactive,
-            }),
-            scope,
-            false,
-            false,
-        ),
-        SkillAction::Save {
-            path, slug, uri, title, description, when_to_use, link_memories, detach_host, scope,
-        } => build_skill_save_request(SkillSaveFields {
-            path, slug, uri, title, description, when_to_use, link_memories, detach_host, scope,
-        }),
-        SkillAction::Use { target, subpath, path_only, scope } => {
-            let has_sub = subpath.as_deref().is_some_and(|s| !s.trim().is_empty());
-            (
-                json!({ "action": "use", "target": target, "subpath": subpath, "scope": scope }),
-                scope,
-                path_only,
-                has_sub,
-            )
-        }
-        SkillAction::Push { target, path, scope } => (
-            json!({
-                "action": "push",
-                "target": target,
-                "path": path.map(|p| p.to_string_lossy().to_string()),
-                "scope": scope,
-            }),
-            scope,
-            false,
-            false,
-        ),
         SkillAction::Inspect { target, file, scope } => (
             json!({ "action": "inspect", "target": target, "file": file, "scope": scope }),
             scope,
@@ -316,5 +294,57 @@ fn build_skill_request(action: SkillAction) -> (serde_json::Value, Option<String
             false,
             false,
         ),
+        _ => unreachable!("non-lifecycle skill action routed to build_skill_lifecycle_request"),
+    }
+}
+
+fn build_skill_request(
+    action: SkillAction,
+) -> Result<(serde_json::Value, Option<String>, bool, bool)> {
+    match action {
+        SkillAction::Ls { query, scope, limit, include_inactive } => Ok((
+            json!({
+                "action": "list",
+                "query": query,
+                "scope": scope,
+                "limit": limit,
+                "include_inactive": include_inactive,
+            }),
+            scope,
+            false,
+            false,
+        )),
+        SkillAction::Save {
+            path, slug, uri, title, description, when_to_use, link_memories, detach_host, scope,
+        } => build_skill_save_request(SkillSaveFields {
+            path, slug, uri, title, description, when_to_use, link_memories, detach_host, scope,
+        }),
+        SkillAction::Use { target, subpath, path_only, scope } => {
+            let has_sub = subpath.as_deref().is_some_and(|s| !s.trim().is_empty());
+            Ok((
+                json!({ "action": "use", "target": target, "subpath": subpath, "scope": scope }),
+                scope,
+                path_only,
+                has_sub,
+            ))
+        }
+        SkillAction::Push { target, path, scope } => {
+            let resolved_path = path
+                .map(resolve_cli_fs_path)
+                .transpose()?
+                .map(|p| p.to_string_lossy().to_string());
+            Ok((
+                json!({
+                    "action": "push",
+                    "target": target,
+                    "path": resolved_path,
+                    "scope": scope,
+                }),
+                scope,
+                false,
+                false,
+            ))
+        }
+        other => Ok(build_skill_lifecycle_request(other)),
     }
 }

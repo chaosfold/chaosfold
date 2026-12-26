@@ -31,6 +31,7 @@ pub struct AppState {
     pub data_plane: Arc<DataPlaneRuntime>,
     pub data_put_lock: Arc<tokio::sync::Mutex<()>>,
     pub ws_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub skill_fs_lock: Arc<std::sync::Mutex<()>>,
     pub citations: Arc<DailyCitationBuffer>,
     pub cue_tracker: Arc<SessionCueTracker>,
     pub registry: Arc<SpaceRegistry>,

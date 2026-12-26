@@ -1,5 +1,5 @@
-use crate::agent_cmds::{self, print_stdout_line};
-use anyhow::Result;
+use crate::agent_cmds;
+use anyhow::{Context, Result};
 use http::StatusCode;
 use kernel_core::branding::DEFAULT_SPACE_ID;
 use kernel_core::config::resolve_home_dir;
@@ -50,6 +50,20 @@ pub(crate) fn current_cwd_string() -> String {
         .unwrap_or_default()
 }
 
+/// Resolve a relative filesystem path against the invoking CLI process's working directory
+/// before transmitting it over UDS so daemon CWD never alters path resolution.
+pub(crate) fn resolve_cli_fs_path(path: PathBuf) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        let cwd = std::env::current_dir()
+            .context("failed to resolve current directory for relative path")?;
+        Ok(cwd.join(path))
+    }
+}
+
+pub(crate) use crate::agent_cmds::encode_uri_path_segment;
+
 pub(crate) fn cli_user_actor(session_id: Option<String>) -> ActorRef {
     ActorRef {
         kind: "user".into(),
@@ -59,8 +73,7 @@ pub(crate) fn cli_user_actor(session_id: Option<String>) -> ActorRef {
 }
 
 pub(crate) fn print_pretty_json(val: &serde_json::Value) -> Result<()> {
-    print_stdout_line(&serde_json::to_string_pretty(val)?);
-    Ok(())
+    crate::agent_cmds::try_print_stdout_line(&serde_json::to_string_pretty(val)?)
 }
 
 pub(crate) fn ensure_http_ok(status: StatusCode, val: &serde_json::Value, fallback: &str) -> Result<()> {
@@ -179,7 +192,8 @@ pub fn read_data_put_input(
     if !has_sql {
         match file {
             Some(p) if p != Path::new("-") => {
-                let abs = std::fs::canonicalize(&p).unwrap_or(p);
+                let resolved = resolve_cli_fs_path(p)?;
+                let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
                 path_str = Some(abs.to_string_lossy().to_string());
             }
             _ => {
@@ -203,9 +217,12 @@ fn load_manifest_batch_items(mpath: PathBuf, stdin: &mut dyn Read) -> Result<Vec
     let (raw, base_dir) = if mpath == Path::new("-") {
         let mut txt = String::new();
         stdin.read_to_string(&mut txt)?;
-        (txt, std::env::current_dir().unwrap_or_default())
+        let cwd = std::env::current_dir()
+            .context("failed to resolve current directory for manifest stdin")?;
+        (txt, cwd)
     } else {
-        let abs = std::fs::canonicalize(&mpath).unwrap_or(mpath);
+        let resolved = resolve_cli_fs_path(mpath)?;
+        let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
         let txt = std::fs::read_to_string(&abs)?;
         (txt, abs.parent().unwrap_or(Path::new(".")).to_path_buf())
     };
@@ -264,8 +281,8 @@ fn parse_cli_batch_item(spec: &str) -> Result<serde_json::Value> {
             spec
         );
     }
-    let p = PathBuf::from(file_part);
-    let abs = std::fs::canonicalize(&p).unwrap_or(p);
+    let resolved = resolve_cli_fs_path(PathBuf::from(file_part))?;
+    let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     Ok(json!({
         "target": target,
         "path": abs.to_string_lossy().to_string(),
@@ -346,4 +363,19 @@ pub fn build_view_classify_body(
         "category": category,
         "workstream": workstream,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_uri_path_segment;
+
+    #[test]
+    fn encode_uri_path_segment_percent_encodes_delimiters_and_utf8() {
+        assert_eq!(encode_uri_path_segment("abc-_.~9"), "abc-_.~9");
+        assert_eq!(
+            encode_uri_path_segment("a b+c%d#e/f?g"),
+            "a%20b%2Bc%25d%23e%2Ff%3Fg"
+        );
+        assert_eq!(encode_uri_path_segment("caf\u{00e9}"), "caf%C3%A9");
+    }
 }

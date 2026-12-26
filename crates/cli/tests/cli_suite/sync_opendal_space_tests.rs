@@ -97,7 +97,7 @@ async fn cli_sync_init_opendal_default_and_named_namespace_lifecycle() {
                     git_remotes: vec!["*git.corp.example*".into()],
                     paths: vec![],
                     label: Some("Corp Work".into()),
-                    priority: 0,
+                    priority: None,
                 },
             },
         })

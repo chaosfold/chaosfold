@@ -347,7 +347,7 @@ async fn scopes_history_admin_and_eval_manage_cov() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(upd2["eval_case"]["answer_history"].as_array().unwrap().len(), 2);
 
-    // `run` action is rejected cleanly (removed heuristic runner pending v0.2.0 LLM eval)
+    // `run` action is rejected cleanly (removed heuristic runner; evals are recorded/queried explicitly)
     let (st, _) = call_json(
         &app,
         Method::POST,

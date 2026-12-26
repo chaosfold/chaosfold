@@ -419,6 +419,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
         command: Commands::Serve {
             http_port: Some(0),
             ui_dir: None,
+            restart_if_running: false,
         },
     })
     .await
@@ -716,4 +717,219 @@ async fn run_cli_in_process_smoke_and_error_paths() {
     .await
     .is_err());
     drop_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_restart_if_running_noops_when_idle_and_restarts_live_daemon_via_uds() {
+    let home = short_tempdir();
+    let mut cfg = kernel_core::config::Config::default();
+    cfg.http_port = 0;
+    cfg.save(home.path()).unwrap();
+
+    // 1. No daemon running: `--restart-if-running` exits 0 and does NOT spawn a daemon.
+    let out_idle = std::process::Command::new(crate::cli_harness::cli_bin())
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "serve",
+            "--restart-if-running",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_idle.status.success(),
+        "idle --restart-if-running failed: {}",
+        String::from_utf8_lossy(&out_idle.stderr)
+    );
+    let uds = kernel_uds::UdsClient::new(home.path());
+    assert!(!uds.healthz().await, "idle --restart-if-running must not spawn a daemon");
+
+    // 2. Live daemon running: stops old daemon via UDS, spawns verified replacement, new PID!
+    let mut old_daemon = std::process::Command::new(crate::cli_harness::cli_bin())
+        .args(["--home", home.path().to_str().unwrap(), "serve"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..240 {
+        if uds.healthz().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(uds.healthz().await);
+    let old_pid: u32 = fs::read_to_string(home.path().join("run/daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let out_restart = std::process::Command::new(crate::cli_harness::cli_bin())
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "serve",
+            "--restart-if-running",
+        ])
+        .output()
+        .unwrap();
+    if !out_restart.status.success() {
+        let _ = old_daemon.kill();
+        let _ = old_daemon.wait();
+        panic!(
+            "live --restart-if-running failed: {}",
+            String::from_utf8_lossy(&out_restart.stderr)
+        );
+    }
+    let _ = old_daemon.wait();
+    assert!(uds.healthz().await);
+    let new_pid: u32 = fs::read_to_string(home.path().join("run/daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(old_pid, new_pid, "replacement daemon must run under a fresh PID");
+
+    // 3. Concurrent installer restart + hook auto-start MUST serialize on `run/daemon.lock`
+    // and never unlink a live daemon's UDS socket.
+    let restart_home = home.path().to_path_buf();
+    let restart_task = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(crate::cli_harness::cli_bin())
+            .args([
+                "--home",
+                restart_home.to_str().unwrap(),
+                "serve",
+                "--restart-if-running",
+            ])
+            .output()
+            .unwrap()
+    });
+    let hook_uds = kernel_uds::UdsClient::new(home.path());
+    let hook_task = tokio::spawn(async move {
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            results.push(hook_uds.ensure_daemon_running().await);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        results
+    });
+    let restart_out = restart_task.await.unwrap();
+    let hook_results = hook_task.await.unwrap();
+    assert!(
+        restart_out.status.success(),
+        "concurrent --restart-if-running failed: {}",
+        String::from_utf8_lossy(&restart_out.stderr)
+    );
+    for (idx, res) in hook_results.into_iter().enumerate() {
+        assert!(
+            res.is_ok(),
+            "concurrent hook ensure_daemon_running attempt {idx} failed: {:?}",
+            res
+        );
+    }
+    assert!(
+        uds.healthz().await,
+        "live daemon UDS socket must remain reachable after overlapping restart and hook startup"
+    );
+
+    // Cleanly stop replacement daemon.
+    let home_stop = home.path().to_path_buf();
+    assert!(tokio::task::spawn_blocking(move || {
+        kernel_uds::stop_running_daemon_with_timeout(&home_stop, std::time::Duration::from_secs(10))
+    })
+    .await
+    .unwrap()
+    .unwrap());
+
+    // 4. Offline writer holds `daemon.instance.lock` transiently and releases it
+    // without starting a daemon -> concurrent CLI auto-start (`ws status`) spawns the real daemon!
+    let off_lock = kernel_uds::try_acquire_instance_lock(home.path()).unwrap();
+    let lock_probe_path = home.path().join("run").join("daemon.lock");
+    let releaser = tokio::spawn(async move {
+        // Wait until the CLI subprocess enters `ensure_daemon_running` (acquires `run/daemon.lock`),
+        // then wait one poll tick before releasing `daemon.instance.lock` so contention is deterministic.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(f) = fs::OpenOptions::new().read(true).open(&lock_probe_path) {
+                if fs2::FileExt::try_lock_shared(&f).is_err() {
+                    break;
+                }
+                let _ = fs2::FileExt::unlock(&f);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        drop(off_lock);
+    });
+    let auto_home = home.path().to_path_buf();
+    let auto_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(crate::cli_harness::cli_bin())
+            .args(["--home", auto_home.to_str().unwrap(), "ws", "status"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    releaser.await.unwrap();
+    assert!(
+        auto_out.status.success(),
+        "CLI auto-start must spawn daemon once transient offline lock clears: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    assert!(uds.healthz().await);
+
+    let home_stop2 = home.path().to_path_buf();
+    assert!(tokio::task::spawn_blocking(move || {
+        kernel_uds::stop_running_daemon_with_timeout(&home_stop2, std::time::Duration::from_secs(10))
+    })
+    .await
+    .unwrap()
+    .unwrap());
+
+    // 5. Online `purge-transcript` MUST exit non-zero when daemon returns HTTP 500!
+    let err_home = short_tempdir();
+    let err_sock = kernel_core::config::resolve_socket_path(err_home.path());
+    fs::create_dir_all(err_sock.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&err_sock).unwrap();
+    let mock_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("GET /healthz ") {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"error\":\"purge backend error\"}"
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let err_home_path = err_home.path().to_path_buf();
+    let purge_err_out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(crate::cli_harness::cli_bin())
+            .args([
+                "--home",
+                err_home_path.to_str().unwrap(),
+                "purge-transcript",
+                "ses_mock_500",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    mock_srv.abort();
+    assert!(
+        !purge_err_out.status.success(),
+        "online purge-transcript must exit non-zero on HTTP 500"
+    );
+    assert!(
+        String::from_utf8_lossy(&purge_err_out.stderr).contains("purge backend error"),
+        "expected error message in stderr, got: {}",
+        String::from_utf8_lossy(&purge_err_out.stderr)
+    );
 }

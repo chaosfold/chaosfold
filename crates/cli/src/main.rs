@@ -5,7 +5,13 @@ use kernel_cli::{run_cli, Cli, Commands};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let default_filter = if matches!(cli.command, Commands::Serve { .. }) {
+    let default_filter = if matches!(
+        cli.command,
+        Commands::Serve {
+            restart_if_running: false,
+            ..
+        }
+    ) {
         "info"
     } else {
         "warn"

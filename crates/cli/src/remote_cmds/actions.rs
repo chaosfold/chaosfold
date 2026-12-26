@@ -47,7 +47,7 @@ async fn run_pair_action(
     let space = explicit_space.unwrap_or(kernel_core::branding::DEFAULT_SPACE_ID);
     let client = uds_client_for_space(home, space);
     client.ensure_daemon_running().await?;
-    let (_, resp) = client
+    let (status, resp) = client
         .request(
             Method::POST,
             "/api/v1/auth/pair",
@@ -56,11 +56,22 @@ async fn run_pair_action(
             None,
         )
         .await?;
+    if status.as_u16() >= 400 {
+        let msg = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("failed to create pairing code");
+        bail!("{}", msg);
+    }
     let code = resp
         .get("code")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
+    if code.is_empty() {
+        bail!("daemon returned empty pairing code");
+    }
     let eff_ttl = resp.get("ttl_secs").and_then(Value::as_u64).unwrap_or(ttl);
     let expires_at = resp
         .get("expires_at")

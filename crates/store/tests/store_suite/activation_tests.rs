@@ -1,6 +1,7 @@
 use kernel_store::activation::{
     apply_activation_pulse, apply_recall_trace_activation, compute_activation_score,
-    hlc_ms_to_rfc3339, load_activation_map, parse_ts_ms, upsert_activation_pulses,
+    hlc_ms_to_rfc3339, load_activation_map, merge_activation_rows, parse_ts_ms,
+    resolve_feedback_target_keys, upsert_activation_pulses, ActivationRow,
     RecallTraceActivationInput,
 };
 use kernel_store::schema::configure_and_init;
@@ -397,4 +398,97 @@ fn locate_trace_skips_graph_rebuild_and_incremental_activation_patch_matches_ful
             .abs()
             < 0.01
     );
+}
+
+#[test]
+fn legacy_activation_row_merge_and_feedback_target_resolution_cover_empty_and_forward_paths() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure_and_init(&conn).unwrap();
+
+    // Citation pulse with invalid event timestamp is a clean no-op.
+    {
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            apply_activation_pulse(&tx, "mem.bad_ts", "not-a-ts", Some("2026-01-01"), 1.0, 0.6)
+                .unwrap(),
+            None
+        );
+        tx.commit().unwrap();
+    }
+
+    // Explicit feedback targets take precedence; empty/absent targets fall back to trace steps.
+    let steps = vec![
+        json!({"kind": "get", "key": "mem.from_get"}),
+        json!({"kind": "locate", "hits": ["mem.from_locate", " "]}),
+        json!({"kind": "navigate", "mode": "expand", "returned": ["mem.from_expand"]}),
+        json!({"kind": "feedback_target", "target_keys": ["mem.ignored_prev"]}),
+    ];
+    let explicit_step = json!({"kind": "feedback_target", "target_keys": [" mem.explicit ", ""]});
+    let explicit_keys: Vec<String> = resolve_feedback_target_keys(&steps, Some(&explicit_step))
+        .into_iter()
+        .collect();
+    assert_eq!(explicit_keys, vec!["mem.explicit".to_string()]);
+    let fallback_keys: Vec<String> = resolve_feedback_target_keys(&steps, None)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        fallback_keys,
+        vec![
+            "mem.from_expand".to_string(),
+            "mem.from_get".to_string(),
+            "mem.from_locate".to_string(),
+        ]
+    );
+
+    // Empty row defaults and merging into an empty base exercises initial citation + pulse paths.
+    let empty = ActivationRow::empty();
+    assert_eq!(empty.citation_days, 0);
+    assert!(empty.last_cited_day.is_empty());
+    assert!(empty.ref_ts.is_empty());
+    let cited = ActivationRow {
+        citation_days: 2,
+        last_cited_day: "2026-01-06".into(),
+        cited_days_mask: 0b11,
+        fast_energy: 1.0,
+        slow_energy: 0.6,
+        ref_ts: "2026-01-04T00:00:00Z".into(),
+        last_touched_at: "2026-01-04T00:00:00Z".into(),
+    };
+    let merged_from_empty = merge_activation_rows(
+        ActivationRow {
+            ref_ts: String::new(),
+            last_touched_at: "2026-01-08T00:00:00Z".into(),
+            ..ActivationRow::empty()
+        },
+        ActivationRow {
+            citation_days: 1,
+            last_cited_day: "2026-01-05".into(),
+            cited_days_mask: 1,
+            fast_energy: 0.5,
+            slow_energy: 0.3,
+            ref_ts: String::new(),
+            last_touched_at: String::new(),
+        },
+    );
+    assert_eq!(merged_from_empty.citation_days, 1);
+    assert_eq!(merged_from_empty.last_cited_day, "2026-01-05");
+    assert_eq!(merged_from_empty.ref_ts, "2026-01-05T00:00:00Z");
+
+    // Merging when `other` carries a newer citation day than `base.ref_ts` advances `base`
+    // forward with exponential decay (`ev_ms >= ref_ms`) and updates `last_touched_at`.
+    let base_earlier_day = ActivationRow {
+        citation_days: 1,
+        last_cited_day: "2026-01-05".into(),
+        cited_days_mask: 1,
+        fast_energy: 1.0,
+        slow_energy: 0.6,
+        ref_ts: "2026-01-05T00:00:00Z".into(),
+        last_touched_at: "2026-01-05T00:00:00Z".into(),
+    };
+    let merged_forward = merge_activation_rows(base_earlier_day, cited);
+    assert_eq!(merged_forward.last_cited_day, "2026-01-06");
+    assert_eq!(merged_forward.ref_ts, "2026-01-06T00:00:00Z");
+    assert_eq!(merged_forward.last_touched_at, "2026-01-06T00:00:00Z");
+    assert_eq!(merged_forward.citation_days, 2);
+    assert!(merged_forward.fast_energy > 1.0);
 }

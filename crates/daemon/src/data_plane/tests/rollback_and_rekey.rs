@@ -21,7 +21,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
         encrypt_tables: false,
         sync_todo_images: true,
         todo_image_encryption: TranscriptEncryptionMode::None,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     write_config(home.path(), &cfg);

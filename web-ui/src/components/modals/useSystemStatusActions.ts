@@ -24,16 +24,20 @@ function formatControlPlaneSyncNotice(report: {
     : 'Up to date with remote';
 }
 
-function formatDataPlaneOutcome(report: {
-  transcripts_pushed: number;
-  transcripts_hydrated: number;
-  turns_hydrated: number;
-  tables_pushed: number;
-  tables_pulled: number;
-  todo_images_pushed?: number;
-  todo_images_hydrated?: number;
-  skipped_missing_blobs?: number;
-}): { notice: string | null; err: string | null } {
+function formatDataPlaneOutcome(
+  report: {
+    transcripts_pushed: number;
+    transcripts_hydrated: number;
+    turns_hydrated: number;
+    tables_pushed: number;
+    tables_pulled: number;
+    todo_images_pushed?: number;
+    todo_images_hydrated?: number;
+    skipped_missing_blobs?: number;
+    incomplete?: boolean;
+  },
+  ok = true
+): { notice: string | null; err: string | null } {
   const missing = report.skipped_missing_blobs ?? 0;
   const changed =
     report.transcripts_pushed +
@@ -46,6 +50,12 @@ function formatDataPlaneOutcome(report: {
     return {
       notice: null,
       err: `Data Plane sync incomplete: ${missing} missing blob(s) skipped (transcripts +${report.transcripts_pushed}/↓${report.transcripts_hydrated} · tables +${report.tables_pushed}/↓${report.tables_pulled})`,
+    };
+  }
+  if (!ok || report.incomplete) {
+    return {
+      notice: null,
+      err: `Data Plane sync incomplete (transcripts +${report.transcripts_pushed}/↓${report.transcripts_hydrated} · tables +${report.tables_pushed}/↓${report.tables_pulled})`,
     };
   }
   return {
@@ -84,6 +94,18 @@ function useControlPlaneSync(
       setSyncNotice(formatControlPlaneSyncNotice(res.report));
       if (res.data_plane_error) {
         setSyncErr(`Data Plane sync failed: ${res.data_plane_error}`);
+      } else if (
+        res.partial_success ||
+        res.ok === false ||
+        res.data_plane?.incomplete ||
+        (res.data_plane?.skipped_missing_blobs ?? 0) > 0
+      ) {
+        const missing = res.data_plane?.skipped_missing_blobs ?? 0;
+        setSyncErr(
+          missing > 0
+            ? `Data Plane sync incomplete: ${missing} missing blob(s) skipped`
+            : 'Sync completed partially — Data Plane sync incomplete'
+        );
       }
     } catch (e) {
       if (!guard.isAlive(gen)) return;
@@ -120,7 +142,7 @@ function useDataPlaneSync(
       const res = await api.dataPlaneSync({}, targetSpace);
       if (!guard.isAlive(gen)) return;
       setDataPlane(res.status);
-      const outcome = formatDataPlaneOutcome(res.report);
+      const outcome = formatDataPlaneOutcome(res.report, res.ok);
       setDpNotice(outcome.notice);
       setDpErr(outcome.err);
     } catch (e) {

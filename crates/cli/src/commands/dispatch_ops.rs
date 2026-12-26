@@ -1,6 +1,6 @@
 use super::args::Commands;
 use super::args_ops::{EvalAction, ScopeAction, SpaceAction};
-use super::context::{cli_user_actor, print_pretty_json, CliCtx};
+use super::context::{cli_user_actor, ensure_http_ok, print_pretty_json, resolve_cli_fs_path, CliCtx};
 use crate::agent_cmds;
 use anyhow::Result;
 use http::Method;
@@ -23,7 +23,7 @@ struct SpaceInitArgs {
     credentials_file: Option<String>,
     git_remotes: Vec<String>,
     paths: Vec<String>,
-    priority: i32,
+    priority: Option<i32>,
 }
 
 struct EvalListArgs {
@@ -75,7 +75,7 @@ async fn run_space(ctx: &CliCtx, action: SpaceAction) -> Result<()> {
     let out = match action {
         SpaceAction::List => run_space_list(ctx).await?,
         SpaceAction::Resolve { path } => {
-            let cfg = Config::load_or_default(&ctx.home);
+            let cfg = Config::load_strict(&ctx.home)?;
             let resolved = resolve_space(&ctx.home, &cfg, &path, ctx.space_ref())
                 .map_err(|e| anyhow::anyhow!(e))?;
             serde_json::to_value(resolved)?
@@ -111,12 +111,13 @@ async fn run_space(ctx: &CliCtx, action: SpaceAction) -> Result<()> {
 async fn run_space_list(ctx: &CliCtx) -> Result<serde_json::Value> {
     let client = UdsClient::new(&ctx.home);
     if client.healthz().await {
-        let (_, v) = client
+        let (status, v) = client
             .request(Method::GET, "/api/v1/spaces", None, None, None)
             .await?;
+        ensure_http_ok(status, &v, "space list failed")?;
         return Ok(v);
     }
-    let cfg = Config::load_or_default(&ctx.home);
+    let cfg = Config::load_strict(&ctx.home)?;
     let listed = list_space_configs(&ctx.home, &cfg);
     let rows: Vec<serde_json::Value> = listed
         .into_iter()
@@ -149,6 +150,19 @@ async fn run_space_list(ctx: &CliCtx) -> Result<serde_json::Value> {
     }))
 }
 
+fn normalize_space_init_dir(raw: String) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+    {
+        return Ok(trimmed.to_string());
+    }
+    let resolved = resolve_cli_fs_path(std::path::PathBuf::from(trimmed))?;
+    Ok(resolved.to_string_lossy().to_string())
+}
+
 fn run_space_init(ctx: &CliCtx, args: SpaceInitArgs) -> Result<serde_json::Value> {
     validate_space_id(&args.name).map_err(|e| anyhow::anyhow!(e))?;
     let mut cfg = Config::load_strict(&ctx.home)?;
@@ -157,13 +171,13 @@ fn run_space_init(ctx: &CliCtx, args: SpaceInitArgs) -> Result<serde_json::Value
         entry.label = l;
     }
     if let Some(r) = args.root_dir {
-        entry.root_dir = r;
+        entry.root_dir = normalize_space_init_dir(r)?;
     }
     if let Some(m) = args.memory_dir {
-        entry.memory_dir = m;
+        entry.memory_dir = normalize_space_init_dir(m)?;
     }
     if let Some(d) = args.data_dir {
-        entry.data_dir = d;
+        entry.data_dir = normalize_space_init_dir(d)?;
     }
     if let Some(c) = args.credentials_file {
         entry.credentials_file = c;
@@ -174,7 +188,9 @@ fn run_space_init(ctx: &CliCtx, args: SpaceInitArgs) -> Result<serde_json::Value
     if !args.paths.is_empty() {
         entry.paths = args.paths;
     }
-    entry.priority = args.priority;
+    if let Some(p) = args.priority {
+        entry.priority = p;
+    }
     cfg.spaces.insert(args.name.clone(), entry);
     validate_space_layouts(&ctx.home, &cfg).map_err(|e| anyhow::anyhow!(e))?;
     let sp_paths =
@@ -194,9 +210,10 @@ async fn run_scope(ctx: &CliCtx, action: ScopeAction) -> Result<i32> {
         }
         ScopeAction::List => {
             if client.healthz().await {
-                let (_, v) = client
+                let (status, v) = client
                     .request(Method::GET, "/api/v1/scopes", None, None, None)
                     .await?;
+                ensure_http_ok(status, &v, "scope list failed")?;
                 v
             } else {
                 let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
@@ -309,7 +326,7 @@ async fn run_eval_list(
     args: EvalListArgs,
 ) -> Result<serde_json::Value> {
     if client.healthz().await {
-        let (_, v) = client
+        let (status, v) = client
             .request(
                 Method::POST,
                 "/api/v1/evals/manage",
@@ -327,6 +344,7 @@ async fn run_eval_list(
                 None,
             )
             .await?;
+        ensure_http_ok(status, &v, "eval list failed")?;
         return Ok(v);
     }
     let store = agent_cmds::open_cli_store(&ctx.home, resolved_ns)?;
@@ -406,9 +424,10 @@ async fn run_eval_record(
             "status": args.status,
             "scope": args.scope,
         });
-        let (_, v) = client
+        let (status, v) = client
             .request(Method::POST, "/api/v1/evals/manage", Some(body), None, None)
             .await?;
+        ensure_http_ok(status, &v, "eval record failed")?;
         return Ok(v);
     }
     let store = agent_cmds::open_cli_store(&ctx.home, resolved_ns)?;

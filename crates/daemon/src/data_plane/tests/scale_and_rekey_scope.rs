@@ -17,7 +17,7 @@ async fn sync_data_plane_enumerates_beyond_500_active_assets() {
         transcript_encryption: TranscriptEncryptionMode::None,
         sync_tables: true,
         encrypt_tables: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
             ..Default::default()
     };
     write_config(home.path(), &cfg);
@@ -112,7 +112,7 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
         encrypt_tables: false,
         sync_todo_images: true,
         todo_image_encryption: TranscriptEncryptionMode::None,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     write_config(home.path(), &cfg);
@@ -396,7 +396,7 @@ async fn sync_data_plane_hydrates_todo_images_beyond_500_todos() {
             encrypt_tables: false,
             sync_todo_images: true,
             todo_image_encryption: TranscriptEncryptionMode::None,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
             ..Default::default()
         };
         cfg
@@ -528,7 +528,7 @@ async fn wave1b2_concurrent_plaintext_branch_triggers_rekey_incomplete() {
         sync_tables: true,
         encrypt_tables: false,
         sync_todo_images: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     write_config(home.path(), &cfg);

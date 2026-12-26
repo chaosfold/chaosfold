@@ -1,7 +1,8 @@
 use super::args::Commands;
 use super::args_ops::DreamAction;
 use super::context::{
-    cli_user_actor, current_cwd_string, ensure_http_ok, print_pretty_json, CliCtx,
+    cli_user_actor, current_cwd_string, encode_uri_path_segment, ensure_http_ok, print_pretty_json,
+    resolve_cli_fs_path, CliCtx,
 };
 use crate::agent_cmds::{self, print_stdout_line};
 use anyhow::Result;
@@ -124,9 +125,10 @@ async fn run_navigate(ctx: &CliCtx, args: NavigateArgs) -> Result<()> {
             "session_id": sid,
         });
         let req_client = client.with_cwd(&cwd);
-        let (_, val) = req_client
+        let (status, val) = req_client
             .request(Method::POST, "/api/v1/memories/navigate", Some(body), sid.as_deref(), None)
             .await?;
+        ensure_http_ok(status, &val, "navigate failed")?;
         val
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
@@ -305,15 +307,16 @@ async fn run_ingest_transcript(
     cwd: String,
 ) -> Result<()> {
     let session_id = ctx.session_id.clone();
+    let resolved_path = resolve_cli_fs_path(path)?;
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
     let out = if client.healthz().await {
-        let (_, val) = client
+        let (status, val) = client
             .request(
                 Method::POST,
                 "/api/v1/transcripts/ingest",
                 Some(json!({
-                    "path": path,
+                    "path": resolved_path,
                     "host": host,
                     "session_id": session_id,
                     "workstream_id": workstream_id,
@@ -324,11 +327,12 @@ async fn run_ingest_transcript(
                 None,
             )
             .await?;
+        ensure_http_ok(status, &val, "ingest-transcript failed")?;
         val
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
         let actor = cli_user_actor(session_id.clone());
-        let report = store.ingest_transcript_file(kernel_store::TranscriptIngestInput { source_path: &path, host_hint: &host, session_id_override: session_id.as_deref(), workstream_id: workstream_id.as_deref(), cwd: &cwd, repo_root: &cwd, actor })?;
+        let report = store.ingest_transcript_file(kernel_store::TranscriptIngestInput { source_path: &resolved_path, host_hint: &host, session_id_override: session_id.as_deref(), workstream_id: workstream_id.as_deref(), cwd: &cwd, repo_root: &cwd, actor })?;
         serde_json::to_value(report)?
     };
     print_pretty_json(&out)
@@ -338,15 +342,17 @@ async fn run_purge_transcript(ctx: &CliCtx, session_id: String) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
     let out = if client.healthz().await {
-        let (_, val) = client
+        let encoded_sid = encode_uri_path_segment(&session_id);
+        let (status, val) = client
             .request(
                 Method::DELETE,
-                &format!("/api/v1/transcripts/{}", session_id),
+                &format!("/api/v1/transcripts/{}", encoded_sid),
                 None,
                 None,
                 None,
             )
             .await?;
+        ensure_http_ok(status, &val, "purge-transcript failed")?;
         val
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
@@ -366,9 +372,10 @@ async fn run_dream(ctx: &CliCtx, action: DreamAction) -> Result<()> {
     let client = ctx.uds_client(&resolved_ns.space);
     let out = if client.healthz().await {
         let body = build_dream_daemon_body(ctx, action)?;
-        let (_, val) = client
+        let (status, val) = client
             .request(Method::POST, "/api/v1/dream/manage", Some(body), None, None)
             .await?;
+        ensure_http_ok(status, &val, "dream operation failed")?;
         val
     } else {
         run_dream_offline(ctx, &resolved_ns, action)?
@@ -396,12 +403,15 @@ fn build_dream_daemon_body(ctx: &CliCtx, action: DreamAction) -> Result<serde_js
             json_stdin,
         } => {
             let mut stdin = std::io::stdin();
-            let base = json!({
-                "action": "complete",
-                "run_id": run_id,
-                "notes": notes,
-            });
-            agent_cmds::merge_json_reader(base, json_stdin, &mut stdin)?
+            let mut map = serde_json::Map::new();
+            map.insert("action".into(), json!("complete"));
+            if let Some(id) = run_id {
+                map.insert("run_id".into(), json!(id));
+            }
+            if let Some(note) = notes {
+                map.insert("notes".into(), json!(note));
+            }
+            agent_cmds::merge_json_reader(serde_json::Value::Object(map), json_stdin, &mut stdin)?
         }
         DreamAction::Abort { run_id, notes } => json!({
             "action": "abort",

@@ -148,7 +148,7 @@ async fn cross_replica_todo_image_data_plane_push_and_on_demand_hydration_withou
             sync_tables: false,
             encrypt_tables: false,
             sync_todo_images: true,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
             ..Default::default()
         };
         cfg

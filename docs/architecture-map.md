@@ -8,10 +8,10 @@
 | Dimension | Verified Count | Authority / Gate |
 |---|---:|---|
 | Workspace packages | 12 (11 prod, 1 tooling) | `cargo metadata --locked` via `scripts/workspace-inventory.mjs` |
-| Rust production files / AST items | 389 files / 4298 items | `tools/arch-check` (`syn` AST) |
-| Contract-verified capability call sites | 56 declared (0 legacy debt) | `clippy.toml` + `--force-warn clippy::disallowed_methods` |
+| Rust production files / AST items | 389 files / 4383 items | `tools/arch-check` (`syn` AST) |
+| Contract-verified capability call sites | 57 declared (0 legacy debt) | `clippy.toml` + `--force-warn clippy::disallowed_methods` |
 | Intra-crate cyclic module edges (observed) | 59 | `tools/arch-check` Tarjan SCC exact edge set |
-| Web UI production modules | 178 (0 cycles, 0 legacy TSX API callers) | TypeScript 5.9.3 `TypeChecker` |
+| Web UI production modules | 179 (0 cycles, 0 legacy TSX API callers) | TypeScript 5.9.3 `TypeChecker` |
 | Production lint escapes / exhaustiveness gaps | 0 / 0 | `tools/arch-check` (`cfg_eval` + `exhaustiveness`) |
 
 ## 2. Observed Rust Workspace Topology (`[compiler-confirmed]` from Cargo metadata)
@@ -82,7 +82,7 @@ flowchart BT
 | Rule | Capability | Sole Authoritative Owner | Owners | Ephemeral | Legacy Debt |
 |---|---|---|---:|---:|---:|
 | `ARCH-E010` | Durable File Publish / Replace | crates/core/src/atomic_fs.rs (atomic_write_bytes / atomic_write_bytes_secure) | 3 | 8 | 0 |
-| `ARCH-E011` | Direct File Write / Create / OpenOptions | crates/core/src/atomic_fs.rs (durable files), crates/store/src/oplog/ (WAL), crates/uds/src/lib.rs & crates/daemon/src/lib.rs (flocks) | 12 | 14 | 0 |
+| `ARCH-E011` | Direct File Write / Create / OpenOptions | crates/core/src/atomic_fs.rs (durable files), crates/store/src/oplog/ (WAL), crates/uds/src/lib.rs & crates/daemon/src/lib.rs (flocks) | 13 | 14 | 0 |
 | `ARCH-E013` | Direct SQLite Connection Opening | crates/store/src/store/ (Store::open_with_layout / open_read_conn / shadow_db) | 14 | 0 | 0 |
 | `ARCH-E014` | Direct Unbounded ZSTD Codecs | crates/core/src/limits.rs (zstd_encode_bounded / zstd_decode_bounded) | 2 | 0 | 0 |
 | `ARCH-E015` | Direct OpenDAL Operator Construction & Unrestricted Data Plane Resolution | crates/remote/src/config.rs (build_hardened_fs_operator / build_s3_operator) & crates/daemon/src/data_plane/config.rs (resolve_data_plane) | 3 | 0 | 0 |
@@ -127,7 +127,7 @@ Strict unidirectional value-import order: `types -> lib -> api -> components -> 
 | `lib` | 8 | Pure UI utilities & race/draft guards (`useDraftSaveGuard`, `useLatestRequest`). |
 | `api` | 6 | Sole owners of `fetch` (`web-ui/src/lib/api/client.ts`, `web-ui/src/lib/api/dataApi.ts`) and `EventSource` (`web-ui/src/lib/api/events.ts`); external callers must import `web-ui/src/lib/api.ts`. |
 | `components` | 149 | React views & guarded feature hooks (27 registered API hooks; 0 grandfathered TSX callers). |
-| `app` | 8 | Top-level application shell, daemon session orchestration, and entrypoint (`App.tsx`, `main.tsx`, `web-ui/src/app/`). |
+| `app` | 9 | Top-level application shell, daemon session orchestration, and entrypoint (`App.tsx`, `main.tsx`, `web-ui/src/app/`). |
 
 ## 6. Agent & Maintainer Commands
 

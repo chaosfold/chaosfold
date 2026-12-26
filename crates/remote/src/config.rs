@@ -151,32 +151,57 @@ fn validate_fs_mount_sentinel(root_path: &Path, sentinel: &str) -> Result<()> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    let sp = Path::new(trimmed);
+    let sp = kernel_core::space::expand_tilde(trimmed);
     let ok = if sp.is_absolute() {
         sp.exists()
     } else {
-        root_path.join(sp).exists() || root_path.parent().is_some_and(|p| p.join(sp).exists())
+        root_path.join(&sp).exists() || root_path.parent().is_some_and(|p| p.join(&sp).exists())
     };
     if !ok {
         return Err(anyhow!(
             "fs mount sentinel '{}' not found for root '{}' (volume unmounted?); refusing to write",
-            trimmed,
+            sp.display(),
             root_path.display()
         ));
     }
     Ok(())
 }
 
-/// Builds a hardened OpenDAL `fs` operator for shared SMB/NAS/mounted cloud drives:
-/// 1. Fails closed when a standard volume mountpoint, optional `mount_sentinel`, or the root's
-///    immediate parent directory is missing (preventing local shadow-directory creation).
-/// 2. Configures `.atomic_write_dir("<root>/.tmp")` so every write uses temp-file + atomic rename.
-pub(crate) fn build_hardened_fs_operator(root: &str, mount_sentinel: &str) -> Result<Operator> {
-    let trimmed = root.trim();
+/// Canonicalize an OpenDAL `fs` root path string by trimming whitespace, expanding leading `~`,
+/// and stripping trailing path separators (while preserving `/`). Shared by both operator
+/// construction and `DataPlaneObjectStore::destination_id()` so equivalent spellings
+/// (`~/Dropbox/sync`, `~/Dropbox/sync/`, `/Users/demo/Dropbox/sync`) produce one stable identity.
+pub(crate) fn canonicalize_fs_root_str(raw: &str) -> String {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    let expanded = kernel_core::space::expand_tilde(trimmed);
+    let s = expanded.to_string_lossy();
+    let stripped = s.trim_end_matches('/');
+    if stripped.is_empty() && s.starts_with('/') {
+        "/".to_string()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Builds a hardened OpenDAL `fs` operator for shared SMB/NAS/mounted cloud drives and returns
+/// `(operator, canonical_root)` from a single canonicalization pass:
+/// 1. Expands leading `~` via `canonicalize_fs_root_str` / `expand_tilde` on both `root` and `mount_sentinel`.
+/// 2. Fails closed when a standard volume mountpoint, optional `mount_sentinel`, or the root's
+///    immediate parent directory is missing (preventing local shadow-directory creation).
+/// 3. Configures `.atomic_write_dir("<root>/.tmp")` so every write uses temp-file + atomic rename.
+pub(crate) fn build_hardened_fs_operator(
+    root: &str,
+    mount_sentinel: &str,
+) -> Result<(Operator, String)> {
+    let canonical = canonicalize_fs_root_str(root);
+    if canonical.is_empty() {
         return Err(anyhow!("fs backend requires non-empty root directory"));
     }
-    let root_path = Path::new(trimmed);
+    let expanded_root = PathBuf::from(&canonical);
+    let root_path = expanded_root.as_path();
     match detect_volume_mountpoint(root_path) {
         Some(vol) if !vol.is_dir() => {
             return Err(anyhow!(
@@ -211,9 +236,9 @@ pub(crate) fn build_hardened_fs_operator(root: &str, mount_sentinel: &str) -> Re
     let atomic_dir = root_path.join(".tmp");
     fs::create_dir_all(&atomic_dir)?;
     let builder = services::Fs::default()
-        .root(trimmed)
+        .root(&canonical)
         .atomic_write_dir(&atomic_dir.to_string_lossy());
-    Ok(Operator::new(builder)?.finish())
+    Ok((Operator::new(builder)?.finish(), canonical))
 }
 
 pub(crate) struct S3OperatorParams<'a> {
@@ -314,6 +339,31 @@ mod tests {
         fs::write(guarded_root.join(".root-sentinel"), b"ok")?;
         let _op_rel_root =
             build_hardened_fs_operator(&guarded_root.to_string_lossy(), ".root-sentinel")?;
+
+        // Leading `~` expands against HOME for both `root` and `mount_sentinel`
+        if let Ok(home_env) = std::env::var("HOME") {
+            let home_base = PathBuf::from(&home_env);
+            let expected_parent = home_base.join("__cf_nonexistent_parent_xyz__");
+            let tilde_root_err =
+                build_hardened_fs_operator("~/__cf_nonexistent_parent_xyz__/cp", "")
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                tilde_root_err.contains(&expected_parent.to_string_lossy().to_string()),
+                "expected tilde-expanded HOME path in error, got: {tilde_root_err}"
+            );
+            let expected_sentinel = home_base.join("__cf_nonexistent_sentinel_xyz__.flag");
+            let tilde_sent_err = build_hardened_fs_operator(
+                &guarded_root.to_string_lossy(),
+                "~/__cf_nonexistent_sentinel_xyz__.flag",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                tilde_sent_err.contains(&expected_sentinel.to_string_lossy().to_string()),
+                "expected tilde-expanded sentinel path in error, got: {tilde_sent_err}"
+            );
+        }
         Ok(())
     }
 

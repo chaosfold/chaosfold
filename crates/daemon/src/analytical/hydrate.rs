@@ -30,17 +30,29 @@ pub fn stage_cached_file_or_bytes(
     if view_path.exists() {
         return Ok(());
     }
-    match (cached_path.exists(), fallback_bytes) {
-        (false, Some(bytes)) => {
-            let tmp = view_path.with_extension(format!("tmp-{}", new_ulid()));
-            fs::write(&tmp, bytes)?;
-            fs::rename(&tmp, view_path)?;
+    match fs::hard_link(cached_path, view_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if view_path.exists() {
+                return Ok(());
+            }
+            if let Some(bytes) = fallback_bytes {
+                let tmp = view_path.with_extension(format!("tmp-{}", new_ulid()));
+                fs::write(&tmp, bytes)?;
+                if let Err(ren_err) = fs::rename(&tmp, view_path) {
+                    let _ = fs::remove_file(&tmp);
+                    if !view_path.exists() {
+                        return Err(ren_err.into());
+                    }
+                }
+                Ok(())
+            } else {
+                Err(e.into())
+            }
         }
-        _ => {
-            fs::hard_link(cached_path, view_path)?;
-        }
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 
 pub(super) fn stage_cached_file(cached_path: &Path, view_path: &Path) -> Result<()> {
@@ -262,7 +274,7 @@ pub(super) async fn hydrate_cloud_asset_for_sql_checked(
     explicit_max_cloud_files: Option<usize>,
 ) -> Result<(PathBuf, bool)> {
     let (cfg, creds) = state.store.live_config_and_credentials();
-    let max_cache_bytes = cfg.data_plane.max_cache_bytes();
+    let max_cache_bytes = cfg.effective_max_cache_bytes();
     let ext = format_extension(fmt);
     let views_root = state.store.hydrated_cache_dir().join("views");
 

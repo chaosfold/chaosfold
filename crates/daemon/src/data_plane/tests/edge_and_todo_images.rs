@@ -20,7 +20,7 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
             sync_tables: true,
             encrypt_tables,
-            max_cache_gb: 2,
+            max_cache_gb: Some(2),
                     ..Default::default()
         };
         cfg
@@ -186,7 +186,7 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
                 encrypt_tables: false,
                 sync_todo_images: true,
                 todo_image_encryption: mode,
-                max_cache_gb: 2,
+                max_cache_gb: Some(2),
                 ..Default::default()
             };
             cfg
@@ -395,7 +395,7 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
                 sync_tables: false,
                 encrypt_tables: false,
                 sync_todo_images: true,
-                max_cache_gb: 2,
+                max_cache_gb: Some(2),
                 ..Default::default()
             };
             cfg

@@ -17,10 +17,12 @@ export const TONE_TEXT_CLASSES: Record<ViewTone, string> = {
   rose: 'text-rose-600 dark:text-rose-400 font-semibold',
 };
 
-export function copyTextWithFallback(text: string): void {
+export function copyTextWithFallback(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    void navigator.clipboard.writeText(text);
-    return;
+    return navigator.clipboard.writeText(text).then(
+      () => true,
+      () => false
+    );
   }
   const textarea = document.createElement('textarea');
   textarea.value = text;
@@ -28,9 +30,15 @@ export function copyTextWithFallback(text: string): void {
   textarea.style.position = 'fixed';
   textarea.style.opacity = '0';
   document.body.appendChild(textarea);
-  textarea.select();
-  document.execCommand('copy');
-  document.body.removeChild(textarea);
+  try {
+    textarea.select();
+    const ok = typeof document.execCommand === 'function' && Boolean(document.execCommand('copy'));
+    return Promise.resolve(ok);
+  } catch {
+    return Promise.resolve(false);
+  } finally {
+    document.body.removeChild(textarea);
+  }
 }
 
 export function computeRowKey(row: Record<string, unknown>, rowKeyCols: string[]): string {

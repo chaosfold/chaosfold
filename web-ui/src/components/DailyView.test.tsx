@@ -465,4 +465,113 @@ describe('DailyView (Episodic Daily Log)', () => {
     expect(listDailySpy).not.toHaveBeenCalledWith({ days: 30 });
     expect(screen.getByText('Ninety-day marker')).toBeInTheDocument();
   });
+
+  it('surfaces local transcript sync errors, partial deferred counts, and disables Sync Chats in demo mode', async () => {
+    vi.spyOn(api, 'listDaily').mockResolvedValue(makeListResp());
+    vi.spyOn(api, 'getDaily').mockResolvedValue(makeDetailResp());
+    const syncSpy = vi
+      .spyOn(api, 'syncLocalTranscripts')
+      .mockResolvedValueOnce({
+        ok: false,
+        scanned: 0,
+        ingested_sessions: 0,
+        new_turns: 0,
+        skipped: 0,
+        errors: ['invalid config.toml syntax'],
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        scanned: 5,
+        ingested_sessions: 2,
+        new_turns: 11,
+        skipped: 1,
+        deferred_remote_sessions: 1,
+        deferred_unattributed_sessions: 1,
+        errors: ['corrupt session jsonl'],
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        scanned: 0,
+        ingested_sessions: 0,
+        new_turns: 0,
+        skipped: 0,
+        deferred_remote_sessions: 2,
+        errors: [],
+      })
+      .mockRejectedValueOnce(new Error('network offline'))
+      .mockRejectedValueOnce('raw failure')
+      .mockResolvedValueOnce({
+        ok: true,
+        demo_mode: true,
+        scanned: 0,
+        ingested_sessions: 0,
+        new_turns: 0,
+        skipped: 0,
+        errors: [],
+      });
+
+    const { rerender, unmount } = render(
+      <DailyView refreshTick={0} onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Sync Chats/i })).toBeInTheDocument();
+    });
+
+    // 1. Total failure: displays alert, does NOT display misleading "Scanned 0 local chats"
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('invalid config.toml syntax');
+    });
+    expect(screen.queryByText(/Scanned 0 local chats/)).not.toBeInTheDocument();
+
+    // 2. Partial failure with deferred sessions: displays BOTH summary (with deferred count) and error alert
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Scanned 5 local chats.*2 deferred/)).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent('corrupt session jsonl');
+    });
+
+    // 3. ok: false with empty errors + deferred count falls back to generic alert while keeping deferred count
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Local transcript sync failed');
+      expect(screen.getByText(/2 deferred/)).toBeInTheDocument();
+    });
+
+    // 4. Rejected Error and non-Error promises surface in alert
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('network offline');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Local transcript sync failed');
+    });
+
+    // 5. demo_mode response shows explicit Sandbox Demo isolation notice and disables subsequent clicks
+    fireEvent.click(screen.getByRole('button', { name: /Sync Chats/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/disabled in Sandbox Demo/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Sync Chats/i })).toBeDisabled();
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(6);
+
+    // 6. demoMode and statusPending props disable Sync Chats with distinct accurate tooltips
+    rerender(
+      <DailyView refreshTick={0} demoMode onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    const demoBtn = screen.getByRole('button', { name: /Sync Chats/i });
+    expect(demoBtn).toBeDisabled();
+    expect(demoBtn).toHaveAttribute('title', expect.stringMatching(/Sandbox Demo/i));
+
+    unmount();
+    render(
+      <DailyView refreshTick={0} statusPending onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      const pendingBtn = screen.getByRole('button', { name: /Sync Chats/i });
+      expect(pendingBtn).toBeDisabled();
+      expect(pendingBtn).toHaveAttribute('title', expect.stringMatching(/Waiting for daemon status/i));
+    });
+  });
 });

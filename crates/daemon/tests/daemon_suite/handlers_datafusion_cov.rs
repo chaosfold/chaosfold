@@ -125,7 +125,7 @@ async fn datafusion_catalog_cloud_hydration_materialize_and_assertions_endpoints
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::Unset,
         sync_tables: true,
         encrypt_tables: false,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
             ..Default::default()
     };
     cfg.save(dir.path()).unwrap();

@@ -60,7 +60,7 @@ fn configure_fs_data_plane(home: &Path, dp_root: &Path, sync_tables: bool, encry
         sync_tables,
         encrypt_tables,
         sync_todo_images: encrypt_tables,
-        max_cache_gb: 2,
+        max_cache_gb: Some(2),
         ..Default::default()
     };
     cfg.save(home).unwrap();

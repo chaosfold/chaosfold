@@ -601,3 +601,26 @@ fn chunked_snapshot_full_19_table_parity_cross_machine_restore_and_offline_repla
     assert!(store_b.get_todo("tod_from_plane").unwrap().is_some());
 }
 
+#[test]
+fn validate_manifest_contract_rejects_frontier_without_covered_segment_names() {
+    let mut covered_frontier = BTreeMap::new();
+    covered_frontier.insert("rep_demo".into(), 3);
+    let invalid = kernel_store::SnapshotManifest {
+        snapshot_id: "snap_missing_seg_names".into(),
+        format_v: kernel_store::snapshot::SNAPSHOT_FORMAT_VERSION,
+        created_at: "2026-02-10T10:00:00Z".into(),
+        max_hlc: None,
+        covered_frontier,
+        chunks: Vec::new(),
+        table_counts: BTreeMap::new(),
+        covered_segment_names: std::collections::BTreeSet::new(),
+        retention: kernel_store::snapshot::RetentionSummary::default(),
+    };
+    let err = SnapshotManager::validate_manifest_contract(&invalid)
+        .expect_err("non-empty covered_frontier without covered_segment_names must fail");
+    assert!(
+        err.to_string().contains("requires exact covered_segment_names"),
+        "unexpected error: {err:#}"
+    );
+}
+

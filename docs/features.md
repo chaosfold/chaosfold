@@ -21,7 +21,14 @@ Instead of maintaining giant static instruction files (like `CLAUDE.md` or `AGEN
 chaosfold navigate
 chaosfold locate --query "rate limit" --scope all
 
-# Manually save a reusable personal rule under a topic
+# Create a topic router under personal.root, then save a reusable rule beneath it
+chaosfold memory upsert ops.reliability-router \
+  --title "Reliability & Resilience" --layer abstract \
+  --scope-id personal --parent personal.root \
+  --body-file - <<'EOF'
+Topic router for retry, backoff, and fault-tolerance conventions.
+EOF
+
 chaosfold memory upsert ops.backoff-policy \
   --title "Retry & Backoff Policy" \
   --scope-id personal --freshness conceptual \
@@ -117,7 +124,7 @@ Agents discover the skill automatically when working in that topic and load it o
 
 Chaosfold is 100% local by default. If you work across multiple personal machines (for example, a laptop and a desktop or remote dev box), you can opt in to **mandatory end-to-end encrypted (`XChaCha20-Poly1305`)** sync over a **private Git repo**, a **synced cloud folder** (Dropbox, Google Drive Desktop, iCloud Drive, or Syncthing), or **S3 / R2**.
 
-> **Encryption key required before enabling sync**: Remote Control Plane sync never uploads plaintext data payloads (only minimal sync coordination metadata such as `meta/manifest.json` and the Git mirror `README.md` are readable)—even if you forget a flag or an agent runs `sync init` for you. Create and back up your key first using either a memorable passphrase (`chaosfold sync keygen --passphrase "<strong-passphrase>"`, recommended for multi-device recovery) or a random 32-byte key file (`chaosfold sync keygen`, back up `sync.key` to a password manager).
+> **Encryption scope & key prerequisite**: Remote Control Plane sync (`[sync]`: memories, workstreams, todos, views) never uploads plaintext data payloads (only minimal sync coordination metadata such as `meta/manifest.json` and the Git mirror `README.md` are readable)—even if you forget a flag or an agent runs `sync init` for you. Create and back up your key first using either a memorable passphrase (`chaosfold sync keygen --passphrase "<strong-passphrase>"`, recommended for multi-device recovery) or a random 32-byte key file (`chaosfold sync keygen`, back up `sync.key` to a password manager). *(Note: optional Data Plane `[data_plane]` open Parquet tables default to `encrypt_tables = false` for DuckDB/BI interop; set `encrypt_tables = true` in `config.toml` if you also want remote Parquet tables encrypted.)*
 
 ### Option A: Private Git Sync (Recommended Free Default)
 
@@ -142,7 +149,7 @@ chaosfold sync status
 
 > **Tips for cloud-drive folders**:
 > - Mark the sync folder as **Available Offline / Always Keep on This Device** in your Dropbox, Google Drive, or iCloud client so sync files are not evicted to online-only placeholders.
-> - Cloud-drive folders do not support atomic compare-and-swap writes, so remote snapshot compaction is disabled by default for safety (everyday incremental sync works normally; if you only compact from one primary machine, you can opt in via `single_writer = true` under `[sync.opendal]`). For fully automatic multi-device compaction, prefer a private Git repo (Option A) or S3/R2 (Option C).
+> - Cloud-drive folders do not support atomic compare-and-swap writes, so remote snapshot compaction is disabled by default for safety. Everyday incremental sync on a fresh workspace works out of the box; however, if an **existing local workspace has already run automatic local compaction**, publishing its initial baseline snapshot to an empty cloud folder requires setting `single_writer = true` under `[sync.opendal]` (use only one primary writer for compaction). For automatic multi-device compaction without `single_writer`, prefer a private Git repo (Option A) or S3/R2 (Option C).
 
 ### Option C: S3 / R2 Sync
 
@@ -214,9 +221,9 @@ Your data is never locked in. Export any Space into clean Markdown files with an
 # Export active space as Markdown / Obsidian vault
 chaosfold export ./my-vault --link-style wikilink
 
-# Preview and import an Obsidian vault or Claude memory directory
+# Preview and import an Obsidian vault or Claude memory directory under personal.root
 chaosfold import ./existing-vault --format obsidian --dry-run
-chaosfold import ./existing-vault --format obsidian --parent knowledge.imported-router
+chaosfold import ./existing-vault --format obsidian --parent personal.root
 ```
 
 ---
@@ -226,7 +233,7 @@ chaosfold import ./existing-vault --format obsidian --parent knowledge.imported-
 - **Global vs. Project-Local Install**:
   - Daily use (recommended): `chaosfold install --claude --codex --cursor --antigravity`
   - Repo-scoped only: `chaosfold install --claude --codex --project /path/to/repo`
-- **Safe Upgrades**: Run `brew upgrade chaosfold` (Homebrew) or `chaosfold update` (standalone) to update the binary, restart the local daemon, and refresh built-in skills without resetting your agent settings.
+- **Safe Upgrades**: Run `chaosfold update` (standalone install, or delegates to Homebrew when Homebrew-managed) to update the binary, restart the local daemon, and refresh built-in skills without resetting your agent settings. If you run `brew upgrade chaosfold` directly, re-run `chaosfold install --<agent>` afterward whenever you want to refresh built-in agent skills immediately (running daemons auto-upgrade lazily on the next CLI call).
 - **Clean Uninstall**: `chaosfold uninstall --claude --codex --cursor --antigravity` removes only Chaosfold entries and leaves all third-party hooks and configs untouched.
 - **Privacy & Reminder Controls**: Exclude directories from local session archiving via `[transcripts].exclude_paths` (or disable archiving via `enabled = false`), tune reminder verbosity via `[hooks] stop_nudge = "edits_only" | "all" | "off"` in `~/.chaosfold/config.toml`, and delete any archived session anytime via `chaosfold purge-transcript <session_id>`.
 - **Self-Diagnosis**:

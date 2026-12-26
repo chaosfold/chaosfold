@@ -39,18 +39,36 @@ pub fn uds_client_for_space(global_home: &Path, space: &str) -> UdsClient {
     UdsClient::new(global_home).with_space(space)
 }
 
-/// Write one line to `writer`, treating `BrokenPipe` (e.g. `chaosfold ... | head`) as clean EOF.
+/// Percent-encode a single RFC 3986 URI path segment using the unreserved allowlist.
+pub(crate) fn encode_uri_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Write one line to `writer` and flush, treating `BrokenPipe` (e.g. `chaosfold ... | head`) as clean EOF.
 pub fn write_line_safe(writer: &mut dyn Write, text: &str) -> Result<()> {
-    match writeln!(writer, "{}", text) {
+    match writeln!(writer, "{}", text).and_then(|()| writer.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(e.into()),
     }
 }
 
-pub(crate) fn print_stdout_line(text: &str) {
+pub(crate) fn try_print_stdout_line(text: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    let _ = write_line_safe(&mut out, text);
+    write_line_safe(&mut out, text)
+}
+
+pub(crate) fn print_stdout_line(text: &str) {
+    let _ = try_print_stdout_line(text);
 }
 
 pub(crate) fn print_stderr_line(text: &str) {

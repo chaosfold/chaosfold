@@ -295,9 +295,10 @@ async fn run_query_catalog(
     resolved_ns: &ResolvedSpace,
 ) -> Result<serde_json::Value> {
     if online {
-        let (_, v) = client
+        let (status, v) = client
             .request(Method::GET, "/api/v1/query/catalog", None, None, None)
             .await?;
+        ensure_http_ok(status, &v, "query catalog failed")?;
         Ok(v)
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, resolved_ns)?;
