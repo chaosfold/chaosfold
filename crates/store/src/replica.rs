@@ -3,7 +3,6 @@ use kernel_core::models::now_utc_rfc3339;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 pub const DEMO_HW_FINGERPRINT: &str = "demo-ephemeral-hw-fingerprint";
 
@@ -33,7 +32,7 @@ pub(crate) fn parse_ioreg_platform_uuid(text: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn read_os_hardware_uuid_from_cmd(program: &str, args: &[&str]) -> String {
-    if let Ok(out) = Command::new(program).args(args).output() {
+    if let Ok(out) = std::process::Command::new(program).args(args).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         if let Some(uuid) = parse_ioreg_platform_uuid(&text) {
             return uuid;
@@ -178,6 +177,28 @@ mod tests {
                 "unknown-hw"
             );
             assert_eq!(read_os_hardware_uuid_from_cmd("true", &[]), "unknown-hw");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let tmp_id = tempdir().unwrap();
+            let empty_p = tmp_id.path().join("empty-id");
+            let valid_p = tmp_id.path().join("machine-id");
+            fs::write(&empty_p, "   \n").unwrap();
+            fs::write(&valid_p, "linux-demo-uuid-123\n").unwrap();
+            assert_eq!(
+                read_os_hardware_uuid_from_paths(&[
+                    "/nonexistent-cf-machine-id",
+                    empty_p.to_str().unwrap(),
+                ]),
+                "unknown-hw"
+            );
+            assert_eq!(
+                read_os_hardware_uuid_from_paths(&[
+                    empty_p.to_str().unwrap(),
+                    valid_p.to_str().unwrap(),
+                ]),
+                "linux-demo-uuid-123"
+            );
         }
 
         // When current_hw is unknown-hw, existing replica is NOT rotated even if hw differs.
