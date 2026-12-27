@@ -1,6 +1,6 @@
 use super::args::Commands;
 use super::context::{
-    empty_hook_decision, format_ui_base_url, format_ui_pair_url, open_browser_url,
+    empty_hook_decision, format_ui_base_url, format_ui_pair_url_with_explicit, open_browser_url,
     print_pretty_json, CliCtx,
 };
 use crate::agent_cmds::{self, print_stdout_line};
@@ -119,13 +119,25 @@ async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, St
 
 async fn run_ui(ctx: &CliCtx, open: bool, host: Option<String>) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
+    let explicit_space = ctx.space_ref().is_some();
     let client = ctx.uds_client(&resolved_ns.space);
     client.ensure_daemon_running().await?;
     let (port, code) = request_ui_pair_info(&client).await?;
-    let pair_url = format_ui_pair_url(port, &code, &resolved_ns.space, host.as_deref());
+    let pair_url = format_ui_pair_url_with_explicit(
+        port,
+        &code,
+        &resolved_ns.space,
+        explicit_space,
+        host.as_deref(),
+    );
     if open {
         if open_browser_url(&pair_url) {
-            let base_url = format_ui_base_url(port, &resolved_ns.space, host.as_deref());
+            let base_url = format_ui_base_url(
+                port,
+                &resolved_ns.space,
+                explicit_space,
+                host.as_deref(),
+            );
             print_stdout_line(&base_url);
             print_stdout_line(&format!(
                 "Opened in your default browser. Need another browser? Run: {} ui",

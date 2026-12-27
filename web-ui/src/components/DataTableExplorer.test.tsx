@@ -53,9 +53,11 @@ describe('DataTableExplorer', () => {
     expect(escapeCsvCell('a,b')).toBe('"a,b"');
     expect(escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
     expect(escapeCsvCell('line1\nline2')).toBe('"line1\nline2"');
+    expect(escapeCsvCell('line1\rline2')).toBe('"line1\rline2"');
+    expect(escapeCsvCell('line1\r\nline2')).toBe('"line1\r\nline2"');
   });
 
-  it('supports search, auto-detected categorical filters (capped at 3), 3-state sort, pagination, copy CSV/SQL, and fullscreen expand modal', () => {
+  it('supports search, auto-detected categorical filters (capped at 3), 3-state sort, pagination, copy CSV/SQL, and fullscreen expand modal', async () => {
     const columns = ['id', 'region', 'status', 'team', 'tier', 'flag', 'score', 'note'];
     const rows = makeRows(30);
 
@@ -120,17 +122,45 @@ describe('DataTableExplorer', () => {
     fireEvent.click(scoreSortBtn); // reset to none
     fireEvent.click(screen.getByRole('button', { name: 'id' })); // switch col
 
-    // Copy CSV & Copy SQL actions
+    // Copy CSV & Copy SQL actions (must await clipboard promise and stay uncopied on failure)
+    const writeTextMock = navigator.clipboard.writeText as ReturnType<typeof vi.fn>;
+    writeTextMock.mockRejectedValueOnce(new Error('clipboard blocked'));
     fireEvent.click(screen.getByRole('button', { name: 'Copy CSV' }));
-    expect(screen.getByRole('button', { name: 'CSV Copied' })).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('button', { name: 'CSV Copied' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy CSV' }));
+    expect(await screen.findByRole('button', { name: 'CSV Copied' })).toBeInTheDocument();
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
       expect.stringContaining('"hello, ""world""\nline2"')
     );
     fireEvent.click(screen.getByRole('button', { name: 'Copy SQL' }));
-    expect(screen.getByRole('button', { name: 'SQL Copied' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'SQL Copied' })).toBeInTheDocument();
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
       'SELECT * FROM ws_alpha__results LIMIT 500;'
     );
+
+    // Out-of-order CSV/SQL promises: slower CSV completion must NOT overwrite newer SQL badge
+    let resolveCsv!: () => void;
+    let resolveSql!: () => void;
+    writeTextMock
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveCsv = res; }))
+      .mockImplementationOnce(() => new Promise<void>((res) => { resolveSql = res; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy SQL' }));
+    resolveSql();
+    expect(await screen.findByRole('button', { name: 'SQL Copied' })).toBeInTheDocument();
+    resolveCsv();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByRole('button', { name: 'SQL Copied' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'CSV Copied' })).not.toBeInTheDocument();
+
+    // Failed retry must clear prior copied state
+    writeTextMock.mockRejectedValueOnce(new Error('retry failed'));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy CSV' }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('button', { name: 'CSV Copied' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'SQL Copied' })).not.toBeInTheDocument();
 
     // Fullscreen Expand modal opens & closes cleanly
     fireEvent.click(screen.getByRole('button', { name: 'Expand alpha_results' }));

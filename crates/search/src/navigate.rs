@@ -85,9 +85,9 @@ fn build_navigate_hint(nodes: &[NavigateNode], is_init_mode: bool, folded_cold_c
         .filter(|n| n.depth > 0 && n.citation_days == 0 && n.activation_score < 0.1)
         .count();
     if nodes.is_empty() {
-        "No matching graph nodes found. Call memory_navigate() with empty start_ids to view init_set, or try memory_locate() with exact file/symbol anchors.".to_string()
+        "No matching graph nodes found. Run `chaosfold navigate` to view init_set, or try `chaosfold locate --query \"...\"` with exact file/symbol anchors.".to_string()
     } else if is_init_mode {
-        "Inspect node descriptions above (ordered by activation), pick 1-2 relevant branches, and call memory_navigate(start_ids=[...], depth=1, trace_id=...) or memory_get(id_or_key=...) on directly matching nodes.".to_string()
+        "Inspect node descriptions above (ordered by activation), pick 1-2 relevant branches, and run `chaosfold navigate <key>` or `chaosfold memory get <key>` on directly matching nodes.".to_string()
     } else if folded_cold_count > 0 {
         format!(
             "Showing top {} active children ({} lower-activation child node(s) folded; pass `--all` to expand all or use `chaosfold locate`).",
@@ -95,11 +95,11 @@ fn build_navigate_hint(nodes: &[NavigateNode], is_init_mode: bool, folded_cold_c
         )
     } else if nodes.len() > 12 && cold_tail > 0 {
         format!(
-            "Ordered by activation ({} cold low-activation child node(s) ranked at tail). Call memory_get(id_or_key=...) only on nodes confirmed relevant, or call memory_feedback(trace_id, outcome) afterward.",
+            "Ordered by activation ({} cold low-activation child node(s) ranked at tail). Run `chaosfold memory get <key>` only on nodes confirmed relevant, or `chaosfold memory feedback <trace_id> <outcome>` afterward.",
             cold_tail
         )
     } else {
-        "Call memory_get(id_or_key=...) only on nodes confirmed relevant, or keep expanding promising load_next children. Call memory_feedback(trace_id, outcome) afterward.".to_string()
+        "Run `chaosfold memory get <key>` only on nodes confirmed relevant, or keep expanding promising load_next children. Run `chaosfold memory feedback <trace_id> <outcome>` afterward.".to_string()
     }
 }
 

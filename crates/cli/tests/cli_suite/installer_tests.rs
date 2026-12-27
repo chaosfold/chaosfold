@@ -544,6 +544,21 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
     )
     .unwrap();
 
+    // Malformed `hooks` / event shapes must fail closed rather than silently clobbering user files.
+    assert!(install_codex_project(p_mal.path(), &agents_opts).is_err());
+    assert!(install_claude_project(p_mal.path(), &agents_opts).is_err());
+    assert_eq!(
+        fs::read_to_string(p_mal.path().join(".codex/hooks.json")).unwrap(),
+        r#"{"hooks":"not-an-object"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(p_mal.path().join(".claude/settings.local.json")).unwrap(),
+        r#"{"hooks":{"SessionStart":"not-array"}}"#
+    );
+
+    // Once valid JSON objects are present, install updates AGENTS.md while preserving custom header/footer.
+    fs::write(p_mal.path().join(".codex/hooks.json"), "{}").unwrap();
+    fs::write(p_mal.path().join(".claude/settings.local.json"), "{}").unwrap();
     install_codex_project(p_mal.path(), &agents_opts).unwrap();
     install_claude_project(p_mal.path(), &agents_opts).unwrap();
 
@@ -598,17 +613,15 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
         format!("# {}:start\nunclosed_key = true\n", PLUGIN_NAME),
     )
     .unwrap();
-    fs::write(
-        p_bad.path().join("AGENTS.md"),
-        format!(
-            "<!-- {0}:end -->\nreversed\n<!-- {0}:start -->\n",
-            PLUGIN_NAME
-        ),
-    )
-    .unwrap();
-    install_codex_project(p_bad.path(), &agents_opts).unwrap();
+    let rev_agents = format!(
+        "<!-- {0}:end -->\nreversed\n<!-- {0}:start -->\n",
+        PLUGIN_NAME
+    );
+    fs::write(p_bad.path().join("AGENTS.md"), &rev_agents).unwrap();
+    let bad_err = install_codex_project(p_bad.path(), &agents_opts).unwrap_err();
+    assert!(bad_err.to_string().contains("malformed"));
     let bad_agents = fs::read_to_string(p_bad.path().join("AGENTS.md")).unwrap();
-    assert!(bad_agents.contains("reversed"));
+    assert_eq!(bad_agents, rev_agents);
 
     // Explicit `*_with` plugin/global installers and explicit-target global uninstallers
     let direct_tmp = TempDir::new().unwrap();

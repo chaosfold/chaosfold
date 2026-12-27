@@ -85,7 +85,12 @@ async fn inspect_scaffold_dataset(
                 format!("failed to materialize '{}': {}", asset.uri, e),
             ))
         })?;
-    let bytes = fs::read(&local_path).expect("read materialized parquet");
+    let bytes = fs::read(&local_path).map_err(|e| {
+        Box::new(err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read materialized parquet '{}': {}", asset.uri, e),
+        ))
+    })?;
     let pk_columns: Vec<String> = asset
         .provenance
         .get("pk_columns")

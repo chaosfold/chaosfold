@@ -310,7 +310,7 @@ fn covers_all_navigate_locate_and_cross_entity_branches() {
     // Zero hits with no query terms -> empty zero_terms branch
     let loc_empty = retriever.locate(LocateRequest::default()).unwrap();
     assert!(loc_empty.hits.is_empty());
-    assert!(loc_empty.diagnostics.hint.contains("Zero hits. Call memory_navigate"));
+    assert!(loc_empty.diagnostics.hint.contains("Zero hits. Run `chaosfold navigate`"));
 
     // Zero hits with 0-doc term everywhere -> zero_terms branch
     let loc_none = retriever
@@ -761,4 +761,55 @@ fn p1_07_and_p2_04_cross_entity_date_pushdown_and_deterministic_fts_ties() {
     assert_eq!(b_uris.len(), 2, "R2-NEW-P1-04: must return both interior and date-only asset, got {:?}", b_uris);
     assert!(b_uris.contains(&"s3://demo-lab/inner.csv"));
     assert!(b_uris.contains(&"s3://demo-lab/date_only.csv"));
+}
+
+#[test]
+fn locate_other_scope_hint_recommends_project_scope_all_flag() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("project:github.com/demo-lab/demo-beta"),
+            vec![OpPayload::MemoryUpsert {
+                id: new_ulid(),
+                key: "beta.only".into(),
+                name: "beta-only".into(),
+                title: "Beta Only".into(),
+                layer: "detailed".into(),
+                status: "active".into(),
+                is_init: false,
+                freshness_profile: "evergreen".into(),
+                description: "Exclusive beta_only_token_88 note".into(),
+                body: "Details for beta_only_token_88".into(),
+                base_op_id: String::new(),
+                causality: None,
+                pattern_key: "beta.only".into(),
+                component: "core".into(),
+                kind: "workflow".into(),
+                stage: "design".into(),
+                actionability: "advisory".into(),
+                recurrence_count: 1,
+                last_updated_at: "2026-03-10T09:10:00Z".into(),
+                last_confirmed_at: None,
+                verification_status: "verified".into(),
+                provenance: Value::Object(Default::default()),
+            }],
+        )
+        .unwrap();
+
+    let other_hint = WhiteBoxRetriever::new(&store)
+        .locate(LocateRequest {
+            query: Some("beta_only_token_88".into()),
+            scope: Some(ScopeFilter::Exact {
+                scope_id: "project:github.com/demo-lab/demo-alpha".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        other_hint.diagnostics.hint.contains("--project-scope all"),
+        "expected `--project-scope all` in hint, got: {}",
+        other_hint.diagnostics.hint
+    );
 }

@@ -104,7 +104,7 @@ pub fn compute_status_drift_warnings(
             .count();
         if proj_mems == 0 && ws_tl >= 3 {
             drift_warnings.push(format!(
-                "No project-scoped Memory Graph nodes exist for '{}' despite {}+ logged milestones; distill durable project/architecture knowledge via memory_upsert().",
+                "No project-scoped Memory Graph nodes exist for '{}' despite {}+ logged milestones; distill durable project/architecture knowledge via `chaosfold memory upsert <key> --parent <router_key>`.",
                 active_scope, ws_tl
             ));
         }
@@ -114,7 +114,7 @@ pub fn compute_status_drift_warnings(
 
 pub fn resolve_status_hint(bound: Option<&Workstream>, cwd_hint: Option<&Workstream>) -> String {
     if bound.is_some() {
-        "Session is bound to the active workstream above. Run `chaosfold ws get-ref <ref_id>` (or action='get_ref') to read any specific reference document.".to_string()
+        "Session is bound to the active workstream above. Run `chaosfold ws get-ref <ref_id>` to read any specific reference document.".to_string()
     } else if let Some(h) = cwd_hint {
         format!(
             "Session unbound. Recent workstream for this directory is '{}' ({}). Run `chaosfold ws bind {}` if continuing, or create a new workstream.",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { copyTextWithFallback } from './viewFormatters';
 
 export interface ExplorerSortState {
@@ -31,7 +31,7 @@ export function compareExplorerCells(a: unknown, b: unknown, dir: 'asc' | 'desc'
 
 export function escapeCsvCell(val: unknown): string {
   const s = val === null || val === undefined ? '' : String(val);
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -97,6 +97,30 @@ function formatCsvText(columns: string[], rows: Record<string, unknown>[]): stri
   return `${header}\n${body}`;
 }
 
+function useScopedCopyKind(datasetKey: string) {
+  const [copiedKind, setCopiedKind] = useState<'csv' | 'sql' | null>(null);
+  const copySeqRef = useRef(0);
+
+  useEffect(() => {
+    copySeqRef.current += 1;
+    setCopiedKind(null);
+    return () => {
+      copySeqRef.current += 1;
+    };
+  }, [datasetKey]);
+
+  const runCopy = async (kind: 'csv' | 'sql', text: string) => {
+    const seq = ++copySeqRef.current;
+    setCopiedKind(null);
+    const ok = await copyTextWithFallback(text);
+    if (copySeqRef.current === seq) {
+      setCopiedKind(ok ? kind : null);
+    }
+  };
+
+  return { copiedKind, runCopy };
+}
+
 export function useDataTableState(
   datasetKey: string,
   columns: string[],
@@ -108,7 +132,7 @@ export function useDataTableState(
   const [catFilters, setCatFilters] = useState<Record<string, string>>({});
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
-  const [copiedKind, setCopiedKind] = useState<'csv' | 'sql' | null>(null);
+  const { copiedKind, runCopy } = useScopedCopyKind(datasetKey);
 
   // Reset interactive filter/sort/page ONLY on explicit dataset/version switch, NEVER on SSE rows refresh!
   useEffect(() => {
@@ -116,7 +140,6 @@ export function useDataTableState(
     setSortState(null);
     setCatFilters({});
     setPage(0);
-    setCopiedKind(null);
   }, [datasetKey]);
 
   const categoricalCols = useMemo(() => detectCategoricalColumns(columns, rows), [columns, rows]);
@@ -140,14 +163,8 @@ export function useDataTableState(
     setPage(0);
     setSortState((prev) => nextSortState(prev, col));
   };
-  const handleCopyCsv = () => {
-    copyTextWithFallback(formatCsvText(columns, sortedRows));
-    setCopiedKind('csv');
-  };
-  const handleCopySql = () => {
-    copyTextWithFallback(`SELECT * FROM ${sqlTable} LIMIT 500;`);
-    setCopiedKind('sql');
-  };
+  const handleCopyCsv = () => runCopy('csv', formatCsvText(columns, sortedRows));
+  const handleCopySql = () => runCopy('sql', `SELECT * FROM ${sqlTable} LIMIT 500;`);
 
   return {
     search, setSearch, sortState, catFilters, setCatFilters, pageSize, setPageSize,

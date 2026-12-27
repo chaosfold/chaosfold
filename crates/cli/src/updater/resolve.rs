@@ -9,7 +9,12 @@ use std::process::Command;
 pub fn resolve_target_triple(os: &str, arch: &str) -> Result<&'static str> {
     match (os, arch) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("macos", "x86_64") => {
+            anyhow::bail!(
+                "prebuilt macOS binaries for {} update require Apple Silicon (aarch64); on Intel Macs, build from source",
+                CLI_BIN
+            );
+        }
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         _ => {

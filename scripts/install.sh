@@ -1,5 +1,5 @@
 #!/bin/sh
-# Chaosfold installer for macOS (Apple Silicon / Intel) and Linux (x86_64 / arm64).
+# Chaosfold installer for macOS (Apple Silicon) and Linux (x86_64 / arm64).
 # Usage:
 #   curl -fsSL https://github.com/chaosfold/chaosfold/releases/latest/download/install.sh | sh
 # Optional enterprise mirror override:
@@ -20,7 +20,10 @@ detect_target() {
   arch="$(uname -m)"
   case "${os}:${arch}" in
     Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
-    Darwin:x86_64)               echo "x86_64-apple-darwin" ;;
+    Darwin:x86_64)
+      echo "Error: prebuilt macOS binaries require Apple Silicon (arm64); on Intel Macs, build from source (https://github.com/chaosfold/chaosfold)" >&2
+      exit 1
+      ;;
     Linux:x86_64|Linux:amd64)    echo "x86_64-unknown-linux-gnu" ;;
     Linux:aarch64|Linux:arm64)   echo "aarch64-unknown-linux-gnu" ;;
     *)

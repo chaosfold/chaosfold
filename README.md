@@ -53,10 +53,10 @@ Read https://raw.githubusercontent.com/chaosfold/chaosfold/main/docs/agent-insta
 ### Or Install Manually
 
 ```bash
-# Homebrew (macOS & Linux)
+# Homebrew (macOS Apple Silicon & Linux)
 brew install chaosfold/tap/chaosfold
 
-# Or standalone installer (macOS arm64/x86_64 & Linux x86_64/arm64, glibc 2.35+)
+# Or standalone installer (macOS Apple Silicon & Linux x86_64/arm64, glibc 2.35+)
 curl -fsSL https://github.com/chaosfold/chaosfold/releases/latest/download/install.sh | sh
 ```
 
@@ -78,7 +78,7 @@ chaosfold install --claude --codex --cursor --antigravity
 chaosfold ui --open
 ```
 
-> **Host notes**: **Codex Desktop** users should restart Codex Desktop, open **Settings → Hooks**, and verify/trust the Chaosfold hooks (`Codex CLI`: start a new process); **Antigravity** users should start a new conversation for hooks to take effect. Run `/chaosfold-agent-doctor` in any connected agent to diagnose and repair hook, skill, PATH, or daemon issues.
+> **Host notes**: **Codex Desktop** users should restart Codex Desktop, open **Settings → Hooks**, and verify/trust the Chaosfold hooks (`Codex CLI`: start a new process); **Antigravity** users should start a new conversation for hooks to take effect. Run `/chaosfold-agent-doctor` in a new session to verify your setup or diagnose and repair hook, skill, PATH, or daemon issues.
 
 ### Upgrade
 

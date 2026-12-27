@@ -195,8 +195,14 @@ impl Drop for StorageWriterLock {
     }
 }
 
-struct InstanceLockGuard {
+pub struct InstanceLockGuard {
     file: fs::File,
+}
+
+impl InstanceLockGuard {
+    pub fn new(file: fs::File) -> Self {
+        Self { file }
+    }
 }
 
 impl Drop for InstanceLockGuard {
@@ -232,14 +238,27 @@ pub struct Store {
     // Drop order matters: `writer` (SQLite + WAL) drops BEFORE `_storage_lock`, which drops
     // BEFORE `_instance_lock` (exact reverse of acquisition order `instance -> storage -> writer`).
     _storage_lock: StorageWriterLock,
-    _instance_lock: Option<InstanceLockGuard>,
+    _instance_lock: Option<Arc<InstanceLockGuard>>,
 }
 
 impl Store {
     /// Attach an exclusive OS file lock (e.g. `run/daemon.instance.lock`) held for this `Store`'s lifetime.
     pub fn with_instance_lock(mut self, lock: fs::File) -> Self {
-        self._instance_lock = Some(InstanceLockGuard { file: lock });
+        self._instance_lock = Some(Arc::new(InstanceLockGuard::new(lock)));
         self
+    }
+
+    /// Share an exclusive OS file lock across every `Store` instance owned by a daemon process so
+    /// `daemon.instance.lock` cannot unlock until the very last `Store` has dropped its
+    /// `store.writer.lock` (even if an async connection task drops `AppState` after server return).
+    pub fn with_shared_instance_lock(mut self, lock: Arc<InstanceLockGuard>) -> Self {
+        self._instance_lock = Some(lock);
+        self
+    }
+
+    /// Clone the shared `daemon.instance.lock` guard attached to this `Store`, if any.
+    pub fn shared_instance_lock(&self) -> Option<Arc<InstanceLockGuard>> {
+        self._instance_lock.clone()
     }
 
     pub fn space_id(&self) -> &str {

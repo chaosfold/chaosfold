@@ -381,9 +381,9 @@ pub async fn memory_feedback(
                 0
             };
             let hint = if req.outcome == "missed" {
-                "Missed recall logged. Consider repairing the graph via memory_upsert() (add an alias, tighten description, or add a load_next edge)."
+                "Missed recall logged. Consider repairing the graph via `chaosfold memory upsert <key>` (add an alias, tighten description, or add a `--load-next` edge)."
             } else if req.outcome == "stale" {
-                "Stale feedback recorded and queued for revision. Patch contradicting facts via memory_upsert() or review in Inbox / chaosfold dream."
+                "Stale feedback recorded and queued for revision. Patch contradicting facts via `chaosfold memory upsert <key>` or review in Inbox / `/chaosfold-dream`."
             } else {
                 "Feedback recorded."
             };

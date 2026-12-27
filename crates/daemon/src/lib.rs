@@ -121,14 +121,7 @@ async fn bind_tcp_with_retry(addr: SocketAddr) -> std::io::Result<TcpListener> {
     Err(last_err)
 }
 
-struct InstanceLockGuard(fs::File);
-impl Drop for InstanceLockGuard {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-fn acquire_daemon_instance_lock(home: &Path) -> Result<InstanceLockGuard> {
+fn acquire_daemon_instance_lock(home: &Path) -> Result<Arc<kernel_store::InstanceLockGuard>> {
     let boot_run_dir = home.join("run");
     fs::create_dir_all(&boot_run_dir)?;
     let instance_lock_path = boot_run_dir.join("daemon.instance.lock");
@@ -156,7 +149,7 @@ fn acquire_daemon_instance_lock(home: &Path) -> Result<InstanceLockGuard> {
             home.display()
         );
     }
-    Ok(InstanceLockGuard(instance_lock))
+    Ok(Arc::new(kernel_store::InstanceLockGuard::new(instance_lock)))
 }
 
 async fn bind_required_demo_tcp_listener(requested_port: u16) -> Result<(Option<TcpListener>, u16)> {
@@ -280,6 +273,71 @@ fn bind_uds_listener(home: &Path) -> Result<(UnixListener, std::path::PathBuf)> 
     Ok((uds_listener, sock_path))
 }
 
+struct DaemonCancelGuard {
+    registry: Arc<state::SpaceRegistry>,
+    abort_handles: Vec<tokio::task::AbortHandle>,
+    disarmed: bool,
+}
+
+impl DaemonCancelGuard {
+    fn new(
+        registry: Arc<state::SpaceRegistry>,
+        tcp_task: Option<&tokio::task::JoinHandle<()>>,
+        seal_task: &tokio::task::JoinHandle<()>,
+        sync_task: &tokio::task::JoinHandle<()>,
+        shutdown_task: &tokio::task::JoinHandle<()>,
+    ) -> Self {
+        let mut abort_handles = vec![
+            seal_task.abort_handle(),
+            sync_task.abort_handle(),
+            shutdown_task.abort_handle(),
+        ];
+        if let Some(t) = tcp_task {
+            abort_handles.push(t.abort_handle());
+        }
+        Self {
+            registry,
+            abort_handles,
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for DaemonCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.registry.notify_shutdown();
+            for handle in &self.abort_handles {
+                handle.abort();
+            }
+        }
+    }
+}
+
+async fn finish_daemon_shutdown(
+    state: &state::AppState,
+    tcp_task: Option<tokio::task::JoinHandle<()>>,
+    seal_task: tokio::task::JoinHandle<()>,
+    sync_task: tokio::task::JoinHandle<()>,
+    shutdown_task: tokio::task::JoinHandle<()>,
+    sock_path: &Path,
+    pid_path: &Path,
+) {
+    state.registry.notify_shutdown();
+    shutdown_task.abort();
+    let _ = shutdown_task.await;
+    if let Some(t) = tcp_task {
+        let _ = t.await;
+    }
+    let _ = seal_task.await;
+    let _ = sync_task.await;
+    state.registry.drain_all_syncs().await;
+    state.registry.drain_background_tasks().await;
+    state.registry.flush_and_seal_all_wals();
+    let _ = fs::remove_file(sock_path);
+    let _ = fs::remove_file(pid_path);
+}
+
 async fn run_daemon_inner(
     home: &Path,
     http_port_override: Option<u16>,
@@ -287,8 +345,8 @@ async fn run_daemon_inner(
     demo_mode: bool,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> Result<()> {
-    let _instance_lock = acquire_daemon_instance_lock(home)?;
-    let store = Arc::new(Store::open(home)?);
+    let instance_lock = acquire_daemon_instance_lock(home)?;
+    let store = Arc::new(Store::open(home)?.with_shared_instance_lock(Arc::clone(&instance_lock)));
     let requested_port = http_port_override.unwrap_or(store.config().http_port);
     let ui_dir = ui::resolve_ui_dir(ui_dir_override);
     let (tcp_listener_opt, effective_port) = if demo_mode {
@@ -325,29 +383,39 @@ async fn run_daemon_inner(
     let mut shutdown_rx = state.registry.subscribe_shutdown();
     let (tcp_task, seal_task, sync_task, shutdown_task) =
         spawn_background_daemon_tasks(&state, &store, tcp_listener_opt, tcp_app, shutdown);
+    let mut cancel_guard = DaemonCancelGuard::new(
+        Arc::clone(&state.registry),
+        tcp_task.as_ref(),
+        &seal_task,
+        &sync_task,
+        &shutdown_task,
+    );
 
-    axum::serve(uds_listener, uds_app)
+    let serve_res = axum::serve(uds_listener, uds_app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.changed().await;
         })
-        .await?;
+        .await;
 
-    state.registry.notify_shutdown();
-    shutdown_task.abort();
-    let _ = shutdown_task.await;
-    if let Some(t) = tcp_task {
-        let _ = t.await;
-    }
-    let _ = seal_task.await;
-    let _ = sync_task.await;
-    state.registry.drain_all_syncs().await;
-    state.registry.drain_background_tasks().await;
-    state.registry.flush_and_seal_all_wals();
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_file(&pid_path);
+    finish_daemon_shutdown(
+        &state,
+        tcp_task,
+        seal_task,
+        sync_task,
+        shutdown_task,
+        &sock_path,
+        &pid_path,
+    )
+    .await;
+    cancel_guard.disarmed = true;
+    drop(cancel_guard);
     // Release every `store.writer.lock` strictly before unlocking `daemon.instance.lock`.
+    // Because every daemon-owned `Store` also holds a clone of `instance_lock` as its final drop
+    // field (strictly after `_storage_lock`), even an in-flight connection task dropping `AppState`
+    // after `axum::serve` returns cannot unlock `daemon.instance.lock` before its `store.writer.lock`.
     drop(state);
     drop(store);
-    drop(_instance_lock);
+    drop(instance_lock);
+    serve_res?;
     Ok(())
 }

@@ -79,7 +79,7 @@ pub async fn create_learning(
             Json(json!({
                 "id": out.id,
                 "status": out.status,
-                "next_hint": "Captured in Learning Inbox. If this is a durable cross-task rule or correction, promote it into the Memory Graph via memory_upsert()."
+                "next_hint": "Captured in Learning Inbox. If this is a durable cross-task rule or correction, promote it into the Memory Graph via `chaosfold memory upsert <key> --promote-learning <id> --parent <router_key>`."
             }))
             .into_response()
         }

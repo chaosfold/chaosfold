@@ -109,7 +109,12 @@ async fn run_space(ctx: &CliCtx, action: SpaceAction) -> Result<()> {
 }
 
 async fn run_space_list(ctx: &CliCtx) -> Result<serde_json::Value> {
-    let client = UdsClient::new(&ctx.home);
+    let cfg = Config::load_strict(&ctx.home)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let active_space = resolve_space(&ctx.home, &cfg, &cwd, ctx.space_ref())
+        .map(|r| r.space)
+        .unwrap_or_else(|_| DEFAULT_SPACE_ID.to_string());
+    let client = ctx.uds_client(&active_space);
     if client.healthz().await {
         let (status, v) = client
             .request(Method::GET, "/api/v1/spaces", None, None, None)
@@ -117,7 +122,6 @@ async fn run_space_list(ctx: &CliCtx) -> Result<serde_json::Value> {
         ensure_http_ok(status, &v, "space list failed")?;
         return Ok(v);
     }
-    let cfg = Config::load_strict(&ctx.home)?;
     let listed = list_space_configs(&ctx.home, &cfg);
     let rows: Vec<serde_json::Value> = listed
         .into_iter()
@@ -142,10 +146,7 @@ async fn run_space_list(ctx: &CliCtx) -> Result<serde_json::Value> {
         })
         .collect();
     Ok(json!({
-        "active_space": ctx
-            .resolve_space()
-            .map(|r| r.space)
-            .unwrap_or_else(|_| DEFAULT_SPACE_ID.to_string()),
+        "active_space": active_space,
         "spaces": rows,
     }))
 }

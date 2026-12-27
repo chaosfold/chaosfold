@@ -20,17 +20,24 @@ Check whether `chaosfold` is already installed on `PATH`:
 which chaosfold && chaosfold --version
 ```
 
-If missing, install using **Homebrew** (preferred on macOS & Linux when `brew` is available) or the **official standalone installer** (macOS arm64/x86_64 & Linux x86_64/arm64, glibc 2.35+):
+If missing, install using **Homebrew** (preferred on Apple Silicon macOS `arm64` & Linux when `brew` is available), the **official standalone installer** (Apple Silicon macOS `arm64` & Linux `x86_64`/`arm64`, glibc 2.35+), or build from source on Intel Mac (`Darwin x86_64`):
 
 ```bash
-# Option A: Homebrew (preferred when `command -v brew` succeeds)
+# Option A: Homebrew (preferred on Apple Silicon macOS / Linux when `command -v brew` succeeds)
 brew install chaosfold/tap/chaosfold
 
 # Option B: Official standalone installer (installs to ~/.local/bin/chaosfold; verifies release .sha256 checksum automatically)
 curl -fsSL https://github.com/chaosfold/chaosfold/releases/latest/download/install.sh | sh
+
+# Option C: Intel Mac (`uname -s` == Darwin && `uname -m` == x86_64) — build from source with embedded Web UI
+# Requires Rust (stable) and Node.js 22+ (>= 22.12); installs to ~/.cargo/bin/chaosfold
+rm -rf /tmp/chaosfold-src && git clone --depth 1 https://github.com/chaosfold/chaosfold.git /tmp/chaosfold-src && \
+  (cd /tmp/chaosfold-src/web-ui && npm ci && npm run build) && \
+  (cd /tmp/chaosfold-src && KERNEL_REQUIRE_EMBEDDED_UI=1 cargo install --path crates/cli --locked) && \
+  rm -rf /tmp/chaosfold-src
 ```
 
-*(Homebrew is preferred when available. For manual provenance/signature verification details before installing, see [SECURITY.md](../SECURITY.md).)*
+*(Check `uname -sm` first: on Intel Mac `Darwin x86_64`, use Option C because prebuilt binaries target Apple Silicon `arm64` and Linux only; ensure `~/.cargo/bin` is on `PATH`. For manual provenance/signature verification details before installing, see [SECURITY.md](../SECURITY.md).)*
 
 Confirm the installed binary works:
 
@@ -95,4 +102,4 @@ Share these handy commands with the user:
 - Open the local Workbench UI: `chaosfold ui --open`
 - Try a disposable demo workspace anytime: `chaosfold demo`
 - Diagnose hook/config/PATH issues later: run `/chaosfold-agent-doctor` in any connected agent
-- Cleanly remove all Chaosfold hooks & skills anytime: `chaosfold uninstall --claude --codex --cursor --antigravity`
+- Cleanly remove all Chaosfold hooks & skills anytime: `chaosfold uninstall --claude --codex --cursor --antigravity` *(add `--project <repo_dir>` for project-local installs)*

@@ -102,9 +102,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-15
-          - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-26
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
@@ -230,16 +228,8 @@ jobs:
           SMOKE_BIN="${SMOKE_DIR}/extract/chaosfold"
           test -x "$SMOKE_BIN"
           file "$SMOKE_BIN"
-          RUN_SH=(sh)
-          if [ "$(uname -s)" = "Darwin" ] && [ "$TARGET" = "x86_64-apple-darwin" ]; then
-            file "$SMOKE_BIN" | grep -q 'x86_64'
-            if [ "$(uname -m)" = "arm64" ]; then
-              if ! arch -x86_64 uname -m 2>/dev/null | grep -q 'x86_64'; then
-                softwareupdate --install-rosetta --agree-to-license
-              fi
-              arch -x86_64 uname -m | grep -q 'x86_64'
-              RUN_SH=(arch -x86_64 sh)
-            fi
+          if [ "$(uname -s)" = "Darwin" ]; then
+            file "$SMOKE_BIN" | grep -q 'arm64'
           fi
 
           # 2. Verify dynamic library cleanliness (no accidental runner/brew/OpenSSL/SQLite dynamic deps)
@@ -319,8 +309,8 @@ jobs:
             done
           fi
 
-          # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh/Rosetta x86_64 on macOS)
-          "${RUN_SH[@]}" -n scripts/install.sh
+          # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh on macOS)
+          sh -n scripts/install.sh
           mkdir -p "${SMOKE_DIR}/srv/releases/latest/download"
           cp "$ARCHIVE" "$SHA_FILE" "${SMOKE_DIR}/srv/releases/latest/download/"
           HTTP_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -333,7 +323,7 @@ jobs:
           CHAOSFOLD_RELEASE_BASE_URL="http://127.0.0.1:${HTTP_PORT}" \
           CHAOSFOLD_INSTALL_DIR="${SMOKE_DIR}/installed-bin" \
           CHAOSFOLD_HOME="${SMOKE_DIR}/install-home" \
-            "${RUN_SH[@]}" scripts/install.sh
+            sh scripts/install.sh
           "${SMOKE_DIR}/installed-bin/chaosfold" --version
           echo "All packaged binary & installer smoke checks passed for ${TARGET}!"
 
@@ -407,7 +397,6 @@ jobs:
           targets = {}
           for t in [
               "aarch64-apple-darwin",
-              "x86_64-apple-darwin",
               "x86_64-unknown-linux-gnu",
               "aarch64-unknown-linux-gnu",
           ]:
@@ -464,7 +453,6 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
           SHA_MAC_ARM="$(awk '{print $1}' artifacts/chaosfold-aarch64-apple-darwin.tar.xz.sha256)"
-          SHA_MAC_X64="$(awk '{print $1}' artifacts/chaosfold-x86_64-apple-darwin.tar.xz.sha256)"
           SHA_LIN_ARM="$(awk '{print $1}' artifacts/chaosfold-aarch64-unknown-linux-gnu.tar.xz.sha256)"
           SHA_LIN_X64="$(awk '{print $1}' artifacts/chaosfold-x86_64-unknown-linux-gnu.tar.xz.sha256)"
 
@@ -478,13 +466,9 @@ jobs:
             license "Apache-2.0"
 
             on_macos do
-              if Hardware::CPU.arm?
-                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-aarch64-apple-darwin.tar.xz"
-                sha256 "${SHA_MAC_ARM}"
-              else
-                url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-x86_64-apple-darwin.tar.xz"
-                sha256 "${SHA_MAC_X64}"
-              end
+              depends_on arch: :arm64
+              url "https://github.com/chaosfold/chaosfold/releases/download/${TAG}/chaosfold-aarch64-apple-darwin.tar.xz"
+              sha256 "${SHA_MAC_ARM}"
             end
 
             on_linux do

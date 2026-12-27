@@ -235,6 +235,27 @@ async fn handlers_internal_error_500_paths() {
         assert_eq!(sync_err["ok"], false);
         assert!(!sync_err["errors"].as_array().unwrap().is_empty());
 
+        // sync-local with malformed config.toml must return HTTP 500
+        let bad_cfg_path = dir.path().join("config.toml");
+        let prev_cfg = fs::read_to_string(&bad_cfg_path).ok();
+        fs::write(&bad_cfg_path, "http_port = [unclosed").unwrap();
+        let (st_cfg, sync_cfg_err) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/transcripts/sync-local",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        if let Some(prev) = prev_cfg {
+            fs::write(&bad_cfg_path, prev).unwrap();
+        } else {
+            let _ = fs::remove_file(&bad_cfg_path);
+        }
+        assert_eq!(st_cfg, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(sync_cfg_err["ok"], false);
+        assert_eq!(sync_cfg_err["config_error"], true);
+
         // Replace store/ops with a file so doctor_verify fails -> 500
         let ops_dir = dir.path().join("store").join("ops");
         fs::remove_dir_all(&ops_dir).unwrap();

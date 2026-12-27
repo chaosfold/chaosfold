@@ -32,7 +32,39 @@ pub(super) struct ResolvedRelease {
     pub expected_size: Option<u64>,
 }
 
+fn escape_curl_config_str(s: &str) -> Result<String> {
+    if s.contains('\n') || s.contains('\r') || s.contains('\0') {
+        anyhow::bail!("HTTP header contains forbidden control character");
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+struct CurlConfigGuard {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+fn write_secure_curl_headers_config(headers: &[(&str, String)]) -> Result<Option<CurlConfigGuard>> {
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("cf-curl-")
+        .tempdir()
+        .context("create secure temp dir for curl config")?;
+    let path = dir.path().join("headers.cfg");
+    let mut body = String::new();
+    for (k, v) in headers {
+        let escaped = escape_curl_config_str(&format!("{}: {}", k, v))?;
+        body.push_str(&format!("header = \"{}\"\n", escaped));
+    }
+    kernel_core::atomic_fs::atomic_write_bytes_secure(&path, body.as_bytes())
+        .context("write secure curl header config")?;
+    Ok(Some(CurlConfigGuard { _dir: dir, path }))
+}
+
 fn curl_get_bytes(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>> {
+    let cfg_guard = write_secure_curl_headers_config(headers)?;
     let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
@@ -44,8 +76,8 @@ fn curl_get_bytes(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>> {
         "--retry",
         "2",
     ]);
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    if let Some(cfg) = &cfg_guard {
+        cmd.arg("-K").arg(&cfg.path);
     }
     cmd.arg(url);
     let output = cmd.output().context("failed to execute curl")?;
@@ -56,7 +88,12 @@ fn curl_get_bytes(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn spawn_curl_download(url: &str, headers: &[(&str, String)], dst_path: &Path) -> Result<Child> {
+fn spawn_curl_download(
+    url: &str,
+    headers: &[(&str, String)],
+    dst_path: &Path,
+) -> Result<(Child, Option<CurlConfigGuard>)> {
+    let cfg_guard = write_secure_curl_headers_config(headers)?;
     let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
@@ -69,14 +106,16 @@ fn spawn_curl_download(url: &str, headers: &[(&str, String)], dst_path: &Path) -
         "-o",
     ]);
     cmd.arg(dst_path);
-    for (k, v) in headers {
-        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    if let Some(cfg) = &cfg_guard {
+        cmd.arg("-K").arg(&cfg.path);
     }
-    cmd.arg(url)
+    let child = cmd
+        .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to execute curl")
+        .context("failed to execute curl")?;
+    Ok((child, cfg_guard))
 }
 
 pub(super) fn curl_download_to_file(
@@ -85,7 +124,7 @@ pub(super) fn curl_download_to_file(
     dst_path: &Path,
     expected_bytes: Option<u64>,
 ) -> Result<()> {
-    let mut child = spawn_curl_download(url, headers, dst_path)?;
+    let (mut child, _cfg_guard) = spawn_curl_download(url, headers, dst_path)?;
     let started = Instant::now();
     let mut last_emit = started;
     let mut last_bytes = 0u64;
@@ -233,5 +272,41 @@ pub(super) fn resolve_release_artifact(
     match token {
         None => fetch_public_release(base_override, repo, clean_tag, target),
         Some(tok) => fetch_authenticated_release(base_override, repo, clean_tag, target, tok),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_curl_config_escapes_headers_rejects_newlines_and_sets_0600() {
+        assert!(escape_curl_config_str("Bearer good-token").is_ok());
+        assert_eq!(
+            escape_curl_config_str(r#"Bearer "quoted\tok""#).unwrap(),
+            r#"Bearer \"quoted\\tok\""#
+        );
+        assert!(escape_curl_config_str("bad\nheader").is_err());
+        assert!(escape_curl_config_str("bad\rheader").is_err());
+        assert!(escape_curl_config_str("bad\0header").is_err());
+
+        assert!(write_secure_curl_headers_config(&[]).unwrap().is_none());
+        let headers = vec![
+            ("Authorization", "Bearer tok_secret_123".to_string()),
+            ("Accept", "application/vnd.github+json".to_string()),
+        ];
+        let guard = write_secure_curl_headers_config(&headers).unwrap().unwrap();
+        let raw = fs::read_to_string(&guard.path).unwrap();
+        assert!(raw.contains("header = \"Authorization: Bearer tok_secret_123\"\n"));
+        assert!(raw.contains("header = \"Accept: application/vnd.github+json\"\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&guard.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let saved_path = guard.path.clone();
+        drop(guard);
+        assert!(!saved_path.exists(), "curl config guard must clean up temp file on drop");
     }
 }

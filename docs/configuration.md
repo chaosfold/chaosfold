@@ -10,11 +10,11 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 
 | Path | Purpose | Synced / Rebuildable? |
 | :--- | :--- | :--- |
-| `config.toml` | Non-secret daemon, hook, transcript, dream, sync, mount, and space configuration | Machine-local (portable via `chaosfold config export`) |
+| `config.toml` | Non-secret daemon, hook, transcript, dream, sync, mount, and space configuration | Machine-local (portable via `chaosfold config export --passphrase "<passphrase>"`; always pass `--passphrase` when exporting credentials or sync keys) |
 | `credentials.toml` | Secret keys (`chmod 0600`) for object mounts and private release mirrors | Machine-local only — never written to OpLog or synced to Git |
 | `sync.key` | Base64-encoded 32-byte `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (share via `chaosfold config export --passphrase "<passphrase>"` or `chaosfold sync keygen --passphrase "<passphrase>"`) |
 | `store/` | Append-only ZSTD OpLog segments & baseline snapshots (authoritative Control Plane state) | Replicated when `[sync]` is enabled |
-| `cache/index.db` | Derived SQLite + FTS5 index | Disposable — 100% rebuildable from `store/` (`chaosfold doctor`) |
+| `cache/index.db` | Derived SQLite + FTS5 index | Disposable — Control Plane domain & FTS tables are 100% rebuildable from `store/` (`chaosfold doctor`); machine-local ephemeral tables (session state, cursors, LRU metadata) reset cleanly on rebuild |
 | `cache/skills/` | Materialized portable domain skill bundles (`skill://...`) | Local materialized cache (safe to delete once local edits are pushed or intentionally discarded) |
 | `cache/hydrated/` | Bounded L3 hydration cache for remote Parquet/CSV/JSONL assets | Disposable LRU cache (capped by `max_cache_gb`) |
 | `spaces/<id>/` | Isolated Control Plane & Data Plane root for each named `[spaces.<id>]` | Strictly isolated per space |

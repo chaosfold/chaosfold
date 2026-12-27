@@ -85,9 +85,9 @@ pub async fn sync_local_transcripts(
     let codex_home = std::env::var("CODEX_HOME").ok();
     let claude_home = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let registry = state.registry.clone();
-    let result = registry
+    let (status, result) = registry
         .spawn_blocking_tracked(move || {
-            run_sync_local_transcripts(
+            run_sync_local_transcripts_status(
                 &state,
                 &headers,
                 req,
@@ -98,7 +98,7 @@ pub async fn sync_local_transcripts(
         })
         .await
         .expect("sync_local_transcripts blocking task");
-    Json(result).into_response()
+    (status, Json(result)).into_response()
 }
 
 pub fn run_sync_local_transcripts(
@@ -110,6 +110,24 @@ pub fn run_sync_local_transcripts(
     claude_home: Option<&str>,
 ) -> serde_json::Value {
     run_sync_local_transcripts_with_ssh_bin(state, headers, req, home, codex_home, claude_home, "ssh")
+}
+
+fn run_sync_local_transcripts_status(
+    state: &AppState,
+    headers: &HeaderMap,
+    req: SyncLocalTranscriptsBody,
+    home: Option<&str>,
+    codex_home: Option<&str>,
+    claude_home: Option<&str>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let result =
+        run_sync_local_transcripts_with_ssh_bin(state, headers, req, home, codex_home, claude_home, "ssh");
+    let status = if result.get("config_error").and_then(|v| v.as_bool()) == Some(true) {
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        axum::http::StatusCode::OK
+    };
+    (status, result)
 }
 
 struct TranscriptSyncDirs {
@@ -313,6 +331,8 @@ pub fn run_sync_local_transcripts_with_ssh_bin(
         Err(err) => {
             return json!({
                 "ok": false,
+                "config_error": true,
+                "error": err.to_string(),
                 "scanned": 0,
                 "ingested_sessions": 0,
                 "new_turns": 0,

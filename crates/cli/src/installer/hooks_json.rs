@@ -1,6 +1,8 @@
 use super::file_ops::{hook_command, read_json_object_strict, write_pretty_json};
 use super::ProjectUninstallOutcome;
 use anyhow::Result;
+use kernel_core::branding::CLI_BIN;
+use kernel_hooks::{HookEventKind, HostKind};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::Path;
@@ -100,15 +102,134 @@ pub(super) fn build_hooks_json_value(events: Vec<(&'static str, Value)>) -> Valu
     json!({ "hooks": Value::Object(map) })
 }
 
+fn consume_double_quoted_token(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    tok: &mut String,
+) -> bool {
+    chars.next(); // opening '"'
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(&next) = chars.peek() else {
+                return false;
+            };
+            if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                chars.next();
+                if next != '\n' {
+                    tok.push(next);
+                }
+            } else {
+                tok.push('\\');
+            }
+        } else if c == '"' {
+            return true;
+        } else if matches!(c, '$' | '`') {
+            return false;
+        } else {
+            tok.push(c);
+        }
+    }
+    false
+}
+
+fn split_simple_shell_tokens(cmd: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut chars = cmd.trim().chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t')) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut tok = String::new();
+        while let Some(&ch) = chars.peek() {
+            if matches!(ch, ' ' | '\t') {
+                break;
+            }
+            if matches!(
+                ch,
+                ';' | '&' | '|' | '<' | '>' | '`' | '$' | '(' | ')' | '\n' | '\r'
+            ) {
+                return None;
+            }
+            match ch {
+                '\'' => {
+                    chars.next();
+                    let mut closed = false;
+                    for c in chars.by_ref() {
+                        if c == '\'' {
+                            closed = true;
+                            break;
+                        }
+                        tok.push(c);
+                    }
+                    if !closed {
+                        return None;
+                    }
+                }
+                '"' => {
+                    if !consume_double_quoted_token(&mut chars, &mut tok) {
+                        return None;
+                    }
+                }
+                '\\' => {
+                    chars.next();
+                    tok.push(chars.next()?);
+                }
+                _ => {
+                    tok.push(ch);
+                    chars.next();
+                }
+            }
+        }
+        tokens.push(tok);
+    }
+    Some(tokens)
+}
+
+fn is_chaosfold_binary_token(tok: &str) -> bool {
+    let bin_base = tok.rsplit(['/', '\\']).next().unwrap_or("");
+    let exe_name = format!("{}.exe", CLI_BIN);
+    if bin_base.eq_ignore_ascii_case(CLI_BIN) || bin_base.eq_ignore_ascii_case(&exe_name) {
+        return true;
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        let cur_canon = fs::canonicalize(&cur).unwrap_or(cur);
+        let tok_path = Path::new(tok);
+        let tok_canon = fs::canonicalize(tok_path).unwrap_or_else(|_| tok_path.to_path_buf());
+        if tok_canon == cur_canon {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_chaosfold_managed_hook_command(cmd: &str, host: &str) -> bool {
+    let Some(tokens) = split_simple_shell_tokens(cmd) else {
+        return false;
+    };
+    let valid_arity = tokens.len() == 4
+        || (tokens.len() == 6 && tokens[4] == "--scope" && !tokens[5].trim().is_empty());
+    if !valid_arity || tokens[1] != "hook" || !is_chaosfold_binary_token(&tokens[0]) {
+        return false;
+    }
+    let Ok(want_host) = HostKind::parse(host) else {
+        return false;
+    };
+    let Ok(got_host) = HostKind::parse(&tokens[2]) else {
+        return false;
+    };
+    got_host == want_host && HookEventKind::parse(&tokens[3]).is_ok()
+}
+
 fn strip_managed_hooks_from_array(arr: &mut Vec<Value>, host: &str) -> bool {
-    let sig = format!(" hook {} ", host);
     let mut changed = false;
     let mut kept = Vec::with_capacity(arr.len());
     for mut entry in arr.drain(..) {
         if entry
             .get("command")
             .and_then(|c| c.as_str())
-            .is_some_and(|cmd| cmd.contains(&sig))
+            .is_some_and(|cmd| is_chaosfold_managed_hook_command(cmd, host))
         {
             changed = true;
             continue;
@@ -119,7 +240,7 @@ fn strip_managed_hooks_from_array(arr: &mut Vec<Value>, host: &str) -> bool {
                 !item
                     .get("command")
                     .and_then(|c| c.as_str())
-                    .is_some_and(|cmd| cmd.contains(&sig))
+                    .is_some_and(|cmd| is_chaosfold_managed_hook_command(cmd, host))
             });
             if nested.len() != before {
                 changed = true;
@@ -148,18 +269,23 @@ pub(super) fn merge_hooks_json(
     let hooks_val = root
         .entry("hooks".to_string())
         .or_insert_with(|| Value::Object(Map::new()));
-    if !hooks_val.is_object() {
-        *hooks_val = Value::Object(Map::new());
-    }
-    let hooks_obj = hooks_val.as_object_mut().expect("hooks object");
+    let Some(hooks_obj) = hooks_val.as_object_mut() else {
+        anyhow::bail!(
+            "refusing to modify {}: expected top-level `hooks` to be a JSON object",
+            path.display()
+        );
+    };
     for (event_name, entry) in desired_events {
         let list = hooks_obj
             .entry(event_name.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
-        if !list.is_array() {
-            *list = Value::Array(Vec::new());
-        }
-        let arr = list.as_array_mut().expect("event hooks array");
+        let Some(arr) = list.as_array_mut() else {
+            anyhow::bail!(
+                "refusing to modify {}: expected `hooks.{}` to be a JSON array",
+                path.display(),
+                event_name
+            );
+        };
         let _ = strip_managed_hooks_from_array(arr, host);
         arr.push(entry);
     }
@@ -180,11 +306,12 @@ pub(super) fn remove_managed_hooks_from_json(
         let keys: Vec<String> = hooks_obj.keys().cloned().collect();
         for k in keys {
             if let Some(arr) = hooks_obj.get_mut(&k).and_then(|v| v.as_array_mut()) {
-                if strip_managed_hooks_from_array(arr, host) {
+                let removed_here = strip_managed_hooks_from_array(arr, host);
+                if removed_here {
                     changed = true;
-                }
-                if arr.is_empty() {
-                    hooks_obj.remove(&k);
+                    if arr.is_empty() {
+                        hooks_obj.remove(&k);
+                    }
                 }
             }
         }

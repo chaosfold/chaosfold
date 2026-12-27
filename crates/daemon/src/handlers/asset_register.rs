@@ -632,7 +632,7 @@ fn build_register_success_response(
         "total_bytes": probe.byte_size,
         "schema": fields.schema,
         "linked_memories": fields.link_memory_ids,
-        "next_hint": "External asset indexed zero-copy without moving/copying original files. Set virtual_path via asset_manage(action='classify' or 'describe') to place it in the Data Panel smart virtual tree."
+        "next_hint": "External asset indexed zero-copy without moving/copying original files. Set virtual_path via `chaosfold asset classify` or `chaosfold asset describe` to place it in the Data Panel smart virtual tree."
     });
     if fields.unverified_cloud {
         resp_body["credentials_required_for_preview"] = json!(true);

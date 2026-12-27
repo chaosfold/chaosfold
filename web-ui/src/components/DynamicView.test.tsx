@@ -239,7 +239,7 @@ describe('DynamicView & DynamicViewCanvas', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
       'Review SVC-A at 145 (note=N/A)'
     );
-    expect(screen.getByRole('button', { name: 'Copied!' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Copied!' })).toBeInTheDocument();
 
     // Click SVC-C row -> null ref_id & null memory_key handled safely without crash!
     fireEvent.click(screen.getByText('Apex Services'));
@@ -345,6 +345,58 @@ describe('DynamicView & DynamicViewCanvas', () => {
         configurable: true,
       });
     }
+  });
+
+  it('awaits clipboard result in DynamicViewDetailDrawer before displaying Copied state', async () => {
+    const prevClipboard = navigator.clipboard;
+    const prevExecCommand = document.execCommand;
+    const execSpy = vi.fn().mockReturnValue(false);
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    Object.defineProperty(document, 'execCommand', { value: execSpy, configurable: true });
+    vi.spyOn(api, 'runView').mockResolvedValue(makeRichSnapshot());
+    vi.spyOn(api, 'getWorkstreamRef').mockRejectedValue(new Error('no ref'));
+
+    try {
+      render(<DynamicViewCanvas targetUri="view://shared/ops/service_bounds" refreshTick={0} onOpenMemory={vi.fn()} />);
+      fireEvent.click(await screen.findByText('Gateway Inc'));
+      const copyBtn = await screen.findByRole('button', { name: 'Copy Deep-Dive Prompt' });
+      // Failed clipboard write must NOT flash "Copied!"
+      fireEvent.click(copyBtn);
+      await waitFor(() => {
+        expect(execSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.queryByRole('button', { name: 'Copied!' })).not.toBeInTheDocument();
+
+      // Succeeding clipboard write transitions button to "Copied!"
+      execSpy.mockReturnValueOnce(true);
+      fireEvent.click(copyBtn);
+      expect(await screen.findByRole('button', { name: 'Copied!' })).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { value: prevClipboard, configurable: true });
+      Object.defineProperty(document, 'execCommand', { value: prevExecCommand, configurable: true });
+    }
+  });
+
+  it('ignores stale DynamicViewDetailDrawer clipboard completion after switching rows', async () => {
+    let resolveCopy!: () => void;
+    const writeText = vi.fn().mockImplementationOnce(
+      () => new Promise<void>((res) => { resolveCopy = res; })
+    );
+    Object.assign(navigator, { clipboard: { writeText } });
+    vi.spyOn(api, 'runView').mockResolvedValue(makeRichSnapshot());
+    vi.spyOn(api, 'getWorkstreamRef').mockRejectedValue(new Error('no ref'));
+
+    render(<DynamicViewCanvas targetUri="view://shared/ops/service_bounds" refreshTick={0} onOpenMemory={vi.fn()} />);
+    fireEvent.click(await screen.findByText('Gateway Inc'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy Deep-Dive Prompt' }));
+    // Switch to another row BEFORE clipboard promise resolves
+    fireEvent.click(screen.getByText('AuthEdge Corp'));
+    await waitFor(() => {
+      expect(screen.getByText('No linked reference document for this row.')).toBeInTheDocument();
+    });
+    resolveCopy();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByRole('button', { name: 'Copied!' })).not.toBeInTheDocument();
   });
 
   it('prevents cross-row stale ref flash (P2-07) and out-of-order listViews clobbering (P2-08)', async () => {

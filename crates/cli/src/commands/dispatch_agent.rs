@@ -7,8 +7,12 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
     let (home, ns, sid) = (&ctx.home, ctx.space_ref(), ctx.sid_ref());
     match cmd {
         Commands::Daily { action } => {
+            let is_sync = matches!(&action, agent_cmds::DailyAction::SyncTranscripts { .. });
             let out = agent_cmds::run_daily_action(home, ns, sid, action).await?;
             print_pretty_json(&out)?;
+            if is_sync && out.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                return Ok(1);
+            }
         }
         Commands::Session { action } => {
             let out = agent_cmds::run_session_action(home, ns, sid, action).await?;

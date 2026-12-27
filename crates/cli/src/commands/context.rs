@@ -157,13 +157,29 @@ pub fn format_ui_url(
 pub(crate) fn format_ui_base_url(
     port: u64,
     space: &str,
+    explicit_space: bool,
     host_override: Option<&str>,
 ) -> String {
     let base = resolve_ui_base_url(port, host_override);
-    if space == DEFAULT_SPACE_ID {
+    if !explicit_space && space == DEFAULT_SPACE_ID {
         base
     } else {
         format!("{}/?space={}", base, space)
+    }
+}
+
+pub(crate) fn format_ui_pair_url_with_explicit(
+    port: u64,
+    pair_code: &str,
+    space: &str,
+    explicit_space: bool,
+    host_override: Option<&str>,
+) -> String {
+    let base = resolve_ui_base_url(port, host_override);
+    if !explicit_space && space == DEFAULT_SPACE_ID {
+        format!("{}/?pair={}", base, pair_code)
+    } else {
+        format!("{}/?pair={}&space={}", base, pair_code, space)
     }
 }
 
@@ -173,12 +189,7 @@ pub fn format_ui_pair_url(
     space: &str,
     host_override: Option<&str>,
 ) -> String {
-    let base = resolve_ui_base_url(port, host_override);
-    if space == DEFAULT_SPACE_ID {
-        format!("{}/?pair={}", base, pair_code)
-    } else {
-        format!("{}/?pair={}&space={}", base, pair_code, space)
-    }
+    format_ui_pair_url_with_explicit(port, pair_code, space, false, host_override)
 }
 
 pub fn read_data_put_input(

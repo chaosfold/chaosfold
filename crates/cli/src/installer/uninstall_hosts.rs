@@ -13,6 +13,62 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn remove_dir_if_empty_tolerating_race(dir: &Path) -> Result<bool> {
+    let mut entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if entries.next().is_some() {
+        return Ok(false);
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_builtin_skill_dirs_safely(
+    skill_dirs: &[PathBuf],
+    out: &mut ProjectUninstallOutcome,
+) -> Result<()> {
+    for dir in skill_dirs {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let skill_md = dir.join("SKILL.md");
+        let removed_skill = match fs::symlink_metadata(&skill_md) {
+            Ok(m) if m.file_type().is_file() => match fs::remove_file(&skill_md) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            },
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if remove_dir_if_empty_tolerating_race(dir)? {
+            out.removed.push(dir.clone());
+        } else if removed_skill {
+            out.removed.push(skill_md);
+        }
+    }
+    Ok(())
+}
+
 /// Cleanly remove only Chaosfold's entries from a project's Claude Code files.
 pub fn uninstall_claude_project(project_root: &Path) -> Result<ProjectUninstallOutcome> {
     let mut out = ProjectUninstallOutcome::default();
@@ -46,12 +102,7 @@ pub fn uninstall_claude_project(project_root: &Path) -> Result<ProjectUninstallO
     let (start_m, end_m, _) = marked_instructions_block();
     remove_marked_block_from_file(&project_root.join("CLAUDE.md"), &start_m, &end_m, &mut out)?;
 
-    for dir in builtin_skill_dirs(&project_root.join(".claude/skills")) {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-            out.removed.push(dir);
-        }
-    }
+    remove_builtin_skill_dirs_safely(&builtin_skill_dirs(&project_root.join(".claude/skills")), &mut out)?;
 
     Ok(out)
 }
@@ -70,12 +121,7 @@ fn uninstall_codex_paths(
     let end_m = format!("<!-- {}:end -->", PLUGIN_NAME);
     remove_marked_block_from_file(agents_path, &start_m, &end_m, &mut out)?;
 
-    for dir in skill_dirs {
-        if dir.exists() {
-            fs::remove_dir_all(dir)?;
-            out.removed.push(dir.clone());
-        }
-    }
+    remove_builtin_skill_dirs_safely(skill_dirs, &mut out)?;
 
     Ok(out)
 }
@@ -140,13 +186,11 @@ pub fn uninstall_claude_global(claude_home: Option<&Path>) -> Result<ProjectUnin
     remove_managed_hooks_from_json(&claude_dir.join("settings.json"), "claude", &mut out)?;
     let (start_m, end_m, _) = marked_instructions_block();
     remove_marked_block_from_file(&claude_dir.join("CLAUDE.md"), &start_m, &end_m, &mut out)?;
-    let mut dirs = builtin_skill_dirs(&claude_dir.join("skills"));
-    dirs.push(claude_dir.join("plugins").join(PLUGIN_NAME));
-    for dir in dirs {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-            out.removed.push(dir);
-        }
+    remove_builtin_skill_dirs_safely(&builtin_skill_dirs(&claude_dir.join("skills")), &mut out)?;
+    let legacy_plugin = claude_dir.join("plugins").join(PLUGIN_NAME);
+    if legacy_plugin.exists() {
+        fs::remove_dir_all(&legacy_plugin)?;
+        out.removed.push(legacy_plugin);
     }
     Ok(out)
 }
@@ -159,12 +203,7 @@ fn uninstall_cursor_dir(cursor_dir: &Path) -> Result<ProjectUninstallOutcome> {
         fs::remove_file(&rule_path)?;
         out.removed.push(rule_path);
     }
-    for dir in builtin_skill_dirs(&cursor_dir.join("skills")) {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-            out.removed.push(dir);
-        }
-    }
+    remove_builtin_skill_dirs_safely(&builtin_skill_dirs(&cursor_dir.join("skills")), &mut out)?;
     Ok(out)
 }
 

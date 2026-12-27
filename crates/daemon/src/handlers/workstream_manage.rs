@@ -206,7 +206,7 @@ fn ws_action_status_slug(
         "refs_total": refs_total,
         "open_todos": open_todos,
         "timeline": timeline,
-        "next_hint": "Read-only inspection for requested slug (session binding unchanged). Use action='bind' to switch the active session workstream.",
+        "next_hint": "Read-only inspection for requested slug (session binding unchanged). Run `chaosfold ws bind <slug>` to switch the active session workstream.",
     }))
     .into_response()
 }

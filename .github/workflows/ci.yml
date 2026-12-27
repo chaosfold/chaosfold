@@ -115,8 +115,8 @@ jobs:
           CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
 
   verify-macos:
-    name: Platform Compatibility (macos-15)
-    runs-on: macos-15
+    name: Platform Compatibility (macos-26)
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4

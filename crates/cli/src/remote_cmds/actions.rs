@@ -8,12 +8,14 @@ use super::{RemoteAction, TailscaleAction};
 use crate::agent_cmds::{print_stdout_line, uds_client_for_space};
 use anyhow::{bail, Result};
 use http::Method;
+use kernel_core::branding::DEFAULT_SPACE_ID;
 use kernel_core::config::Config;
 use kernel_core::remote::{
     clear_remote_state, load_remote_state, save_remote_state, RemoteAccessState,
 };
+use kernel_core::space::resolve_space;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub async fn run_remote_action(
     home: &Path,
@@ -36,6 +38,51 @@ pub async fn run_remote_action(
     Ok(())
 }
 
+struct PairOutput<'a> {
+    space: &'a str,
+    pair_url: &'a str,
+    base_url: &'a str,
+    code: &'a str,
+    ttl_secs: u64,
+    expires_at: &'a str,
+    is_remote: bool,
+    no_qr: bool,
+    as_json: bool,
+}
+
+fn print_pair_output(out: &PairOutput<'_>) -> Result<()> {
+    if out.as_json {
+        let payload = json!({
+            "ok": true,
+            "space": out.space,
+            "pair_url": out.pair_url,
+            "base_url": out.base_url,
+            "code": out.code,
+            "ttl_secs": out.ttl_secs,
+            "expires_at": out.expires_at,
+            "remote_active": out.is_remote,
+        });
+        let rendered = serde_json::to_string_pretty(&payload)?;
+        print_stdout_line(&rendered);
+        return Ok(());
+    }
+    if !out.no_qr {
+        let qr = render_terminal_qr(out.pair_url)?;
+        print_stdout_line(&qr);
+    }
+    print_stdout_line(&format!("Pair URL : {}", out.pair_url));
+    print_stdout_line(&format!(
+        "Security : Single-use · expires in {}s ({})",
+        out.ttl_secs, out.expires_at
+    ));
+    if !out.is_remote {
+        print_stdout_line(
+            "Tip      : Run `chaosfold remote tailscale on` first to generate a phone/iPad Tailscale URL.",
+        );
+    }
+    Ok(())
+}
+
 async fn run_pair_action(
     home: &Path,
     explicit_space: Option<&str>,
@@ -44,7 +91,10 @@ async fn run_pair_action(
     no_qr: bool,
     as_json: bool,
 ) -> Result<()> {
-    let space = explicit_space.unwrap_or(kernel_core::branding::DEFAULT_SPACE_ID);
+    let cfg = Config::load_strict(home)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let resolved = resolve_space(home, &cfg, &cwd, explicit_space).map_err(anyhow::Error::msg)?;
+    let space = resolved.space.as_str();
     let client = uds_client_for_space(home, space);
     client.ensure_daemon_running().await?;
     let (status, resp) = client
@@ -79,38 +129,23 @@ async fn run_pair_action(
         .unwrap_or("")
         .to_string();
     let (base_url, is_remote) = resolve_pair_base_url(&resp, url.as_deref());
-    let pair_url = format!("{}/?pair={}", base_url, code);
-
-    if as_json {
-        let payload = json!({
-            "ok": true,
-            "pair_url": pair_url,
-            "base_url": base_url,
-            "code": code,
-            "ttl_secs": eff_ttl,
-            "expires_at": expires_at,
-            "remote_active": is_remote,
-        });
-        let rendered = serde_json::to_string_pretty(&payload)?;
-        print_stdout_line(&rendered);
-        return Ok(());
-    }
-
-    if !no_qr {
-        let qr = render_terminal_qr(&pair_url)?;
-        print_stdout_line(&qr);
-    }
-    print_stdout_line(&format!("Pair URL : {}", pair_url));
-    print_stdout_line(&format!(
-        "Security : Single-use · expires in {}s ({})",
-        eff_ttl, expires_at
-    ));
-    if !is_remote {
-        print_stdout_line(
-            "Tip      : Run `chaosfold remote tailscale on` first to generate a phone/iPad Tailscale URL.",
-        );
-    }
-    Ok(())
+    let include_space = explicit_space.is_some() || space != DEFAULT_SPACE_ID;
+    let pair_url = if include_space {
+        format!("{}/?pair={}&space={}", base_url, code, space)
+    } else {
+        format!("{}/?pair={}", base_url, code)
+    };
+    print_pair_output(&PairOutput {
+        space,
+        pair_url: &pair_url,
+        base_url: &base_url,
+        code: &code,
+        ttl_secs: eff_ttl,
+        expires_at: &expires_at,
+        is_remote,
+        no_qr,
+        as_json,
+    })
 }
 
 fn resolve_pair_base_url(resp: &Value, explicit_url: Option<&str>) -> (String, bool) {

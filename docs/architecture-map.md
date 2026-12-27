@@ -8,7 +8,7 @@
 | Dimension | Verified Count | Authority / Gate |
 |---|---:|---|
 | Workspace packages | 12 (11 prod, 1 tooling) | `cargo metadata --locked` via `scripts/workspace-inventory.mjs` |
-| Rust production files / AST items | 389 files / 4383 items | `tools/arch-check` (`syn` AST) |
+| Rust production files / AST items | 389 files / 4416 items | `tools/arch-check` (`syn` AST) |
 | Contract-verified capability call sites | 57 declared (0 legacy debt) | `clippy.toml` + `--force-warn clippy::disallowed_methods` |
 | Intra-crate cyclic module edges (observed) | 59 | `tools/arch-check` Tarjan SCC exact edge set |
 | Web UI production modules | 179 (0 cycles, 0 legacy TSX API callers) | TypeScript 5.9.3 `TypeChecker` |

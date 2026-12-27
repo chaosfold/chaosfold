@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Brain, Copy, FileText, X } from 'lucide-react';
 import type { DetailDrawerSpec, WorkstreamRef } from '../../types';
 import { MarkdownView } from '../MarkdownView';
@@ -9,7 +10,7 @@ interface DynamicViewDetailDrawerProps {
   activeMemoryKey: string;
   drawerRef: WorkstreamRef | null;
   copiedIdx: number | null;
-  onCopiedIdx: (idx: number) => void;
+  onCopiedIdx: (idx: number | null) => void;
   onOpenMemory: (key: string) => void;
   onClose: () => void;
 }
@@ -24,6 +25,14 @@ export function DynamicViewDetailDrawer({
   onOpenMemory,
   onClose,
 }: DynamicViewDetailDrawerProps) {
+  const copyGenRef = useRef(0);
+  useEffect(() => {
+    copyGenRef.current += 1;
+    return () => {
+      copyGenRef.current += 1;
+    };
+  }, [selectedRow]);
+
   return (
     <aside
       aria-label="Row detail drawer"
@@ -67,10 +76,14 @@ export function DynamicViewDetailDrawer({
             return (
               <button
                 key={`${act.label}-${idx}`}
-                onClick={() => {
+                onClick={async () => {
+                  const gen = ++copyGenRef.current;
+                  onCopiedIdx(null);
                   const prompt = interpolatePrompt(act.template, selectedRow);
-                  copyTextWithFallback(prompt);
-                  onCopiedIdx(idx);
+                  const ok = await copyTextWithFallback(prompt);
+                  if (copyGenRef.current === gen) {
+                    onCopiedIdx(ok ? idx : null);
+                  }
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
               >

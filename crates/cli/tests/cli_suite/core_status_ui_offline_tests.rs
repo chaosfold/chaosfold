@@ -996,3 +996,131 @@ fn offline_commands_navigate_locate_export_status_and_doctor_ok_and_fail() {
     let doc_fail_v: Value = serde_json::from_slice(&doc_fail.stdout).unwrap();
     assert_eq!(doc_fail_v["ok"], false);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_space_list_explicit_space_urls_and_daily_sync_exit_code() {
+    let dir = short_tempdir();
+    let home = dir.path().to_path_buf();
+    let home_str = home.to_string_lossy().to_string();
+    let mut cfg = kernel_core::config::Config::default();
+    cfg.spaces.insert(
+        "corp".into(),
+        kernel_core::config::SpaceConfig {
+            label: "Corp".into(),
+            ..Default::default()
+        },
+    );
+    cfg.save(&home).unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let h_srv = home.clone();
+    let srv = tokio::spawn(async move {
+        let _ = kernel_daemon::run_daemon_with_shutdown(&h_srv, Some(0), None, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    let uds = kernel_uds::UdsClient::new(&home);
+    let mut ready = false;
+    for _ in 0..80 {
+        if uds.healthz().await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "daemon failed to become healthy on UDS");
+
+    // 1. Online `space list` honors `--space corp` instead of always returning `default`
+    let sp_out = Command::new(cli_bin())
+        .args(["--home", &home_str, "--space", "corp", "space", "list"])
+        .output()
+        .unwrap();
+    assert!(sp_out.status.success(), "stderr: {}", String::from_utf8_lossy(&sp_out.stderr));
+    let sp_v: Value = serde_json::from_slice(&sp_out.stdout).unwrap();
+    assert_eq!(sp_v["active_space"], "corp");
+    assert!(
+        sp_v["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "corp" && s["loaded"] == true),
+        "online space list must hit live daemon (loaded == true), got: {sp_v}"
+    );
+
+    // 2. Explicit `--space default` preserves `&space=default` in `ui` and `remote pair`
+    let ui_def = Command::new(cli_bin())
+        .args(["--home", &home_str, "--space", "default", "ui"])
+        .output()
+        .unwrap();
+    assert!(ui_def.status.success());
+    let ui_def_url = String::from_utf8(ui_def.stdout).unwrap();
+    assert!(
+        ui_def_url.trim().ends_with("&space=default"),
+        "explicit --space default must be preserved in ui URL: {ui_def_url}"
+    );
+
+    let pair_def = Command::new(cli_bin())
+        .args(["--home", &home_str, "--space", "default", "remote", "pair", "--json", "--no-qr"])
+        .output()
+        .unwrap();
+    assert!(pair_def.status.success(), "stderr: {}", String::from_utf8_lossy(&pair_def.stderr));
+    let pair_def_v: Value = serde_json::from_slice(&pair_def.stdout).unwrap();
+    assert_eq!(pair_def_v["space"], "default");
+    assert!(
+        pair_def_v["pair_url"].as_str().unwrap().ends_with("&space=default"),
+        "explicit --space default must be preserved in remote pair URL: {pair_def_v}"
+    );
+
+    let pair_corp = Command::new(cli_bin())
+        .args(["--home", &home_str, "--space", "corp", "remote", "pair", "--json", "--no-qr"])
+        .output()
+        .unwrap();
+    assert!(pair_corp.status.success());
+    let pair_corp_v: Value = serde_json::from_slice(&pair_corp.stdout).unwrap();
+    assert_eq!(pair_corp_v["space"], "corp");
+    assert!(
+        pair_corp_v["pair_url"].as_str().unwrap().ends_with("&space=corp"),
+        "explicit --space corp must be preserved in remote pair URL: {pair_corp_v}"
+    );
+
+    // 3. `daily sync-transcripts` exits non-zero (1) while still printing JSON when `ok == false`
+    // Switch config to single-space mode so unattributed conv-bad attempts ingest into default
+    // and hits the broken WAL directory instead of being deferred as multi-space unattributed.
+    kernel_core::config::Config::default().save(&home).unwrap();
+    let err_brain = dir.path().join("broken-brain");
+    let err_conv = err_brain.join("conv-bad/.system_generated/logs");
+    fs::create_dir_all(&err_conv).unwrap();
+    fs::write(
+        err_conv.join("transcript.jsonl"),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-01-14T05:00:00Z\",\"content\":\"<USER_REQUEST>\\nhello\\n</USER_REQUEST>\"}\n",
+    )
+    .unwrap();
+    let wal_path = home.join("store/ops/current.wal");
+    let _ = fs::remove_file(&wal_path);
+    fs::create_dir_all(&wal_path).unwrap();
+    let sync_out = Command::new(cli_bin())
+        .args([
+            "--home",
+            &home_str,
+            "daily",
+            "sync-transcripts",
+            "--brain-dir",
+            err_brain.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sync_out.status.code(),
+        Some(1),
+        "daily sync-transcripts must exit 1 when ok == false; stdout={} stderr={}",
+        String::from_utf8_lossy(&sync_out.stdout),
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let sync_v: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_v["ok"], false);
+    assert!(!sync_v["errors"].as_array().unwrap().is_empty());
+
+    let _ = tx.send(());
+    let _ = srv.await;
+}

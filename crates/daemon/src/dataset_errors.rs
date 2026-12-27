@@ -27,7 +27,7 @@ pub(crate) fn dataset_error_to_response(err: DatasetError) -> Response {
                 "error": "secret_detected",
                 "message": "Refused to persist content containing potential secrets",
                 "patterns": patterns,
-                "hint": "Remove secrets or set security.secret_guard = \"redact\" in config.toml",
+                "hint": "Remove secrets or set redact_mode = \"mask\" (or \"off\") in config.toml",
             })),
         )
             .into_response(),

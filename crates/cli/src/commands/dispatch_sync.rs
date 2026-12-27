@@ -186,12 +186,61 @@ async fn run_sync_init_git(
     Ok(())
 }
 
+fn resolve_opendal_fs_root(
+    cfg: &Config,
+    space_id: &str,
+    mount_name: &str,
+    provider: &str,
+    raw_root: String,
+) -> Result<String> {
+    if raw_root.trim().is_empty() {
+        return Ok(raw_root);
+    }
+    let eff = cfg.effective_for_space(space_id);
+    let mount_cfg = (!mount_name.trim().is_empty())
+        .then(|| eff.mounts.get(mount_name.trim()))
+        .flatten();
+    let effective_provider = if !provider.trim().is_empty() {
+        provider.trim()
+    } else {
+        mount_cfg.map(|m| m.backend.trim()).unwrap_or("")
+    };
+    let mount_has_root = mount_cfg.is_some_and(|m| !m.root.trim().is_empty());
+    if !effective_provider.eq_ignore_ascii_case("fs") || mount_has_root {
+        return Ok(raw_root);
+    }
+    let is_tilde = raw_root == "~" || raw_root.starts_with("~/") || raw_root.starts_with("~\\");
+    let expanded = kernel_core::space::expand_tilde(&raw_root);
+    if is_tilde && !expanded.is_absolute() {
+        anyhow::bail!(
+            "cannot expand leading '~' in --root '{}' because HOME is not set",
+            raw_root
+        );
+    }
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()?.join(expanded)
+    };
+    let utf8 = abs.to_str().ok_or_else(|| {
+        anyhow::anyhow!("resolved filesystem --root path is not valid UTF-8: {}", abs.display())
+    })?;
+    Ok(utf8.to_string())
+}
+
 async fn run_sync_init_opendal(
     ctx: &CliCtx,
     resolved_ns: &ResolvedSpace,
     args: SyncInitOpendalArgs,
 ) -> Result<()> {
     let mut cfg = Config::load_strict(&ctx.home)?;
+    let resolved_root = resolve_opendal_fs_root(
+        &cfg,
+        &resolved_ns.space,
+        &args.mount,
+        &args.provider,
+        args.root,
+    )?;
     let target_sync = target_sync_mut(&mut cfg, &resolved_ns.space);
     target_sync.enabled = true;
     target_sync.backend = "opendal".into();
@@ -201,7 +250,7 @@ async fn run_sync_init_opendal(
     target_sync.opendal.bucket = args.bucket;
     target_sync.opendal.region = args.region;
     target_sync.opendal.endpoint = args.endpoint;
-    target_sync.opendal.root = args.root;
+    target_sync.opendal.root = resolved_root;
     if let Some(kf) = args.key_file.filter(|s| !s.trim().is_empty()) {
         target_sync.key_file = kf;
     }

@@ -171,10 +171,15 @@ fn collect_allowed_bundle_paths(target_home: &Path, cfg: &Config) -> Result<Allo
 }
 
 fn relativize_under(base: &Path, raw: &mut String) -> bool {
-    if raw.trim().is_empty() || !Path::new(raw.as_str()).is_absolute() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let norm = normalize_slot_comparable_path(Path::new(raw.as_str()));
+    let expanded = kernel_core::space::expand_tilde(trimmed);
+    if !expanded.is_absolute() {
+        return false;
+    }
+    let norm = normalize_slot_comparable_path(&expanded);
     if let Ok(rel) = norm.strip_prefix(base) {
         if !rel.as_os_str().is_empty() {
             *raw = rel.to_string_lossy().to_string();
@@ -310,7 +315,9 @@ fn export_space_key_slots(
         let configured_kp = resolve_key_path(sp_mem_dir, &cfg.spaces[sp_id].sync.key_file);
         let norm_kp = normalize_slot_comparable_path(&configured_kp);
         let (slot, dest_norm) = if let Ok(rel) = norm_kp.strip_prefix(&norm_sp) {
-            if Path::new(&cfg.spaces[sp_id].sync.key_file).is_absolute() {
+            let expanded_key_file =
+                kernel_core::space::expand_tilde(cfg.spaces[sp_id].sync.key_file.trim());
+            if expanded_key_file.is_absolute() {
                 if let Some(sp_cfg) = cfg.spaces.get_mut(sp_id) {
                     sp_cfg.sync.key_file = rel.to_string_lossy().to_string();
                     cfg_changed = true;

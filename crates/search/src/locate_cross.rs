@@ -133,38 +133,38 @@ pub(crate) fn build_locate_hint(
         let total_other: usize = other_scope_matches.values().sum();
         let scope_list: Vec<String> = other_scope_matches.keys().cloned().collect();
         format!(
-            "0 memory hits in {}, but {} matching memory(ies) exist in other scope(s): {:?}. Pass scope='all' if you intentionally want cross-project results.",
+            "0 memory hits in {}, but {} matching memory(ies) exist in other scope(s): {:?}. Pass `--project-scope all` if you intentionally want cross-project results.",
             scope_filter.display_label(),
             total_other,
             scope_list
         )
     } else if hits.is_empty() && !related_evidence.is_empty() {
         format!(
-            "0 memory hits (0-doc terms in memories: {:?}), but found {} cross-entity match(es) in workstreams/refs/learnings below! Read any ref directly via workstream_manage(action='get_ref', slug=..., ref_name=...) or consider promoting durable findings via memory_upsert().",
+            "0 memory hits (0-doc terms in memories: {:?}), but found {} cross-entity match(es) in workstreams/refs/learnings below! Read any ref directly via `chaosfold ws get-ref <ref_id>` or consider promoting durable findings via `chaosfold memory upsert <key> --parent <router_key>`.",
             zero_terms,
             related_evidence.len()
         )
     } else if hits.is_empty() {
         if !zero_terms.is_empty() {
             format!(
-                "Zero hits. Terms with 0 matching docs: {:?}. Drop those terms, try aliases, or call memory_navigate() from init_set to reason through the Abstract Graph instead of guessing keywords.",
+                "Zero hits. Terms with 0 matching docs: {:?}. Drop those terms, try aliases, or run `chaosfold navigate` from init_set to reason through the Abstract Graph instead of guessing keywords.",
                 zero_terms
             )
         } else {
-            "Zero hits. Call memory_navigate() with empty start_ids to explore the top-level Abstract Graph, or if you solve a new problem capture it via capture_learning().".to_string()
+            "Zero hits. Run `chaosfold navigate` to explore the top-level Abstract Graph, or if you solve a new problem capture it via `chaosfold learning capture`.".to_string()
         }
     } else if fallback_used {
         format!(
-            "Strict AND matched 0 docs (0-doc terms: {:?}); returned relaxed OR matches. Use memory_navigate(start_ids=[...]) to explore neighboring nodes.",
+            "Strict AND matched 0 docs (0-doc terms: {:?}); returned relaxed OR matches. Run `chaosfold navigate <key>` to explore neighboring nodes.",
             zero_terms
         )
     } else if !related_evidence.is_empty() {
         format!(
-            "Matched {} memory hit(s) and {} cross-entity hit(s) in workstreams/refs/learnings. Use memory_get() or workstream_manage(action='get_ref') to drill down.",
+            "Matched {} memory hit(s) and {} cross-entity hit(s) in workstreams/refs/learnings. Run `chaosfold memory get <key>` or `chaosfold ws get-ref <ref_id>` to drill down.",
             hits.len(),
             related_evidence.len()
         )
     } else {
-        "Use memory_get(id_or_key) on confirmed hits or memory_navigate(start_ids=[...]) to traverse load_next neighbors.".to_string()
+        "Run `chaosfold memory get <key>` on confirmed hits or `chaosfold navigate <key>` to traverse load_next neighbors.".to_string()
     }
 }

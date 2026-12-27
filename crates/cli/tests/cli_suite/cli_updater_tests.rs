@@ -187,10 +187,10 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         resolve_target_triple("macos", "aarch64").unwrap(),
         "aarch64-apple-darwin"
     );
-    assert_eq!(
-        resolve_target_triple("macos", "x86_64").unwrap(),
-        "x86_64-apple-darwin"
-    );
+    assert!(resolve_target_triple("macos", "x86_64")
+        .unwrap_err()
+        .to_string()
+        .contains("Apple Silicon"));
     assert_eq!(
         resolve_target_triple("linux", "x86_64").unwrap(),
         "x86_64-unknown-linux-gnu"
@@ -473,7 +473,6 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         "built_at": "2026-01-26T12:00:00Z",
         "targets": {
             "aarch64-apple-darwin": target_entry,
-            "x86_64-apple-darwin": target_entry,
             "x86_64-unknown-linux-gnu": target_entry,
             "aarch64-unknown-linux-gnu": target_entry,
         }

@@ -1,13 +1,12 @@
 use kernel_cli::installer::{
-    install_antigravity_plugin, install_claude_global,
-    install_claude_project, install_codex_global,
+    install_antigravity_plugin, install_claude_global, install_claude_global_with,
+    install_claude_project, install_codex_global, install_codex_global_with,
     install_codex_project, install_cursor_global, install_cursor_global_with,
-    install_cursor_project,
-    uninstall_claude_project,
-    uninstall_cursor_global, write_codex_bundle, ProjectInstallOptions, ANTIGRAVITY_INSTALL_NOTICE,
+    install_cursor_project, uninstall_claude_global, uninstall_claude_project,
+    uninstall_codex_global, uninstall_cursor_global, write_codex_bundle, ProjectInstallOptions, ANTIGRAVITY_INSTALL_NOTICE,
     CODEX_DESKTOP_HOOKS_NOTICE,
 };
-use kernel_core::branding::{DOCTOR_SKILL_NAME, PLUGIN_NAME};
+use kernel_core::branding::{DOCTOR_SKILL_NAME, DREAM_SKILL_NAME, PLUGIN_NAME};
 use serde_json::Value;
 use std::fs;
 use std::process::Command;
@@ -749,4 +748,312 @@ trusted_hash = \"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
     assert!(stdout.contains("CLAUDE_CONFIG_DIR"));
     assert!(stdout.contains("CODEX_HOME"));
     assert!(stdout.contains("CURSOR_CONFIG_DIR"));
+}
+
+#[test]
+fn installer_safety_guards_preserve_third_party_hooks_markers_toml_and_skill_extras() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. hooks_json.rs: hard-match `chaosfold` binary + known hook subcommand; never strip third-party hooks
+    let claude_dir = tmp.path().join("claude-hooks-guard");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "Stop": [
+                    {
+                        "hooks": [
+                            { "type": "command", "command": "/usr/local/bin/other-tool hook claude stop" },
+                            { "type": "command", "command": "echo ' hook claude ' && custom-check" },
+                            { "type": "command", "command": "chaosfold hook claude stop && notify-custom" },
+                            { "type": "command", "command": "chaosfold hook claude stop --scope \"$CUSTOM_SCOPE\"" },
+                            { "type": "command", "command": "\"C:\\Program Files\\Chaosfold\\chaosfold.exe\" hook claude stop" },
+                            { "type": "command", "command": "'/tmp/my space/o'\\''neil/chaosfold' hook claude stop --scope project:old" }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    install_claude_global_with(Some(&claude_dir), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let settings_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let stop_cmds: Vec<&str> = settings_after["hooks"]["Stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    assert!(stop_cmds.contains(&"/usr/local/bin/other-tool hook claude stop"));
+    assert!(stop_cmds.contains(&"echo ' hook claude ' && custom-check"));
+    assert!(stop_cmds.contains(&"chaosfold hook claude stop && notify-custom"));
+    assert!(stop_cmds.contains(&"chaosfold hook claude stop --scope \"$CUSTOM_SCOPE\""));
+    assert!(stop_cmds.contains(&"/opt/homebrew/bin/chaosfold hook claude stop"));
+    assert!(
+        !stop_cmds.iter().any(|c| c.contains("chaosfold.exe")),
+        "double-quoted Windows chaosfold.exe hook must be recognized and replaced: {stop_cmds:?}"
+    );
+    assert!(
+        !stop_cmds.iter().any(|c| c.contains("project:old")),
+        "previous quoted Chaosfold hook must be replaced cleanly: {stop_cmds:?}"
+    );
+
+    // 2. uninstall_hosts.rs: remove only SKILL.md inside built-in skill dirs; preserve user extra files
+    let user_extra = claude_dir.join("skills").join(PLUGIN_NAME).join("my-custom-notes.md");
+    fs::write(&user_extra, "# User Notes\n").unwrap();
+    uninstall_claude_global(Some(&claude_dir)).unwrap();
+    assert!(user_extra.is_file(), "custom file inside built-in skill dir must survive uninstall");
+    assert!(
+        !claude_dir.join("skills").join(PLUGIN_NAME).join("SKILL.md").exists(),
+        "managed SKILL.md must be removed"
+    );
+    assert!(
+        !claude_dir.join("skills").join(DREAM_SKILL_NAME).exists(),
+        "empty built-in skill dir without extra files should be removed"
+    );
+    let settings_uninst: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    let rem_cmds: Vec<&str> = settings_uninst["hooks"]["Stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+        .filter_map(|h| h["command"].as_str())
+        .collect();
+    assert_eq!(
+        rem_cmds,
+        vec![
+            "/usr/local/bin/other-tool hook claude stop",
+            "echo ' hook claude ' && custom-check",
+            "chaosfold hook claude stop && notify-custom",
+            "chaosfold hook claude stop --scope \"$CUSTOM_SCOPE\"",
+        ]
+    );
+
+    // 3. file_ops.rs: orphan & duplicate markers fail closed; inline backtick/fenced examples are NOT treated as managed blocks
+    let bad_dir = tmp.path().join("bad-markers");
+    fs::create_dir_all(&bad_dir).unwrap();
+    for bad_md in [
+        format!("# Keep Me\n<!-- {}:start -->\nuser prose\n", PLUGIN_NAME),
+        format!("# Keep Me\n<!-- {}:end -->\nuser prose\n", PLUGIN_NAME),
+        format!("<!-- {0}:start -->\na\n<!-- {0}:start -->\nb\n<!-- {0}:end -->\n", PLUGIN_NAME),
+        format!("<!-- {0}:start -->\na\n<!-- {0}:end -->\n<!-- {0}:start -->\nb\n<!-- {0}:end -->\n", PLUGIN_NAME),
+    ] {
+        fs::write(bad_dir.join("CLAUDE.md"), &bad_md).unwrap();
+        let err = install_claude_global_with(Some(&bad_dir), None, Some("chaosfold")).unwrap_err();
+        assert!(err.to_string().contains("malformed"));
+        assert_eq!(fs::read_to_string(bad_dir.join("CLAUDE.md")).unwrap(), bad_md);
+        uninstall_claude_global(Some(&bad_dir)).unwrap();
+        assert_eq!(fs::read_to_string(bad_dir.join("CLAUDE.md")).unwrap(), bad_md);
+    }
+    // Inline prose citing markers in backticks, indented code blocks, and inline triple-backtick spans
+    // are NOT treated as managed blocks; unclosed fences fail closed.
+    let prose_dir = tmp.path().join("prose-markers");
+    fs::create_dir_all(&prose_dir).unwrap();
+    let prose_md = format!(
+        "The opening marker is `<!-- {0}:start -->`.\n\n    <!-- {0}:start -->\n\nPermanent user rules.\n\n    <!-- {0}:end -->\n\n```code``` inline span\nThe closing marker is `<!-- {0}:end -->`.\n",
+        PLUGIN_NAME
+    );
+    fs::write(prose_dir.join("CLAUDE.md"), &prose_md).unwrap();
+    install_claude_global_with(Some(&prose_dir), None, Some("chaosfold")).unwrap();
+    // Reinstall is idempotent (inline ```code``` span did NOT open an unclosed fence!)
+    install_claude_global_with(Some(&prose_dir), None, Some("chaosfold")).unwrap();
+    let after_prose_install = fs::read_to_string(prose_dir.join("CLAUDE.md")).unwrap();
+    assert!(after_prose_install.contains("Permanent user rules."));
+    assert_eq!(after_prose_install.matches("\n<!-- chaosfold:start -->\n").count(), 1);
+    uninstall_claude_global(Some(&prose_dir)).unwrap();
+    assert_eq!(fs::read_to_string(prose_dir.join("CLAUDE.md")).unwrap(), prose_md);
+
+    let unclosed_fence_md = "# Notes\n~~~sh\necho hi\n";
+    fs::write(prose_dir.join("CLAUDE.md"), unclosed_fence_md).unwrap();
+    assert!(install_claude_global_with(Some(&prose_dir), None, Some("chaosfold")).is_err());
+    assert_eq!(fs::read_to_string(prose_dir.join("CLAUDE.md")).unwrap(), unclosed_fence_md);
+
+    // 4. codex_toml.rs: quoted `#` table headers AND multiline strings containing `[mcp_servers.chaosfold]` / `[features]` survive install & uninstall
+    let codex_hash = tmp.path().join("codex-hash-header");
+    fs::create_dir_all(&codex_hash).unwrap();
+    let hash_toml = "\
+model = \"gpt-5\"
+developer_instructions = \"\"\"
+Example snippet:
+[mcp_servers.chaosfold]
+command = \"example\"
+[features]
+hooks = false
+\"\"\"
+
+[mcp_servers.chaosfold]
+command = \"chaosfold\"
+args = [\"mcp\"]
+
+[projects.\"/work/C#-lab\"]
+trust_level = \"trusted\"
+";
+    fs::write(codex_hash.join("config.toml"), hash_toml).unwrap();
+    install_codex_global_with(Some(&codex_hash), None, Some("/opt/homebrew/bin/chaosfold"))
+        .unwrap();
+    let after_toml: toml::Value =
+        toml::from_str(&fs::read_to_string(codex_hash.join("config.toml")).unwrap()).unwrap();
+    assert!(after_toml.get("mcp_servers").is_none());
+    assert_eq!(
+        after_toml["projects"]["/work/C#-lab"]["trust_level"].as_str(),
+        Some("trusted"),
+        "table with `#` inside quoted key must survive legacy MCP cleanup"
+    );
+    assert!(after_toml["developer_instructions"]
+        .as_str()
+        .unwrap()
+        .contains("[mcp_servers.chaosfold]"));
+    assert!(after_toml["developer_instructions"]
+        .as_str()
+        .unwrap()
+        .contains("hooks = false"));
+    assert_eq!(after_toml["features"]["hooks"].as_bool(), Some(true));
+    uninstall_codex_global(Some(&codex_hash)).unwrap();
+    let after_uninst_toml: toml::Value =
+        toml::from_str(&fs::read_to_string(codex_hash.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(after_uninst_toml["model"].as_str(), Some("gpt-5"));
+    assert!(after_uninst_toml["developer_instructions"]
+        .as_str()
+        .unwrap()
+        .contains("[mcp_servers.chaosfold]"));
+
+    // 5. dispatch_install.rs: reject global-only --cursor-ssh-probe with --project
+    let cf_home = tmp.path().join("cf-home-probe-reject");
+    let proj_dir = tmp.path().join("proj-probe-reject");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chaosfold"))
+        .args([
+            "--home",
+            cf_home.to_str().unwrap(),
+            "install",
+            "--cursor",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "--cursor-ssh-probe=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--cursor-ssh-probe + --project must fail");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--cursor-ssh-probe"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !cf_home.join("config.toml").exists(),
+        "rejected flags must not mutate global config.toml"
+    );
+
+    // 6. Codex TOML 1.0 4/5-quote multiline closers, quoted keys, and full-AST preservation
+    let codex_ml = tmp.path().join("codex-multiline-quotes");
+    fs::create_dir_all(&codex_ml).unwrap();
+    let ml_toml = r####"model = "o3"
+examples = ["""say "hi"""", """trailing """""] # comment with " and """
+
+[mcp_servers."chaosfold"]
+command = "chaosfold"
+args = ["""say "hi"""", """arg"""]
+
+[projects."/repo"]
+trust_level = "trusted"
+
+[features]
+"hooks" = false
+other_flag = true
+"####;
+    fs::write(codex_ml.join("config.toml"), ml_toml).unwrap();
+    install_codex_global_with(Some(&codex_ml), None, Some("/opt/homebrew/bin/chaosfold")).unwrap();
+    let after_ml: toml::Value =
+        toml::from_str(&fs::read_to_string(codex_ml.join("config.toml")).unwrap()).unwrap();
+    assert!(after_ml.get("mcp_servers").is_none());
+    assert_eq!(after_ml["model"].as_str(), Some("o3"));
+    assert_eq!(after_ml["projects"]["/repo"]["trust_level"].as_str(), Some("trusted"));
+    assert_eq!(after_ml["features"]["hooks"].as_bool(), Some(true));
+    assert_eq!(after_ml["features"]["other_flag"].as_bool(), Some(true));
+    uninstall_codex_global(Some(&codex_ml)).unwrap();
+    let after_ml_uninst: toml::Value =
+        toml::from_str(&fs::read_to_string(codex_ml.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(after_ml_uninst["projects"]["/repo"]["trust_level"].as_str(), Some("trusted"));
+    assert_eq!(after_ml_uninst["features"]["other_flag"].as_bool(), Some(true));
+
+    // Single-key `[features]\nhooks = false` (and quoted `"hooks" = false`) + nested array lines
+    // must survive install -> uninstall cleanly without tripping empty-table AST preservation.
+    for single_key_toml in [
+        "model = \"o3\"\nmatrix = [\n[\"a\", \"b\"],\n]\n\n[features]\nhooks = false\n",
+        "[features]\n\"hooks\" = false\n",
+    ] {
+        let codex_sk = tmp.path().join(format!(
+            "codex-single-key-{}",
+            single_key_toml.len()
+        ));
+        fs::create_dir_all(&codex_sk).unwrap();
+        fs::write(codex_sk.join("config.toml"), single_key_toml).unwrap();
+        install_codex_global_with(Some(&codex_sk), None, Some("/opt/homebrew/bin/chaosfold"))
+            .unwrap();
+        let installed_sk: toml::Value =
+            toml::from_str(&fs::read_to_string(codex_sk.join("config.toml")).unwrap()).unwrap();
+        assert_eq!(installed_sk["features"]["hooks"].as_bool(), Some(true));
+        uninstall_codex_global(Some(&codex_sk)).unwrap();
+    }
+
+    // 7. file_ops.rs: CommonMark nested list/blockquote/tab fences must NOT invert fence parity
+    let list_fence_dir = tmp.path().join("list-fences");
+    fs::create_dir_all(&list_fence_dir).unwrap();
+    let list_fence_md = format!(
+        "- > note\n\n    ~~~sh\n    echo one\n  ~~~\n\n1. Outer\n   - Nested\n\n   ```sh\n   echo outer\n    ```\n\n10. > ~~~sh\n    > echo deep\n    > ~~~\n\n>\t~~~md\n> echo tab-bq\n> ~~~\n\n-\t~~~sh\n\techo tab-list\n\t~~~\n\n- list item\n>\n\n    ~~~sh\n    echo indented-code-not-a-fence\n\n~~~\n<!-- {0}:start -->\nKeep this example\n<!-- {0}:end -->\n~~~\n\n- ~~~sh\n  echo two\n  ~~~\n",
+        PLUGIN_NAME
+    );
+    fs::write(list_fence_dir.join("CLAUDE.md"), &list_fence_md).unwrap();
+    install_claude_global_with(Some(&list_fence_dir), None, Some("chaosfold")).unwrap();
+    // Reinstall must also be idempotent and preserve the fenced example!
+    install_claude_global_with(Some(&list_fence_dir), None, Some("chaosfold")).unwrap();
+    let after_list_inst = fs::read_to_string(list_fence_dir.join("CLAUDE.md")).unwrap();
+    assert!(
+        after_list_inst.contains("Keep this example"),
+        "example markers inside fenced block surrounded by nested container fences must survive install"
+    );
+    uninstall_claude_global(Some(&list_fence_dir)).unwrap();
+    assert_eq!(
+        fs::read_to_string(list_fence_dir.join("CLAUDE.md")).unwrap(),
+        list_fence_md,
+        "uninstall must restore original container-fenced document byte-for-byte"
+    );
+
+    // 8. hooks_json.rs: fail closed on non-object `hooks` or non-array event; preserve unrelated empty event arrays
+    let bad_hooks_dir = tmp.path().join("bad-hooks-shape");
+    fs::create_dir_all(&bad_hooks_dir).unwrap();
+    let non_obj = "{\"hooks\": \"custom-string\"}";
+    fs::write(bad_hooks_dir.join("settings.json"), non_obj).unwrap();
+    assert!(install_claude_global_with(Some(&bad_hooks_dir), None, Some("chaosfold")).is_err());
+    assert_eq!(fs::read_to_string(bad_hooks_dir.join("settings.json")).unwrap(), non_obj);
+
+    let non_arr = "{\"hooks\": {\"Stop\": {\"not\": \"an-array\"}}}";
+    fs::write(bad_hooks_dir.join("settings.json"), non_arr).unwrap();
+    assert!(install_claude_global_with(Some(&bad_hooks_dir), None, Some("chaosfold")).is_err());
+    assert_eq!(fs::read_to_string(bad_hooks_dir.join("settings.json")).unwrap(), non_arr);
+
+    let keep_empty = serde_json::json!({
+        "hooks": {
+            "CustomEmptyEvent": [],
+            "Stop": [{"hooks": [{"type": "command", "command": "chaosfold hook claude stop"}]}]
+        }
+    });
+    fs::write(
+        bad_hooks_dir.join("settings.json"),
+        serde_json::to_string_pretty(&keep_empty).unwrap(),
+    )
+    .unwrap();
+    uninstall_claude_global(Some(&bad_hooks_dir)).unwrap();
+    let after_empty: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bad_hooks_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(after_empty["hooks"]["CustomEmptyEvent"], serde_json::json!([]));
+    assert!(after_empty["hooks"].get("Stop").is_none());
 }

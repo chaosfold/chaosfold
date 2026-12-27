@@ -603,8 +603,11 @@ impl SpaceRegistry {
             }
         }
         let layout = StoreLayout::for_space(&self.global_home, paths);
-        let store = Store::open_with_layout(layout)
+        let mut store = Store::open_with_layout(layout)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(lock) = self.default_slot.store.shared_instance_lock() {
+            store = store.with_shared_instance_lock(lock);
+        }
         let slot = SpaceSlot::from_store(Arc::new(store));
         slots.insert(target_id, slot.clone());
         Ok(slot)

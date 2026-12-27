@@ -419,7 +419,7 @@ pub(super) async fn asset_action_access(state: &AppState, req: AssetManageBody) 
             asset.uri, asset.uri, asset.uri
         )
     } else {
-        "Review linked_memories for data conventions/pitfalls. Original local/remote files remain untouched in place; persist derived tables/SQL views via query_or_recipe().".to_string()
+        "Review linked_memories for data conventions/pitfalls. Original local/remote files remain untouched in place; persist derived tables via `chaosfold data put` or SQL views via `chaosfold view put`.".to_string()
     };
     Json(json!({
         "asset": asset,

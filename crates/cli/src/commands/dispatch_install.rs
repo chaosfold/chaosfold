@@ -78,6 +78,12 @@ fn run_install(ctx: &CliCtx, args: InstallArgs) -> Result<()> {
     let mut results = Map::new();
     let mut summary_entries = Vec::new();
     let all = !args.claude && !args.codex && !args.antigravity && !args.cursor;
+    if args.project.is_some() && args.cursor_ssh_probe.is_some() {
+        anyhow::bail!(
+            "--cursor-ssh-probe updates global Chaosfold config.toml (under {}) and cannot be combined with --project",
+            ctx.home.display()
+        );
+    }
     if let Some(probe_enabled) = args.cursor_ssh_probe {
         let mut cfg = Config::load_strict(&ctx.home)?;
         cfg.transcripts.cursor_ssh_probe = probe_enabled;

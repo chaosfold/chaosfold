@@ -338,6 +338,119 @@ async fn shutdown_releases_store_writer_lock_before_instance_lock() {
     }
 }
 
+#[test]
+fn shared_instance_lock_stays_held_until_last_store_releases_writer_lock() {
+    use fs2::FileExt;
+    use std::fs::OpenOptions;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let lock_path = run_dir.join("daemon.instance.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.try_lock_exclusive().unwrap();
+    let shared_lock = Arc::new(kernel_store::InstanceLockGuard::new(lock_file));
+
+    // Attach shared lock to default Store AND a secondary space Store via SpaceRegistry.
+    let space_mem = home.join("spaces").join("work");
+    let space_data = home.join("spaces").join("work");
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[spaces.work]\nmemory_dir = \"{}\"\ndata_dir = \"{}\"\n",
+            space_mem.display(),
+            space_data.display()
+        ),
+    )
+    .unwrap();
+    let default_store = Arc::new(
+        kernel_store::Store::open(home)
+            .unwrap()
+            .with_shared_instance_lock(Arc::clone(&shared_lock)),
+    );
+    let app = kernel_daemon::state::AppState::new(Arc::clone(&default_store), 0).unwrap();
+    let work_slot = app.registry.resolve(Some("work"), None).unwrap();
+    let dangling_default_clone = Arc::clone(&default_store);
+    let dangling_work_clone = Arc::clone(&work_slot.store);
+
+    // Simulate run_daemon_inner dropping state, store, and its own instance_lock while an axum
+    // connection task still holds an Arc<Store> clone for default and work spaces.
+    drop(work_slot);
+    drop(app);
+    drop(default_store);
+    drop(shared_lock);
+
+    assert!(
+        kernel_uds::is_daemon_running(home),
+        "daemon.instance.lock must remain locked while any Arc<Store> still holds store.writer.lock"
+    );
+    assert!(kernel_store::Store::open(home).is_err());
+
+    drop(dangling_default_clone);
+    assert!(
+        kernel_uds::is_daemon_running(home),
+        "daemon.instance.lock must remain locked while secondary space Store is still alive"
+    );
+
+    drop(dangling_work_clone);
+    assert!(
+        !kernel_uds::is_daemon_running(home),
+        "daemon.instance.lock must unlock once the last Store has dropped"
+    );
+    // Both default and secondary space store.writer.lock MUST already be free immediately.
+    let _ = kernel_store::Store::open(home).expect("default store writer lock must be free");
+    let _ = kernel_store::Store::open(&space_mem).expect("work store writer lock must be free");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborting_daemon_future_releases_instance_and_writer_locks_in_live_runtime() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let (_tx, rx) = oneshot::channel::<()>();
+    let home_srv = home.clone();
+    let handle = tokio::spawn(async move {
+        run_daemon_with_shutdown(&home_srv, Some(0), None, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    let client = UdsClient::new(&home);
+    for _ in 0..200 {
+        if client.healthz().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(client.healthz().await);
+
+    // Hard-cancel the daemon task while the Tokio runtime stays alive.
+    handle.abort();
+    let _ = handle.await;
+
+    // Background tasks must unwind via DaemonCancelGuard so both locks release promptly.
+    for _ in 0..100 {
+        if !kernel_uds::is_daemon_running(&home) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !kernel_uds::is_daemon_running(&home),
+        "daemon.instance.lock must release after daemon future cancellation"
+    );
+    let reopened = kernel_store::Store::open(&home)
+        .expect("Store::open must succeed after daemon future cancellation");
+    drop(reopened);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_drains_in_flight_background_transcript_ingest_before_releasing_instance_lock() {
     let dir = tempdir().unwrap();
