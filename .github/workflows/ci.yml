@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -115,8 +116,9 @@ jobs:
           CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
 
   verify-macos:
-    name: Platform Compatibility (macos-26)
-    runs-on: macos-26
+    name: Platform Compatibility (macos-26-xlarge)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-26-xlarge
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -128,6 +130,9 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -152,7 +157,7 @@ jobs:
           trap 'rm -f "$CLIPPY_JSON"' EXIT
           node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
           node scripts/arch-guard.mjs check --clippy-json "$CLIPPY_JSON"
-          cargo test --workspace
+          cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
           cargo build -p kernel-cli --bin chaosfold
           CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
 

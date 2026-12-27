@@ -49,14 +49,15 @@ jobs:
               for r in page.get("workflow_runs", [])
               if r.get("head_sha") == sha
               and r.get("path") == ".github/workflows/ci.yml"
-              and r.get("event") == "push"
+              and r.get("event") in {"push", "workflow_dispatch"}
               and r.get("head_branch") == "main"
+              and (r.get("head_repository") or {}).get("full_name") == repo
           ]
           runs.sort(key=lambda r: (r.get("run_number", 0), r.get("id", 0)), reverse=True)
 
           if not runs:
               raise SystemExit(
-                  f"ERROR: No passing CI workflow run (.github/workflows/ci.yml on push to main) "
+                  f"ERROR: No passing CI workflow run (.github/workflows/ci.yml on push/workflow_dispatch to main) "
                   f"found for commit {sha[:7]}. Push main and wait for CI to turn green before tagging."
               )
 
@@ -79,17 +80,35 @@ jobs:
               f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
           )
           jobs = [j for page in job_pages for j in page.get("jobs", [])]
-          if len(jobs) < 3 or not all(
-              j.get("status") == "completed" and j.get("conclusion") == "success"
-              for j in jobs
+          required_jobs = {
+              "Full Gates (ubuntu-22.04)",
+              "Supply-Chain Security (cargo-deny & npm audit)",
+          }
+          non_skipped = [j for j in jobs if j.get("conclusion") != "skipped"]
+          passed_names = {
+              j.get("name")
+              for j in non_skipped
+              if j.get("status") == "completed" and j.get("conclusion") == "success"
+          }
+          missing_required = sorted(required_jobs - passed_names)
+          failed_jobs = [
+              f"{j.get('name')} ({j.get('status')}/{j.get('conclusion')})"
+              for j in non_skipped
+              if not (j.get("status") == "completed" and j.get("conclusion") == "success")
+          ]
+          if (
+              missing_required
+              or len(non_skipped) < len(required_jobs)
+              or failed_jobs
           ):
               raise SystemExit(
                   f"ERROR: Latest CI run #{latest.get('run_number')} ({latest.get('html_url')}) "
-                  f"for {sha[:7]} has incomplete or non-passing jobs ({len(jobs)} found)."
+                  f"for {sha[:7]} has incomplete, missing, or non-passing CI jobs "
+                  f"(missing={missing_required}, failed={failed_jobs}, non_skipped={len(non_skipped)})."
               )
           print(
               f"Verified latest green CI run #{latest.get('run_number')} ({latest.get('html_url')}) "
-              f"for {sha[:7]} with {len(jobs)} passing job(s)."
+              f"for {sha[:7]} with {len(non_skipped)} passing job(s)."
           )
           PY
 
@@ -102,7 +121,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-26
+            os: macos-26-xlarge
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu

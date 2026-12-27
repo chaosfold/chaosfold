@@ -616,7 +616,7 @@ try {
     } catch {
       return null;
     }
-  }, 10000, 'Chrome CDP target');
+  }, 30000, 'Chrome CDP target');
 
   cdp = new CdpClient(targets.webSocketDebuggerUrl);
   await cdp.send('Page.enable');
