@@ -72,7 +72,7 @@ jobs:
           KERNEL_REQUIRE_EMBEDDED_UI=1 \
             RUSTFLAGS="-C instrument-coverage" \
             LLVM_PROFILE_FILE="$COV_PROF_DIR/run-%p-%m.profraw" \
-            cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
+            cargo nextest run --workspace --fail-fast --color never --show-progress none --no-input-handler
           python3 - "$COV_PROF_DIR/build.jsonl" "$COV_PROF_DIR/objects.txt" <<'PY'
           import json, os, sys
           seen, objs = set(), []
@@ -114,6 +114,7 @@ jobs:
 
   verify-macos:
     name: Platform Compatibility (macos-26-xlarge)
+    needs: [verify-linux, supply-chain]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: macos-26-xlarge
     steps:
@@ -153,7 +154,7 @@ jobs:
           trap 'rm -f "$CLIPPY_JSON"' EXIT
           node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
           node scripts/arch-guard.mjs check --check-map --clippy-json "$CLIPPY_JSON"
-          cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
+          cargo nextest run --workspace --fail-fast --color never --show-progress none --no-input-handler
           cargo build -p kernel-cli --bin chaosfold
           CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
 

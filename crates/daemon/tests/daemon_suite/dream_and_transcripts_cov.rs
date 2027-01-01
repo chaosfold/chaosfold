@@ -409,7 +409,12 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
     )
     .await;
     assert_eq!(c_stop, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    for _ in 0..150 {
+        if store.get_transcript_session("ses_hook_bg").unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(store.get_transcript_session("ses_hook_bg").unwrap().is_some());
 
     // Stop again on same unchanged file -> bg ingest skips (no new bytes) + explicit non-existent file path
@@ -461,7 +466,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
         ),
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
     // Dream manage via HTTP: status, prepare (with tiny max_chars triggering truncation!), conflict 409,
     // force prepare, read_transcript, search_transcripts, abort, prepare again, complete!

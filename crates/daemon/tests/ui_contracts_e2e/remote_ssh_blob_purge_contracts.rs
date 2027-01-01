@@ -360,7 +360,16 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
     }
     assert!(single_state.registry.verified_route_space_for_session("cur-empty-nopath").is_none());
     assert!(single_state.registry.verified_route_space_for_session("cur-ssh-corp-1").is_none());
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    for _ in 0..150 {
+        if !single_store
+            .read_transcript_turns("cur-local-pub", 0, 10)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(single_store.read_transcript_turns("cur-local-pub", 0, 10).unwrap().len() >= 1);
     assert!(single_store.read_transcript_turns("cur-ssh-corp-1", 0, 10).unwrap().is_empty());
     assert!(single_store.read_transcript_turns("cur-ws-fallback", 0, 10).unwrap().is_empty());
@@ -538,8 +547,19 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
         &[("X-Kernel-Space", "corp-work")],
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     let corp_state = default_state.registry.resolve(Some("corp-work"), None).unwrap();
+    for _ in 0..150 {
+        if corp_state
+            .store
+            .read_transcript_turns("cur-ssh-corp-1", 0, 10)
+            .unwrap()
+            .len()
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(corp_state.store.read_transcript_turns("cur-ssh-corp-1", 0, 10).unwrap().len(), 2);
 
     // Passing `ssh_negative_ttl_ms: 0` expires the negative host cooldown and allows `offline.corp.example` to retry!
