@@ -2,8 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { InboxEvalsView } from './InboxEvalsView';
 import { api } from '../lib/api';
-import { setActiveSpace } from '../lib/api/client';
-import { makeLearning, makeProposal } from '../test/appMemory/inboxFixtures';
+import * as clipboard from '../lib/clipboard';
+import { makeLearning, makeProposal, makeTrace } from '../test/appMemory/inboxFixtures';
 
 describe('InboxEvalsView Learning Inbox', () => {
   beforeEach(() => {
@@ -81,21 +81,23 @@ describe('InboxEvalsView Learning Inbox', () => {
     const l1Card = screen
       .getByText('Use MetricsApi as primary source for EU spans')
       .closest('.rounded-2xl')!;
-    fireEvent.click(within(l1Card as HTMLElement).getByRole('button', { name: /Curated/ }));
-    await waitFor(() => {
-      expect(updateStatusSpy).toHaveBeenCalledWith('learn_1', 'curated', []);
-    });
+    expect(within(l1Card as HTMLElement).queryByRole('button', { name: /Curated/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^curated/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^new/i })).not.toBeInTheDocument();
 
-    const l1Buttons = within(l1Card as HTMLElement).getAllByRole('button');
-    fireEvent.click(l1Buttons[l1Buttons.length - 1]);
+    fireEvent.click(within(l1Card as HTMLElement).getByRole('button', { name: 'Archive DL-20260116-001' }));
     await waitFor(() => {
       expect(updateStatusSpy).toHaveBeenCalledWith('learn_1', 'archived', []);
     });
+    // Legacy curated pill appears read-only once status_counts.curated > 0, while new (0) stays hidden
+    expect(screen.getByRole('button', { name: /^curated \(15\)$/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^new/i })).not.toBeInTheDocument();
 
     const l2Card = screen.getByText('learn_2').closest('.rounded-2xl')!;
     expect(within(l2Card as HTMLElement).queryByRole('button', { name: /Curated/ })).not.toBeInTheDocument();
     const l4Card = screen.getByText('Archived learning item').closest('.rounded-2xl')!;
-    expect(within(l4Card as HTMLElement).getAllByRole('button')).toHaveLength(3);
+    expect(within(l4Card as HTMLElement).queryByRole('button', { name: /^Archive / })).not.toBeInTheDocument();
+    expect(within(l4Card as HTMLElement).getAllByRole('button')).toHaveLength(2);
 
     fireEvent.change(screen.getByPlaceholderText(/Search daily learnings/), {
       target: { value: 'metricsapi' },
@@ -142,7 +144,7 @@ describe('InboxEvalsView Learning Inbox', () => {
     });
   });
 
-  it('handles Promote Learning modal prefill fallbacks, editing, guard, submission, and close controls', async () => {
+  it('renders Agent-First /chaosfold-dream guidance, Copy for Agent prompt, clipboard error alert, and omits Promote to Memory', async () => {
     const itemA = makeLearning({
       id: 'l_a',
       external_dl_id: 'DL-A',
@@ -153,176 +155,128 @@ describe('InboxEvalsView Learning Inbox', () => {
     });
     const itemB = makeLearning({
       id: 'l_b',
-      external_dl_id: 'DL-B',
-      suggested_targets: [],
-      pattern_key: 'pat.from.key',
-      source_slug: 'slug-b',
-      summary: '',
-      details: '',
-      why_reusable: 'Why B only',
-    });
-    const itemC = makeLearning({
-      id: 'l_c',
       external_dl_id: null,
       suggested_targets: [],
-      pattern_key: '',
-      source_slug: 'slug-c',
       summary: '',
-      details: '',
-      why_reusable: '',
-    });
-    const itemD = makeLearning({
-      id: 'l_d',
-      external_dl_id: 'DL-D',
-      suggested_targets: [],
-      pattern_key: '',
-      source_slug: '',
-      summary: 'Summary D',
-      details: '',
-      why_reusable: '',
     });
 
     vi.spyOn(api, 'listLearnings').mockResolvedValue({
-      learnings: [itemA, itemB, itemC, itemD],
-      total: 4,
-      status_counts: { inbox: 4 },
+      learnings: [itemA, itemB],
+      total: 2,
+      status_counts: { inbox: 2 },
     });
+    vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 0 });
+    const copySpy = vi
+      .spyOn(clipboard, 'copyTextWithFallback')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
 
-    type UpsertRes = Awaited<ReturnType<typeof api.upsertMemory>>;
-    let resolveUpsert!: (val: UpsertRes) => void;
-    const upsertSpy = vi.spyOn(api, 'upsertMemory').mockImplementationOnce(
-      () =>
-        new Promise<UpsertRes>((res) => {
-          resolveUpsert = res;
-        })
-    );
-    const statusSpy = vi.spyOn(api, 'updateLearningStatus').mockResolvedValue({ ok: true });
-
-    render(<InboxEvalsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    const { rerender } = render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
     await waitFor(() => {
       expect(screen.getByText('Summary A')).toBeInTheDocument();
     });
 
-    const promoteBtns = screen.getAllByRole('button', { name: /Promote to Memory/ });
+    expect(screen.queryByRole('button', { name: /Promote to Memory/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Curated/ })).not.toBeInTheDocument();
+    expect(screen.getByText('Consolidate inbox learnings with your coding agent')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Claude Code, Codex, Cursor, Antigravity, or any connected agent/i)
+    ).toBeInTheDocument();
 
-    fireEvent.click(promoteBtns[0]);
-    expect(screen.getByText('Promote Learning into Memory Graph')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByText('Promote Learning into Memory Graph'));
-    expect(screen.getByText('Promote Learning into Memory Graph')).toBeInTheDocument();
-
-    const modal = screen
-      .getByText('Promote Learning into Memory Graph')
-      .closest('.rounded-2xl') as HTMLElement;
-    const inputs = modal.querySelectorAll('input');
-    const textareas = modal.querySelectorAll('textarea');
-    expect(inputs[0].value).toBe('mem.from.target');
-    expect(inputs[1].value).toBe('Summary A');
-    expect(textareas[0].value).toBe('Summary A');
-    expect(textareas[1].value).toContain('## Summary\nSummary A');
-    expect(textareas[1].value).toContain('## Details\nDetails A');
-    expect(textareas[1].value).toContain('## Why Reusable\nWhy A');
-
-    fireEvent.change(inputs[0], { target: { value: '   ' } });
-    fireEvent.click(screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ }));
-    expect(upsertSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(inputs[0], { target: { value: '  mem.custom.key  ' } });
-    fireEvent.change(inputs[1], { target: { value: '  Custom Title  ' } });
-    fireEvent.change(textareas[0], { target: { value: '  Custom Desc  ' } });
-    fireEvent.change(textareas[1], { target: { value: '  Custom Body  ' } });
-    fireEvent.click(screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ }));
-
-    expect(screen.getByRole('button', { name: 'Promoting…' })).toBeDisabled();
-    resolveUpsert({} as UpsertRes);
-
+    fireEvent.click(screen.getByRole('button', { name: /Copy \/chaosfold-dream/ }));
     await waitFor(() => {
-      expect(screen.queryByText('Promote Learning into Memory Graph')).not.toBeInTheDocument();
+      expect(copySpy).toHaveBeenCalledWith('/chaosfold-dream');
+      expect(screen.getByRole('button', { name: /Copied \/chaosfold-dream/ })).toBeInTheDocument();
     });
-    expect(upsertSpy).toHaveBeenCalledWith(
-      'mem.custom.key',
-      {
-        title: 'Custom Title',
-        description: 'Custom Desc',
-        body: 'Custom Body',
-        source_learning_ids: ['DL-A'],
-        promote_learning_ids: ['l_a'],
-      },
-      'default'
-    );
-    expect(statusSpy).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getAllByRole('button', { name: /Promote to Memory/ })[1]);
-    const modalB = screen
-      .getByText('Promote Learning into Memory Graph')
-      .closest('.rounded-2xl') as HTMLElement;
-    expect(modalB.querySelectorAll('input')[0].value).toBe('pat.from.key');
-    expect(modalB.querySelectorAll('input')[1].value).toBe('DL-B');
-    expect(modalB.querySelectorAll('textarea')[0].value).toBe('Why B only');
-    expect(modalB.querySelectorAll('textarea')[1].value).toBe('## Why Reusable\nWhy B only');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByText('Promote Learning into Memory Graph')).not.toBeInTheDocument();
-
-    upsertSpy.mockResolvedValueOnce({} as Awaited<ReturnType<typeof api.upsertMemory>>);
-    fireEvent.click(screen.getAllByRole('button', { name: /Promote to Memory/ })[2]);
-    const modalC = screen
-      .getByText('Promote Learning into Memory Graph')
-      .closest('.rounded-2xl') as HTMLElement;
-    expect(modalC.querySelectorAll('input')[0].value).toBe('workspace.slug-c');
-    expect(modalC.querySelectorAll('input')[1].value).toBe('Promoted Learning');
-    fireEvent.click(screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ }));
-
+    fireEvent.click(screen.getByRole('button', { name: 'Copy prompt for DL-A' }));
     await waitFor(() => {
-      expect(upsertSpy).toHaveBeenLastCalledWith(
-        'workspace.slug-c',
-        {
-          title: 'Promoted Learning',
-          description: '',
-          body: '',
-          source_learning_ids: ['l_c'],
-          promote_learning_ids: ['l_c'],
-        },
-        'default'
+      expect(copySpy).toHaveBeenLastCalledWith(
+        'Review Chaosfold learning DL-A: "Summary A" (suggested targets: mem.from.target) and distill it into the right Memory Graph node or run /chaosfold-dream.'
+      );
+      expect(screen.getByRole('button', { name: 'Copy prompt for DL-A' })).toHaveTextContent('Copied');
+    });
+
+    // scopeGen reset clears visible copied state immediately
+    rerender(<InboxEvalsView refreshTick={1} scopeGen={1} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Copy \/chaosfold-dream/ })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Copy prompt for DL-A' })).toHaveTextContent(
+        'Copy for Agent'
       );
     });
 
-    // P1-07 race test: switching Space mid-promote sends ONLY ONE atomic request bound to originSpace
-    // and never leaks a second request or UI reload into the newly active space.
-    let resolveRace!: (val: UpsertRes) => void;
-    upsertSpy.mockImplementationOnce(
-      () =>
-        new Promise<UpsertRes>((res) => {
-          resolveRace = res;
-        })
-    );
-    fireEvent.click(screen.getAllByRole('button', { name: /Promote to Memory/ })[3]);
-    fireEvent.click(screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ }));
-    setActiveSpace('space-b');
-    resolveRace({} as UpsertRes);
-    await new Promise((r) => setTimeout(r, 0));
-    expect(statusSpy).not.toHaveBeenCalled();
-    expect(upsertSpy).toHaveBeenLastCalledWith(
-      'workspace.promoted',
-      expect.objectContaining({ promote_learning_ids: ['l_d'] }),
-      'default'
-    );
-    setActiveSpace('default');
+    // Clipboard failure surfaces accessible role="alert" with Dismiss
+    fireEvent.click(screen.getByRole('button', { name: 'Copy prompt for l_b' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not copy prompt for l_b to clipboard/);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 
-    fireEvent.click(screen.getAllByRole('button', { name: /Promote to Memory/ })[3]);
-    const modalD = screen
-      .getByText('Promote Learning into Memory Graph')
-      .closest('.rounded-2xl') as HTMLElement;
-    expect(modalD.querySelectorAll('input')[0].value).toBe('workspace.promoted');
+  it('retains selected legacy new/curated filter pill after archiving its last item and hides it once switching to all', async () => {
+    for (const legacyStatus of ['new', 'curated'] as const) {
+      vi.restoreAllMocks();
+      let items = [
+        makeLearning({
+          id: `lrn_${legacyStatus}_only`,
+          external_dl_id: `DL-${legacyStatus.toUpperCase()}-1`,
+          summary: `Legacy ${legacyStatus} learning`,
+          status: legacyStatus,
+        }),
+      ];
+      vi.spyOn(api, 'listLearnings').mockImplementation(async (params) => {
+        const status = params?.status ?? 'all';
+        const counts: Record<string, number> = {};
+        for (const item of items) {
+          counts[item.status] = (counts[item.status] ?? 0) + 1;
+        }
+        const filtered = status === 'all' ? items : items.filter((item) => item.status === status);
+        return {
+          learnings: filtered,
+          total: filtered.length,
+          status_counts: counts,
+        };
+      });
+      vi.spyOn(api, 'updateLearningStatus').mockImplementation(async (id, nextStatus) => {
+        items = items.map((item) => (item.id === id ? { ...item, status: nextStatus } : item));
+        return { ok: true };
+      });
+      vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 0 });
 
-    const headerRow = screen.getByText('Promote Learning into Memory Graph').parentElement!;
-    fireEvent.click(within(headerRow).getByRole('button'));
-    expect(screen.queryByText('Promote Learning into Memory Graph')).not.toBeInTheDocument();
+      const { unmount } = render(<InboxEvalsView refreshTick={0} onOpenMemory={vi.fn()} />);
 
-    fireEvent.click(screen.getAllByRole('button', { name: /Promote to Memory/ })[3]);
-    const backdrop = screen.getByText('Promote Learning into Memory Graph').closest('.fixed')!;
-    fireEvent.click(backdrop);
-    expect(screen.queryByText('Promote Learning into Memory Graph')).not.toBeInTheDocument();
+      const legacyPillRegex = new RegExp(`^${legacyStatus} \\(1\\)$`, 'i');
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: legacyPillRegex })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: legacyPillRegex }));
+      await waitFor(() => {
+        expect(screen.getByText(`Legacy ${legacyStatus} learning`)).toBeInTheDocument();
+      });
+
+      fireEvent.click(
+        screen.getByRole('button', { name: `Archive DL-${legacyStatus.toUpperCase()}-1` })
+      );
+      await waitFor(() => {
+        expect(screen.getByText('No learnings match the current filter.')).toBeInTheDocument();
+      });
+      // Active zero-count legacy filter pill MUST remain visible while selected
+      expect(
+        screen.getByRole('button', { name: new RegExp(`^${legacyStatus}$`, 'i') })
+      ).toBeInTheDocument();
+
+      // Switching away to All hides the now-empty legacy filter pill
+      fireEvent.click(screen.getByRole('button', { name: /^all \(1\)$/i }));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('button', { name: new RegExp(`^${legacyStatus}`, 'i') })
+        ).not.toBeInTheDocument();
+      });
+      unmount();
+    }
   });
 
   it('supports batch-archiving selected learnings, archive_learning proposal badge, and preserves selection under SSE refreshTick', async () => {
@@ -500,5 +454,155 @@ describe('InboxEvalsView Learning Inbox', () => {
     });
     expect(cb1.checked).toBe(false);
     expect(cb2.checked).toBe(true);
+  });
+
+  it('renders lazy truthful Inbox sub-tab badges: omits unloaded (0), shows exact loaded counts, and marks capped lists with +', async () => {
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [makeLearning({ id: 'lrn_badge_1', summary: 'Badge check item' })],
+      total: 1,
+      status_counts: { inbox: 1 },
+    });
+    vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 4 });
+    const hundredProposals = Array.from({ length: 100 }, (_, i) =>
+      makeProposal({ id: `prop_${i}`, title: `Proposal ${i}` })
+    );
+    vi.spyOn(api, 'listReflections').mockResolvedValue({ proposals: hundredProposals });
+    vi.spyOn(api, 'dreamStatus').mockResolvedValue({
+      undreamed_sessions: 0,
+      undreamed_turns: 0,
+      undreamed_signal_turns: 0,
+      recommended: false,
+      recommendation_reason: '',
+      active_lease: null,
+      last_completed_run: null,
+      recent_runs: [],
+    });
+    const fiftyTraces = Array.from({ length: 50 }, (_, i) =>
+      makeTrace({ trace_id: `tr_${i}`, question: `Question ${i}` })
+    );
+    vi.spyOn(api, 'traces').mockResolvedValue({ traces: fiftyTraces });
+    vi.spyOn(api, 'listTranscripts').mockResolvedValue({ sessions: [], total: 0 });
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Learning Inbox (1)' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Behavior Evals (4)' })).toBeInTheDocument();
+    });
+    // Unvisited lazy tabs MUST omit dishonest (0)
+    expect(screen.getByRole('button', { name: 'Reflections' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cold Archive' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Recall Traces' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Reflections \(0\)/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Cold Archive \(0\)/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Recall Traces \(0\)/ })).not.toBeInTheDocument();
+
+    // Visiting capped Reflections (100) shows (100+)
+    fireEvent.click(screen.getByRole('button', { name: 'Reflections' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Reflections (100+)' })).toBeInTheDocument();
+    });
+
+    // Visiting capped Recall Traces (50) shows (50+)
+    fireEvent.click(screen.getByRole('button', { name: 'Recall Traces' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Recall Traces (50+)' })).toBeInTheDocument();
+    });
+
+    // Visiting genuinely empty Cold Archive (0) shows truthful (0) after load
+    fireEvent.click(screen.getByRole('button', { name: 'Cold Archive' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Cold Archive (0)' })).toBeInTheDocument();
+    });
+  });
+
+  it('distinguishes loading and dismissed load failure from empty learnings in LearningsTabPanel', async () => {
+    let rejectFirst!: (err: Error) => void;
+    let resolveRetry!: (v: Awaited<ReturnType<typeof api.listLearnings>>) => void;
+    vi.spyOn(api, 'listLearnings')
+      .mockImplementationOnce(() => new Promise((_, rej) => { rejectFirst = rej; }))
+      .mockImplementationOnce(() => new Promise((res) => { resolveRetry = res; }));
+    vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 0 });
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+
+    // Pending initial load shows Loading state, NOT "No learnings match..." or all (0)
+    expect(screen.getAllByText('Loading learnings…').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('No learnings match the current filter.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^all$/i })).toBeInTheDocument();
+
+    // Reject -> dismiss banner -> MUST show Unable to load learnings + Retry, NOT false empty!
+    rejectFirst(new Error('Learnings 503'));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Learnings 503');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('Unable to load learnings')).toBeInTheDocument();
+    expect(screen.queryByText('No learnings match the current filter.')).not.toBeInTheDocument();
+
+    // Clicking Retry immediately transitions back to pending Loading state while in flight
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(screen.getAllByText('Loading learnings…').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('Unable to load learnings')).not.toBeInTheDocument();
+
+    // Retry resolves with genuine 0 learnings -> shows true zero-state onboarding & calm Dream banner
+    resolveRetry({ learnings: [], total: 0, status_counts: {} });
+    await waitFor(() => {
+      expect(screen.getByText('Agent-First Learning Inbox')).toBeInTheDocument();
+      expect(screen.getByText('No learnings captured yet')).toBeInTheDocument();
+      expect(screen.getByText('Automatic Learning Capture & Dream Consolidation')).toBeInTheDocument();
+      expect(screen.queryByText('No learnings match the current filter.')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'all (0)' })).toBeInTheDocument();
+    });
+  });
+
+  it('shows calm inbox-clear banner when all learnings are archived/promoted and keeps filter-empty message', async () => {
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: { archived: 2 },
+    });
+    vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 0 });
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Learning inbox is clear')).toBeInTheDocument();
+      expect(screen.getByText('No learnings match the current filter.')).toBeInTheDocument();
+      expect(screen.queryByText('No learnings captured yet')).not.toBeInTheDocument();
+    });
+  });
+
+  it('does not falsely claim Learning inbox is clear when status_counts are incomplete or pending rows are visible', async () => {
+    const listSpy = vi
+      .spyOn(api, 'listLearnings')
+      .mockResolvedValueOnce({
+        learnings: [makeLearning({ id: 'lrn_inc_1', status: 'promoted', summary: 'Promoted item' })],
+        total: 5,
+        status_counts: {},
+      })
+      .mockResolvedValueOnce({
+        learnings: [makeLearning({ id: 'lrn_inc_2', status: 'inbox', summary: 'Still pending' })],
+        total: 1,
+        status_counts: { promoted: 1 },
+      });
+    vi.spyOn(api, 'listEvals').mockResolvedValue({ eval_cases: [], total: 0 });
+
+    const { rerender } = render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Promoted item')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Learning inbox is clear')).not.toBeInTheDocument();
+    expect(screen.getByText('Consolidate inbox learnings with your coding agent')).toBeInTheDocument();
+
+    rerender(<InboxEvalsView refreshTick={1} scopeGen={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('Still pending')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Learning inbox is clear')).not.toBeInTheDocument();
+    expect(screen.getByText('Consolidate inbox learnings with your coding agent')).toBeInTheDocument();
   });
 });

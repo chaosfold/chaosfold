@@ -1,4 +1,13 @@
 use crate::cfg_eval::{collect_lint_escapes, is_cfg_test_attrs, LintEscape};
+use crate::commit_guard::{
+    check_method_call, check_ufcs_call, scan_macro_tokens as scan_commit_macro_tokens,
+    UncheckedCommitSite,
+};
+use crate::source_guards::{
+    check_covered_frontier_field, check_covered_frontier_pat, check_fs_rename_path,
+    scan_frontier_macro_tokens, scan_rename_macro_tokens, RenameImportScope, SourceFieldSite,
+    SourceRenameSite,
+};
 use crate::variant_guard::{
     matches_subject_tokens, norm_ident_str, scan_macro_tokens, VariantImportScope,
 };
@@ -9,8 +18,8 @@ use syn::visit::{self, Visit};
 use syn::{
     Arm, Attribute, Block, Expr, Field, File, ImplItemConst, ImplItemFn, ImplItemType, ItemConst,
     ItemEnum, ItemExternCrate, ItemFn, ItemForeignMod, ItemImpl, ItemMod, ItemStatic, ItemStruct,
-    ItemTrait, ItemType, ItemUnion, ItemUse, Local, Macro, Meta, TraitItemConst, TraitItemFn,
-    TraitItemType, Type, UseTree, Variant, Visibility,
+    ItemTrait, ItemType, ItemUnion, ItemUse, Local, Macro, Meta, PatStruct, TraitItemConst,
+    TraitItemFn, TraitItemType, Type, UseTree, Variant, Visibility,
 };
 
 #[derive(Serialize)]
@@ -111,6 +120,9 @@ pub struct FileIndexOutput {
     pub includes: Vec<IncludeSite>,
     pub prod_test_refs: Vec<ProdTestFileRef>,
     pub variant_constructions: Vec<VariantConstructSite>,
+    pub unchecked_commit_calls: Vec<UncheckedCommitSite>,
+    pub raw_covered_frontier_sites: Vec<SourceFieldSite>,
+    pub raw_fs_rename_sites: Vec<SourceRenameSite>,
     pub has_prod_fn: bool,
 }
 
@@ -138,7 +150,11 @@ pub fn index_parsed_file(
         includes: Vec::new(),
         prod_test_refs: Vec::new(),
         variant_constructions: Vec::new(),
+        unchecked_commit_calls: Vec::new(),
+        raw_covered_frontier_sites: Vec::new(),
+        raw_fs_rename_sites: Vec::new(),
         import_scopes: vec![VariantImportScope::root().child_for_items(&ast.items)],
+        rename_scopes: vec![RenameImportScope::root().child_for_items(&ast.items)],
         has_prod_fn: false,
     };
     let root_path = visitor.current_scope();
@@ -151,6 +167,9 @@ pub fn index_parsed_file(
         includes: visitor.includes,
         prod_test_refs: visitor.prod_test_refs,
         variant_constructions: visitor.variant_constructions,
+        unchecked_commit_calls: visitor.unchecked_commit_calls,
+        raw_covered_frontier_sites: visitor.raw_covered_frontier_sites,
+        raw_fs_rename_sites: visitor.raw_fs_rename_sites,
         has_prod_fn: visitor.has_prod_fn,
     }
 }
@@ -170,13 +189,20 @@ struct SpanVisitor<'a> {
     includes: Vec<IncludeSite>,
     prod_test_refs: Vec<ProdTestFileRef>,
     variant_constructions: Vec<VariantConstructSite>,
+    unchecked_commit_calls: Vec<UncheckedCommitSite>,
+    raw_covered_frontier_sites: Vec<SourceFieldSite>,
+    raw_fs_rename_sites: Vec<SourceRenameSite>,
     import_scopes: Vec<VariantImportScope>,
+    rename_scopes: Vec<RenameImportScope>,
     has_prod_fn: bool,
 }
 
 impl<'a> SpanVisitor<'a> {
     fn active_import_scope(&self) -> &VariantImportScope {
         self.import_scopes.last().expect("root import scope present")
+    }
+    fn active_rename_scope(&self) -> &RenameImportScope {
+        self.rename_scopes.last().expect("root rename scope present")
     }
     fn current_scope(&self) -> String {
         let mut parts = vec![self.package.replace('-', "_")];
@@ -247,6 +273,108 @@ impl<'a> SpanVisitor<'a> {
             }
         }
     }
+
+    fn record_expr_guards(&mut self, node: &Expr) {
+        match node {
+            Expr::Field(ef) => {
+                if let Some(line) = check_covered_frontier_field(ef) {
+                    self.push_frontier_site("field_access", line);
+                }
+            }
+            Expr::Path(ep) => {
+                if let Some((callee, line)) = check_fs_rename_path(&ep.path, self.active_rename_scope()) {
+                    self.push_rename_site(callee, line);
+                }
+            }
+            Expr::Struct(es) => {
+                if let Some(variant) = self.active_import_scope().matches_struct_path(&es.path) {
+                    self.push_variant_site(variant, es.path.span().start().line);
+                }
+            }
+            Expr::MethodCall(mc) => {
+                if let Some((method, reason, line)) = check_method_call(mc) {
+                    self.push_commit_site(method, reason, line);
+                }
+            }
+            Expr::Call(call) => {
+                if let Some((method, reason, line)) = check_ufcs_call(call) {
+                    self.push_commit_site(method, reason, line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_variant_site(&mut self, variant: &str, line: usize) {
+        self.variant_constructions.push(VariantConstructSite {
+            package: self.package.clone(),
+            file: self.file.clone(),
+            item_path: self.current_scope(),
+            variant: format!("OpPayload::{variant}"),
+            line,
+        });
+    }
+
+    fn push_commit_site(&mut self, method: String, reason: &str, line: usize) {
+        self.unchecked_commit_calls.push(UncheckedCommitSite {
+            package: self.package.clone(),
+            file: self.file.clone(),
+            item_path: self.current_scope(),
+            method,
+            reason: reason.to_string(),
+            line,
+        });
+    }
+
+    fn push_frontier_site(&mut self, kind: &str, line: usize) {
+        self.raw_covered_frontier_sites.push(SourceFieldSite {
+            package: self.package.clone(),
+            file: self.file.clone(),
+            item_path: self.current_scope(),
+            field: "covered_frontier".to_string(),
+            kind: kind.to_string(),
+            line,
+        });
+    }
+
+    fn push_rename_site(&mut self, callee: String, line: usize) {
+        self.raw_fs_rename_sites.push(SourceRenameSite {
+            package: self.package.clone(),
+            file: self.file.clone(),
+            item_path: self.current_scope(),
+            callee,
+            line,
+        });
+    }
+
+    fn record_macro_guards(&mut self, macro_name: &str, tokens: &proc_macro2::TokenStream) {
+        let mut hits = Vec::new();
+        let scope = self.active_import_scope();
+        if macro_name == "matches" {
+            let subj = matches_subject_tokens(tokens);
+            scan_macro_tokens(&subj, scope, &mut hits);
+        } else {
+            scan_macro_tokens(tokens, scope, &mut hits);
+        }
+        for (line, variant) in hits {
+            self.push_variant_site(variant, line);
+        }
+        let mut commit_hits = Vec::new();
+        scan_commit_macro_tokens(tokens, &mut commit_hits);
+        for (method, reason, line) in commit_hits {
+            self.push_commit_site(method, reason, line);
+        }
+        let mut frontier_hits = Vec::new();
+        scan_frontier_macro_tokens(tokens, &mut frontier_hits);
+        for (line, kind) in frontier_hits {
+            self.push_frontier_site(kind, line);
+        }
+        let mut rename_hits = Vec::new();
+        scan_rename_macro_tokens(tokens, self.active_rename_scope(), &mut rename_hits);
+        for (callee, line) in rename_hits {
+            self.push_rename_site(callee, line);
+        }
+    }
 }
 
 pub fn is_excluded_test_filename(rel_or_hint: &str) -> bool {
@@ -286,18 +414,24 @@ impl<'ast, 'a> Visit<'ast> for SpanVisitor<'a> {
         self.record_pub_export(&node.vis, "pub_mod", path, node.span());
         if let Some((_, ref items)) = node.content {
             let child_scope = self.active_import_scope().child_for_items(items);
+            let child_rename = self.active_rename_scope().child_for_items(items);
             self.import_scopes.push(child_scope);
+            self.rename_scopes.push(child_rename);
             self.mod_stack.push(name);
             visit::visit_item_mod(self, node);
             self.mod_stack.pop();
+            self.rename_scopes.pop();
             self.import_scopes.pop();
         }
     }
 
     fn visit_block(&mut self, node: &'ast Block) {
         let child_scope = self.active_import_scope().child_for_block(node);
+        let child_rename = self.active_rename_scope().child_for_block(node);
         self.import_scopes.push(child_scope);
+        self.rename_scopes.push(child_rename);
         visit::visit_block(self, node);
+        self.rename_scopes.pop();
         self.import_scopes.pop();
     }
 
@@ -546,6 +680,16 @@ impl<'ast, 'a> Visit<'ast> for SpanVisitor<'a> {
         visit::visit_arm(self, node);
     }
 
+    fn visit_pat_struct(&mut self, node: &'ast PatStruct) {
+        if is_cfg_test_attrs(&node.attrs) {
+            return;
+        }
+        if let Some(line) = check_covered_frontier_pat(node) {
+            self.push_frontier_site("destructure", line);
+        }
+        visit::visit_pat_struct(self, node);
+    }
+
     fn visit_expr(&mut self, node: &'ast Expr) {
         let attrs = expr_attrs(node);
         if is_cfg_test_attrs(attrs) {
@@ -555,17 +699,7 @@ impl<'ast, 'a> Visit<'ast> for SpanVisitor<'a> {
             let scope = self.current_scope();
             self.check_attrs(attrs, &scope);
         }
-        if let Expr::Struct(es) = node {
-            if let Some(variant) = self.active_import_scope().matches_struct_path(&es.path) {
-                self.variant_constructions.push(VariantConstructSite {
-                    package: self.package.clone(),
-                    file: self.file.clone(),
-                    item_path: self.current_scope(),
-                    variant: format!("OpPayload::{variant}"),
-                    line: es.path.span().start().line,
-                });
-            }
-        }
+        self.record_expr_guards(node);
         visit::visit_expr(self, node);
     }
 
@@ -605,23 +739,7 @@ impl<'ast, 'a> Visit<'ast> for SpanVisitor<'a> {
                 tokens: node.tokens.to_string(),
             });
         } else {
-            let mut hits = Vec::new();
-            let scope = self.active_import_scope();
-            if macro_name == "matches" {
-                let subj = matches_subject_tokens(&node.tokens);
-                scan_macro_tokens(&subj, scope, &mut hits);
-            } else {
-                scan_macro_tokens(&node.tokens, scope, &mut hits);
-            }
-            for (line, variant) in hits {
-                self.variant_constructions.push(VariantConstructSite {
-                    package: self.package.clone(),
-                    file: self.file.clone(),
-                    item_path: self.current_scope(),
-                    variant: format!("OpPayload::{variant}"),
-                    line,
-                });
-            }
+            self.record_macro_guards(&macro_name, &node.tokens);
         }
         visit::visit_macro(self, node);
     }

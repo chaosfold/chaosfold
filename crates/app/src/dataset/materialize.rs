@@ -4,20 +4,22 @@ use super::error::{DatasetConflict, DatasetConflictCode, DatasetError};
 use super::ports::{CrystallizedUploadOutcome, DatasetRuntimePort};
 use super::summary::unique_table_name;
 use super::verify::{verification_status_from_assertions, AssertionFailureAlert, DEFAULT_SQL_TIMEOUT_MS};
-use crate::common::ControlPlaneError;
+use crate::common::{CallerReadCap, ControlPlaneError};
 use crate::recipe::{build_linked_recipe_materialize_fragment, snapshot_linked_recipe_pre_eval};
 use kernel_core::models::{
     new_ulid, normalize_virtual_path, now_utc_rfc3339, AssetDescriptor, AssetRecord, RecipeRecord,
 };
 use kernel_core::ops::{ActorRef, OpPayload};
+use kernel_core::scope::ScopeFilter;
 use kernel_data::assertions::{run_assertion_suite, AssertionSuiteResult};
 use kernel_data::{
     materialize_sql_to_parquet, sanitize_sql_table_name, AnalyticalFormat, AnalyticalTableSource,
     MaterializedParquetOutput,
 };
 use kernel_store::dataset::{
-    build_dataset_upsert_op, BlobHash, CrystallizedPublishMeta, DatasetCommand, DatasetKind,
-    NewDatasetPublication, PublicationId, VersionLabel, WritePrecondition,
+    build_dataset_upsert_op, check_asset_precondition, BlobHash, CrystallizedPublishMeta,
+    DatasetCommand, DatasetKind, NewDatasetPublication, PublicationId, VersionLabel,
+    WritePrecondition,
 };
 use kernel_store::{
     extract_asset_conflict_branches, extract_head_publication_id_for_asset,
@@ -26,7 +28,7 @@ use kernel_store::{
 };
 use serde_json::{json, Value};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MaterializeQueryInput {
     pub sql: String,
     pub slug: Option<String>,
@@ -88,6 +90,7 @@ struct CrystallizedBuildCtx<'a> {
     ver_status: &'a str,
     assertions: &'a AssertionSuiteResult,
     now: &'a str,
+    read_cap: &'a CallerReadCap,
 }
 
 fn validate_crystallized_conflicts(
@@ -96,7 +99,7 @@ fn validate_crystallized_conflicts(
     existing: Option<&AssetRecord>,
     req: &MaterializeQueryInput,
 ) -> Result<Vec<String>, DatasetError> {
-    if let Err(mm) = req.precondition.check(existing) {
+    if let Err(mm) = check_asset_precondition(&req.precondition, existing) {
         return Err(DatasetError::conflict(DatasetConflict::from_store(
             store,
             uri,
@@ -152,17 +155,45 @@ fn validate_crystallized_conflicts(
     .map_err(DatasetError::bad_request)
 }
 
+fn map_scope_cap_err(err: ControlPlaneError) -> DatasetError {
+    match err {
+        ControlPlaneError::Forbidden(msg) => DatasetError::Forbidden(msg),
+        ControlPlaneError::BadRequest(msg) => DatasetError::BadRequest(msg),
+        other => DatasetError::Internal(other.to_string()),
+    }
+}
+
 fn prepare_crystallized_target(
     store: &Store,
     uri: &str,
+    scope_id: &str,
+    read_cap: &CallerReadCap,
     req: &MaterializeQueryInput,
 ) -> Result<CrystallizedTargetState, DatasetError> {
+    read_cap
+        .ensure_entity_in_scope(store, "dataset", uri, scope_id)
+        .map_err(map_scope_cap_err)?;
     let linked_recipe = snapshot_linked_recipe_pre_eval(store, req.recipe_uri.as_deref())
-        .map_err(|e| match e {
-            ControlPlaneError::BadRequest(msg) => DatasetError::BadRequest(msg),
-            other => DatasetError::Internal(other.to_string()),
-        })?;
+        .map_err(map_scope_cap_err)?;
+    if let Some(ref rcp) = linked_recipe {
+        read_cap
+            .ensure_entity_in_scope(store, "recipe", &rcp.uri, &rcp.scope_id)
+            .map_err(map_scope_cap_err)?;
+    }
     let existing = store.get_asset_by_uri(uri).map_err(DatasetError::internal)?;
+    if let Some(ex) = existing.as_ref() {
+        read_cap
+            .ensure_entity_in_scope(store, "dataset", &ex.uri, &ex.scope_id)
+            .map_err(map_scope_cap_err)?;
+        let existing_scope = store.resolve_canonical_scope(&ex.scope_id);
+        let canonical_target = store.resolve_canonical_scope(scope_id);
+        if existing_scope != canonical_target {
+            return Err(DatasetError::ConflictMessage(format!(
+                "dataset '{}' already belongs to scope '{}' (current scope '{}'); specify a distinct slug or switch scope",
+                uri, existing_scope, canonical_target
+            )));
+        }
+    }
     let resolved_publication_ids =
         validate_crystallized_conflicts(store, uri, existing.as_ref(), req)?;
     let expected_revision = existing
@@ -308,7 +339,7 @@ async fn materialize_and_assert_sql(
         asset_uri: None,
         title: slug.to_string(),
         format: AnalyticalFormat::Parquet,
-        location: staged_pq.to_string_lossy().to_string(),
+        location: staged_pq.path().to_string_lossy().to_string(),
         source_kind: "local_fs".into(),
         publication_id: None,
         content_hash: None,
@@ -323,6 +354,7 @@ async fn materialize_and_assert_sql(
     )
     .await
     .map_err(DatasetError::bad_request)?;
+    drop(staged_pq);
     let ver_status = verification_status_from_assertions(&assertions).to_string();
     Ok((mat, assertions, ver_status))
 }
@@ -342,6 +374,7 @@ fn commit_crystallized_ops(
     let ver_status = ctx.ver_status.to_string();
     let assertions = ctx.assertions;
     let now = ctx.now;
+    let read_cap = ctx.read_cap;
     let mut scoped_ops = vec![(scope_id.to_string(), build_crystallized_asset_op(req, mat, ctx)?)];
     let mut rev_checks = vec![RevisionCheck {
         target: RevisionTarget::Asset(uri.clone()),
@@ -361,7 +394,7 @@ fn commit_crystallized_ops(
     }
     let outcome = store
         .commit_scoped_ops_checked_many_with_outcome(actor, scoped_ops, &rev_checks)
-        .map_err(|e| DatasetError::from_commit_error(store, e, None))?;
+        .map_err(|e| DatasetError::from_commit_error_scoped(store, e, None, read_cap))?;
     let canonical_id = outcome
         .canonical_asset_id(&asset_id)
         .unwrap_or(&asset_id)
@@ -390,6 +423,7 @@ fn commit_crystallized_result(
     runtime: &dyn DatasetRuntimePort,
     actor: ActorRef,
     scope_id: &str,
+    read_cap: &CallerReadCap,
     req: &MaterializeQueryInput,
     prep: PreparedMaterializedResult,
 ) -> Result<MaterializeQueryOutcome, DatasetError> {
@@ -425,6 +459,7 @@ fn commit_crystallized_result(
         ver_status: &prep.ver_status,
         assertions: &prep.assertions,
         now: &now,
+        read_cap,
     };
     let (canonical_id, revision) = commit_crystallized_ops(
         store,
@@ -458,14 +493,36 @@ fn commit_crystallized_result(
     })
 }
 
-/// HTTP-free analytical SQL materialization & verification use case.
-pub async fn materialize_query(
+fn guard_materialize_input(
+    store: &Store,
+    req: &MaterializeQueryInput,
+) -> Result<MaterializeQueryInput, DatasetError> {
+    let mut guarded = req.clone();
+    super::guard::guard_fields_mut(store, &mut [&mut guarded.sql])?;
+    super::guard::guard_opt_mut(store, &mut guarded.slug)?;
+    super::guard::guard_opt_mut(store, &mut guarded.title)?;
+    super::guard::guard_opt_mut(store, &mut guarded.description)?;
+    super::guard::guard_opt_mut(store, &mut guarded.virtual_path)?;
+    super::guard::guard_opt_mut(store, &mut guarded.recipe_uri)?;
+    super::guard::guard_vec_mut(store, &mut guarded.derived_from)?;
+    super::guard::guard_vec_mut(store, &mut guarded.tags)?;
+    super::guard::guard_json_value(store, &mut guarded.assertions)?;
+    Ok(guarded)
+}
+
+/// Scope-authorized analytical SQL materialization & verification use case.
+/// Enforces `SecretGuard` and `CallerReadCap` (target scope, linked recipe, and existing dataset)
+/// inside the app layer on the exact CAS-pinned snapshot before SQL execution or upload.
+pub async fn materialize_query_with_cap(
     store: &Store,
     runtime: &dyn DatasetRuntimePort,
     actor: ActorRef,
     scope_id: &str,
+    read_cap: &CallerReadCap,
     req: &MaterializeQueryInput,
 ) -> Result<MaterializeQueryOutcome, DatasetError> {
+    let guarded = guard_materialize_input(store, req)?;
+    let req = &guarded;
     let raw_slug = req
         .slug
         .as_deref()
@@ -474,7 +531,7 @@ pub async fn materialize_query(
         .unwrap_or("crystallized_dataset");
     let slug = sanitize_sql_table_name(raw_slug);
     let uri = format!("dataset://crystallized/{}", slug);
-    let target = prepare_crystallized_target(store, &uri, req)?;
+    let target = prepare_crystallized_target(store, &uri, scope_id, read_cap, req)?;
     let (mat, assertions, ver_status) = materialize_and_assert_sql(runtime, req, &slug).await?;
     let local_blob_sha256 = store
         .write_managed_blob(&mat.parquet_bytes)
@@ -494,6 +551,7 @@ pub async fn materialize_query(
         runtime,
         actor,
         scope_id,
+        read_cap,
         req,
         PreparedMaterializedResult {
             uri,
@@ -506,4 +564,16 @@ pub async fn materialize_query(
             storage,
         },
     )
+}
+
+/// HTTP-free analytical SQL materialization & verification use case (unscoped wrapper).
+pub async fn materialize_query(
+    store: &Store,
+    runtime: &dyn DatasetRuntimePort,
+    actor: ActorRef,
+    scope_id: &str,
+    req: &MaterializeQueryInput,
+) -> Result<MaterializeQueryOutcome, DatasetError> {
+    let all_cap = CallerReadCap::from_canonical_filter(ScopeFilter::All);
+    materialize_query_with_cap(store, runtime, actor, scope_id, &all_cap, req).await
 }

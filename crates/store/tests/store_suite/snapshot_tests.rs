@@ -608,9 +608,10 @@ fn validate_manifest_contract_rejects_frontier_without_covered_segment_names() {
     let invalid = kernel_store::SnapshotManifest {
         snapshot_id: "snap_missing_seg_names".into(),
         format_v: kernel_store::snapshot::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-10T10:00:00Z".into(),
         max_hlc: None,
-        covered_frontier,
+        covered_frontier: covered_frontier.into(),
         chunks: Vec::new(),
         table_counts: BTreeMap::new(),
         covered_segment_names: std::collections::BTreeSet::new(),

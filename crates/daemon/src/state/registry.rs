@@ -5,6 +5,11 @@ use super::policy::{
 };
 use super::routes::SessionRouteIndex;
 use super::sync_runtime::{SyncRuntime, LOCAL_COMPACT_FAILURE_BACKOFF_SECS};
+use super::upgrade_status::{
+    build_space_summaries, collect_all_upgrade_required_spaces, prioritize_reprobe_pending_spaces,
+    resolve_space_pause_cold, GlobalStatusBus, SpaceResolveError,
+};
+pub use super::upgrade_status::SpaceSummary;
 use crate::data_plane::DataPlaneRuntime;
 use crate::hydrated_cache::HydratedCacheManager;
 use axum::http::StatusCode;
@@ -12,29 +17,16 @@ use kernel_core::branding::DEFAULT_SPACE_ID;
 use kernel_core::config::Config;
 use kernel_core::models::ServerEvent;
 use kernel_core::space::{
-    list_space_configs, resolve_space_for_cwd, resolve_space_paths, validate_space_layouts,
+    resolve_space_for_cwd, resolve_space_paths, validate_space_layouts,
 };
+use kernel_core::upgrade::{find_upgrade_required_error, UpgradeRequiredInfo};
 use kernel_store::{Store, StoreLayout};
 use kernel_sync::SyncEngine;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{broadcast, watch};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SpaceSummary {
-    pub id: String,
-    pub label: String,
-    pub memory_dir: String,
-    pub data_dir: String,
-    pub git_remotes: Vec<String>,
-    pub paths: Vec<String>,
-    pub sync_enabled: bool,
-    pub data_plane_mode: String,
-    pub loaded: bool,
-}
 
 #[derive(Clone)]
 pub(super) struct SpaceSlot {
@@ -52,9 +44,9 @@ pub(super) struct SpaceSlot {
 }
 
 impl SpaceSlot {
-    pub(super) fn from_store(store: Arc<Store>) -> Self {
+    pub(super) fn from_store_with_bus(store: Arc<Store>, status_bus: GlobalStatusBus) -> Self {
         let (events_tx, _) = broadcast::channel(512);
-        let sync = Arc::new(SyncRuntime::new(&store));
+        let sync = Arc::new(SyncRuntime::new_with_bus(&store, status_bus));
         let hydrated_cache = Arc::new(HydratedCacheManager::new());
         let data_put_lock = Arc::new(tokio::sync::Mutex::new(()));
         let ws_write_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -125,6 +117,7 @@ pub struct SpaceRegistry {
     bg_tasks: Arc<Mutex<BgTaskTracker>>,
     bg_blocking_tx: watch::Sender<usize>,
     bg_blocking_rx: watch::Receiver<usize>,
+    status_bus: GlobalStatusBus,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -164,12 +157,14 @@ fn matching_slot(
 
 impl SpaceRegistry {
     pub(super) fn new(
-        default_slot: SpaceSlot,
+        default_store: Arc<Store>,
         auth_token: String,
         http_port: u16,
         ui_dir: Option<PathBuf>,
         demo_mode: bool,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, SpaceSlot) {
+        let status_bus = GlobalStatusBus::new();
+        let default_slot = SpaceSlot::from_store_with_bus(default_store, status_bus.clone());
         let global_home = default_slot.store.global_home().to_path_buf();
         let initial_config_mtime = path_mtime(&global_home.join("config.toml"));
         let initial_remote_mtime =
@@ -188,13 +183,13 @@ impl SpaceRegistry {
         let (bg_blocking_tx, bg_blocking_rx) = watch::channel(0usize);
         let mut slots = HashMap::new();
         slots.insert(default_slot.space.clone(), default_slot.clone());
-        Arc::new(Self {
+        let reg = Arc::new(Self {
             global_home,
             auth_token,
             http_port,
             ui_dir,
             demo_mode,
-            default_slot,
+            default_slot: default_slot.clone(),
             slots: RwLock::new(slots),
             session_routes,
             allowed_hosts_cache,
@@ -205,9 +200,29 @@ impl SpaceRegistry {
             bg_tasks: Arc::new(Mutex::new(BgTaskTracker::default())),
             bg_blocking_tx,
             bg_blocking_rx,
+            status_bus,
             shutdown_tx,
             shutdown_rx,
-        })
+        });
+        (reg, default_slot)
+    }
+
+    pub fn subscribe_global_status(&self) -> broadcast::Receiver<ServerEvent> {
+        self.status_bus.subscribe()
+    }
+
+    pub fn status_revision(&self) -> u64 {
+        self.status_bus.current_revision()
+    }
+
+    pub fn notify_global_status(&self, space_id: &str) -> u64 {
+        self.status_bus.notify(space_id)
+    }
+
+    pub fn upgrade_required_spaces(&self) -> Vec<UpgradeRequiredInfo> {
+        let cfg = self.load_live_global_config();
+        let loaded = self.slots.read().expect("space slots lock poisoned");
+        collect_all_upgrade_required_spaces(&self.global_home, &cfg, &loaded)
     }
 
     pub fn is_demo_mode(&self) -> bool {
@@ -434,19 +449,21 @@ impl SpaceRegistry {
         }
     }
 
-    fn resolve_owner_for_cwd(&self, fallback_sp: &str, cwd: &str) -> String {
+    fn resolve_owner_for_cwd(&self, fallback_sp: &str, cwd: &str) -> Option<String> {
         if !cwd.is_empty() && Path::new(cwd).exists() {
             let cfg = self.load_live_global_config();
             if !cfg.spaces.is_empty() {
-                return resolve_space_for_cwd(&self.global_home, &cfg, Path::new(cwd)).space;
+                return resolve_space_for_cwd(&self.global_home, &cfg, Path::new(cwd))
+                    .ok()
+                    .map(|resolved| resolved.space);
             }
         }
-        fallback_sp.to_string()
+        Some(fallback_sp.to_string())
     }
 
     pub fn owner_space_for_session(&self, session_id: &str) -> Option<String> {
         if let Some(route) = self.session_routes.get(session_id) {
-            return Some(self.resolve_owner_for_cwd(&route.space, &route.cwd));
+            return self.resolve_owner_for_cwd(&route.space, &route.cwd);
         }
         let found = {
             let slots = self.slots.read().expect("space slots lock poisoned");
@@ -458,7 +475,7 @@ impl SpaceRegistry {
                     .map(|s| (sp_id.clone(), s.cwd))
             })
         };
-        found.map(|(sp_id, cwd)| self.resolve_owner_for_cwd(&sp_id, &cwd))
+        found.and_then(|(sp_id, cwd)| self.resolve_owner_for_cwd(&sp_id, &cwd))
     }
 
     pub fn verified_route_space_for_session(&self, session_id: &str) -> Option<String> {
@@ -466,7 +483,7 @@ impl SpaceRegistry {
         if route.cwd.is_empty() {
             return None;
         }
-        Some(self.resolve_owner_for_cwd(&route.space, &route.cwd))
+        self.resolve_owner_for_cwd(&route.space, &route.cwd)
     }
 
     pub fn session_cwd(&self, session_id: &str) -> Option<String> {
@@ -516,6 +533,15 @@ impl SpaceRegistry {
         explicit_sp: Option<&str>,
         cwd: Option<&str>,
     ) -> std::result::Result<AppState, (StatusCode, String)> {
+        self.resolve_for_http(explicit_sp, cwd)
+            .map_err(|e| (e.status, e.message))
+    }
+
+    pub fn resolve_for_http(
+        self: &Arc<Self>,
+        explicit_sp: Option<&str>,
+        cwd: Option<&str>,
+    ) -> std::result::Result<AppState, SpaceResolveError> {
         let mut loaded_cfg: Option<Config> = None;
         let target_id = if let Some(raw) = explicit_sp.map(str::trim).filter(|s| !s.is_empty()) {
             raw.to_string()
@@ -524,7 +550,9 @@ impl SpaceRegistry {
             let resolved = if cfg.spaces.is_empty() {
                 DEFAULT_SPACE_ID.to_string()
             } else {
-                resolve_space_for_cwd(&self.global_home, &cfg, Path::new(dir)).space
+                resolve_space_for_cwd(&self.global_home, &cfg, Path::new(dir))
+                    .map_err(|e| SpaceResolveError::plain(StatusCode::BAD_REQUEST, e))?
+                    .space
             };
             loaded_cfg = Some(cfg);
             resolved
@@ -532,15 +560,18 @@ impl SpaceRegistry {
             DEFAULT_SPACE_ID.to_string()
         };
 
+        let cfg = loaded_cfg.unwrap_or_else(|| self.load_live_global_config());
+        kernel_core::space::reject_reserved_default_space(&cfg)
+            .map_err(|e| SpaceResolveError::plain(StatusCode::BAD_REQUEST, e))?;
+
         if target_id == self.default_slot.space {
             return Ok(self.build_app_state(self.default_slot.clone()));
         }
 
-        let cfg = loaded_cfg.unwrap_or_else(|| self.load_live_global_config());
         let paths = resolve_space_paths(&self.global_home, &cfg, &target_id)
-            .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+            .map_err(|e| SpaceResolveError::plain(StatusCode::NOT_FOUND, e))?;
         validate_space_layouts(&self.global_home, &cfg)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            .map_err(|e| SpaceResolveError::plain(StatusCode::BAD_REQUEST, e))?;
 
         {
             let slots = self.slots.read().expect("space slots lock poisoned");
@@ -559,16 +590,14 @@ impl SpaceRegistry {
         slots: &mut HashMap<String, SpaceSlot>,
         target_id: String,
         paths: &kernel_core::space::SpacePaths,
-    ) -> Result<SpaceSlot, (StatusCode, String)> {
+    ) -> Result<SpaceSlot, SpaceResolveError> {
         if let Some(existing) = slots.get(&target_id) {
             if existing.store.home() == paths.memory_dir
                 && existing.store.data_dir() == paths.data_dir
             {
                 return Ok(existing.clone());
             }
-            // R12-P0-01: Never open a second `Store` writer over an active space's physical
-            // memory_dir/data_dir while background tasks or handlers may hold the old `Arc<Store>`.
-            return Err((
+            return Err(SpaceResolveError::plain(
                 StatusCode::CONFLICT,
                 format!(
                     "space '{}' storage layout changed while daemon is running; restart daemon to safely drain WAL and apply new layout",
@@ -582,7 +611,7 @@ impl SpaceRegistry {
             let owner_mem_key = canonical_dir_key(owner.store.home());
             let owner_data_key = canonical_dir_key(owner.store.data_dir());
             if target_mem_key == owner_mem_key || target_mem_key == owner_data_key {
-                return Err((
+                return Err(SpaceResolveError::plain(
                     StatusCode::CONFLICT,
                     format!(
                         "memory_dir '{}' is already owned by active space '{}'; restart daemon after resolving layout conflict",
@@ -592,7 +621,7 @@ impl SpaceRegistry {
                 ));
             }
             if target_data_key == owner_data_key || target_data_key == owner_mem_key {
-                return Err((
+                return Err(SpaceResolveError::plain(
                     StatusCode::CONFLICT,
                     format!(
                         "data_dir '{}' is already owned by active space '{}'; restart daemon after resolving layout conflict",
@@ -604,43 +633,19 @@ impl SpaceRegistry {
         }
         let layout = StoreLayout::for_space(&self.global_home, paths);
         let mut store = Store::open_with_layout(layout)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| SpaceResolveError::from_store_open_err(&target_id, e))?;
         if let Some(lock) = self.default_slot.store.shared_instance_lock() {
             store = store.with_shared_instance_lock(lock);
         }
-        let slot = SpaceSlot::from_store(Arc::new(store));
+        let slot = SpaceSlot::from_store_with_bus(Arc::new(store), self.status_bus.clone());
         slots.insert(target_id, slot.clone());
         Ok(slot)
     }
 
     pub fn list_spaces(&self) -> Vec<SpaceSummary> {
         let cfg = self.load_live_global_config();
-        let configured = list_space_configs(&self.global_home, &cfg);
         let loaded_set = self.slots.read().expect("space slots lock poisoned");
-        let mut out = Vec::new();
-        for (id, paths) in configured {
-            let eff = cfg.effective_for_space(&id);
-            let (git_remotes, local_paths) = if id == DEFAULT_SPACE_ID {
-                (Vec::new(), Vec::new())
-            } else {
-                cfg.spaces
-                    .get(&id)
-                    .map(|n| (n.git_remotes.clone(), n.paths.clone()))
-                    .unwrap_or_default()
-            };
-            out.push(SpaceSummary {
-                id: id.clone(),
-                label: paths.label,
-                memory_dir: paths.memory_dir.to_string_lossy().to_string(),
-                data_dir: paths.data_dir.to_string_lossy().to_string(),
-                git_remotes,
-                paths: local_paths,
-                sync_enabled: eff.sync.enabled && eff.sync.backend != "none",
-                data_plane_mode: eff.data_plane.mode,
-                loaded: loaded_set.contains_key(&id),
-            });
-        }
-        out
+        build_space_summaries(&self.global_home, &cfg, &loaded_set)
     }
 
     pub fn seal_all_wals(&self) {
@@ -717,31 +722,23 @@ impl SpaceRegistry {
         }
     }
 
-    async fn run_scheduled_data_plane_sync(
-        sp_id: &str,
+    fn emit_if_scheduled_data_plane_changed(
         app: &AppState,
-        req: crate::data_plane::DataPlaneSyncRequest,
+        rep: &crate::data_plane::DataPlaneSyncReport,
     ) {
-        match app.data_plane.sync(app.store.clone(), req).await {
-            Ok(rep) => {
-                let changed = rep.transcripts_pushed
-                    + rep.transcripts_hydrated
-                    + rep.tables_pushed
-                    + rep.tables_pulled
-                    + rep.todo_images_pushed
-                    + rep.todo_images_hydrated;
-                if changed > 0 {
-                    app.emit(
-                        "data_plane_synced",
-                        &app.store.replica().replica_id,
-                        None,
-                        None,
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!("scheduled data_plane sync failed for {}: {}", sp_id, err);
-            }
+        let changed = rep.transcripts_pushed
+            + rep.transcripts_hydrated
+            + rep.tables_pushed
+            + rep.tables_pulled
+            + rep.todo_images_pushed
+            + rep.todo_images_hydrated;
+        if changed > 0 {
+            app.emit(
+                "data_plane_synced",
+                &app.store.replica().replica_id,
+                None,
+                None,
+            );
         }
     }
 
@@ -770,22 +767,36 @@ impl SpaceRegistry {
         eff: &Config,
         dp_req: Option<crate::data_plane::DataPlaneSyncRequest>,
         want_cp: bool,
+        cp_receipt_1: Option<&kernel_sync::PublicationReceipt>,
     ) {
         let req = dp_req.or_else(|| {
             crate::data_plane::auto_data_plane_sync_request_for_store(&app.store, eff)
         });
-        let Some(req) = req else {
-            return;
-        };
-        Self::run_scheduled_data_plane_sync(sp_id, app, req).await;
-        if want_cp && app.store.wal_op_count() > 0 {
-            if let Err(err) = app.trigger_sync(false).await {
-                tracing::warn!(
-                    "scheduled post-data-plane control plane sync failed for {}: {}",
-                    sp_id,
-                    err
-                );
-            }
+        let out = crate::data_plane::orchestrate_post_cp_data_plane(
+            app.store.clone(),
+            Some(&app.data_plane),
+            req,
+            cp_receipt_1,
+            None,
+            want_cp,
+            || async move {
+                let post_rep = app.trigger_sync(false).await?;
+                Ok(post_rep.publication_receipt)
+            },
+        )
+        .await;
+        if let Some(ref rep) = out.data_plane_report {
+            Self::emit_if_scheduled_data_plane_changed(app, rep);
+        }
+        if let Some(err) = out.data_plane_error {
+            tracing::warn!("scheduled data_plane sync failed for {}: {}", sp_id, err);
+        }
+        if let Some(err) = out.post_dp_sync_error {
+            tracing::warn!(
+                "scheduled post-data-plane control plane sync failed for {}: {}",
+                sp_id,
+                err
+            );
         }
     }
 
@@ -796,7 +807,14 @@ impl SpaceRegistry {
         failure_backoff: std::time::Duration,
     ) {
         let eff = cfg.effective_for_space(sp_id);
-        let want_cp = eff.sync.enabled && eff.sync.backend != "none";
+        let want_cp = crate::data_plane::cp_sync_is_enabled(&eff);
+        if want_cp {
+            if let Some(pause) = resolve_space_pause_cold(&self.global_home, cfg, sp_id) {
+                if !pause.reprobe_pending {
+                    return;
+                }
+            }
+        }
         let want_local_compact = !want_cp
             && !self.is_local_compact_backed_off(sp_id)
             && resolve_space_paths(&self.global_home, cfg, sp_id)
@@ -823,15 +841,33 @@ impl SpaceRegistry {
                 return;
             }
         };
-        if want_cp {
-            if let Err(err) = app.trigger_sync(false).await {
-                tracing::warn!("scheduled remote sync failed for {}: {}", sp_id, err);
+        let cp_receipt_1 = if want_cp {
+            match app.trigger_sync(false).await {
+                Ok(rep) => rep.publication_receipt,
+                Err(err) => {
+                    tracing::warn!("scheduled remote sync failed for {}: {}", sp_id, err);
+                    if find_upgrade_required_error(err.as_ref()).is_some() {
+                        return;
+                    }
+                    None
+                }
             }
-        } else if want_local_compact {
-            self.run_scheduled_local_compact(sp_id, &app, failure_backoff)
-                .await;
-        }
-        Self::run_scheduled_data_plane_and_followup(sp_id, &app, &eff, dp_req, want_cp).await;
+        } else {
+            if want_local_compact {
+                self.run_scheduled_local_compact(sp_id, &app, failure_backoff)
+                    .await;
+            }
+            None
+        };
+        Self::run_scheduled_data_plane_and_followup(
+            sp_id,
+            &app,
+            &eff,
+            dp_req,
+            want_cp,
+            cp_receipt_1.as_ref(),
+        )
+        .await;
     }
 
     pub async fn run_scheduled_syncs_with_backoff(
@@ -840,7 +876,12 @@ impl SpaceRegistry {
     ) {
         let cfg = self.load_live_global_config();
         let mut ids = vec![DEFAULT_SPACE_ID.to_string()];
-        ids.extend(cfg.spaces.keys().cloned());
+        ids.extend(
+            cfg.spaces
+                .keys()
+                .filter(|id| id.as_str() != DEFAULT_SPACE_ID)
+                .cloned(),
+        );
         for sp_id in ids {
             if self.is_shutting_down() {
                 break;
@@ -859,7 +900,12 @@ impl SpaceRegistry {
     pub fn next_scheduled_sync_sleep_at(&self, now: std::time::Instant) -> std::time::Duration {
         let cfg = self.load_live_global_config();
         let mut ids = vec![DEFAULT_SPACE_ID.to_string()];
-        ids.extend(cfg.spaces.keys().cloned());
+        ids.extend(
+            cfg.spaces
+                .keys()
+                .filter(|id| id.as_str() != DEFAULT_SPACE_ID)
+                .cloned(),
+        );
         let guard = self
             .scheduled_sync_last_run
             .lock()
@@ -898,9 +944,14 @@ impl SpaceRegistry {
     ) -> Vec<String> {
         let cfg = self.load_live_global_config();
         let mut ids = vec![DEFAULT_SPACE_ID.to_string()];
-        ids.extend(cfg.spaces.keys().cloned());
+        ids.extend(
+            cfg.spaces
+                .keys()
+                .filter(|id| id.as_str() != DEFAULT_SPACE_ID)
+                .cloned(),
+        );
         let active_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let due_ids: Vec<String> = {
+        let mut due_ids: Vec<String> = {
             let mut guard = self
                 .scheduled_sync_last_run
                 .lock()
@@ -922,6 +973,10 @@ impl SpaceRegistry {
             }
             due_now
         };
+        {
+            let loaded = self.slots.read().expect("space slots lock poisoned");
+            prioritize_reprobe_pending_spaces(&self.global_home, &cfg, &loaded, &mut due_ids);
+        }
         let mut ran = Vec::new();
         for sp_id in due_ids {
             if self.is_shutting_down() {

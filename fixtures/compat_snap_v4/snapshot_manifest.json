@@ -1,0 +1,76 @@
+{
+  "snapshot_id": "snap-20261230150414-01mb3qnxdjvq9zb02xa8rgbs72",
+  "format_v": 4,
+  "created_at": "2026-12-30T15:04:14.002Z",
+  "max_hlc": {
+    "physical_ms": 1768435417000,
+    "logical": 0,
+    "replica_id": "rep_compatv4_01"
+  },
+  "covered_frontier": {
+    "rep_compatv4_01": 1
+  },
+  "chunks": [
+    {
+      "kind": "core",
+      "bucket": null,
+      "seq": 0,
+      "blake3_hash": "0ee716f20ac85b653078eb44c6cad39f15ab0effd24ede416ac93983ea481d03",
+      "raw_bytes": 13423,
+      "compressed_bytes": 3709,
+      "row_count": 42,
+      "remote_epoch": 0
+    },
+    {
+      "kind": "refs",
+      "bucket": 7,
+      "seq": 0,
+      "blake3_hash": "216289f062f4209ffdec048e9ee4bfca4ba6562a5a8359f2c2a5da21051f38f7",
+      "raw_bytes": 361,
+      "compressed_bytes": 237,
+      "row_count": 1,
+      "remote_epoch": 0
+    }
+  ],
+  "table_counts": {
+    "activation_citation_days": 2,
+    "activation_pulses": 5,
+    "activation_trace_feedbacks": 2,
+    "activation_trace_targets": 2,
+    "asset_id_aliases": 1,
+    "assets": 1,
+    "daily_notes": 1,
+    "dream_runs": 1,
+    "entity_tombstones": 2,
+    "eval_cases": 1,
+    "eval_runs": 1,
+    "learning_id_aliases": 1,
+    "learnings": 1,
+    "memories": 2,
+    "memory_activation_stats": 2,
+    "memory_content_versions": 2,
+    "memory_edges": 1,
+    "memory_id_aliases": 1,
+    "memory_retired_dots": 1,
+    "memory_set_items": 1,
+    "recall_traces": 1,
+    "recipes": 1,
+    "reflection_proposals": 1,
+    "scope_redirects": 1,
+    "timeline_events": 1,
+    "todos": 1,
+    "transcript_chunks": 1,
+    "transcript_remote_objects": 1,
+    "transcript_sessions": 1,
+    "workstream_id_aliases": 1,
+    "workstream_refs": 1,
+    "workstreams": 1
+  },
+  "covered_segment_names": [
+    "rep_compatv4_01/000001-53c5e442eba448ad.seg.zst"
+  ],
+  "retention": {
+    "pruned_count": 2,
+    "pruned_digest": "db559de136a3ff7cd1008053d68f6ac5d709a068fa3538d39c8029307aa6bbb0"
+  }
+}

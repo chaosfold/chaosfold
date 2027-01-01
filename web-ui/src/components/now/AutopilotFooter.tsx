@@ -19,7 +19,13 @@ import {
   sortActiveSessions,
 } from './nowSelectors';
 
-function ActiveAgentsStrip({ sessions }: { sessions: SessionRecord[] }) {
+function ActiveAgentsStrip({
+  sessions,
+  statusLoaded,
+}: {
+  sessions: SessionRecord[];
+  statusLoaded: boolean;
+}) {
   const [agentsExpanded, setAgentsExpanded] = useState(false);
   const sortedActiveSessions = sortActiveSessions(sessions);
   const hiddenAgentsCount = Math.max(
@@ -48,9 +54,9 @@ function ActiveAgentsStrip({ sessions }: { sessions: SessionRecord[] }) {
             {agentsExpanded ? 'Show fewer' : `Show all (${sortedActiveSessions.length})`}
           </button>
         ) : (
-          sortedActiveSessions.length === 0 && (
+          statusLoaded && sortedActiveSessions.length === 0 && (
             <code className="font-mono-code text-[10px] text-[var(--ink-muted)]">
-              {CLI_BIN} install --claude --codex --antigravity --cursor
+              {CLI_BIN} install
             </code>
           )
         )}
@@ -91,19 +97,47 @@ function ActiveAgentsStrip({ sessions }: { sessions: SessionRecord[] }) {
 function AgentAutopilotCard({
   status,
   graph,
+  graphLoaded = true,
+  graphError = null,
   assets,
+  assetsLoaded = true,
+  assetsError = null,
+  activeScope = 'all',
+  retryingAutopilot = false,
   onNavigateTab,
+  onRetryAutopilot,
 }: {
   status: StatusResponse | null;
   graph: GraphOverviewResponse | null;
+  graphLoaded?: boolean;
+  graphError?: string | null;
   assets: AssetRecord[];
+  assetsLoaded?: boolean;
+  assetsError?: string | null;
+  activeScope?: string;
+  retryingAutopilot?: boolean;
   onNavigateTab: (tab: string) => void;
+  onRetryAutopilot?: () => void;
 }) {
   const counts = status?.counts ?? {};
   const describedAssetsCount = assets.filter(
     (a) => a.descriptor.catalog_status === 'described'
   ).length;
   const { domainBars, totalGraphNodes } = computeDomainBars(graph);
+  const memoriesLabel =
+    activeScope !== 'all'
+      ? graphError
+        ? '— memories'
+        : !graphLoaded
+          ? '… memories'
+          : `${graph?.nodes.length ?? 0} memories`
+      : `${counts.memories ?? 0} memories`;
+  const dataCardsLabel = assetsError
+    ? 'Data Cards unavailable'
+    : !assetsLoaded
+      ? '… Data Cards'
+      : `${describedAssetsCount}/${assets.length} Data Cards`;
+  const feedAlert = [graphError, assetsError].filter(Boolean).join(' · ') || null;
 
   return (
     <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 lg:col-span-7">
@@ -118,14 +152,14 @@ function AgentAutopilotCard({
             className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 hover:border-indigo-400"
           >
             <Brain className="h-3 w-3 text-indigo-500" />
-            {counts.memories ?? 0} memories
+            {memoriesLabel}
           </button>
           <button
             onClick={() => onNavigateTab('assets')}
             className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 hover:border-sky-400"
           >
             <Database className="h-3 w-3 text-sky-500" />
-            {describedAssetsCount}/{assets.length} Data Cards
+            {dataCardsLabel}
           </button>
           <button
             onClick={() => onNavigateTab('inbox')}
@@ -136,6 +170,25 @@ function AgentAutopilotCard({
           </button>
         </div>
       </div>
+
+      {feedAlert && (
+        <div
+          role="alert"
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <span>{feedAlert}</span>
+          {onRetryAutopilot && (
+            <button
+              type="button"
+              disabled={retryingAutopilot}
+              onClick={onRetryAutopilot}
+              className="shrink-0 font-semibold underline hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {retryingAutopilot ? 'Retrying…' : 'Retry'}
+            </button>
+          )}
+        </div>
+      )}
 
       {domainBars.length > 0 ? (
         <div className="mt-3 space-y-1.5">
@@ -166,11 +219,13 @@ function AgentAutopilotCard({
             ))}
           </div>
         </div>
-      ) : (
-        <div className="mt-2.5 text-xs text-[var(--ink-muted)]">No memory domains indexed yet.</div>
-      )}
+      ) : !graphError ? (
+        <div className="mt-2.5 text-xs text-[var(--ink-muted)]">
+          {graphLoaded ? 'No memory domains indexed yet.' : 'Loading memory domains…'}
+        </div>
+      ) : null}
 
-      <ActiveAgentsStrip sessions={status?.active_sessions ?? []} />
+      <ActiveAgentsStrip sessions={status?.active_sessions ?? []} statusLoaded={status !== null} />
     </section>
   );
 }
@@ -238,27 +293,48 @@ function CadenceHeatmapCard({
 export function AutopilotFooter({
   status,
   graph,
+  graphLoaded,
+  graphError,
   assets,
+  assetsLoaded,
+  assetsError,
   dailyDays,
   activity,
+  activeScope = 'all',
+  retryingAutopilot = false,
   onNavigateTab,
   onOpenDailyDate,
+  onRetryAutopilot,
 }: {
   status: StatusResponse | null;
   graph: GraphOverviewResponse | null;
+  graphLoaded?: boolean;
+  graphError?: string | null;
   assets: AssetRecord[];
+  assetsLoaded?: boolean;
+  assetsError?: string | null;
   dailyDays: DailyDaySummary[] | null;
   activity: ActivityItem[];
+  activeScope?: string;
+  retryingAutopilot?: boolean;
   onNavigateTab: (tab: string) => void;
   onOpenDailyDate?: (date: string) => void;
+  onRetryAutopilot?: () => void;
 }) {
   return (
     <div className="grid gap-4 lg:grid-cols-12">
       <AgentAutopilotCard
         status={status}
         graph={graph}
+        graphLoaded={graphLoaded}
+        graphError={graphError}
         assets={assets}
+        assetsLoaded={assetsLoaded}
+        assetsError={assetsError}
+        activeScope={activeScope}
+        retryingAutopilot={retryingAutopilot}
         onNavigateTab={onNavigateTab}
+        onRetryAutopilot={onRetryAutopilot}
       />
       <CadenceHeatmapCard
         dailyDays={dailyDays}

@@ -60,7 +60,7 @@ async fn contract_14_corp_wildcard_namespace_opendal_cp_dp_encrypted_sync_and_gi
             "work_store".into(),
             MountConfig {
                 backend: "fs".into(),
-                root: bucket_dp.to_string_lossy().to_string(),
+                root: bucket_dp.to_string_lossy().to_string().into(),
                 access_mode: "read_write".into(),
                 ..MountConfig::default()
             },
@@ -70,18 +70,18 @@ async fn contract_14_corp_wildcard_namespace_opendal_cp_dp_encrypted_sync_and_gi
             SpaceConfig {
                 label: "Corp Work".into(),
                 git_remotes: vec!["*git.corp.example*".into()],
-                root_dir: ns_root.to_string_lossy().to_string(),
+                root_dir: ns_root.to_string_lossy().to_string().into(),
                 mounts,
                 sync: SyncConfig {
                     enabled: true,
                     backend: "opendal".into(),
                     interval_secs: 60,
                     encryption: SyncEncryptionMode::XChaCha20Poly1305,
-                    key_file: key_path.to_string_lossy().to_string(),
+                    key_file: key_path.to_string_lossy().to_string().into(),
                     opendal: OpenDalSyncConfig {
                         mount_name: "work_store".into(),
                         provider: "fs".into(),
-                        root: bucket_cp.to_string_lossy().to_string(),
+                        root: bucket_cp.to_string_lossy().to_string().into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -89,7 +89,7 @@ async fn contract_14_corp_wildcard_namespace_opendal_cp_dp_encrypted_sync_and_gi
                 data_plane: DataPlaneConfig {
                     mode: "opendal".into(),
                     mount_name: "work_store".into(),
-                    root: bucket_dp.to_string_lossy().to_string(),
+                    root: bucket_dp.to_string_lossy().to_string().into(),
                     sync_transcripts: true,
                     transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
                     sync_tables: true,

@@ -46,6 +46,20 @@ pub(crate) fn get_daily_note_in_conn(conn: &rusqlite::Connection, date: &str) ->
     .map_err(Into::into)
 }
 
+pub(crate) fn list_daily_notes_in_conn(
+    conn: &rusqlite::Connection,
+    from_date: &str,
+    to_date: &str,
+) -> Result<Vec<DailyNote>> {
+    let mut stmt = conn.prepare(
+        "SELECT date, scope_id, headline, summary, user_notes, highlights_json, tags_json, revision, updated_at
+         FROM daily_notes WHERE date >= ?1 AND date <= ?2 ORDER BY date DESC",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![from_date, to_date], map_daily_note_row)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
 impl Store {
     pub fn get_daily_note(&self, date: &str) -> Result<Option<DailyNote>> {
         let conn = self.open_read_conn()?;
@@ -61,13 +75,7 @@ impl Store {
         _scope: &ScopeFilter,
     ) -> Result<Vec<DailyNote>> {
         let conn = self.open_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT date, scope_id, headline, summary, user_notes, highlights_json, tags_json, revision, updated_at
-             FROM daily_notes WHERE date >= ?1 AND date <= ?2 ORDER BY date DESC",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![from_date, to_date], map_daily_note_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        list_daily_notes_in_conn(&conn, from_date, to_date)
     }
 
     /// Return a chronological day-by-day summary (newest first) across `[from_date, to_date]`.
@@ -82,7 +90,7 @@ impl Store {
         let _ = local_date_bounds_utc(from_date, to_date, tz_offset_minutes)?;
         let conn = self.open_read_conn()?;
         let collected = collect_daily_window(&conn, from_date, to_date, tz_offset_minutes, scope)?;
-        let notes = self.list_daily_notes(from_date, to_date, scope)?;
+        let notes = list_daily_notes_in_conn(&conn, from_date, to_date)?;
         let mut notes_by_date: HashMap<String, DailyNote> = HashMap::new();
         for n in notes {
             notes_by_date.insert(n.date.clone(), n);
@@ -154,7 +162,7 @@ impl Store {
         let conn = self.open_read_conn()?;
         let collected = collect_daily_window(&conn, from_date, to_date, tz_offset_minutes, scope)?;
         let note = if from_date == to_date {
-            self.get_daily_note(from_date)?
+            get_daily_note_in_conn(&conn, from_date)?
         } else {
             None
         };

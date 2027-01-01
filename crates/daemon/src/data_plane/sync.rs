@@ -1,5 +1,5 @@
 use super::config::{resolve_data_plane, ResolveOutcome, ResolvedDataPlane};
-use super::crypto::resolve_table_sync_key;
+use super::crypto::DataPlaneRunSnapshot;
 use super::patch::{build_fresh_artifact_patch_op, PatchOpOutcome, PendingArtifactPatch};
 use super::rekey::preflight_rekey_completeness;
 use super::sync_artifacts::{sync_parquet_datasets, sync_structured_artifacts};
@@ -12,6 +12,7 @@ use kernel_core::models::now_utc_rfc3339;
 use kernel_core::ops::ActorRef;
 use kernel_store::dataset::DatasetView;
 use kernel_store::{RevisionCheck, RevisionTarget, Store};
+use kernel_sync::PublicationReceipt;
 use std::collections::HashSet;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -28,6 +29,7 @@ pub(super) struct DataPlaneSyncCtx<'a> {
 pub(super) struct SyncWorkState {
     pub(super) pending_uploads: Vec<PendingUploadRecord>,
     pub(super) pending_artifact_patches: Vec<PendingArtifactPatch>,
+    pub(super) verified_remote_transcript_keys: HashSet<String>,
 }
 
 pub(super) struct SyncTargets {
@@ -38,11 +40,29 @@ pub(super) struct SyncTargets {
     pub(super) verify_remote_budget: Option<usize>,
 }
 
+impl SyncTargets {
+    fn from_request(req: &DataPlaneSyncRequest, cfg: &Config) -> Self {
+        Self {
+            rekey: req.rekey,
+            do_transcripts: req
+                .sync_transcripts
+                .unwrap_or(cfg.data_plane.sync_transcripts),
+            do_tables: req.sync_tables.unwrap_or(cfg.data_plane.sync_tables),
+            do_todo_images: req.sync_todo_images.unwrap_or_else(|| {
+                cfg.data_plane.sync_todo_images
+                    && !(req.sync_transcripts == Some(true) && req.sync_tables == Some(false))
+                    && !(req.sync_tables == Some(true) && req.sync_transcripts == Some(false))
+            }),
+            verify_remote_budget: req.verify_remote_budget,
+        }
+    }
+}
+
 pub async fn sync_data_plane(
     store: &Store,
     req: DataPlaneSyncRequest,
 ) -> Result<DataPlaneSyncReport> {
-    sync_data_plane_with_commit_lock(store, req, None).await
+    sync_data_plane_with_options(store, req, None, None, false).await
 }
 
 fn commit_asset_patch_with_cas<F>(
@@ -53,7 +73,7 @@ fn commit_asset_patch_with_cas<F>(
 where
     F: FnMut() -> Result<PatchOpOutcome>,
 {
-    crate::handlers::commit_with_implicit_cas(None, |_| {
+    kernel_app::common::commit_with_implicit_cas(None, |_| {
         let out = build_op()?;
         let Some((scope_id, expected_revision, op)) = out.op else {
             return Ok(out.skipped);
@@ -62,8 +82,14 @@ where
             target: RevisionTarget::Asset(uri.to_string()),
             expected_revision,
         };
-        store.commit_ops_checked(ActorRef::default(), Some(&scope_id), vec![op], Some(&chk))?;
-        Ok(out.skipped)
+        let outcome = store.commit_ops_checked_with_outcome(
+            ActorRef::default(),
+            Some(&scope_id),
+            vec![op],
+            &chk,
+        )?;
+        let extra_skipped = usize::from(!outcome.assets.iter().any(|a| a.changed));
+        Ok(out.skipped + extra_skipped)
     })
 }
 
@@ -129,7 +155,7 @@ fn record_post_commit_markers(
 
 pub(super) async fn sync_data_plane_work(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     dp: &ResolvedDataPlane,
     targets: &SyncTargets,
     work: &mut SyncWorkState,
@@ -138,16 +164,17 @@ pub(super) async fn sync_data_plane_work(
     if targets.do_transcripts {
         sync_transcripts(
             store,
-            cfg,
+            snap,
             dp,
             targets.rekey,
             targets.verify_remote_budget,
+            &mut work.verified_remote_transcript_keys,
             report,
         )
         .await?;
     }
     if targets.do_tables {
-        let opt_key = resolve_table_sync_key(store, cfg)?;
+        let opt_key = snap.resolve_table_sync_key()?;
         let all_assets = if targets.rekey {
             store.list_all_non_deleted_assets()?
         } else {
@@ -155,7 +182,7 @@ pub(super) async fn sync_data_plane_work(
         };
         let sync_ctx = DataPlaneSyncCtx {
             store,
-            cfg,
+            cfg: &snap.cfg,
             dp,
             opt_key: &opt_key,
             rekey: targets.rekey,
@@ -166,7 +193,7 @@ pub(super) async fn sync_data_plane_work(
     if targets.do_todo_images {
         sync_todo_images(
             store,
-            cfg,
+            snap,
             dp,
             targets.rekey,
             targets.verify_remote_budget,
@@ -214,15 +241,68 @@ pub(super) async fn commit_and_verify_sync_phase2(
     Ok(())
 }
 
-pub(super) async fn sync_data_plane_with_commit_lock(
+async fn run_sync_uploads_and_commits(
+    store: &Store,
+    snap: &DataPlaneRunSnapshot,
+    dp: &ResolvedDataPlane,
+    targets: &SyncTargets,
+    commit_lock: Option<&AsyncMutex<()>>,
+    work: &mut SyncWorkState,
+    report: &mut DataPlaneSyncReport,
+) -> Result<()> {
+    if targets.rekey {
+        preflight_rekey_completeness(
+            store,
+            snap,
+            targets.do_transcripts,
+            targets.do_tables,
+            targets.do_todo_images,
+            report,
+        )?;
+        if report.skipped_missing_blobs > 0 || report.incomplete {
+            report.incomplete = true;
+            return Ok(());
+        }
+    }
+
+    sync_data_plane_work(store, snap, dp, targets, work, report).await?;
+    // Phase 2 commit: hold data_put_lock only for the fast local re-read + commit_ops window so
+    // background sweep uploads can NEVER roll back a concurrently committed `data put v2`,
+    // and commit Control Plane pointers BEFORE recording local upload markers.
+    commit_and_verify_sync_phase2(store, dp, targets, work, commit_lock, report).await?;
+    record_post_commit_markers(store, std::mem::take(&mut work.pending_uploads))?;
+    Ok(())
+}
+
+fn ensure_remote_not_paused_for_upgrade(
+    store: &Store,
+    snap: &DataPlaneRunSnapshot,
+) -> Result<()> {
+    if let Some(pause) =
+        kernel_sync::active_upgrade_pause_for_config(store.home(), &snap.cfg, &snap.creds)
+    {
+        return Err(anyhow::Error::new(
+            kernel_core::upgrade::UpgradeRequiredError::new(
+                pause.info,
+                "remote data-plane sync paused until Chaosfold is upgraded",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn sync_data_plane_with_options(
     store: &Store,
     req: DataPlaneSyncRequest,
     commit_lock: Option<&AsyncMutex<()>>,
+    cp_receipt: Option<&PublicationReceipt>,
+    defer_cp_note: bool,
 ) -> Result<DataPlaneSyncReport> {
-    let (cfg, creds) = store.live_config_and_credentials();
+    let snap = DataPlaneRunSnapshot::capture(store, req.expected_key_fingerprint.as_deref())?;
+    ensure_remote_not_paused_for_upgrade(store, &snap)?;
     let now = now_utc_rfc3339();
 
-    let dp = match resolve_data_plane(&cfg, &creds) {
+    let dp = match resolve_data_plane(&snap.cfg, &snap.creds) {
         ResolveOutcome::LocalOnly => {
             if req.rekey {
                 return Err(anyhow!(
@@ -240,47 +320,90 @@ pub(super) async fn sync_data_plane_with_commit_lock(
         ResolveOutcome::Ready(dp) => dp,
     };
 
-    let targets = SyncTargets {
-        rekey: req.rekey,
-        do_transcripts: req.sync_transcripts.unwrap_or(cfg.data_plane.sync_transcripts),
-        do_tables: req.sync_tables.unwrap_or(cfg.data_plane.sync_tables),
-        do_todo_images: req.sync_todo_images.unwrap_or_else(|| {
-            cfg.data_plane.sync_todo_images
-                && !(req.sync_transcripts == Some(true) && req.sync_tables == Some(false))
-                && !(req.sync_tables == Some(true) && req.sync_transcripts == Some(false))
-        }),
-        verify_remote_budget: req.verify_remote_budget,
-    };
+    let targets = SyncTargets::from_request(&req, &snap.cfg);
     let mut report = DataPlaneSyncReport {
         synced_at: now,
         ..Default::default()
     };
 
-    if targets.rekey {
-        preflight_rekey_completeness(
-            store,
-            &cfg,
-            targets.do_transcripts,
-            targets.do_tables,
-            targets.do_todo_images,
-            &mut report,
-        )?;
-        if report.skipped_missing_blobs > 0 || report.incomplete {
-            report.incomplete = true;
-            return Ok(report);
-        }
-    }
-
     let mut work = SyncWorkState::default();
-    sync_data_plane_work(store, &cfg, &dp, &targets, &mut work, &mut report).await?;
-    // Phase 2 commit: hold data_put_lock only for the fast local re-read + commit_ops window so
-    // background sweep uploads can NEVER roll back a concurrently committed `data put v2`,
-    // and commit Control Plane pointers BEFORE recording local upload markers.
-    commit_and_verify_sync_phase2(store, &dp, &targets, &work, commit_lock, &mut report)
-        .await?;
-    record_post_commit_markers(store, work.pending_uploads)?;
-    super::purge::sweep_pending_transcript_cleanup(store, &dp, &mut report).await?;
+    let main_res = run_sync_uploads_and_commits(
+        store,
+        &snap,
+        &dp,
+        &targets,
+        commit_lock,
+        &mut work,
+        &mut report,
+    )
+    .await;
+
+    // S5_09: Always run pending transcript purge/retirement cleanup whenever Data Plane resolved,
+    // unless Control Plane sync entered an upgrade pause for this target before cleanup.
+    let cleanup_res = match ensure_remote_not_paused_for_upgrade(store, &snap) {
+        Err(pause_err) => Err(pause_err),
+        Ok(()) => {
+            super::purge::sweep_pending_transcript_cleanup(
+                store,
+                &snap,
+                &dp,
+                cp_receipt,
+                defer_cp_note,
+                &work.verified_remote_transcript_keys,
+                &mut report,
+            )
+            .await
+        }
+    };
+
+    if let Err(main_err) = main_res {
+        if let Err(cleanup_err) = cleanup_res {
+            tracing::warn!(
+                "data plane transcript cleanup failed after sync error: {}",
+                cleanup_err
+            );
+        }
+        return Err(main_err);
+    }
+    cleanup_res?;
 
     report.incomplete |= report.skipped_missing_blobs > 0;
     Ok(report)
+}
+
+/// Standalone Step-4 retirement sweep invoked after post-Data-Plane Control Plane sync returns
+/// a verified `PublicationReceipt` (`SEAM_03`).
+pub(super) async fn sweep_pending_cleanup_with_options(
+    store: &Store,
+    expected_key_fingerprint: Option<&str>,
+    cp_receipt: Option<&PublicationReceipt>,
+) -> Result<DataPlaneSyncReport> {
+    let snap = DataPlaneRunSnapshot::capture(store, expected_key_fingerprint)?;
+    ensure_remote_not_paused_for_upgrade(store, &snap)?;
+    let now = now_utc_rfc3339();
+    let mut report = DataPlaneSyncReport {
+        synced_at: now,
+        ..Default::default()
+    };
+    match resolve_data_plane(&snap.cfg, &snap.creds) {
+        ResolveOutcome::LocalOnly => {
+            report.skipped = true;
+            Ok(report)
+        }
+        ResolveOutcome::Unavailable { detail, .. } => Err(anyhow!(detail)),
+        ResolveOutcome::Ready(dp) => {
+            let empty_verified = HashSet::new();
+            super::purge::sweep_pending_transcript_cleanup(
+                store,
+                &snap,
+                &dp,
+                cp_receipt,
+                false,
+                &empty_verified,
+                &mut report,
+            )
+            .await?;
+            Ok(report)
+        }
+    }
 }

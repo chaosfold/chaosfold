@@ -8,19 +8,21 @@
 //!   guard on automatic stale reflection resolution (`Tx-CAS`).
 
 use super::dto::{UpsertMemoryConnectivity, UpsertMemoryInput, UpsertMemoryOutcome};
-use super::learning::build_conditional_learning_status_op;
+use super::learning::{
+    build_conditional_learning_status_op, build_learning_status_op_from_record,
+};
 use super::memory_ops::{
-    build_memory_upsert_op, push_canonical_edge_add, resolve_canonical_edge_endpoint,
-    MemoryUpsertSpec, MemoryWriteIntent,
+    build_memory_upsert_op, merge_promoted_memory_fields, push_canonical_edge_add,
+    resolve_canonical_edge_endpoint, MemoryUpsertSpec, MemoryWriteIntent,
 };
 use super::scope_root::{
     candidate_free_root_key, ensure_scope_root_ops, find_existing_scope_root,
 };
 use crate::common::{
-    commit_with_implicit_cas, guard_opt_mut, guard_vec_mut, resolve_read_scope, ControlPlaneError,
-    RequestFacts,
+    commit_with_implicit_cas, guard_opt_mut, guard_vec_mut, CallerReadCap, CallerScopeCap,
+    ControlPlaneError, RequestFacts, ScopePreset, WriteScopeTarget,
 };
-use kernel_core::models::{now_utc_rfc3339, EdgeKind, MemoryRecord, MemorySetField};
+use kernel_core::models::{now_utc_rfc3339, EdgeKind, LearningRecord, MemoryRecord, MemorySetField};
 use kernel_core::ops::OpPayload;
 use kernel_core::scope::{build_scope_filter, ScopeFilter};
 use kernel_store::graph::{GraphNodeSummary, MemoryGraph};
@@ -57,6 +59,7 @@ fn guard_upsert_input(store: &Store, req: &mut UpsertMemoryInput) -> Result<(), 
 
 fn resolve_lookup_and_existing(
     store: &Store,
+    auth_cap: &CallerReadCap,
     path_key: &str,
     body_key: Option<&str>,
 ) -> Result<(String, Option<MemoryRecord>), ControlPlaneError> {
@@ -75,6 +78,9 @@ fn resolve_lookup_and_existing(
     let existing = store
         .get_memory(lookup_ref)
         .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+    if let Some(m) = existing.as_ref() {
+        auth_cap.ensure_entity_in_scope(store, "memory", lookup_ref, &m.scope_id)?;
+    }
     if let (false, Some(bk)) = (p_trim.is_empty(), b_trim) {
         if bk != p_trim {
             let matches_existing = existing
@@ -90,6 +96,9 @@ fn resolve_lookup_and_existing(
                 let by_body = store
                     .get_memory(bk)
                     .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+                if let Some(m) = by_body.as_ref() {
+                    auth_cap.ensure_entity_in_scope(store, "memory", bk, &m.scope_id)?;
+                }
                 let canonical = by_body
                     .as_ref()
                     .map(|m| m.key.clone())
@@ -108,18 +117,28 @@ fn resolve_lookup_and_existing(
 fn validate_upsert_parents(
     store: &Store,
     g: &MemoryGraph,
+    auth_cap: &CallerReadCap,
     raw_parents: &[String],
 ) -> Result<Vec<String>, ControlPlaneError> {
     let mut validated = Vec::new();
     for p in raw_parents.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let resolved = g
+        let resolved = match g
             .nodes_by_key
             .get(p)
             .or_else(|| g.id_to_key.get(p).and_then(|k| g.nodes_by_key.get(k)))
-            .map(|n| n.key.clone())
-            .or_else(|| store.get_memory(p).ok().flatten().map(|m| m.key));
+            .map(|n| (n.key.clone(), n.scope_id.clone()))
+        {
+            Some(pair) => Some(pair),
+            None => store
+                .get_memory(p)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+                .map(|m| (m.key, m.scope_id)),
+        };
         match resolved {
-            Some(parent_key) => validated.push(parent_key),
+            Some((parent_key, parent_scope)) => {
+                auth_cap.ensure_entity_in_scope(store, "memory", p, &parent_scope)?;
+                validated.push(parent_key);
+            }
             None => {
                 return Err(ControlPlaneError::BadRequest(format!(
                     "parent memory not found: {}",
@@ -131,16 +150,162 @@ fn validate_upsert_parents(
     Ok(validated)
 }
 
+fn authorize_upsert_edge_and_learning_refs(
+    store: &Store,
+    g: &MemoryGraph,
+    auth_cap: &CallerReadCap,
+    req: &UpsertMemoryInput,
+) -> Result<(), ControlPlaneError> {
+    let edge_dsts = req
+        .add_edges
+        .iter()
+        .chain(req.remove_edges.iter())
+        .map(|e| e.dst.as_str())
+        .chain(req.add_load_next.iter().map(String::as_str))
+        .chain(req.add_related.iter().map(String::as_str));
+    for raw in edge_dsts.map(str::trim).filter(|s| !s.is_empty()) {
+        let mem_target = match g
+            .resolve_key(raw)
+            .and_then(|k| g.nodes_by_key.get(k))
+            .map(|n| (n.key.clone(), n.scope_id.clone()))
+        {
+            Some(pair) => Some(pair),
+            None => store
+                .get_memory(raw)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+                .map(|m| (m.key, m.scope_id)),
+        };
+        if let Some((_, dst_scope)) = mem_target {
+            auth_cap.ensure_entity_in_scope(store, "memory", raw, &dst_scope)?;
+        } else if let Some(asset) = store
+            .get_asset(raw)
+            .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+        {
+            auth_cap.ensure_entity_in_scope(store, "asset", raw, &asset.scope_id)?;
+        }
+    }
+    if !req.promote_append {
+        for raw_lrn in req
+            .promote_learning_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(rec) = store
+                .get_learning(raw_lrn)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+            {
+                auth_cap.ensure_entity_in_scope(store, "learning", raw_lrn, &rec.scope_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_promote_append_preconditions(
+    store: &Store,
+    auth_cap: &CallerReadCap,
+    req: &UpsertMemoryInput,
+    canonical_key: &str,
+    explicit_expected_rev: Option<&str>,
+) -> Result<Vec<LearningRecord>, ControlPlaneError> {
+    if !req.promote_append {
+        return Ok(Vec::new());
+    }
+    if explicit_expected_rev.is_none() {
+        return Err(ControlPlaneError::BadRequest(
+            "promote_append requires explicit expected_revision (pass \"\" when creating a new memory)".into(),
+        ));
+    }
+    let ids: Vec<&str> = req
+        .promote_learning_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err(ControlPlaneError::BadRequest(
+            "promote_append requires at least one learning id in promote_learning_ids".into(),
+        ));
+    }
+    let mut validated = Vec::new();
+    for id in ids {
+        let Some(rec) = store
+            .get_learning(id)
+            .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+        else {
+            return Err(ControlPlaneError::NotFound(format!(
+                "learning not found for promotion: {id}"
+            )));
+        };
+        auth_cap.ensure_entity_in_scope(store, "learning", id, &rec.scope_id)?;
+        if rec.status == "archived" {
+            return Err(ControlPlaneError::ConflictMessage(format!(
+                "learning '{}' is archived and cannot be promoted",
+                rec.id
+            )));
+        }
+        if rec.promoted_memory_ids.iter().any(|k| k == canonical_key) {
+            return Err(ControlPlaneError::ConflictMessage(format!(
+                "learning '{}' was already promoted to memory '{}'",
+                rec.id, canonical_key
+            )));
+        }
+        if !validated.iter().any(|seen: &LearningRecord| seen.id == rec.id) {
+            validated.push(rec);
+        }
+    }
+    Ok(validated)
+}
+
+fn resolve_content_fields(
+    canonical_key: &str,
+    req: &mut UpsertMemoryInput,
+    existing: Option<&MemoryRecord>,
+    now: &str,
+) -> (String, String, String) {
+    if req.promote_append {
+        let patch_title = req.title.take().unwrap_or_default();
+        let patch_desc = req.description.take().unwrap_or_default();
+        let patch_body = req.body.take().unwrap_or_default();
+        return merge_promoted_memory_fields(
+            existing,
+            canonical_key,
+            &patch_title,
+            &patch_desc,
+            &patch_body,
+            now,
+        );
+    }
+    (
+        req.title
+            .take()
+            .or_else(|| existing.map(|m| m.title.clone()))
+            .unwrap_or_else(|| canonical_key.to_string()),
+        req.description
+            .take()
+            .or_else(|| existing.map(|m| m.description.clone()))
+            .unwrap_or_default(),
+        req.body
+            .take()
+            .or_else(|| existing.map(|m| m.body.clone()))
+            .unwrap_or_default(),
+    )
+}
+
 fn resolve_upsert_fields(
     store: &Store,
-    facts: &RequestFacts,
+    cap: &CallerScopeCap,
     canonical_key: String,
     req: &mut UpsertMemoryInput,
     existing: Option<&MemoryRecord>,
-) -> ResolvedMemoryUpsert {
+) -> Result<ResolvedMemoryUpsert, ControlPlaneError> {
+    let now = now_utc_rfc3339();
     let intent = if req.resolve_conflicts {
         MemoryWriteIntent::ResolveConflicts
-    } else if req.body.is_some() || req.description.is_some() {
+    } else if req.promote_append || req.body.is_some() || req.description.is_some() {
         MemoryWriteIntent::ContentUpdate
     } else {
         MemoryWriteIntent::MetadataOnly
@@ -159,37 +324,22 @@ fn resolve_upsert_fields(
         .is_init
         .or_else(|| existing.map(|m| m.is_init))
         .unwrap_or(false);
-    let (active_scope, _) = resolve_read_scope(store, facts, None, false);
-    let raw_scope = req
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| existing.map(|m| m.scope_id.clone()))
-        .unwrap_or(active_scope);
-    let target_scope = store.resolve_canonical_scope(&raw_scope);
-    ResolvedMemoryUpsert {
-        now: now_utc_rfc3339(),
+    let fallback_scope = existing
+        .map(|m| m.scope_id.as_str())
+        .unwrap_or_else(|| cap.active_scope());
+    let target_scope =
+        WriteScopeTarget::from_candidate_or_fallback(store, req.scope_id.as_deref(), fallback_scope)?
+            .into_string();
+    let (title, description, body) = resolve_content_fields(&canonical_key, req, existing, &now);
+    Ok(ResolvedMemoryUpsert {
+        now,
         mem_id: existing.map(|m| m.id.clone()).unwrap_or_default(),
         name: existing
             .map(|m| m.name.clone())
             .unwrap_or_else(|| canonical_key.replace('.', "-")),
-        title: req
-            .title
-            .take()
-            .or_else(|| existing.map(|m| m.title.clone()))
-            .unwrap_or_else(|| canonical_key.clone()),
-        description: req
-            .description
-            .take()
-            .or_else(|| existing.map(|m| m.description.clone()))
-            .unwrap_or_default(),
-        body: req
-            .body
-            .take()
-            .or_else(|| existing.map(|m| m.body.clone()))
-            .unwrap_or_default(),
+        title,
+        description,
+        body,
         layer: if is_init { "abstract".into() } else { raw_layer },
         is_active_status: status == "active",
         status,
@@ -207,15 +357,22 @@ fn resolve_upsert_fields(
         key: canonical_key,
         target_scope,
         intent,
-    }
+    })
 }
 
 struct ParentRoutingAcc<'a> {
     store: &'a Store,
     g: &'a MemoryGraph,
+    auth_cap: &'a CallerReadCap,
     batch_roots: &'a mut HashMap<String, String>,
     ops: &'a mut Vec<OpPayload>,
     rev_checks: &'a mut Vec<RevisionCheck>,
+}
+
+fn is_graph_node_in_cap(store: &Store, g: &MemoryGraph, auth_cap: &CallerReadCap, key: &str) -> bool {
+    g.nodes_by_key
+        .get(key)
+        .is_some_and(|n| auth_cap.matches(&store.resolve_canonical_scope(&n.scope_id)))
 }
 
 fn rehome_non_router_parent(
@@ -223,7 +380,12 @@ fn rehome_non_router_parent(
     resolved: &ResolvedMemoryUpsert,
     parent_key: String,
 ) -> Result<Value, ControlPlaneError> {
-    let mut routers = acc.g.nearest_router_keys(&parent_key);
+    let mut routers: Vec<String> = acc
+        .g
+        .nearest_router_keys(&parent_key)
+        .into_iter()
+        .filter(|r| is_graph_node_in_cap(acc.store, acc.g, acc.auth_cap, r))
+        .collect();
     if routers.is_empty() {
         let rk = ensure_scope_root_ops(
             acc.store,
@@ -264,10 +426,11 @@ fn flatten_sub_router_parent(
         .reverse_load_next
         .iter()
         .filter(|anc| {
-            acc.g
-                .nodes_by_key
-                .get(*anc)
-                .is_some_and(|n| n.is_init && n.status == "active")
+            acc.g.nodes_by_key.get(*anc).is_some_and(|n| {
+                n.is_init
+                    && n.status == "active"
+                    && acc.auth_cap.matches(&acc.store.resolve_canonical_scope(&n.scope_id))
+            })
         })
         .cloned()
         .collect();
@@ -390,12 +553,60 @@ fn push_set_ops(
     }
 }
 
+fn append_promote_learning_ops(
+    store: &Store,
+    mem_id: &str,
+    key: &str,
+    has_explicit_sources: bool,
+    promote_learning_ids: Vec<String>,
+    validated_promote_learnings: &[LearningRecord],
+    ops: &mut Vec<OpPayload>,
+    rev_checks: &mut Vec<RevisionCheck>,
+) -> Result<(), ControlPlaneError> {
+    if !validated_promote_learnings.is_empty() {
+        for rec in validated_promote_learnings {
+            if !has_explicit_sources {
+                let source_val = rec.external_dl_id.as_deref().unwrap_or(&rec.id);
+                ops.push(OpPayload::MemorySetAdd {
+                    memory_id: mem_id.to_string(),
+                    field: MemorySetField::SourceLearningIds,
+                    value: source_val.to_string(),
+                });
+            }
+            let (op, chk) =
+                build_learning_status_op_from_record(rec, "promoted", &[key.to_string()]);
+            rev_checks.push(chk);
+            ops.push(op);
+        }
+        return Ok(());
+    }
+    for lrn in promote_learning_ids {
+        let trimmed = lrn.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !has_explicit_sources {
+            ops.push(OpPayload::MemorySetAdd {
+                memory_id: mem_id.to_string(),
+                field: MemorySetField::SourceLearningIds,
+                value: trimmed.to_string(),
+            });
+        }
+        let (op, chk) =
+            build_conditional_learning_status_op(store, trimmed, "promoted", &[key.to_string()])?;
+        rev_checks.push(chk);
+        ops.push(op);
+    }
+    Ok(())
+}
+
 fn append_memory_mutation_ops(
     store: &Store,
     g: &MemoryGraph,
     mem_id: &str,
     key: &str,
     mut req: UpsertMemoryInput,
+    validated_promote_learnings: &[LearningRecord],
     ops: &mut Vec<OpPayload>,
     rev_checks: &mut Vec<RevisionCheck>,
 ) -> Result<Vec<String>, ControlPlaneError> {
@@ -436,38 +647,35 @@ fn append_memory_mutation_ops(
             push_canonical_edge_add(g, store, key, kind, &dst, ops);
         }
     }
-    for lrn in std::mem::take(&mut req.promote_learning_ids) {
-        let trimmed = lrn.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !has_explicit_sources {
-            ops.push(OpPayload::MemorySetAdd {
-                memory_id: mem_id.to_string(),
-                field: MemorySetField::SourceLearningIds,
-                value: trimmed.to_string(),
-            });
-        }
-        let (op, chk) =
-            build_conditional_learning_status_op(store, trimmed, "promoted", &[key.to_string()])?;
-        rev_checks.push(chk);
-        ops.push(op);
-    }
+    append_promote_learning_ops(
+        store,
+        mem_id,
+        key,
+        has_explicit_sources,
+        std::mem::take(&mut req.promote_learning_ids),
+        validated_promote_learnings,
+        ops,
+        rev_checks,
+    )?;
     Ok(repaired_keys)
 }
 
 fn append_stale_reflection_resolutions(
     store: &Store,
+    scope_filter: &ScopeFilter,
     repaired_keys: &[String],
     ops: &mut Vec<OpPayload>,
     rev_checks: &mut Vec<RevisionCheck>,
 ) {
     let pending_props = store
-        .list_reflection_proposals(Some("pending"), 200, &ScopeFilter::All)
+        .list_reflection_proposals(Some("pending"), 200, scope_filter)
         .unwrap_or_default();
     let resolve_ts = now_utc_rfc3339();
     for p in pending_props {
-        if p.kind == "fix_stale" && repaired_keys.contains(&p.target_memory_key) {
+        if p.kind == "fix_stale"
+            && repaired_keys.contains(&p.target_memory_key)
+            && super::memory_ops::is_reflection_proposal_visible(store, scope_filter, &p)
+        {
             rev_checks.push(RevisionCheck {
                 target: RevisionTarget::ReflectionProposalStatus { id: p.id.clone() },
                 expected_revision: "pending".into(),
@@ -520,6 +728,7 @@ fn build_primary_upsert_op(
 
 fn build_connectivity_summary(
     store: &Store,
+    auth_cap: &CallerReadCap,
     resolved: &ResolvedMemoryUpsert,
     rehomed_parents: Vec<Value>,
 ) -> UpsertMemoryConnectivity {
@@ -527,13 +736,23 @@ fn build_connectivity_summary(
     let parents = g
         .nodes_by_key
         .get(&resolved.key)
-        .map(|n| n.reverse_load_next.clone())
+        .map(|n| {
+            n.reverse_load_next
+                .iter()
+                .filter(|k| is_graph_node_in_cap(store, &g, auth_cap, k))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
-    let read_filter = store.resolve_scope_filter(build_scope_filter(
+    let target_filter = store.resolve_scope_filter(build_scope_filter(
         &resolved.target_scope,
         store.live_config().scope_mode,
         None,
     ));
+    let read_filter = match auth_cap.intersect(store, &target_filter) {
+        Ok(crate::common::ScopeIntersection::Allowed(inter)) => inter.filter().clone(),
+        _ => auth_cap.filter().clone(),
+    };
     let reachable_from_init = g.reachable_from_init(&read_filter).contains(&resolved.key);
     let suggested_init_roots: Vec<String> = g
         .init_keys_for_scope(&read_filter)
@@ -563,121 +782,196 @@ struct UpsertAttemptOk {
     committed: Option<MemoryRecord>,
 }
 
-fn attempt_memory_upsert(
+fn assemble_upsert_ops_and_checks(
     store: &Store,
-    facts: &RequestFacts,
-    path_key: &str,
-    mut req: UpsertMemoryInput,
-    explicit_expected_rev: Option<&str>,
-) -> anyhow::Result<Result<UpsertAttemptOk, ControlPlaneError>> {
-    let (canonical_key, existing) =
-        match resolve_lookup_and_existing(store, path_key, req.key.as_deref()) {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(e)),
-        };
-    let g = store.graph();
-    let validated_parent_keys = match validate_upsert_parents(store, &g, &req.add_parents) {
-        Ok(keys) => keys,
-        Err(e) => return Ok(Err(e)),
-    };
-    let expected_revision = explicit_expected_rev
-        .map(ToString::to_string)
-        .unwrap_or_else(|| existing.as_ref().map(|m| m.revision.clone()).unwrap_or_default());
-    let mut resolved =
-        resolve_upsert_fields(store, facts, canonical_key, &mut req, existing.as_ref());
+    g: &MemoryGraph,
+    auth_cap: &CallerReadCap,
+    prep: &mut PreparedUpsertAttempt,
+    req: UpsertMemoryInput,
+) -> Result<(Vec<OpPayload>, Vec<RevisionCheck>, Vec<Value>), ControlPlaneError> {
     let mut ops = Vec::new();
     let mut rev_checks = vec![RevisionCheck {
-        target: RevisionTarget::Memory(resolved.key.clone()),
-        expected_revision,
+        target: RevisionTarget::Memory(prep.resolved.key.clone()),
+        expected_revision: prep.expected_revision.clone(),
     }];
     let mut batch_roots = HashMap::new();
     let mut routing_acc = ParentRoutingAcc {
         store,
-        g: &g,
+        g,
+        auth_cap,
         batch_roots: &mut batch_roots,
         ops: &mut ops,
         rev_checks: &mut rev_checks,
     };
-    let rehomed_parents = match append_parent_routing_ops(
+    let validated_parent_keys = std::mem::take(&mut prep.validated_parent_keys);
+    let rehomed_parents = append_parent_routing_ops(
         &mut routing_acc,
-        &mut resolved,
-        existing.is_none(),
+        &mut prep.resolved,
+        prep.existing.is_none(),
         validated_parent_keys,
+    )?;
+    let primary_op = build_primary_upsert_op(store, &prep.resolved, prep.existing.as_ref())?;
+    if let OpPayload::MemoryUpsert { ref id, .. } = primary_op {
+        prep.resolved.mem_id = id.clone();
+    }
+    ops.insert(0, primary_op);
+    let repaired_keys = append_memory_mutation_ops(
+        store,
+        g,
+        &prep.resolved.mem_id,
+        &prep.resolved.key,
+        req,
+        &prep.validated_promote_learnings,
+        &mut ops,
+        &mut rev_checks,
+    )?;
+    let _ = repaired_keys;
+    Ok((ops, rev_checks, rehomed_parents))
+}
+
+struct PreparedUpsertAttempt {
+    existing: Option<MemoryRecord>,
+    resolved: ResolvedMemoryUpsert,
+    validated_parent_keys: Vec<String>,
+    validated_promote_learnings: Vec<LearningRecord>,
+    expected_revision: String,
+}
+
+fn prepare_authorized_upsert(
+    store: &Store,
+    g: &MemoryGraph,
+    cap: &CallerScopeCap,
+    auth_cap: &CallerReadCap,
+    path_key: &str,
+    req: &mut UpsertMemoryInput,
+    explicit_expected_rev: Option<&str>,
+) -> Result<PreparedUpsertAttempt, ControlPlaneError> {
+    let (canonical_key, existing) =
+        resolve_lookup_and_existing(store, auth_cap, path_key, req.key.as_deref())?;
+    let validated_promote_learnings = validate_promote_append_preconditions(
+        store,
+        auth_cap,
+        req,
+        &canonical_key,
+        explicit_expected_rev,
+    )?;
+    let validated_parent_keys = validate_upsert_parents(store, g, auth_cap, &req.add_parents)?;
+    authorize_upsert_edge_and_learning_refs(store, g, auth_cap, req)?;
+    let expected_revision = explicit_expected_rev
+        .map(ToString::to_string)
+        .unwrap_or_else(|| existing.as_ref().map(|m| m.revision.clone()).unwrap_or_default());
+    let resolved = resolve_upsert_fields(store, cap, canonical_key, req, existing.as_ref())?;
+    auth_cap.ensure_entity_in_scope(store, "memory", &resolved.key, &resolved.target_scope)?;
+    Ok(PreparedUpsertAttempt {
+        existing,
+        resolved,
+        validated_parent_keys,
+        validated_promote_learnings,
+        expected_revision,
+    })
+}
+
+fn attempt_memory_upsert(
+    store: &Store,
+    facts: &RequestFacts,
+    cap: &CallerScopeCap,
+    auth_cap: &CallerReadCap,
+    path_key: &str,
+    mut req: UpsertMemoryInput,
+    explicit_expected_rev: Option<&str>,
+    last_target: &mut Option<String>,
+) -> anyhow::Result<Result<UpsertAttemptOk, ControlPlaneError>> {
+    let g = store.graph();
+    let mut prep = match prepare_authorized_upsert(
+        store,
+        &g,
+        cap,
+        auth_cap,
+        path_key,
+        &mut req,
+        explicit_expected_rev,
     ) {
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
-    let primary_op = match build_primary_upsert_op(store, &resolved, existing.as_ref()) {
-        Ok(op) => op,
-        Err(e) => return Ok(Err(e)),
-    };
-    if let OpPayload::MemoryUpsert { ref id, .. } = primary_op {
-        resolved.mem_id = id.clone();
-    }
-    ops.insert(0, primary_op);
-    let repaired_keys = match append_memory_mutation_ops(
+    *last_target = Some(prep.resolved.key.clone());
+    let repaired_keys: Vec<String> = std::iter::once(prep.resolved.key.clone())
+        .chain(
+            req.add_edges
+                .iter()
+                .filter(|e| EdgeKind::parse(&e.kind) == Some(EdgeKind::Supersedes))
+                .map(|e| e.dst.clone()),
+        )
+        .collect();
+    let (mut ops, mut rev_checks, rehomed_parents) =
+        match assemble_upsert_ops_and_checks(store, &g, auth_cap, &mut prep, req) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+    append_stale_reflection_resolutions(
         store,
-        &g,
-        &resolved.mem_id,
-        &resolved.key,
-        req,
+        auth_cap.filter(),
+        &repaired_keys,
         &mut ops,
         &mut rev_checks,
-    ) {
-        Ok(keys) => keys,
-        Err(e) => return Ok(Err(e)),
-    };
-    append_stale_reflection_resolutions(store, &repaired_keys, &mut ops, &mut rev_checks);
+    );
     let outcome = store.commit_ops_checked_many_with_outcome(
         facts.actor.clone(),
-        Some(&resolved.target_scope),
+        Some(&prep.resolved.target_scope),
         ops,
         &rev_checks,
     )?;
-    let committed = outcome.memories.get(&resolved.key).cloned();
+    let committed = outcome.memories.get(&prep.resolved.key).cloned();
     Ok(Ok(UpsertAttemptOk {
-        resolved,
+        resolved: prep.resolved,
         rehomed_parents,
         committed,
     }))
 }
 
-pub fn upsert_memory(
+pub fn upsert_memory_with_cap(
     store: &Store,
     facts: &RequestFacts,
+    cap: &CallerScopeCap,
     path_key: &str,
     mut req: UpsertMemoryInput,
 ) -> Result<UpsertMemoryOutcome, ControlPlaneError> {
     guard_upsert_input(store, &mut req)?;
+    let auth_cap = cap.ambient_read_cap(store, true)?;
     let expected_rev = facts
-        .if_match_revision
-        .as_deref()
-        .or(req.expected_revision.as_deref());
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
     let lookup_fallback = if !path_key.trim().is_empty() {
         path_key.trim().to_string()
     } else {
-        req.key.clone().unwrap_or_default()
+        req.key.as_deref().map(str::trim).unwrap_or("").to_string()
     };
-    let attempt_res = commit_with_implicit_cas(expected_rev, |exp| {
-        attempt_memory_upsert(store, facts, path_key, req.clone(), exp)
+    let body_key_fallback = req.key.clone();
+    let mut last_target: Option<String> = None;
+    let attempt_res = commit_with_implicit_cas(expected_rev.as_deref(), |exp| {
+        attempt_memory_upsert(
+            store, facts, cap, &auth_cap, path_key, req.clone(), exp, &mut last_target,
+        )
     })
     .map_err(|e| {
-        ControlPlaneError::from_revision_or_internal(
-            e,
-            json!(store.get_memory(&lookup_fallback).ok().flatten()),
+        super::memory_ops::map_upsert_commit_err(
+            store, &auth_cap, last_target.as_deref(), &lookup_fallback, body_key_fallback.as_deref(), e,
         )
     })?;
     let UpsertAttemptOk {
         resolved,
         rehomed_parents,
-        committed,
+        mut committed,
     } = attempt_res?;
+    if let Some(ref mut mem) = committed {
+        super::memory_ops::filter_visible_memory_edges(store, &auth_cap, mem);
+    }
     let id = committed
         .as_ref()
         .map(|m| m.id.clone())
         .unwrap_or_else(|| resolved.mem_id.clone());
     let revision = committed.as_ref().map(|m| m.revision.clone());
-    let graph_connectivity = build_connectivity_summary(store, &resolved, rehomed_parents);
+    let graph_connectivity = build_connectivity_summary(store, &auth_cap, &resolved, rehomed_parents);
     Ok(UpsertMemoryOutcome {
         id,
         key: resolved.key,
@@ -686,4 +980,14 @@ pub fn upsert_memory(
         memory: committed,
         graph_connectivity,
     })
+}
+
+pub fn upsert_memory(
+    store: &Store,
+    facts: &RequestFacts,
+    path_key: &str,
+    req: UpsertMemoryInput,
+) -> Result<UpsertMemoryOutcome, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, None)?;
+    upsert_memory_with_cap(store, facts, &cap, path_key, req)
 }

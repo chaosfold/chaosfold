@@ -15,6 +15,12 @@ pub struct AssetSearchCandidate {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct FolderRenameScan {
+    pub matches: Vec<AssetRecord>,
+    pub truncated: bool,
+}
+
 fn map_asset_search_candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetSearchCandidate> {
     let tags_raw: String = row.get(4)?;
     let desc_raw: String = row.get(6)?;
@@ -49,38 +55,153 @@ pub(super) fn get_recipe_in_conn(
     .map_err(Into::into)
 }
 
+pub(super) fn get_asset_in_conn(
+    conn: &Connection,
+    id_or_uri: &str,
+) -> Result<Option<AssetRecord>> {
+    let canonical_id = crate::apply::resolve_asset_canonical_id_conn(conn, id_or_uri)?;
+    conn.query_row(
+        "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
+                mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
+                etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
+                provenance_json, verification_status, revision, created_at, updated_at
+         FROM assets WHERE deleted = 0 AND (id = ?1 OR uri = ?2)",
+        params![canonical_id, id_or_uri],
+        map_asset_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(super) fn get_asset_by_id_in_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<AssetRecord>> {
+    let canonical_id = crate::apply::resolve_asset_canonical_id_conn(conn, id)?;
+    conn.query_row(
+        "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
+                mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
+                etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
+                provenance_json, verification_status, revision, created_at, updated_at
+         FROM assets WHERE deleted = 0 AND id = ?1",
+        params![canonical_id],
+        map_asset_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(super) fn scan_assets_for_folder_rename_in_conn(
+    conn: &Connection,
+    scope: &ScopeFilter,
+    from_folder: &str,
+    max_matches: usize,
+) -> Result<FolderRenameScan> {
+    let norm_from = kernel_core::models::normalize_virtual_path(from_folder);
+    if norm_from.is_empty() {
+        return Ok(FolderRenameScan {
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let prefix = format!("{norm_from}/");
+    let mut sql = String::from(
+        "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
+                mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
+                etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
+                provenance_json, verification_status, revision, created_at, updated_at
+         FROM assets WHERE deleted = 0",
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+    push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+    sql.push_str(" ORDER BY id ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(dyn_params))?;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    while let Some(row) = rows.next()? {
+        let asset = map_asset_row(row)?;
+        let eff = kernel_core::models::effective_virtual_path(&asset);
+        if eff == norm_from || eff.starts_with(&prefix) {
+            if matches.len() >= max_matches {
+                truncated = true;
+                break;
+            }
+            matches.push(asset);
+        }
+    }
+    Ok(FolderRenameScan { matches, truncated })
+}
+
+/// Stream minimal columns needed by [`effective_virtual_path`] + `(id, revision)` inside a
+/// writer transaction for `RevisionTarget::AssetFolderScope`, avoiding `schema_json`/`provenance_json`
+/// deserialization under `BEGIN IMMEDIATE`.
+pub(super) fn list_folder_asset_revisions_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope: &ScopeFilter,
+    from_folder: &str,
+) -> Result<Vec<(String, String)>> {
+    let norm_from = kernel_core::models::normalize_virtual_path(from_folder);
+    if norm_from.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix = format!("{norm_from}/");
+    let mut sql = String::from(
+        "SELECT id, revision, uri, kind, mount_name, source_url, remote_prefix, tags_json, descriptor_json
+         FROM assets WHERE deleted = 0",
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+    push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+    sql.push_str(" ORDER BY id ASC");
+
+    let mut stmt = tx.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(dyn_params))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let revision: String = row.get(1)?;
+        let uri: String = row.get(2)?;
+        let kind: String = row.get(3)?;
+        let mount_name: String = row.get(4)?;
+        let source_url: String = row.get(5)?;
+        let remote_prefix: String = row.get(6)?;
+        let tags_raw: String = row.get(7)?;
+        let desc_raw: String = row.get(8)?;
+        let descriptor: kernel_core::models::AssetDescriptor =
+            serde_json::from_str(&desc_raw).unwrap_or_default();
+        let norm_vp = kernel_core::models::normalize_virtual_path(&descriptor.virtual_path);
+        let eff = if !norm_vp.is_empty() {
+            norm_vp
+        } else {
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            kernel_core::models::fallback_virtual_path(
+                &uri,
+                &kind,
+                &mount_name,
+                &source_url,
+                &remote_prefix,
+                &tags,
+                &descriptor.entities,
+            )
+        };
+        if eff == norm_from || eff.starts_with(&prefix) {
+            out.push((id, revision));
+        }
+    }
+    Ok(out)
+}
+
 impl Store {
     pub fn get_asset(&self, id_or_uri: &str) -> Result<Option<AssetRecord>> {
         let conn = self.open_read_conn()?;
-        let canonical_id = crate::apply::resolve_asset_canonical_id_conn(&conn, id_or_uri)?;
-        conn.query_row(
-            "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
-                    mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
-                    etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
-                    provenance_json, verification_status, revision, created_at, updated_at
-             FROM assets WHERE deleted = 0 AND (id = ?1 OR uri = ?2)",
-            params![canonical_id, id_or_uri],
-            map_asset_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        get_asset_in_conn(&conn, id_or_uri)
     }
 
     /// Look up an active Asset strictly by canonical (or aliased) asset ID.
     pub fn get_asset_by_id(&self, id: &str) -> Result<Option<AssetRecord>> {
         let conn = self.open_read_conn()?;
-        let canonical_id = crate::apply::resolve_asset_canonical_id_conn(&conn, id)?;
-        conn.query_row(
-            "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
-                    mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
-                    etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
-                    provenance_json, verification_status, revision, created_at, updated_at
-             FROM assets WHERE deleted = 0 AND id = ?1",
-            params![canonical_id],
-            map_asset_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        get_asset_by_id_in_conn(&conn, id)
     }
 
     /// Look up an active Asset strictly by exact URI.
@@ -156,6 +277,18 @@ impl Store {
         scope: &ScopeFilter,
         include_inactive: bool,
     ) -> Result<Vec<AssetRecord>> {
+        self.list_assets_filtered_excluding_kind(query, kind, None, limit, scope, include_inactive)
+    }
+
+    pub fn list_assets_filtered_excluding_kind(
+        &self,
+        query: Option<&str>,
+        kind: Option<&str>,
+        exclude_kind: Option<&str>,
+        limit: usize,
+        scope: &ScopeFilter,
+        include_inactive: bool,
+    ) -> Result<Vec<AssetRecord>> {
         let conn = self.open_read_conn()?;
         let mut sql = String::from(
             "SELECT id, scope_id, uri, title, description, kind, storage_mode, source_url,
@@ -171,6 +304,9 @@ impl Store {
         if let Some(k) = kind {
             sql.push_str(" AND kind = ?");
             dyn_params.push(k.to_string().into());
+        } else if let Some(ek) = exclude_kind {
+            sql.push_str(" AND kind != ?");
+            dyn_params.push(ek.to_string().into());
         }
         if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
             let pat = format!("%{}%", q.to_lowercase());
@@ -230,6 +366,20 @@ impl Store {
         )?;
         let rows = stmt.query_map([], map_asset_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Stream non-deleted assets within `scope` (including inactive records) and collect up to
+    /// `max_matches` records whose effective virtual path equals `from_folder` or sits under
+    /// `from_folder/`. Sets `truncated = true` and stops immediately if a `(max_matches + 1)`-th
+    /// match is encountered, keeping bulk folder renames strictly scoped and bounded.
+    pub fn list_assets_for_folder_rename(
+        &self,
+        scope: &ScopeFilter,
+        from_folder: &str,
+        max_matches: usize,
+    ) -> Result<FolderRenameScan> {
+        let conn = self.open_read_conn()?;
+        scan_assets_for_folder_rename_in_conn(&conn, scope, from_folder, max_matches)
     }
 
     /// Narrow SQL-filtered asset catalog scan for search (`NEW-P2-04`): pushes scope and optional
@@ -351,33 +501,47 @@ impl Store {
     /// Preserves `dismissed`/`indexed` status so previously dismissed files are not resurfaced.
     pub fn record_asset_candidate(&self, cand: &AssetCandidateInput<'_>) -> Result<bool> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let status: String = ws.conn.query_row(
-            "INSERT INTO asset_candidates(path, kind_hint, ext, byte_size, first_seen_at, last_seen_at, seen_count, session_id, cwd, suggested_virtual_path, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, ?7, ?8, 'pending')
-             ON CONFLICT(path) DO UPDATE SET
-                kind_hint = excluded.kind_hint,
-                ext = excluded.ext,
-                byte_size = excluded.byte_size,
-                last_seen_at = excluded.last_seen_at,
-                seen_count = asset_candidates.seen_count + 1,
-                session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE asset_candidates.session_id END,
-                cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE asset_candidates.cwd END,
-                suggested_virtual_path = CASE WHEN excluded.suggested_virtual_path != '' THEN excluded.suggested_virtual_path ELSE asset_candidates.suggested_virtual_path END
-             RETURNING status",
-            params![
-                cand.path,
-                cand.kind_hint,
-                cand.ext,
-                cand.byte_size,
-                now,
-                cand.session_id,
-                cand.cwd,
-                cand.suggested_virtual_path
-            ],
-            map_string_col0,
-        )?;
-        Ok(status == "pending")
+        self.with_writer((cand, now), |_, ws, (cand, now)| {
+            let status: String = ws.conn.query_row(
+                "INSERT INTO asset_candidates(path, kind_hint, ext, byte_size, first_seen_at, last_seen_at, seen_count, session_id, cwd, suggested_virtual_path, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 1, ?6, ?7, ?8, 'pending')
+                 ON CONFLICT(path) DO UPDATE SET
+                    kind_hint = excluded.kind_hint,
+                    ext = excluded.ext,
+                    byte_size = excluded.byte_size,
+                    last_seen_at = excluded.last_seen_at,
+                    seen_count = asset_candidates.seen_count + 1,
+                    session_id = CASE WHEN excluded.session_id != '' THEN excluded.session_id ELSE asset_candidates.session_id END,
+                    cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE asset_candidates.cwd END,
+                    suggested_virtual_path = CASE WHEN excluded.suggested_virtual_path != '' THEN excluded.suggested_virtual_path ELSE asset_candidates.suggested_virtual_path END
+                 RETURNING status",
+                params![
+                    cand.path,
+                    cand.kind_hint,
+                    cand.ext,
+                    cand.byte_size,
+                    now,
+                    cand.session_id,
+                    cand.cwd,
+                    cand.suggested_virtual_path
+                ],
+                map_string_col0,
+            )?;
+            Ok(status == "pending")
+        })
+    }
+
+    pub fn get_asset_candidate(&self, path: &str) -> Result<Option<AssetCandidateRecord>> {
+        let conn = self.open_read_conn()?;
+        conn.query_row(
+            "SELECT path, kind_hint, ext, byte_size, first_seen_at, last_seen_at,
+                    seen_count, session_id, cwd, suggested_virtual_path, status
+             FROM asset_candidates WHERE path = ?1",
+            [path],
+            map_asset_candidate_row,
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn list_asset_candidates(
@@ -437,22 +601,24 @@ impl Store {
             return Ok(0);
         }
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let mut updated = 0usize;
-        for p in paths {
-            updated += ws.conn.execute(
-                "UPDATE asset_candidates SET nudged_at = ?2 WHERE path = ?1 AND nudged_at = ''",
-                params![p, now])?;
-        }
-        Ok(updated)
+        self.with_writer((paths, now), |_, ws, (paths, now)| {
+            let mut updated = 0usize;
+            for p in paths {
+                updated += ws.conn.execute(
+                    "UPDATE asset_candidates SET nudged_at = ?2 WHERE path = ?1 AND nudged_at = ''",
+                    params![p, now])?;
+            }
+            Ok(updated)
+        })
     }
 
     pub fn set_asset_candidate_status(&self, path: &str, status: &str) -> Result<bool> {
-        let ws = self.writer.lock().expect("writer mutex");
-        let n = ws.conn.execute(
-            "UPDATE asset_candidates SET status = ?2 WHERE path = ?1",
-            params![path, status])?;
-        Ok(n > 0)
+        self.with_writer((path, status), |_, ws, (path, status)| {
+            let n = ws.conn.execute(
+                "UPDATE asset_candidates SET status = ?2 WHERE path = ?1",
+                params![path, status])?;
+            Ok(n > 0)
+        })
     }
 
     /// Mark any pending candidate matching `source_path` (exact or child path) as `'indexed'`.
@@ -466,22 +632,41 @@ impl Store {
             return Ok(0);
         }
         let prefix_pat = format!("{}/%", norm);
-        let ws = self.writer.lock().expect("writer mutex");
-        let n = ws.conn.execute(
-            "UPDATE asset_candidates SET status = 'indexed'
-             WHERE status = 'pending' AND (path = ?1 OR path LIKE ?2)",
-            params![norm, prefix_pat])?;
-        Ok(n)
+        self.with_writer((norm, prefix_pat), |_, ws, (norm, prefix_pat)| {
+            let n = ws.conn.execute(
+                "UPDATE asset_candidates SET status = 'indexed'
+                 WHERE status = 'pending' AND (path = ?1 OR path LIKE ?2)",
+                params![norm, prefix_pat])?;
+            Ok(n)
+        })
     }
 
     pub fn list_recipes(&self, limit: usize) -> Result<Vec<RecipeRecord>> {
+        self.list_recipes_scoped(&ScopeFilter::All, limit)
+    }
+
+    pub fn list_recipes_scoped(
+        &self,
+        scope: &ScopeFilter,
+        limit: usize,
+    ) -> Result<Vec<RecipeRecord>> {
         let conn = self.open_read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut where_sql = String::from(
+            "WHERE deleted = 0 AND tier != 'view_v1' AND uri NOT LIKE 'view://%'",
+        );
+        let mut params_v: Vec<rusqlite::types::Value> = Vec::new();
+        push_scope_sql(&mut where_sql, &mut params_v, "scope_id", scope);
+        let limit_idx = params_v.len() + 1;
+        params_v.push(rusqlite::types::Value::Integer(limit.clamp(1, 500) as i64));
+        let sql = format!(
             "SELECT id, scope_id, uri, title, description, tier, version, body, input_assets_json,
                     output_asset, assertions_json, last_run_at, last_run_status, provenance_json,
                     verification_status, revision, updated_at
-             FROM recipes WHERE deleted = 0 ORDER BY updated_at DESC LIMIT ?1")?;
-        let rows = stmt.query_map([limit.clamp(1, 500) as i64], map_recipe_row)?;
+             FROM recipes {} ORDER BY updated_at DESC LIMIT ?{}",
+            where_sql, limit_idx
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_v), map_recipe_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
@@ -518,11 +703,15 @@ impl Store {
         last_run_at: &str,
         last_run_status: &str,
     ) -> Result<bool> {
-        let ws = self.writer.lock().expect("writer mutex");
-        let updated = ws.conn.execute(
-            "UPDATE recipes SET last_run_at = ?2, last_run_status = ?3 WHERE id = ?1 AND revision = ?4",
-            params![id, last_run_at, last_run_status, expected_revision],
-        )?;
-        Ok(updated > 0)
+        self.with_writer(
+            (id, expected_revision, last_run_at, last_run_status),
+            |_, ws, (id, expected_revision, last_run_at, last_run_status)| {
+                let updated = ws.conn.execute(
+                    "UPDATE recipes SET last_run_at = ?2, last_run_status = ?3 WHERE id = ?1 AND revision = ?4",
+                    params![id, last_run_at, last_run_status, expected_revision],
+                )?;
+                Ok(updated > 0)
+            },
+        )
     }
 }

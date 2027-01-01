@@ -66,7 +66,7 @@ async fn daily_write_to_ui_and_date_locate_contracts() {
             "tags": ["cache"],
             "tz_offset": 120
         })),
-        &[("X-Kernel-Cwd", "/tmp/daily-ws")],
+        &[("X-Kernel-Cwd", "/tmp")],
     )
     .await;
     assert_eq!(st, StatusCode::OK);

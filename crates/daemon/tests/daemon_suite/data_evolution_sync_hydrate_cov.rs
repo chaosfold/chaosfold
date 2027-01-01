@@ -332,8 +332,8 @@ pub(crate) async fn run_data_evolution_sync_hydrate(
         c.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "personal_storage".into(),
-            root: remote_dp.path().to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: remote_dp.path().to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: false,
             transcript_encryption: TranscriptEncryptionMode::None,
@@ -363,7 +363,7 @@ pub(crate) async fn run_data_evolution_sync_hydrate(
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     let key_bytes = generate_key_bytes();
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key_bytes, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key_bytes, true).unwrap();
     let (st, enc_put) = call_json(
         &app_a,
         Method::POST,
@@ -468,7 +468,7 @@ pub(crate) async fn run_data_evolution_sync_hydrate(
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &key_bytes, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &key_bytes, true).unwrap();
     // Replica B hydrates `@ws/peers` (evolved via `--pk`) directly from Data Plane ZSTD Parquet via SQL!
     let (st, b_peers_sql) = call_json(
         &app_b,

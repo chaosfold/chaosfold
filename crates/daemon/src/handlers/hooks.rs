@@ -8,7 +8,9 @@ use axum::Json;
 use kernel_core::branding::{APP_NAME, DEFAULT_SCOPE_ID};
 use kernel_core::models::{AssetCandidateRecord, SessionRecord};
 use kernel_core::scope::{
-    build_scope_filter, is_non_project_path, resolve_project_scope, ScopeFilter,
+    build_scope_filter, is_non_project_path, is_scope_filter_keyword,
+    resolve_missing_workspace_scope, resolve_project_scope_for_cwd, CwdScopeError,
+    CwdScopeResolution, ScopeFilter,
 };
 use kernel_hooks::{HookDaemonDecision, HookEventKind, HostKind, NormalizedHookInput};
 
@@ -100,7 +102,20 @@ pub(super) fn drain_data_discovery_nudge(state: &AppState, session_id: &str) -> 
     }
     let paths: Vec<String> = candidates.iter().map(|c| c.path.clone()).collect();
     let _ = state.store.mark_asset_candidates_nudged(&paths);
-    let folders = existing_virtual_folders(state);
+    let scope_filter = state
+        .store
+        .get_session(session_id)
+        .ok()
+        .flatten()
+        .map(|s| {
+            state.store.resolve_scope_filter(build_scope_filter(
+                &s.scope_id,
+                state.store.live_config().scope_mode,
+                None,
+            ))
+        })
+        .unwrap_or(ScopeFilter::All);
+    let folders = existing_virtual_folders(state, &scope_filter);
     Some(format_data_discovery_nudge(&candidates, &hints, &folders))
 }
 
@@ -207,26 +222,66 @@ pub(super) fn collect_mid_session_nudges(
     }
 }
 
-fn prepare_hook_context(state: &AppState, input: &NormalizedHookInput) -> HookContext {
+async fn resolve_hook_scope_id(
+    state: &AppState,
+    session_id: &str,
+    explicit_scope_id: Option<&str>,
+    effective_cwd: &str,
+) -> String {
+    let explicit_scope = explicit_scope_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_scope_filter_keyword(s))
+        .map(ToString::to_string);
+    let raw_scope = match explicit_scope {
+        Some(s) => s,
+        None if effective_cwd.is_empty() => DEFAULT_SCOPE_ID.to_string(),
+        None => {
+            let cwd_path = std::path::PathBuf::from(effective_cwd);
+            let existing_session_scope = state
+                .store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.scope_id)
+                .filter(|s| !s.trim().is_empty() && !is_scope_filter_keyword(s));
+            tokio::task::spawn_blocking(move || match resolve_project_scope_for_cwd(&cwd_path) {
+                Ok(CwdScopeResolution::ProjectScope(resolved)) => resolved.scope_id,
+                Ok(CwdScopeResolution::NonProjectPath) => DEFAULT_SCOPE_ID.to_string(),
+                Err(CwdScopeError::Missing) => match resolve_missing_workspace_scope(&cwd_path) {
+                    CwdScopeResolution::ProjectScope(resolved) => resolved.scope_id,
+                    CwdScopeResolution::NonProjectPath => DEFAULT_SCOPE_ID.to_string(),
+                },
+                Err(CwdScopeError::GitProbeFailed(_)) | Err(CwdScopeError::Io(_)) => {
+                    existing_session_scope.unwrap_or_else(|| DEFAULT_SCOPE_ID.to_string())
+                }
+                Err(_) => DEFAULT_SCOPE_ID.to_string(),
+            })
+            .await
+            .unwrap_or_else(|_| DEFAULT_SCOPE_ID.to_string())
+        }
+    };
+    kernel_app::common::WriteScopeTarget::from_candidate_or_fallback(
+        &state.store,
+        Some(&raw_scope),
+        DEFAULT_SCOPE_ID,
+    )
+    .map(kernel_app::common::WriteScopeTarget::into_string)
+    .unwrap_or_else(|_| DEFAULT_SCOPE_ID.to_string())
+}
+
+async fn prepare_hook_context(state: &AppState, input: &NormalizedHookInput) -> HookContext {
     let effective_cwd = if is_non_project_path(std::path::Path::new(&input.cwd)) {
         String::new()
     } else {
         canonicalize_existing_cwd(&input.cwd)
     };
-    let raw_scope = input
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
-            if effective_cwd.is_empty() {
-                DEFAULT_SCOPE_ID.to_string()
-            } else {
-                resolve_project_scope(std::path::Path::new(&effective_cwd), None).scope_id
-            }
-        });
-    let resolved_scope = state.store.resolve_canonical_scope(&raw_scope);
+    let resolved_scope = resolve_hook_scope_id(
+        state,
+        &input.session_id,
+        input.scope_id.as_deref(),
+        &effective_cwd,
+    )
+    .await;
     let sess_rec = state
         .store
         .upsert_session(
@@ -284,7 +339,7 @@ pub async fn handle_hook(
     SpaceState(state): SpaceState,
     Json(input): Json<NormalizedHookInput>,
 ) -> Response {
-    let ctx = prepare_hook_context(&state, &input);
+    let ctx = prepare_hook_context(&state, &input).await;
     match input.event {
         HookEventKind::SessionStart => handle_hook_session_start(&state, &ctx, &input),
         HookEventKind::PreInvocation | HookEventKind::UserPromptSubmit => {

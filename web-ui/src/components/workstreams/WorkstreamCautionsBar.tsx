@@ -1,5 +1,5 @@
 import { AlertTriangle, ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
-import { CLI_BIN } from '../../branding';
+import { DREAM_CMD } from '../../branding';
 import type { PendingCorrectionBrief, WorkstreamParentRef } from '../../types';
 
 interface WorkstreamCautionsBarProps {
@@ -9,10 +9,11 @@ interface WorkstreamCautionsBarProps {
   pendingCorrections: PendingCorrectionBrief[];
   cautionsOpen: boolean;
   newCaution: string;
+  addingCaution?: boolean;
   onToggleOpen: () => void;
   onNewCautionChange: (val: string) => void;
   onAddCaution: () => void;
-  onRemoveCaution: (caution: string) => void;
+  onRemoveCaution: (caution: string, index: number) => void;
 }
 
 export function WorkstreamCautionsBar({
@@ -22,6 +23,7 @@ export function WorkstreamCautionsBar({
   pendingCorrections,
   cautionsOpen,
   newCaution,
+  addingCaution = false,
   onToggleOpen,
   onNewCautionChange,
   onAddCaution,
@@ -82,7 +84,7 @@ export function WorkstreamCautionsBar({
       {cautionsOpen && (
         <div className="mt-2.5 border-t border-amber-500/20 pt-2.5">
           <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-            <span>Injected on SessionStart & ws status/bind · curated via {CLI_BIN} dream</span>
+            <span>Injected on SessionStart & ws status/bind · curated via {DREAM_CMD}</span>
           </div>
 
           {(cautions.length > 0 || inheritedCautions.length > 0 || pendingCorrections.length > 0) && (
@@ -101,16 +103,16 @@ export function WorkstreamCautionsBar({
                   <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">read-only</span>
                 </li>
               ))}
-              {cautions.map((c) => (
+              {cautions.map((c, idx) => (
                 <li
-                  key={c}
+                  key={`${idx}:${c}`}
                   className="flex items-start justify-between gap-2 rounded-lg border border-amber-500/20 bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)]"
                 >
                   <span>• {c}</span>
                   <button
                     type="button"
                     aria-label={`Remove caution ${c}`}
-                    onClick={() => onRemoveCaution(c)}
+                    onClick={() => onRemoveCaution(c, idx)}
                     className="shrink-0 rounded p-0.5 text-[var(--ink-muted)] transition hover:bg-rose-500/10 hover:text-rose-600"
                   >
                     <Trash2 className="h-3 w-3" />
@@ -141,18 +143,18 @@ export function WorkstreamCautionsBar({
               onChange={(e) => onNewCautionChange(e.target.value)}
               placeholder={
                 cautions.length >= 5
-                  ? `Max 5 cautions reached — remove or consolidate via ${CLI_BIN} dream`
+                  ? `Max 5 cautions reached — remove or consolidate via ${DREAM_CMD}`
                   : 'Add workstream caution (max 5)…'
               }
               className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs disabled:opacity-60"
             />
             <button
               type="button"
-              disabled={cautions.length >= 5}
+              disabled={cautions.length >= 5 || !newCaution.trim() || addingCaution}
               onClick={onAddCaution}
               className="rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
             >
-              Add Caution
+              {addingCaution ? 'Adding…' : 'Add Caution'}
             </button>
           </div>
         </div>

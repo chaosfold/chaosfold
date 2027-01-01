@@ -314,7 +314,9 @@ async fn ingest_tabular_with_decimal_schema(
 
     let cap = max_rows.clamp(1, 2_000_000);
     let fut = async {
-        let ctx = SessionContext::new();
+        let ctx = crate::query::build_sandboxed_session_context(
+            crate::DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
+        )?;
         register_ingest_source(&ctx, eff_fmt, &tmp_path_str, decimal_cols).await?;
         stream_ingest_to_parquet(&ctx, eff_fmt, cap).await
     };

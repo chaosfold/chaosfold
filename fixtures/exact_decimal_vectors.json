@@ -1,0 +1,352 @@
+{
+  "schema_v": 1,
+  "description": "Split-contract cross-language exact decimal verification vectors consumed by Rust (kernel-data owning modules & Arrow Decimal128/256 integration tests) and Web UI TypeScript (decimalMath.ts).",
+  "canonical_cmp": [
+    {
+      "id": "neg_zero_equals_zero",
+      "a": "0",
+      "b": "-0.00",
+      "cmp": 0,
+      "canon_a": "0",
+      "canon_b": "0"
+    },
+    {
+      "id": "plus_zero_equals_zero",
+      "a": "+0.000",
+      "b": "0.0",
+      "cmp": 0,
+      "canon_a": "0",
+      "canon_b": "0"
+    },
+    {
+      "id": "trailing_zeros_equal",
+      "a": "1.0",
+      "b": "1.00",
+      "cmp": 0,
+      "canon_a": "1",
+      "canon_b": "1"
+    },
+    {
+      "id": "sci_neg_exp_equal",
+      "a": "1e-2",
+      "b": "0.01",
+      "cmp": 0,
+      "canon_a": "0.01",
+      "canon_b": "0.01"
+    },
+    {
+      "id": "sci_pos_exp_equal",
+      "a": "1.5e2",
+      "b": "150.00",
+      "cmp": 0,
+      "canon_a": "150",
+      "canon_b": "150"
+    },
+    {
+      "id": "negative_order",
+      "a": "-1.5",
+      "b": "-1.49",
+      "cmp": -1,
+      "canon_a": "-1.5",
+      "canon_b": "-1.49"
+    },
+    {
+      "id": "decimal128_38_digit_positive_boundary",
+      "a": "999999999999999999999999999999999999.01",
+      "b": "999999999999999999999999999999999999.02",
+      "cmp": -1,
+      "canon_a": "999999999999999999999999999999999999.01",
+      "canon_b": "999999999999999999999999999999999999.02"
+    },
+    {
+      "id": "decimal128_38_digit_negative_boundary",
+      "a": "-999999999999999999999999999999999999.01",
+      "b": "-999999999999999999999999999999999999.02",
+      "cmp": 1,
+      "canon_a": "-999999999999999999999999999999999999.01",
+      "canon_b": "-999999999999999999999999999999999999.02"
+    },
+    {
+      "id": "decimal256_76_digit_last_digit_precision",
+      "a": "1234567890123456789012345678901234567890123456789012345678.123456789012345678",
+      "b": "1234567890123456789012345678901234567890123456789012345678.123456789012345679",
+      "cmp": -1,
+      "canon_a": "1234567890123456789012345678901234567890123456789012345678.123456789012345678",
+      "canon_b": "1234567890123456789012345678901234567890123456789012345678.123456789012345679"
+    },
+    {
+      "id": "tiny_positive_sci_order",
+      "a": "1e-18",
+      "b": "1e-19",
+      "cmp": 1,
+      "canon_a": "0.000000000000000001",
+      "canon_b": "0.0000000000000000001"
+    },
+    {
+      "id": "large_integer_unit_difference",
+      "a": "10000000000000000000000000",
+      "b": "10000000000000000000000001",
+      "cmp": -1,
+      "canon_a": "10000000000000000000000000",
+      "canon_b": "10000000000000000000000001"
+    },
+    {
+      "id": "zero_extreme_neg_exp_equals_zero",
+      "a": "0e-77",
+      "b": "0",
+      "cmp": 0,
+      "canon_a": "0",
+      "canon_b": "0"
+    },
+    {
+      "id": "sci_trailing_zero_cancellation_equals_ten",
+      "a": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e-99",
+      "b": "10",
+      "cmp": 0,
+      "canon_a": "10",
+      "canon_b": "10"
+    }
+  ],
+  "arrow_decimal128_256": [
+    {
+      "id": "d128_full_38_scale_2",
+      "kind": "decimal128",
+      "precision": 38,
+      "scale": 2,
+      "raw_int": "12345678901234567890123456789012345678",
+      "expect": "123456789012345678901234567890123456.78"
+    },
+    {
+      "id": "d128_negative_small_frac",
+      "kind": "decimal128",
+      "precision": 38,
+      "scale": 2,
+      "raw_int": "-5",
+      "expect": "-0.05"
+    },
+    {
+      "id": "d128_zero_scale_0",
+      "kind": "decimal128",
+      "precision": 38,
+      "scale": 0,
+      "raw_int": "0",
+      "expect": "0"
+    },
+    {
+      "id": "d128_negative_scale",
+      "kind": "decimal128",
+      "precision": 38,
+      "scale": -3,
+      "raw_int": "42",
+      "expect": "42000"
+    },
+    {
+      "id": "d256_full_76_scale_18",
+      "kind": "decimal256",
+      "precision": 76,
+      "scale": 18,
+      "raw_int": "1234567890123456789012345678901234567890123456789012345678123456789012345678",
+      "expect": "1234567890123456789012345678901234567890123456789012345678.123456789012345678"
+    },
+    {
+      "id": "d256_negative_unit_scale_18",
+      "kind": "decimal256",
+      "precision": 76,
+      "scale": 18,
+      "raw_int": "-1",
+      "expect": "-0.000000000000000001"
+    }
+  ],
+  "rust_kpi_agg": [
+    {
+      "id": "decimal128_high_precision",
+      "values": ["999999999999999999999999999999999999.01", "0.02"],
+      "expect_sum": "999999999999999999999999999999999999.03",
+      "expect_avg": "499999999999999999999999999999999999.515",
+      "expect_min": "0.02",
+      "expect_max": "999999999999999999999999999999999999.01"
+    },
+    {
+      "id": "mixed_string_and_sci_notation",
+      "values": ["100000000000000000000000000000000000.01", "1e-2"],
+      "expect_sum": "100000000000000000000000000000000000.02",
+      "expect_avg": "50000000000000000000000000000000000.01",
+      "expect_min": "0.01",
+      "expect_max": "100000000000000000000000000000000000.01"
+    },
+    {
+      "id": "mixed_exact_and_non_numeric_garbage",
+      "values": ["100000000000000000000000000000000000.01", "0.03", "n/a"],
+      "expect_sum": "100000000000000000000000000000000000.04",
+      "expect_avg": "50000000000000000000000000000000000.02",
+      "expect_min": "0.03",
+      "expect_max": "n/a"
+    },
+    {
+      "id": "mixed_number_and_text_incomparable",
+      "values": [100, "n/a"],
+      "expect_sum": 100.0,
+      "expect_avg": 100.0,
+      "expect_min": null,
+      "expect_max": null
+    },
+    {
+      "id": "int64_sum_exceeding_f64_safe_int",
+      "values": [9007199254740990, 3],
+      "expect_sum": "9007199254740993",
+      "expect_avg": "4503599627370496.50",
+      "expect_min": 3.0,
+      "expect_max": 9007199254740990.0
+    },
+    {
+      "id": "zero_extreme_neg_exp_with_decimal128",
+      "values": ["999999999999999999999999999999999999.01", "0e-77"],
+      "expect_sum": "999999999999999999999999999999999999.01",
+      "expect_avg": "499999999999999999999999999999999999.505",
+      "expect_min": "0.00",
+      "expect_max": "999999999999999999999999999999999999.01"
+    },
+    {
+      "id": "tiny_sci_with_decimal128_no_lossy_downgrade",
+      "values": ["100000000000000000000000000000000000.01", "1e-77"],
+      "expect_sum": "100000000000000000000000000000000000.01000000000000000000000000000000000000000000000000000000000000000000000000001",
+      "expect_min": "0.00000000000000000000000000000000000000000000000000000000000000000000000000001",
+      "expect_max": "100000000000000000000000000000000000.01000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "id": "negative_cancel_to_zero",
+      "values": ["-12.50", "12.50"],
+      "expect_sum": "0.00",
+      "expect_avg": "0.00",
+      "expect_min": "-12.50",
+      "expect_max": "12.50"
+    },
+    {
+      "id": "mixed_exact_and_json_sci_float",
+      "values": ["100000000000000000000000000000000000.01", 1e-7],
+      "expect_sum": "100000000000000000000000000000000000.0100001",
+      "expect_avg": "50000000000000000000000000000000000.00500005",
+      "expect_min": "0.0000001",
+      "expect_max": "100000000000000000000000000000000000.0100000"
+    }
+  ],
+  "rust_assertion_cmp": [
+    {
+      "id": "d128_eq_same_value_different_scale",
+      "observed": "100.50",
+      "op": "==",
+      "expected": "100.5",
+      "expect_pass": true
+    },
+    {
+      "id": "d128_last_digit_neq",
+      "observed": "999999999999999999999999999999999999.01",
+      "op": "==",
+      "expected": "999999999999999999999999999999999999.02",
+      "expect_pass": false
+    },
+    {
+      "id": "d128_last_digit_lt",
+      "observed": "999999999999999999999999999999999999.01",
+      "op": "<",
+      "expected": "999999999999999999999999999999999999.02",
+      "expect_pass": true
+    },
+    {
+      "id": "d256_last_digit_gt",
+      "observed": "1234567890123456789012345678901234567890123456789012345678.123456789012345679",
+      "op": ">",
+      "expected": "1234567890123456789012345678901234567890123456789012345678.123456789012345678",
+      "expect_pass": true
+    },
+    {
+      "id": "sci_eq_decimal",
+      "observed": "1.5e-2",
+      "op": "=",
+      "expected": "0.015",
+      "expect_pass": true
+    },
+    {
+      "id": "neg_zero_eq_zero",
+      "observed": "-0.00",
+      "op": "==",
+      "expected": 0,
+      "expect_pass": true
+    }
+  ],
+  "ts_fixed_format": [
+    {
+      "id": "half_away_from_zero_pos",
+      "input": "1.005",
+      "places": 2,
+      "shift_right": 0,
+      "expect": "1.01"
+    },
+    {
+      "id": "half_away_from_zero_neg",
+      "input": "-1.005",
+      "places": 2,
+      "shift_right": 0,
+      "expect": "-1.01"
+    },
+    {
+      "id": "neg_rounds_to_zero_unsigned",
+      "input": "-0.001",
+      "places": 2,
+      "shift_right": 0,
+      "expect": "0.00"
+    },
+    {
+      "id": "percent_shift_right",
+      "input": "0.1234",
+      "places": 2,
+      "shift_right": 2,
+      "expect": "12.34"
+    },
+    {
+      "id": "decimal128_lossless_format",
+      "input": "999999999999999999999999999999999999.01",
+      "places": 2,
+      "shift_right": 0,
+      "expect": "999999999999999999999999999999999999.01"
+    },
+    {
+      "id": "zero_places_rounding",
+      "input": "42.5",
+      "places": 0,
+      "shift_right": 0,
+      "expect": "43"
+    }
+  ],
+  "ts_compact_format": [
+    {
+      "id": "large_grouped_trimmed_frac",
+      "input": "12345678901234567890.5000",
+      "max_frac_digits": 4,
+      "expect": "12,345,678,901,234,567,890.5"
+    },
+    {
+      "id": "negative_exact_integer_grouped",
+      "input": "-1000000.00",
+      "max_frac_digits": 2,
+      "expect": "-1,000,000"
+    },
+    {
+      "id": "small_fraction_preserved",
+      "input": "0.0045",
+      "max_frac_digits": 4,
+      "expect": "0.0045"
+    }
+  ],
+  "invalid_or_mixed": [
+    { "id": "empty_string", "input": "", "expect_valid": false },
+    { "id": "alphabetic", "input": "not-a-number", "expect_valid": false },
+    { "id": "nan_str", "input": "NaN", "expect_valid": false },
+    { "id": "inf_str", "input": "Infinity", "expect_valid": false },
+    { "id": "double_dot", "input": "1.2.3", "expect_valid": false },
+    { "id": "huge_exp", "input": "1e9999", "expect_valid": false },
+    { "id": "i32_min_exp_dos", "input": "1e-2147483648", "expect_valid": false },
+    { "id": "json_null", "input": null, "expect_valid": false },
+    { "id": "json_bool", "input": true, "expect_valid": false }
+  ]
+}

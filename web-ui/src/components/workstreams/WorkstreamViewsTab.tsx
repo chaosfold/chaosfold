@@ -7,6 +7,7 @@ interface WorkstreamViewsTabProps {
   activeViews: ViewSummary[];
   selectedWsViewUri: string | null;
   refreshTick: number;
+  scopeGen?: number;
   onSelectViewUri: (uri: string) => void;
   onOpenMemory: (key: string) => void;
   onArchived: () => void;
@@ -17,17 +18,22 @@ export function WorkstreamViewsTab({
   activeViews,
   selectedWsViewUri,
   refreshTick,
+  scopeGen = 0,
   onSelectViewUri,
   onOpenMemory,
   onArchived,
 }: WorkstreamViewsTabProps) {
+  const effectiveUri =
+    selectedWsViewUri && activeViews.some((v) => v.uri === selectedWsViewUri)
+      ? selectedWsViewUri
+      : (activeViews[0]?.uri ?? null);
+
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       {activeViews.length > 1 && (
         <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-5 py-2">
           {activeViews.map((v) => {
-            const effUri = selectedWsViewUri ?? activeViews[0].uri;
-            const isSel = v.uri === effUri;
+            const isSel = v.uri === effectiveUri;
             return (
               <button
                 key={v.id}
@@ -45,11 +51,12 @@ export function WorkstreamViewsTab({
         </div>
       )}
       <div className="flex-1 overflow-hidden">
-        {activeViews.length > 0 ? (
+        {effectiveUri ? (
           <DynamicViewCanvas
-            targetUri={selectedWsViewUri ?? activeViews[0].uri}
+            targetUri={effectiveUri}
             workstreamSlug={workstreamSlug}
             refreshTick={refreshTick}
+            scopeGen={scopeGen}
             onOpenMemory={onOpenMemory}
             onArchived={onArchived}
           />

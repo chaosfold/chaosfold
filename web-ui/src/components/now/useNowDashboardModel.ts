@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   groupTodosByWorkstream,
   type TodoGroupMode,
@@ -6,7 +6,6 @@ import {
 } from '../../lib/todoSort';
 import { buildTodoHandlerMap } from '../../lib/workstreamDag';
 import type { AssetRecord, Todo, WorkstreamSummary } from '../../types';
-import type { TodoModalMode } from '../TodoDetailModal';
 import {
   filterAndSortTodos,
   filterAndSortWorkstreams,
@@ -62,11 +61,37 @@ function deriveNowCollections(args: {
   };
 }
 
-export function useNowDashboardModel(
-  workstreams: WorkstreamSummary[],
-  todos: Todo[],
-  assets: AssetRecord[]
-) {
+function useResetNowOverlays(args: {
+  scopeGen: number;
+  todos: Todo[];
+  todosLoaded: boolean;
+  todosFailed: boolean;
+  modalTodoId: string | null;
+  onResetScope: () => void;
+  setModalTodoId: (id: string | null) => void;
+}) {
+  const prevScopeGenRef = useRef(args.scopeGen);
+  const onResetScopeRef = useRef(args.onResetScope);
+  onResetScopeRef.current = args.onResetScope;
+  useEffect(() => {
+    if (prevScopeGenRef.current === args.scopeGen) return;
+    prevScopeGenRef.current = args.scopeGen;
+    onResetScopeRef.current();
+  }, [args.scopeGen]);
+
+  useEffect(() => {
+    if (
+      args.modalTodoId &&
+      args.todosLoaded &&
+      !args.todosFailed &&
+      !args.todos.some((t) => t.id === args.modalTodoId)
+    ) {
+      args.setModalTodoId(null);
+    }
+  }, [args.modalTodoId, args.todos, args.todosLoaded, args.todosFailed, args.setModalTodoId]);
+}
+
+function useNowFilterState() {
   const [wsFilter, setWsFilter] = useState<WsFilterMode>('active');
   const [wsQuery, setWsQuery] = useState('');
   const [todoFilter, setTodoFilter] = useState<TodoFilterMode>('open');
@@ -74,47 +99,75 @@ export function useNowDashboardModel(
   const [todoGroupMode, setTodoGroupMode] = useState<TodoGroupMode>('flat');
   const [collapsedTodoGroups, setCollapsedTodoGroups] = useState<Record<string, boolean>>({});
   const [todoSearch, setTodoSearch] = useState('');
-  const [modalTodo, setModalTodo] = useState<{ id: string; mode: TodoModalMode } | null>(null);
   const [expandedTodoIds, setExpandedTodoIds] = useState<Record<string, boolean>>({});
-  const [confirmDoneSlug, setConfirmDoneSlug] = useState<string | null>(null);
 
   const toggleTodoGroup = (key: string) =>
     setCollapsedTodoGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const toggleTodoExpand = (id: string) =>
     setExpandedTodoIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  const resetForScope = () => {
+    setWsQuery('');
+    setTodoSearch('');
+    setExpandedTodoIds({});
+    setCollapsedTodoGroups({});
+  };
+
+  return {
+    wsFilter, setWsFilter, wsQuery, setWsQuery, todoFilter, setTodoFilter,
+    todoSort, setTodoSort, todoGroupMode, setTodoGroupMode, collapsedTodoGroups,
+    toggleTodoGroup, todoSearch, setTodoSearch, expandedTodoIds, toggleTodoExpand,
+    resetForScope,
+  };
+}
+
+export function useNowDashboardModel(
+  workstreams: WorkstreamSummary[],
+  todos: Todo[],
+  assets: AssetRecord[],
+  scopeGen = 0,
+  todosLoaded = false,
+  todosFailed = false
+) {
+  const filters = useNowFilterState();
+  const [modalTodoId, setModalTodoId] = useState<string | null>(null);
+  const [confirmDoneSlug, setConfirmDoneSlug] = useState<string | null>(null);
+
+  useResetNowOverlays({
+    scopeGen,
+    todos,
+    todosLoaded,
+    todosFailed,
+    modalTodoId,
+    setModalTodoId,
+    onResetScope: () => {
+      setModalTodoId(null);
+      setConfirmDoneSlug(null);
+      filters.resetForScope();
+    },
+  });
 
   const derived = deriveNowCollections({
     workstreams,
     todos,
     assets,
-    wsFilter,
-    wsQuery,
-    todoFilter,
-    todoSearch,
-    todoSort,
+    wsFilter: filters.wsFilter,
+    wsQuery: filters.wsQuery,
+    todoFilter: filters.todoFilter,
+    todoSearch: filters.todoSearch,
+    todoSort: filters.todoSort,
   });
 
   return {
-    wsFilter,
-    setWsFilter,
-    wsQuery,
-    setWsQuery,
-    todoFilter,
-    setTodoFilter,
-    todoSort,
-    setTodoSort,
-    todoGroupMode,
-    setTodoGroupMode,
-    collapsedTodoGroups,
-    toggleTodoGroup,
-    todoSearch,
-    setTodoSearch,
-    modalTodo,
-    setModalTodo,
-    expandedTodoIds,
-    toggleTodoExpand,
-    confirmDoneSlug,
-    setConfirmDoneSlug,
+    wsFilter: filters.wsFilter, setWsFilter: filters.setWsFilter,
+    wsQuery: filters.wsQuery, setWsQuery: filters.setWsQuery,
+    todoFilter: filters.todoFilter, setTodoFilter: filters.setTodoFilter,
+    todoSort: filters.todoSort, setTodoSort: filters.setTodoSort,
+    todoGroupMode: filters.todoGroupMode, setTodoGroupMode: filters.setTodoGroupMode,
+    collapsedTodoGroups: filters.collapsedTodoGroups, toggleTodoGroup: filters.toggleTodoGroup,
+    todoSearch: filters.todoSearch, setTodoSearch: filters.setTodoSearch,
+    modalTodoId, setModalTodoId,
+    expandedTodoIds: filters.expandedTodoIds, toggleTodoExpand: filters.toggleTodoExpand,
+    confirmDoneSlug, setConfirmDoneSlug,
     ...derived,
   };
 }

@@ -62,9 +62,12 @@ fn merge_workstream_snap_existing(
         &r.slug,
     )? {
         if t.entity_id != r.id {
-            let (canon, moved) = crate::apply::converge_workstream_id(tx, &t.entity_id, &r.id)?;
-            acc.ref_fts_keys.extend(moved);
-            r.id = canon;
+            let out = crate::apply::converge_workstream_id(tx, &t.entity_id, &r.id)?;
+            acc.ref_fts_keys.extend(out.moved_refs);
+            if out.migrated_live_row {
+                acc.ws_fts_ids.push(out.canonical_id.clone());
+            }
+            r.id = out.canonical_id;
         }
     }
     if crate::apply::load_tombstone(tx, crate::apply::KIND_WORKSTREAM, &r.id)?
@@ -75,8 +78,12 @@ fn merge_workstream_snap_existing(
     let Some(cur) = crate::apply::load_workstream_lww_order(tx, &r.id, Some(&r.slug))? else {
         return Ok(true);
     };
-    let (canon_id, moved_refs) = crate::apply::converge_workstream_id(tx, &cur.id, &r.id)?;
-    acc.ref_fts_keys.extend(moved_refs);
+    let out = crate::apply::converge_workstream_id(tx, &cur.id, &r.id)?;
+    acc.ref_fts_keys.extend(out.moved_refs);
+    if out.migrated_live_row {
+        acc.ws_fts_ids.push(out.canonical_id.clone());
+    }
+    let canon_id = out.canonical_id;
     if orig_id != canon_id {
         acc.ws_id_remap.insert(orig_id, canon_id.clone());
     }
@@ -722,6 +729,13 @@ pub(super) fn apply_snapshot_record(
         }
         SnapshotRecord::EntityTombstone(r) => {
             acc.saw_tombstone = true;
+            if merge_lww && !r.natural_key.is_empty() {
+                acc.observed_tombstone_nks.push((
+                    r.entity_kind.clone(),
+                    r.entity_id.clone(),
+                    r.natural_key.clone(),
+                ));
+            }
             apply_entity_tombstone_snap(tx, r)
         }
         SnapshotRecord::Recipe(r) => apply_recipe_snap(tx, r, merge_lww),

@@ -1,0 +1,168 @@
+{
+  "expected_digests": {
+    "activation_citation_days": {
+      "blake3_hash": "724ede3b988c35f61fdf74645db094caa349eaddb70deab6138a748adfee5d0a",
+      "row_count": 2
+    },
+    "activation_pulses": {
+      "blake3_hash": "d087db798b2db372ba806ff5ebfd295e9f5355e3f8db3db28caa31cdc2c338df",
+      "row_count": 5
+    },
+    "activation_trace_feedbacks": {
+      "blake3_hash": "3a0383475e89421c52198652fcaa145921bf6f0c12d1f4b7f51c690994d0cacd",
+      "row_count": 2
+    },
+    "activation_trace_targets": {
+      "blake3_hash": "c58c6f51c127f6d4afba664728c2c098077c41a78efdb6b13e3aaba07d056bda",
+      "row_count": 2
+    },
+    "asset_id_aliases": {
+      "blake3_hash": "f9dc6499eec83cb47f2a88ee36eedd805779810611e69a2e3d6902c47c2030fd",
+      "row_count": 1
+    },
+    "assets": {
+      "blake3_hash": "408a048d2644b6958fbfa22042e8da2dffdd0842d5735d97204f39b9c6ddda38",
+      "row_count": 1
+    },
+    "daily_notes": {
+      "blake3_hash": "8381f7a52222702c75a295d36a0fe320863689310899871efbeb07891c67efdb",
+      "row_count": 1
+    },
+    "dream_runs": {
+      "blake3_hash": "0b3fddd45d6dad6e8c5de51b1e248f658023c621f5707226556c5fa91f52c1c7",
+      "row_count": 1
+    },
+    "entity_tombstones": {
+      "blake3_hash": "83998ba2da5164d521474231ca54fe5b39bcf9f770b06b5eb499f63f57a77e99",
+      "row_count": 2
+    },
+    "eval_cases": {
+      "blake3_hash": "2794aeefa296b139ba61d5b087217dd6efb8b80ed79e24f5ac2ef639ae23c8e0",
+      "row_count": 1
+    },
+    "eval_runs": {
+      "blake3_hash": "07e3df0018472281bc43196ffa94d8c5b88a0d19e3375503c202ad152a77d78b",
+      "row_count": 1
+    },
+    "learning_id_aliases": {
+      "blake3_hash": "45c317d36e29168373d5df3be0bd106460af46289681897824498d4be7a61f2d",
+      "row_count": 1
+    },
+    "learnings": {
+      "blake3_hash": "6e2050ca3f74a56b6f6b1f3b553571a925671b9714ca4b5ca448a2262b439b43",
+      "row_count": 1
+    },
+    "learnings_fts": {
+      "blake3_hash": "a5e1fae04616f530ec3db80bb89dd4fbc2b87d2a98feee6b31c3b48347693b63",
+      "row_count": 1
+    },
+    "memories": {
+      "blake3_hash": "d4f2fe49b4468e4d0007cd69e206dabc7369397ec5e41cab3c9dcd5b6ec3e190",
+      "row_count": 2
+    },
+    "memories_fts": {
+      "blake3_hash": "0a6310343cc489ee3f30cee98cc1a90413fafd07aa0732aed51db4a479391d17",
+      "row_count": 2
+    },
+    "memory_activation_stats": {
+      "blake3_hash": "0a862d9742995b4ae3221d697dbcd79e4134dd879014e3da896098194d6057be",
+      "row_count": 2
+    },
+    "memory_content_versions": {
+      "blake3_hash": "d38ce0da1241b27dd4c72f56556df91cdddcb2a8e665a5b2de6e308476860cd6",
+      "row_count": 2
+    },
+    "memory_edges": {
+      "blake3_hash": "a358f89f69b24b61a1e27f09b8058f7303d620d256744df65b8716b2c092d934",
+      "row_count": 1
+    },
+    "memory_id_aliases": {
+      "blake3_hash": "be4c1721a5088c0ba1d8d70d5aa71e96eae0944c67efde2ff7f442453d12b279",
+      "row_count": 1
+    },
+    "memory_retired_dots": {
+      "blake3_hash": "6b2171e24dbbd8e898edf8145c34cb0e136f425d57f856ae150679c1aae107f7",
+      "row_count": 1
+    },
+    "memory_set_items": {
+      "blake3_hash": "f3d779175e7b55f87c568fbac4aeb6d94216a17987db721f9078028cb60b4785",
+      "row_count": 1
+    },
+    "recall_traces": {
+      "blake3_hash": "6385115ba5ce0339426de5911af36524c072b744f16965dc1b34345f06bfafaa",
+      "row_count": 1
+    },
+    "recipes": {
+      "blake3_hash": "84e9f437633c4ae12207688d5c632b7ea04fc3a3e1b18c84c9cf3d6b8e02ca77",
+      "row_count": 1
+    },
+    "reflection_proposals": {
+      "blake3_hash": "3e766d7109fa349c9426e3cad5e6d037e9ecf2853b658e63bb203fbc1c43a3f6",
+      "row_count": 1
+    },
+    "scope_redirects": {
+      "blake3_hash": "d85e78f41cb60ce8938a337bad4c2042ebc4880fb5f14dd511e9b5f9af928abc",
+      "row_count": 1
+    },
+    "timeline_events": {
+      "blake3_hash": "621d582e3c8d9da749120f716676662414358951abdd2f42202dd8d36b5660be",
+      "row_count": 4
+    },
+    "todos": {
+      "blake3_hash": "fc7c21b254e2fabe809c77e949b6c32f217b96ec6f324f4091c3fbafc781371a",
+      "row_count": 1
+    },
+    "transcript_chunks": {
+      "blake3_hash": "ed65bf861e966b059d7560bc92090af298dd8875f2fc11a59d1fc6bd3fd3caff",
+      "row_count": 1
+    },
+    "transcript_remote_objects": {
+      "blake3_hash": "427c5faba1233dacd8fc98688dd7543d181af28d315479a0904fdf1eae5a3b6d",
+      "row_count": 1
+    },
+    "transcript_sessions": {
+      "blake3_hash": "50b0d2f00f1b53806c145945deae5fe5f0ac6244ec3e14f997764ffd379f6ad2",
+      "row_count": 1
+    },
+    "workstream_id_aliases": {
+      "blake3_hash": "9376c52a8a145c9b4c98f3efa556c6af6747d21d3315993d239665c8bacdf1d2",
+      "row_count": 1
+    },
+    "workstream_refs": {
+      "blake3_hash": "cc1e1e1b32387c280bcdc863906f2c39c5849e0b652fdc00def5b137447dd1a2",
+      "row_count": 1
+    },
+    "workstream_refs_fts": {
+      "blake3_hash": "c2099674a4ad47d50df9b8e58f696c2dd6a005f0f9df42c9c8c16afb0f0cdbda",
+      "row_count": 1
+    },
+    "workstreams": {
+      "blake3_hash": "fca287ab8ad393bab87c9ecf9564093720acaa25d54485ed3af2771ec1c96015",
+      "row_count": 1
+    },
+    "workstreams_fts": {
+      "blake3_hash": "95c02ef4a2102ae23499b0fd2a8ac611f48b396b5f8035be14a8a1ff5934a5fe",
+      "row_count": 1
+    }
+  },
+  "expected_raw_blake3": {
+    "snapshot_core.jsonl": "b259fd47935f4215c6477dffd0a19a281afbe10a13b822296ce0a0adc73d12d3",
+    "snapshot_refs.jsonl": "0070eaf5c733afa98b502e4b450abca8ae4ede3113518079150c5aa33b2ceb0d",
+    "tail_active.wal": "20e8237a9817b72b61faebbf786a6c8212c7e4495499eb1ddc3f8b6b39b5fcfa",
+    "tail_sealed_ops.jsonl": "afe918f3b44c96fdcb74791930c2775d92624d473acdeef8d9c830e8369120b1"
+  },
+  "expected_raw_sha256": {
+    "snapshot_core.jsonl": "6b1ec7db59bffc3c9cb343d126521f06f0898071f365a8a87592779cc293a33f",
+    "snapshot_refs.jsonl": "eecb2f889b79abfdddd24e01e478687f0bb50c7dfae583630a888d739e83fff9",
+    "tail_active.wal": "327e611275ddb8c9a35133b28ba1d480ef8b7e1c398d009d901ce7468ef3d703",
+    "tail_sealed_ops.jsonl": "10cecf3746b2f266a537decb36503d47c720b094dd4a7fd49419930598e99a3c"
+  },
+  "expected_snapshot_tags_count": 32,
+  "fixture_version": "compat_snap_v4",
+  "schema_versions": {
+    "oplog": 2,
+    "snapshot": 4,
+    "sqlite": 31,
+    "sync": 5
+  }
+}

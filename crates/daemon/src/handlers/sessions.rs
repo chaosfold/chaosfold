@@ -1,7 +1,7 @@
-use super::request_ctx::{cwd_from_headers, err_resp, session_id_from_headers};
+use super::request_ctx::{err_resp, DaemonRequestContext};
 use crate::state::SpaceState;
 use axum::extract::Path;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel_core::branding::DEFAULT_SCOPE_ID;
@@ -83,7 +83,7 @@ pub struct AckSessionBody {
 
 pub async fn ack_session(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     body: Option<Json<AckSessionBody>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
@@ -92,11 +92,10 @@ pub async fn ack_session(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| session_id_from_headers(&headers));
-    let cwd = cwd_from_headers(&headers);
+        .or_else(|| req_ctx.session_id());
+    let cwd = req_ctx.cwd();
     let _ = state.citations.flush(&state.store);
-    match state.store.ack_sessions(sid.as_deref(), cwd.as_deref()) {
+    match state.store.ack_sessions(sid, cwd) {
         Ok(count) => {
             let mut resp = json!({
                 "ok": true,

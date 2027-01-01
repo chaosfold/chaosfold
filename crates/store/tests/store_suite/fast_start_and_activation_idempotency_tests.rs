@@ -428,8 +428,8 @@ fn r12_p1_12_live_security_bundle_re_resolves_changed_credentials_file_atomicall
 
     let mut cfg = Config::default();
     let mut sp_cfg = SpaceConfig::default();
-    sp_cfg.root_dir = sp_dir.to_string_lossy().to_string();
-    sp_cfg.credentials_file = creds_a.to_string_lossy().to_string();
+    sp_cfg.root_dir = sp_dir.to_string_lossy().to_string().into();
+    sp_cfg.credentials_file = creds_a.to_string_lossy().to_string().into();
     cfg.spaces.insert("team-alpha".into(), sp_cfg);
     cfg.save(&global_home).unwrap();
 
@@ -441,7 +441,7 @@ fn r12_p1_12_live_security_bundle_re_resolves_changed_credentials_file_atomicall
 
     // Switch `credentials_file` from A to B in `config.toml` WITHOUT restarting Store!
     cfg.spaces.get_mut("team-alpha").unwrap().credentials_file =
-        creds_b.to_string_lossy().to_string();
+        creds_b.to_string_lossy().to_string().into();
     cfg.save(&global_home).unwrap();
 
     let (_, c2) = store.live_config_and_credentials();

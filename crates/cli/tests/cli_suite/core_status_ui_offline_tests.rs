@@ -1,7 +1,6 @@
 use kernel_core::branding::DEFAULT_HTTP_PORT;
 use kernel_core::config::resolve_socket_path;
 use kernel_core::ops::{ActorRef, OpPayload};
-use kernel_uds::UdsClient;
 use kernel_store::Store;
 use serde_json::{json, Value};
 use std::fs;
@@ -9,7 +8,10 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use crate::cli_harness::{cli_bin, short_tempdir, spawn_mock_uds_server};
+use crate::cli_harness::{
+    cli_bin, short_tempdir, spawn_cli_daemon_with_ephemeral_port,
+    spawn_inprocess_daemon_with_ephemeral_port, spawn_mock_uds_server,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
@@ -18,29 +20,11 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
     let daemon_cwd = short_tempdir();
     let cli_cwd = short_tempdir();
 
-    // Start `chaosfold --home <tmp> daemon --http-port 0` in its own working directory
-    let mut daemon_child = Command::new(cli_bin())
-        .current_dir(daemon_cwd.path())
-        .args(["--home", &home_str, "daemon", "--http-port", "0"])
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    let uds = UdsClient::new(home.path());
-    let mut ready = false;
-    for _ in 0..400 {
-        if uds.healthz().await {
-            ready = true;
-            break;
-        }
-        if let Some(status) = daemon_child.try_wait().unwrap() {
-            panic!("daemon exited prematurely with status {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ready, "daemon failed to become healthy on UDS");
+    // Start `chaosfold --home <tmp> daemon --http-port <port>` with ephemeral-port collision retry.
+    let (http_port, mut daemon_child) =
+        spawn_cli_daemon_with_ephemeral_port(home.path(), daemon_cwd.path()).await;
+    let expected_base = format!("http://127.0.0.1:{http_port}");
+    let expected_pair_prefix = format!("{expected_base}/?pair=");
 
     // 1. `chaosfold status` (daemon running branch) with RUST_LOG unset to cover default filter closure
     let status_out = Command::new(cli_bin())
@@ -65,7 +49,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         .unwrap();
     assert!(ui_out.status.success());
     let ui_url = String::from_utf8(ui_out.stdout).unwrap();
-    assert!(ui_url.trim().starts_with("http://127.0.0.1:0/?pair="));
+    assert!(ui_url.trim().starts_with(&expected_pair_prefix));
     assert!(!ui_url.contains("token="));
 
     // 3. `chaosfold ui --open` with a fake `open` script in PATH (never touches real macOS open!)
@@ -103,10 +87,10 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
     }
     let captured = fs::read_to_string(&captured_url_file).unwrap();
     let opened_stdout = String::from_utf8(ui_open_out.stdout).unwrap();
-    assert!(captured.starts_with("http://127.0.0.1:0/?pair="));
+    assert!(captured.starts_with(&expected_pair_prefix));
     assert_ne!(captured, ui_url.trim(), "each ui invocation must mint a fresh single-use pair code");
     assert!(
-        opened_stdout.lines().next().unwrap_or("").trim() == "http://127.0.0.1:0",
+        opened_stdout.lines().next().unwrap_or("").trim() == expected_base,
         "ui --open must print clean base URL without leaking an unused ?pair= credential, got: {opened_stdout}"
     );
     assert!(
@@ -129,7 +113,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
     assert!(ui_open_fallback.status.success());
     let fallback_stdout = String::from_utf8(ui_open_fallback.stdout).unwrap();
     assert!(
-        fallback_stdout.lines().next().unwrap_or("").starts_with("http://127.0.0.1:0/?pair="),
+        fallback_stdout.lines().next().unwrap_or("").starts_with(&expected_pair_prefix),
         "ui --open must fall back to printing copyable pair URL when browser spawn fails, got: {fallback_stdout}"
     );
     assert!(
@@ -332,6 +316,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         String::from_utf8_lossy(&sk_save.stderr)
     );
     let sk_insp_v1 = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
         .args(["--home", &home_str, "skill", "inspect", "rel-skill", "--file", "SKILL.md"])
         .output()
         .unwrap();
@@ -364,6 +349,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         String::from_utf8_lossy(&sk_push.stderr)
     );
     let sk_insp = Command::new(cli_bin())
+        .current_dir(cli_cwd.path())
         .args(["--home", &home_str, "skill", "inspect", "rel-skill", "--file", "SKILL.md"])
         .output()
         .unwrap();
@@ -405,18 +391,18 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
         "asset-register on missing file must exit non-zero"
     );
 
-    // 6f. `wait_and_announce_demo` MUST refuse to announce when daemon reports `http_port: 0`.
+    // 6f. `wait_and_announce_demo` announces cleanly when live daemon reports a non-zero `http_port`.
     let demo_announced = kernel_cli::demo::wait_and_announce_demo(
         home.path().to_path_buf(),
-        23653,
+        http_port,
         true,
-        3,
+        5,
         std::time::Duration::from_millis(20),
     )
     .await;
     assert!(
-        !demo_announced,
-        "wait_and_announce_demo must not announce when daemon has http_port == 0"
+        demo_announced,
+        "wait_and_announce_demo should announce when daemon has non-zero http_port"
     );
 
     // 6g. `space init` resolves relative `--root-dir` to absolute path and preserves `--priority`
@@ -456,7 +442,7 @@ async fn live_daemon_subcommands_status_ui_open_hook_and_asset_register() {
     assert_eq!(beta_cfg.label, "Updated Beta");
     assert_eq!(beta_cfg.priority, 10, "label-only update must preserve priority");
     assert!(
-        std::path::Path::new(&beta_cfg.root_dir).is_absolute(),
+        beta_cfg.root_dir.try_expand_tilde().unwrap().is_absolute(),
         "relative root_dir must be persisted as absolute path, got: {}",
         beta_cfg.root_dir
     );
@@ -1012,24 +998,7 @@ async fn online_space_list_explicit_space_urls_and_daily_sync_exit_code() {
     );
     cfg.save(&home).unwrap();
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let h_srv = home.clone();
-    let srv = tokio::spawn(async move {
-        let _ = kernel_daemon::run_daemon_with_shutdown(&h_srv, Some(0), None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    let uds = kernel_uds::UdsClient::new(&home);
-    let mut ready = false;
-    for _ in 0..80 {
-        if uds.healthz().await {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(ready, "daemon failed to become healthy on UDS");
+    let (_http_port, tx, srv) = spawn_inprocess_daemon_with_ephemeral_port(&home).await;
 
     // 1. Online `space list` honors `--space corp` instead of always returning `default`
     let sp_out = Command::new(cli_bin())
@@ -1120,6 +1089,82 @@ async fn online_space_list_explicit_space_urls_and_daily_sync_exit_code() {
     let sync_v: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
     assert_eq!(sync_v["ok"], false);
     assert!(!sync_v["errors"].as_array().unwrap().is_empty());
+
+    let _ = tx.send(());
+    let _ = srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_port_zero_fails_cleanly_for_ui_and_remote_pair() {
+    use kernel_cli::{run_cli, Cli, Commands};
+
+    let dir = short_tempdir();
+    let home = dir.path().to_path_buf();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let h_srv = home.clone();
+    let srv = tokio::spawn(async move {
+        let _ = kernel_daemon::run_daemon_with_shutdown(&h_srv, Some(0), None, async move {
+            let _ = rx.await;
+        })
+        .await;
+    });
+    let uds = kernel_uds::UdsClient::new(&home);
+    let mut ready = false;
+    for _ in 0..80 {
+        if uds.healthz().await {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "UDS-only daemon failed to become healthy");
+
+    let ui_err = run_cli(Cli {
+        home: Some(home.clone()),
+        space: None,
+        session_id: None,
+        command: Commands::Ui {
+            open: false,
+            host: None,
+        },
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(ui_err.contains("http_port = 0"), "unexpected ui err: {ui_err}");
+
+    let pair_err = run_cli(Cli {
+        home: Some(home.clone()),
+        space: None,
+        session_id: None,
+        command: Commands::Remote {
+            action: kernel_cli::RemoteAction::Pair {
+                ttl: 60,
+                url: None,
+                no_qr: true,
+                json: false,
+            },
+        },
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(pair_err.contains("http_port = 0"), "unexpected pair err: {pair_err}");
+
+    // `wait_and_announce_demo` MUST refuse to announce when daemon reports `http_port: 0`.
+    let demo_announced = kernel_cli::demo::wait_and_announce_demo(
+        home.clone(),
+        23653,
+        true,
+        3,
+        std::time::Duration::from_millis(20),
+    )
+    .await;
+    assert!(
+        !demo_announced,
+        "wait_and_announce_demo must not announce when daemon has http_port == 0"
+    );
 
     let _ = tx.send(());
     let _ = srv.await;

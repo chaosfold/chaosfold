@@ -237,7 +237,7 @@ async fn p1_06_reflection_memory_cas_and_dream_lease_force_takeover_fencing() {
                     value: "should-not-apply".into(),
                 },
             )],
-            Some(&stale_chk),
+            &stale_chk,
         )
         .is_err());
 

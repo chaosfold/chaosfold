@@ -63,7 +63,7 @@ fn make_fs_dp_config(dp_root: &Path) -> Config {
             bucket: String::new(),
             region: String::new(),
             endpoint: String::new(),
-            root: String::new(),
+            root: String::new().into(),
             access_mode: "read_write".into(),
             access_key_id_env: String::new(),
             secret_access_key_env: String::new(),
@@ -74,7 +74,7 @@ fn make_fs_dp_config(dp_root: &Path) -> Config {
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "local_dp".into(),
-        root: dp_root.to_string_lossy().to_string(),
+        root: dp_root.to_string_lossy().to_string().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::Unset,
@@ -172,7 +172,7 @@ async fn p1_06_todo_images_require_explicit_opt_in_and_fail_closed_encryption() 
     assert!(sync_data_plane(&store, DataPlaneSyncRequest::default()).await.is_err());
 
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
     let rep_enc = sync_data_plane(&store, DataPlaneSyncRequest::default()).await.unwrap();
     assert_eq!(rep_enc.todo_images_pushed, 1);
     let key_fp = kernel_sync::crypto::key_fingerprint(&key);
@@ -193,7 +193,7 @@ async fn p2_02_sync_now_and_scheduled_sync_surface_data_plane_errors() {
         ..Default::default()
     };
     cfg.sync.opendal.provider = "fs".into();
-    cfg.sync.opendal.root = cp_remote.path().to_string_lossy().to_string();
+    cfg.sync.opendal.root = cp_remote.path().to_string_lossy().to_string().into();
     // Point Data Plane to a missing mount so Control Plane sync succeeds while Data Plane fails!
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
@@ -204,7 +204,7 @@ async fn p2_02_sync_now_and_scheduled_sync_surface_data_plane_errors() {
     };
     cfg.save(home.path()).unwrap();
     write_key_file(
-        &resolve_key_path(home.path(), "sync.key"),
+        &resolve_key_path(home.path(), &"sync.key".into()).unwrap(),
         &generate_key_bytes(),
         true,
     )
@@ -238,7 +238,7 @@ async fn p1_08_data_put_binds_prepare_and_commit_to_single_config_snapshot() {
     cfg.data_plane.encrypt_tables = true;
     cfg.save(home.path()).unwrap();
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store = Arc::new(Store::open(home.path()).unwrap());
     let app = build_router(AppState::new(store.clone(), 0).unwrap(), false);

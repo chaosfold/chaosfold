@@ -11,10 +11,11 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
     use kernel_cli::{format_ui_pair_url, format_ui_url};
     use kernel_cli::updater::{
         format_bytes, format_download_progress, format_eta, format_human_update_summary,
-        format_progress_abort_newline, format_progress_frame, resolve_api_release_url,
-        resolve_base_url_override, resolve_default_install_dir, resolve_public_release_prefix,
-        resolve_release_repo, resolve_release_token, resolve_target_triple, resolve_user_home, sha256_file, sha256_hex,
-        should_emit_progress, SelfUpdateReport, Sha256Hasher,
+        format_progress_abort_newline, format_progress_frame, parse_cli_version_output,
+        resolve_api_release_url, resolve_base_url_override, resolve_default_install_dir,
+        resolve_public_release_prefix, resolve_release_repo, resolve_release_token,
+        resolve_target_triple, resolve_user_home, sha256_file, sha256_hex, should_emit_progress,
+        SelfUpdateReport, Sha256Hasher,
     };
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -131,6 +132,7 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         daemon_restarted: false,
         refreshed_hosts: Vec::new(),
         hooks_changed_hosts: Vec::new(),
+        host_refresh_error: None,
         elapsed_secs: 1.2,
     };
     assert!(format_human_update_summary(&base_rep).contains("already up to date"));
@@ -144,6 +146,22 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
         ..base_rep.clone()
     };
     assert!(format_human_update_summary(&avail_rep).contains("Update available:"));
+    assert_eq!(
+        parse_cli_version_output("chaosfold 0.2.0 (abcdef1)\n"),
+        Some(("0.2.0".into(), Some("abcdef1".into())))
+    );
+    assert_eq!(
+        parse_cli_version_output("chaosfold v0.2.0\n"),
+        Some(("0.2.0".into(), None))
+    );
+    assert_eq!(parse_cli_version_output("   "), None);
+    let upd_host_err = SelfUpdateReport {
+        updated: true,
+        host_refresh_error: Some("install failed: permission denied".into()),
+        ..avail_rep.clone()
+    };
+    assert!(format_human_update_summary(&upd_host_err)
+        .contains("Hosts refreshed: failed (install failed: permission denied)"));
     let upd_restarted = SelfUpdateReport {
         updated: true,
         daemon_stopped: true,
@@ -350,7 +368,11 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
     let valid_src = build_dir.path().join("valid_pkg");
     fs::create_dir_all(&valid_src).unwrap();
     let stub_bin = valid_src.join(kernel_core::branding::CLI_BIN);
-    fs::write(&stub_bin, "#!/bin/sh\necho '{\"ok\":true}'\nexit 0\n").unwrap();
+    fs::write(
+        &stub_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.2.0 (abcdef1)'; exit 0; fi\necho '{\"ok\":true}'\nexit 0\n",
+    )
+    .unwrap();
     fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let valid_tar = build_dir.path().join("valid.tar.gz");
     assert!(Command::new("tar")
@@ -367,11 +389,41 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
     let valid_tar_bytes = fs::read(&valid_tar).unwrap();
     let valid_sha = sha256_hex(&valid_tar_bytes);
 
-    // Variant where new CLI binary exits 1 on `install` (exercises refresh_installed_global_hosts non-zero branch)
+    // Slow chunked archive for tag v0.1.3 with matching --version output
+    let slow_src = build_dir.path().join("slow_pkg");
+    fs::create_dir_all(&slow_src).unwrap();
+    let slow_bin = slow_src.join(kernel_core::branding::CLI_BIN);
+    fs::write(
+        &slow_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.1.3 (slowdl)'; exit 0; fi\necho '{\"ok\":true}'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let slow_tar = build_dir.path().join("slow.tar.gz");
+    assert!(Command::new("tar")
+        .args([
+            "-czf",
+            slow_tar.to_str().unwrap(),
+            "-C",
+            slow_src.to_str().unwrap(),
+            kernel_core::branding::CLI_BIN,
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let slow_tar_bytes = fs::read(&slow_tar).unwrap();
+    let slow_sha = sha256_hex(&slow_tar_bytes);
+
+    // Variant where new CLI binary passes --version smoke-test but exits 1 on `install`
+    // (exercises refresh_installed_global_hosts non-zero branch & host_refresh_error surfacing)
     let fail_hook_src = build_dir.path().join("fail_hook_pkg");
     fs::create_dir_all(&fail_hook_src).unwrap();
     let fail_bin = fail_hook_src.join(kernel_core::branding::CLI_BIN);
-    fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(
+        &fail_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.1.5 (failhk)'; exit 0; fi\necho 'host permission denied' >&2\nexit 1\n",
+    )
+    .unwrap();
     fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let fail_hook_tar = build_dir.path().join("fail_hook.tar.gz");
     assert!(Command::new("tar")
@@ -580,12 +632,12 @@ async fn ui_host_formatting_and_self_update_full_coverage() {
                     "version": "0.1.3",
                     "tag": "v0.1.3",
                     "git_sha": "slowdl",
-                    "targets": { "aarch64-apple-darwin": { "asset": "slow-archive.tar.gz", "sha256": valid_sha, "size": valid_tar_bytes.len() } }
+                    "targets": { "aarch64-apple-darwin": { "asset": "slow-archive.tar.gz", "sha256": slow_sha, "size": slow_tar_bytes.len() } }
                 }))
                 .unwrap(),
             ),
         );
-        m.insert("/releases/download/v0.1.3/slow-archive.tar.gz".into(), (200, valid_tar_bytes.clone()));
+        m.insert("/releases/download/v0.1.3/slow-archive.tar.gz".into(), (200, slow_tar_bytes));
 
         // Private GitHub API routes (latest + tags/v0.2.0 + tags/no-target + tags/missing-asset)
         let gh_rel = json!({

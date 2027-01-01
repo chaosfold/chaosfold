@@ -12,8 +12,8 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_fs".into(),
-        root: dp_dir_1.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir_1.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: true,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -26,7 +26,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
     };
     write_config(home.path(), &cfg);
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store = Store::open(home.path()).unwrap();
     // 1. Same-digest rollback versions (v1=1, v2=2, v3=1) must ALL sync without marker collision
@@ -201,7 +201,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
     assert_eq!(r1_noop.skipped_missing_blobs, 1);
 
     // Switch to fresh dp_dir_2 -> ordinary sync MUST push ALL 3 versions (including v3 sharing v1's blake3!)
-    cfg.data_plane.root = dp_dir_2.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir_2.path().to_string_lossy().to_string().into();
     write_config(home.path(), &cfg);
     assert_eq!(data_plane_status(&store).unwrap().uploaded_objects, 0);
     let r2 = sync_data_plane(&store, DataPlaneSyncRequest::default())
@@ -265,7 +265,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
         .get_asset("dataset://crystallized/pq_enc")
         .unwrap()
         .unwrap();
-    cfg.data_plane.root = dp_dir_3.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir_3.path().to_string_lossy().to_string().into();
     write_config(home.path(), &cfg);
     let r_preflight_abort = sync_data_plane(
         &store,
@@ -273,7 +273,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
             sync_transcripts: Some(true),
             sync_tables: Some(true),
             sync_todo_images: Some(true),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -353,7 +353,7 @@ async fn sync_data_plane_handles_same_digest_rollback_parquet_datasets_and_atomi
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await

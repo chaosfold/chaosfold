@@ -1,53 +1,61 @@
 //! Workstream action context derivation, status helpers, and explicit session binding.
 
 use super::dto::{WorkstreamActionContext, WorkstreamBindResult, WorkstreamManageBody};
-use super::linked_assets::pending_correction_summaries;
+use super::linked_assets::pending_correction_summaries_scoped;
 use crate::common::{
-    canonicalize_existing_cwd, resolve_effective_session_id, resolve_read_scope,
-    workstream_matches_cwd, ControlPlaneError, RequestFacts,
+    resolve_effective_session_id, workstream_matches_cwd, CallerScopeCap, ControlPlaneError,
+    RequestFacts, ScopePreset,
 };
 use kernel_core::models::Workstream;
-use kernel_core::scope::{build_scope_filter, resolve_project_scope, ScopeFilter};
 use kernel_store::Store;
 
-pub fn resolve_workstream_action_ctx(
+pub fn resolve_workstream_action_ctx_from_cap(
     store: &Store,
     facts: &RequestFacts,
-    req: &WorkstreamManageBody,
-) -> WorkstreamActionContext {
-    let (mut active_scope, mut scope_filter) =
-        resolve_read_scope(store, facts, req.scope.as_deref(), false);
-    let effective_cwd = req
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(canonicalize_existing_cwd)
-        .or_else(|| facts.header_cwd.clone());
-    if let Some(cwd_str) = effective_cwd.as_deref() {
-        let raw_scope = resolve_project_scope(std::path::Path::new(cwd_str), None).scope_id;
-        active_scope = store.resolve_canonical_scope(&raw_scope);
-        scope_filter = store.resolve_scope_filter(build_scope_filter(
-            &active_scope,
-            store.live_config().scope_mode,
-            req.scope.as_deref(),
-        ));
-    }
+    cap: CallerScopeCap,
+) -> Result<WorkstreamActionContext, ControlPlaneError> {
+    let source = cap.source();
+    let active_scope = cap.active_scope().to_string();
+    let ambient_cap = cap.ambient_read_cap(store, true)?;
+    let read_cap = cap.effective_authority_cap(store)?;
+    let scope_filter = read_cap.filter().clone();
+    let effective_cwd = cap.effective_cwd().map(ToString::to_string);
     let (sid, explicit_sid) = resolve_effective_session_id(
         store,
         facts.header_session_id.as_deref(),
         effective_cwd.as_deref(),
         &active_scope,
     );
-    let sess = store.get_session(&sid).ok().flatten();
-    WorkstreamActionContext {
+    let sess = store
+        .get_session(&sid)
+        .map_err(|e| ControlPlaneError::Internal(format!("lookup session '{sid}': {e}")))?;
+    Ok(WorkstreamActionContext {
+        source,
         active_scope,
+        ambient_cap,
+        read_cap,
         scope_filter,
         effective_cwd,
         sid,
         explicit_sid,
         sess,
-    }
+    })
+}
+
+pub fn resolve_workstream_action_ctx(
+    store: &Store,
+    facts: &RequestFacts,
+    req: &WorkstreamManageBody,
+) -> Result<WorkstreamActionContext, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(
+        store,
+        facts,
+        ScopePreset::WorkstreamAction {
+            body_cwd: req.cwd.as_deref(),
+        },
+        req.scope.as_deref(),
+    )?;
+    resolve_workstream_action_ctx_from_cap(store, facts, cap)
 }
 
 pub fn resolve_bound_and_cwd_hint(
@@ -59,6 +67,7 @@ pub fn resolve_bound_and_cwd_hint(
         .as_ref()
         .and_then(|s| s.bound_workstream_id.as_deref())
         .and_then(|id| store.get_workstream_by_id_or_slug(id).ok().flatten())
+        .filter(|w| ctx.read_cap.matches(&w.scope_id))
         .filter(|w| ctx.explicit_sid || workstream_matches_cwd(w, ctx.effective_cwd.as_deref()));
     let cwd_for_hint = ctx.effective_cwd.clone().or_else(|| {
         ctx.sess.as_ref().map(|s| {
@@ -97,11 +106,9 @@ pub fn compute_status_drift_warnings(
             }
         }
         let ws_tl = store
-            .list_timeline(Some(&w.id), 30, &ScopeFilter::All)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| e.kind != super::swimlane::STAGE_TRANSITION_KIND)
-            .count();
+            .workstream_timeline_stats(&w.id)
+            .map(|s| s.event_count)
+            .unwrap_or(0);
         if proj_mems == 0 && ws_tl >= 3 {
             drift_warnings.push(format!(
                 "No project-scoped Memory Graph nodes exist for '{}' despite {}+ logged milestones; distill durable project/architecture knowledge via `chaosfold memory upsert <key> --parent <router_key>`.",
@@ -135,12 +142,17 @@ pub fn bind_workstream_session(
             "slug is required for bind".into(),
         ));
     };
-    let Some(ws) = store.get_workstream_by_id_or_slug(slug).ok().flatten() else {
+    let Some(ws) = store
+        .get_workstream_by_id_or_slug(slug)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+    else {
         return Err(ControlPlaneError::NotFound(format!(
             "workstream not found: {}",
             slug
         )));
     };
+    ctx.read_cap
+        .ensure_entity_in_scope(store, "workstream", &ws.slug, &ws.scope_id)?;
     let dir = ctx.effective_cwd.as_deref().or_else(|| {
         ctx.sess.as_ref().map(|s| {
             if !s.repo_root.is_empty() {
@@ -156,7 +168,8 @@ pub fn bind_workstream_session(
     let (refs, refs_total) = store
         .search_workstream_refs(&ws.id, None, 25, 0)
         .unwrap_or_default();
-    let pending_corrections = pending_correction_summaries(store, &ws);
+    let pending_corrections =
+        pending_correction_summaries_scoped(store, &ws, &ctx.scope_filter);
     Ok(WorkstreamBindResult {
         session_id: ctx.sid.clone(),
         workstream: ws,

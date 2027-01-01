@@ -67,6 +67,7 @@ async fn security_middleware_all_host_origin_bypass_and_auth_branches() {
     let store = Arc::new(Store::open(dir.path()).unwrap());
     let state = AppState::new(store, 23653).unwrap();
     let token = state.auth_token.clone();
+    let expected_cookie_name = state.auth_cookie_name();
     let app = build_router(state, true);
 
     // Missing Host header -> 403
@@ -166,7 +167,10 @@ async fn security_middleware_all_host_origin_bypass_and_auth_branches() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(set_cookie.contains(&format!("wb_auth={}", token)));
+    assert!(
+        expected_cookie_name.starts_with("wb_auth_") && expected_cookie_name != "wb_auth_demo"
+    );
+    assert!(set_cookie.contains(&format!("{}={}", expected_cookie_name, token)));
     assert!(set_cookie.contains("HttpOnly"));
     assert!(set_cookie.contains("SameSite=Lax"));
     assert!(set_cookie.contains("Max-Age=31536000"));
@@ -660,7 +664,8 @@ async fn security_middleware_all_host_origin_bypass_and_auth_branches() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(ex_cookie.contains(&format!("wb_auth={}", token_ts)));
+    let ts_cookie_name = state_ts.auth_cookie_name();
+    assert!(ex_cookie.contains(&format!("{}={}", ts_cookie_name, token_ts)));
     assert!(ex_cookie.contains("; Secure"));
 
     // Replaying the same single-use code fails with 401
@@ -997,4 +1002,282 @@ async fn security_middleware_all_host_origin_bypass_and_auth_branches() {
         .registry
         .allowed_hosts_policy()
         .allows_host("node-dyn.tailnet.ts.net"));
+}
+
+#[tokio::test]
+async fn per_instance_cookie_isolation_demo_session_and_sliding_status_renewal() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_demo = tempfile::tempdir().unwrap();
+    let store_a = Arc::new(Store::open(dir_a.path()).unwrap());
+    let store_b = Arc::new(Store::open(dir_b.path()).unwrap());
+    let store_demo = Arc::new(Store::open(dir_demo.path()).unwrap());
+    let state_a = AppState::new(store_a, 23653).unwrap();
+    let state_b = AppState::new(store_b, 23654).unwrap();
+    let state_demo = AppState::new_demo(store_demo, 51234, None).unwrap();
+
+    let name_a = state_a.auth_cookie_name();
+    let name_b = state_b.auth_cookie_name();
+    let name_demo = state_demo.auth_cookie_name();
+    assert!(name_a.starts_with("wb_auth_"));
+    assert!(name_b.starts_with("wb_auth_"));
+    assert_ne!(name_a, name_b);
+    assert_eq!(name_demo, kernel_core::protocol::DEMO_AUTH_COOKIE_NAME);
+
+    let app_a = build_router(state_a.clone(), true);
+    let app_demo = build_router(state_demo.clone(), true);
+
+    // 1. Exchange on persistent daemon sets instance-scoped 365d cookie.
+    let ex_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/exchange")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::ORIGIN, "http://127.0.0.1:23653")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"token":"{}"}}"#, state_a.auth_token)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ex_a.status(), StatusCode::OK);
+    let set_a = ex_a.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_a.starts_with(&format!("{name_a}={};", state_a.auth_token)));
+    assert!(set_a.contains("Max-Age=31536000"));
+    assert!(set_a.contains("Expires="));
+    assert!(!set_a.contains("; Secure"));
+
+    // 2. Exchange on demo daemon sets ephemeral `wb_auth_demo` session cookie (NO Max-Age / Expires).
+    let ex_demo = app_demo
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/exchange")
+                .header(header::HOST, "127.0.0.1:51234")
+                .header(header::ORIGIN, "http://127.0.0.1:51234")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"token":"{}"}}"#, state_demo.auth_token)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ex_demo.status(), StatusCode::OK);
+    let set_demo = ex_demo.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_demo.starts_with(&format!("wb_auth_demo={};", state_demo.auth_token)));
+    assert!(!set_demo.contains("Max-Age="));
+    assert!(!set_demo.contains("Expires="));
+
+    // 3. Shared browser cookie jar for 127.0.0.1 carries BOTH cookies without collision.
+    let jar = format!("{name_a}={}; wb_auth_demo={}", state_a.auth_token, state_demo.auth_token);
+    let st_a = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_a.status(), StatusCode::OK);
+    // Sliding cookie renewal emitted on cookie-authed persistent GET /api/v1/status.
+    let renew_a = st_a
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("persistent cookie-authed /api/v1/status must renew Set-Cookie")
+        .to_str()
+        .unwrap();
+    assert!(renew_a.starts_with(&format!("{name_a}={};", state_a.auth_token)));
+    assert!(renew_a.contains("Max-Age=31536000"));
+    assert!(!renew_a.contains("; Secure"));
+
+    // Unallowed cross-origin HTTPS Referer on plain HTTP loopback MUST NOT force `; Secure`.
+    let st_a_evil_ref = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::REFERER, "https://evil.example/")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_a_evil_ref.status(), StatusCode::OK);
+    let renew_evil_ref = st_a_evil_ref
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        !renew_evil_ref.contains("; Secure"),
+        "unallowed cross-origin Referer must not set Secure over plain HTTP: {renew_evil_ref}"
+    );
+
+    // Configure Tailscale HTTPS-only host + plain HTTP TCP IP in remote.state.json.
+    let remote_dual = kernel_core::remote::RemoteAccessState {
+        provider: "tailscale".into(),
+        mode: "https".into(),
+        url: "https://node.tailnet.ts.net".into(),
+        local_port: 23653,
+        serve_port: 443,
+        dns_name: "node.tailnet.ts.net".into(),
+        https_only_hosts: vec!["node.tailnet.ts.net".into()],
+        tcp_hosts: vec!["100.64.10.20".into()],
+        updated_at: "2026-02-02T00:00:00Z".into(),
+    };
+    kernel_core::remote::save_remote_state(dir_a.path(), &remote_dual).unwrap();
+    state_a.registry.invalidate_allowed_hosts_cache();
+
+    // HTTPS-only Tailscale host with NO X-Forwarded-Proto, NO Origin, and NO Referer MUST still
+    // preserve `; Secure` on sliding GET /api/v1/status renewal (no Secure-flag downgrade).
+    let st_a_https_only = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "node.tailnet.ts.net")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_a_https_only.status(), StatusCode::OK);
+    let renew_https_only = st_a_https_only
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        renew_https_only.contains("; Secure"),
+        "HTTPS-only host must preserve Secure even without Referer/XFP: {renew_https_only}"
+    );
+
+    // Allowed HTTPS Referer with reverse-proxy loopback Host triggers `; Secure`.
+    let st_a_https_ref = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::REFERER, "https://node.tailnet.ts.net/workstreams")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_a_https_ref.status(), StatusCode::OK);
+    let renew_https_ref = st_a_https_ref
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(renew_https_ref.contains("; Secure"));
+
+    // Plain-HTTP Tailscale TCP host MUST NOT inherit `; Secure` from a different allowed HTTPS Referer.
+    let st_a_tcp_cross_ref = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "100.64.10.20:23653")
+                .header(header::REFERER, "https://node.tailnet.ts.net/")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_a_tcp_cross_ref.status(), StatusCode::OK);
+    let renew_tcp_cross_ref = st_a_tcp_cross_ref
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        !renew_tcp_cross_ref.contains("; Secure"),
+        "plain HTTP TCP host must not emit Secure from cross-host HTTPS Referer: {renew_tcp_cross_ref}"
+    );
+
+    // Demo cookie-authed GET /api/v1/status succeeds and emits NO 365d Set-Cookie.
+    let st_demo = app_demo
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:51234")
+                .header(header::COOKIE, &jar)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_demo.status(), StatusCode::OK);
+    assert!(st_demo.headers().get(header::SET_COOKIE).is_none());
+
+    // 4. Legacy `wb_auth=<token>` still authenticates AND upgrades seamlessly to instance-scoped cookie.
+    let st_legacy = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::COOKIE, "malformed_no_equals; other=1")
+                .header(header::COOKIE, format!("wb_auth={}", state_a.auth_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_legacy.status(), StatusCode::OK);
+    let upgraded_cookie = st_legacy
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("legacy wb_auth session must upgrade via Set-Cookie on /api/v1/status")
+        .to_str()
+        .unwrap();
+    assert!(upgraded_cookie.starts_with(&format!("{name_a}={};", state_a.auth_token)));
+
+    // 5. Bearer-only and unauthenticated GET /api/v1/status MUST NOT emit Set-Cookie.
+    let st_bearer = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .header(header::AUTHORIZATION, format!("Bearer {}", state_a.auth_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_bearer.status(), StatusCode::OK);
+    assert!(st_bearer.headers().get(header::SET_COOKIE).is_none());
+
+    let st_unauth = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .header(header::HOST, "127.0.0.1:23653")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert!(st_unauth.headers().get(header::SET_COOKIE).is_none());
 }

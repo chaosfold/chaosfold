@@ -1,5 +1,7 @@
 use crate::fts::quote_fts_term;
-use crate::locate_cross::{build_locate_hint, collect_cross_entity_evidence};
+use crate::locate_cross::{
+    build_locate_hint, collect_cross_entity_fts_evidence, finish_cross_entity_evidence,
+};
 pub(crate) use crate::locate_cross::ts_in_window;
 use crate::types::{
     CrossEntityHit, LocateHit, LocateQueryFilter, LocateRequest, LocateResponse, SearchDiagnostics,
@@ -7,7 +9,6 @@ use crate::types::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use kernel_core::models::{assess_freshness, new_ulid, now_utc_rfc3339};
-use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_core::scope::ScopeFilter;
 use kernel_store::graph::MemoryGraph;
 use kernel_store::tokenizer::tokenize_query_terms;
@@ -117,7 +118,7 @@ fn apply_fts_hits_to_accum(
 }
 
 fn score_fts_matches(
-    session: Option<&SearchReadSession>,
+    session: Option<&SearchReadSession<'_>>,
     graph: &MemoryGraph,
     parsed_terms: Vec<String>,
     req: &LocateRequest,
@@ -139,7 +140,7 @@ fn score_fts_matches(
         };
         for term in &parsed_terms {
             let fts_expr = quote_fts_term(term);
-            let freq = session.count_memory_fts_term(&fts_expr).unwrap_or(0);
+            let freq = session.count_memory_fts_term(&fts_expr)?;
             term_doc_freq.insert(term.clone(), freq);
         }
         let and_expr = parsed_terms
@@ -246,7 +247,7 @@ fn assemble_ranked_hits(
 }
 
 fn enrich_other_scope_matches(
-    session: Option<&SearchReadSession>,
+    session: Option<&SearchReadSession<'_>>,
     hits: &[LocateHit],
     other_scope_matches: &mut BTreeMap<String, usize>,
     filter: &LocateQueryFilter<'_>,
@@ -311,9 +312,7 @@ fn sanitized_trace_query_and_terms(
     let Some(q) = raw_query else {
         return (None, fts.parsed_terms.clone(), fts.term_doc_freq.clone());
     };
-    let masked = store
-        .secret_guard()
-        .apply(q, &kernel_core::config::RedactMode::Mask)
+    let masked = kernel_core::redact_ops::sanitize_recall_trace_str(q, &store.secret_guard())
         .unwrap_or_default();
     if masked == q {
         return (Some(masked), fts.parsed_terms.clone(), fts.term_doc_freq.clone());
@@ -340,10 +339,15 @@ fn record_locate_trace(
     store: &Store,
     req: &LocateRequest,
     trace_id: &str,
+    resolved_scope: &ScopeFilter,
+    policy: crate::TracePolicy,
     fts: &FtsPhaseResult,
     hits: &[LocateHit],
     related_evidence: &[CrossEntityHit],
 ) {
+    if policy == crate::TracePolicy::Suppress {
+        return;
+    }
     let (trace_query, trace_terms, trace_freq) =
         sanitized_trace_query_and_terms(store, req.query.as_deref(), fts);
     let hit_keys: Vec<String> = hits.iter().map(|h| h.key.clone()).collect();
@@ -351,42 +355,33 @@ fn record_locate_trace(
         .iter()
         .map(|c| format!("{}:{}", c.entity_type, c.id))
         .collect();
-    let _ = store.commit_ops(
-        ActorRef {
-            kind: "system".into(),
-            client: "search".into(),
-            session_id: req.session_id.clone(),
-        },
-        None,
-        vec![OpPayload::RecallTraceUpsert {
-            trace_id: trace_id.to_string(),
-            session_id: req.session_id.clone(),
-            question: trace_query.clone().unwrap_or_default(),
-            step: Some(json!({
-                "kind": "locate",
-                "query": trace_query,
-                "file": req.file,
-                "symbol": req.symbol,
-                "pattern_key": req.pattern_key,
-                "scopes": req.scopes,
-                "parsed_terms": trace_terms,
-                "term_doc_freq": trace_freq,
-                "fallback_used": fts.fallback_used,
-                "hits": hit_keys,
-                "cross_entity_hits": cross_ids,
-            })),
-            outcome: None,
-            notes: None,
-            missing_target: None,
-            timestamp: now_utc_rfc3339(),
-        }],
-    );
+    let now = now_utc_rfc3339();
+    let _ = store.record_local_recall_trace(kernel_store::LocalRecallTraceInput {
+        trace_id,
+        provenance: kernel_store::TraceProvenance::from_scope_filter(resolved_scope),
+        session_id: req.session_id.as_deref(),
+        question: trace_query.as_deref().unwrap_or(""),
+        step: json!({
+            "kind": "locate",
+            "query": trace_query,
+            "file": req.file,
+            "symbol": req.symbol,
+            "pattern_key": req.pattern_key,
+            "scopes": req.scopes,
+            "parsed_terms": trace_terms,
+            "term_doc_freq": trace_freq,
+            "fallback_used": fts.fallback_used,
+            "hits": hit_keys,
+            "cross_entity_hits": cross_ids,
+        }),
+        timestamp: &now,
+    });
 }
 
-fn open_locate_search_session(
-    store: &Store,
+fn open_locate_search_session<'a>(
+    store: &'a Store,
     query: Option<&str>,
-) -> Result<(Vec<String>, Option<SearchReadSession>)> {
+) -> Result<(Vec<String>, Option<SearchReadSession<'a>>)> {
     let parsed_terms = query
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -398,8 +393,12 @@ fn open_locate_search_session(
     Ok((parsed_terms, session))
 }
 
-pub(crate) fn run_locate(store: &Store, req: LocateRequest) -> Result<LocateResponse> {
-    let graph = store.graph();
+pub(crate) fn run_locate(
+    store: &Store,
+    req: LocateRequest,
+    policy: crate::TracePolicy,
+) -> Result<LocateResponse> {
+    let graph = store.try_graph()?;
     let now = Utc::now();
     let limit = req.limit.unwrap_or(10).clamp(1, 50);
     let trace_id = req
@@ -411,7 +410,8 @@ pub(crate) fn run_locate(store: &Store, req: LocateRequest) -> Result<LocateResp
     let mut acc = ScoreAccum::new();
     score_metadata_anchors(&graph, &req, &mut acc);
 
-    let scope_filter = store.resolve_scope_filter(req.scope.clone().unwrap_or(ScopeFilter::All));
+    let scope_filter =
+        store.try_resolve_scope_filter(req.scope.clone().unwrap_or(ScopeFilter::All))?;
     let from_ts = req.from_ts.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let to_ts = req.to_ts.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let filter = LocateQueryFilter {
@@ -432,8 +432,7 @@ pub(crate) fn run_locate(store: &Store, req: LocateRequest) -> Result<LocateResp
         &fts,
         req.include_inactive,
     )?;
-    let related_evidence = collect_cross_entity_evidence(
-        store,
+    let fts_evidence = collect_cross_entity_fts_evidence(
         search_session.as_ref(),
         &req,
         &fts.parsed_terms,
@@ -441,6 +440,14 @@ pub(crate) fn run_locate(store: &Store, req: LocateRequest) -> Result<LocateResp
         &filter,
     )?;
     drop(search_session);
+    let related_evidence = finish_cross_entity_evidence(
+        store,
+        &req,
+        &fts.parsed_terms,
+        hits.is_empty(),
+        &filter,
+        fts_evidence,
+    )?;
     let hint = build_locate_hint(
         &hits,
         &related_evidence,
@@ -449,7 +456,7 @@ pub(crate) fn run_locate(store: &Store, req: LocateRequest) -> Result<LocateResp
         &fts.term_doc_freq,
         fts.fallback_used,
     );
-    record_locate_trace(store, &req, &trace_id, &fts, &hits, &related_evidence);
+    record_locate_trace(store, &req, &trace_id, &scope_filter, policy, &fts, &hits, &related_evidence);
 
     Ok(LocateResponse {
         trace_id,

@@ -1,17 +1,24 @@
+use super::asset_commands::{
+    first_non_empty_trimmed, AssetAccessCommand, AssetCandidatesCommand, AssetDescribeCommand,
+    AssetDiscoverCommand, AssetDismissCandidateCommand, AssetLifecycleCommand,
+    AssetListObjectsCommand,
+};
 use super::assets::{
-    apply_asset_lifecycle_transition, asset_link_edge_kind, existing_virtual_folders,
-    inactive_asset_error_message, AssetManageBody,
+    apply_asset_lifecycle_transition, asset_link_edge_kind, authorize_asset_in_scope,
+    authorize_memory_links, filter_linked_memory_keys, inactive_asset_error_message,
+    AssetLifecycleParams,
 };
 use super::request_ctx::{
-    actor_from_headers, commit_with_implicit_cas, err_resp, guard_fields_mut,
-    if_match_from_headers, mark_persisted_from_headers, resolve_read_scope,
-    revision_conflict_resp, HandlerResult,
+    commit_with_implicit_cas, control_plane_err_resp, err_resp, guard_fields_mut,
+    DaemonRequestContext, HandlerResult,
 };
 use crate::external_assets::{list_asset_objects, validate_relative_subpath};
 use crate::state::AppState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::{CallerReadCap, ControlPlaneError, ScopePreset};
+use kernel_app::dataset::{dismiss_asset_candidate_with_cap, list_asset_candidates_with_folders};
 use kernel_core::error::CoreError;
 use kernel_core::models::{now_utc_rfc3339, AssetDescriptor, AssetRecord};
 use kernel_core::ops::OpPayload;
@@ -24,7 +31,7 @@ use std::collections::HashMap;
 fn build_describe_asset_ops(
     state: &AppState,
     asset: AssetRecord,
-    req: AssetManageBody,
+    req: AssetDescribeCommand,
 ) -> HandlerResult<(String, String, String, Vec<OpPayload>)> {
     let mut next_title = req.title.unwrap_or(asset.title.clone());
     let mut next_desc = req.description.unwrap_or(asset.description.clone());
@@ -63,11 +70,7 @@ fn build_describe_asset_ops(
         virtual_path: next_vp,
     }
     .normalized(&asset.kind, asset.object_count, &next_desc);
-    let next_tags = if req.tags.is_empty() {
-        asset.tags.clone()
-    } else {
-        req.tags
-    };
+    let next_tags = req.tags.unwrap_or_else(|| asset.tags.clone());
     let next_derived = req.derived_from.unwrap_or(asset.derived_from.clone());
     let desc_link_kind = asset_link_edge_kind(&asset.kind, &asset.uri);
     let asset_id = asset.id.clone();
@@ -96,12 +99,40 @@ fn build_describe_asset_ops(
     Ok((asset_id, asset_uri, asset_scope, ops))
 }
 
-fn attempt_describe_asset(
+async fn resolve_asset_action_cap(
     state: &AppState,
-    headers: &HeaderMap,
-    req: AssetManageBody,
-    explicit_rev: Option<&str>,
-) -> anyhow::Result<HandlerResult<(String, String)>> {
+    req_ctx: &DaemonRequestContext,
+    requested_scope: Option<&str>,
+) -> HandlerResult<CallerReadCap> {
+    let cap = req_ctx
+        .resolve_scope_cap(state, ScopePreset::ScopedAction, requested_scope)
+        .await?;
+    cap.effective_authority_cap(&state.store)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))
+}
+
+fn collect_scoped_linked_memory_summaries(
+    state: &AppState,
+    asset_uri: &str,
+    auth_cap: &CallerReadCap,
+) -> Vec<Value> {
+    let g = state.store.graph();
+    g.by_asset_uri
+        .get(&asset_uri.to_lowercase())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|k| g.nodes_by_key.get(k))
+        .filter(|m| auth_cap.matches(&state.store.resolve_canonical_scope(&m.scope_id)))
+        .map(|m| json!({ "key": m.key, "title": m.title, "description": m.description }))
+        .collect()
+}
+
+fn resolve_and_authorize_describe_target(
+    state: &AppState,
+    auth_cap: &CallerReadCap,
+    req: &AssetDescribeCommand,
+) -> anyhow::Result<HandlerResult<AssetRecord>> {
     let req_id = req.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let req_uri = req.uri.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let (lookup_label, asset) = match (req_id, req_uri) {
@@ -116,6 +147,12 @@ fn attempt_describe_asset(
             format!("asset not found: {}", lookup_label),
         ))));
     };
+    if let Err(resp) = authorize_asset_in_scope(state, auth_cap, &asset) {
+        return Ok(Err(resp));
+    }
+    if let Err(resp) = authorize_memory_links(state, auth_cap, &req.link_memory_ids) {
+        return Ok(Err(resp));
+    }
     if let (Some(id), Some(uri)) = (req_id, req_uri) {
         if asset.uri != uri {
             return Ok(Err(Box::new(err_resp(
@@ -127,6 +164,21 @@ fn attempt_describe_asset(
             ))));
         }
     }
+    Ok(Ok(asset))
+}
+
+fn attempt_describe_asset(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    auth_cap: &CallerReadCap,
+    req: AssetDescribeCommand,
+    explicit_rev: Option<&str>,
+) -> anyhow::Result<HandlerResult<(String, String, Option<AssetRecord>, bool)>> {
+    let has_links = !req.link_memory_ids.is_empty();
+    let asset = match resolve_and_authorize_describe_target(state, auth_cap, &req)? {
+        Ok(a) => a,
+        Err(resp) => return Ok(Err(resp)),
+    };
     let sec = state.store.live_security();
     if let Ok(sanitized_uri) = sec.secret_guard.apply(&asset.uri, &sec.config.redact_mode) {
         if sanitized_uri != asset.uri {
@@ -150,56 +202,67 @@ fn attempt_describe_asset(
         target: kernel_store::RevisionTarget::Asset(asset_id.clone()),
         expected_revision,
     };
-    state.store.commit_ops_checked(
-        actor_from_headers(headers, "api"),
-        Some(&asset_scope),
-        ops,
-        Some(&rev_check),
+    let mut outcome = state.store.commit_ops_checked_with_outcome(
+        req_ctx.actor("api"), Some(&asset_scope), ops, &rev_check,
     )?;
-    Ok(Ok((asset_id, asset_uri)))
+    let asset_changed = outcome.assets.iter().any(|a| a.changed);
+    let changed = asset_changed || has_links;
+    let canonical_id = outcome.canonical_asset_id(&asset_id).unwrap_or(&asset_id).to_string();
+    // SEAM_04: Return the authoritative `AssetRecord` captured inside the committing transaction
+    // rather than rereading `get_asset` after releasing the write lock.
+    let committed = outcome
+        .asset_records
+        .remove(&canonical_id)
+        .or_else(|| outcome.asset_records.remove(&asset_id))
+        .or_else(|| outcome.asset_records.remove(&asset_uri));
+    if !asset_changed || committed.is_none() {
+        return Ok(Err(Box::new(err_resp(
+            StatusCode::CONFLICT,
+            format!("asset update for '{asset_uri}' was superseded by a newer revision or tombstone"),
+        ))));
+    }
+    Ok(Ok((canonical_id, asset_uri, committed, changed)))
 }
 
-pub(super) fn asset_action_describe(
+pub(super) async fn asset_action_describe(
     state: &AppState,
-    headers: &HeaderMap,
-    req: AssetManageBody,
+    req_ctx: &DaemonRequestContext,
+    cmd: AssetDescribeCommand,
 ) -> Response {
-    let key = req
-        .asset_id
-        .clone()
-        .or_else(|| req.uri.clone())
-        .unwrap_or_default();
-    let explicit_rev = req
-        .expected_revision
-        .clone()
-        .or_else(|| if_match_from_headers(headers));
-    let (asset_id, asset_uri) = match commit_with_implicit_cas(explicit_rev.as_deref(), |exp_rev| {
-        attempt_describe_asset(state, headers, req.clone(), exp_rev)
-    }) {
-        Ok(Ok(v)) => v,
-        Ok(Err(r)) => return *r,
-        Err(e) => {
-            if let Some(resp) =
-                revision_conflict_resp(&e, json!(state.store.get_asset(&key).ok().flatten()))
-            {
-                return resp;
-            }
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        }
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, None).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
     };
-    let updated = state.store.get_asset(&asset_id).ok().flatten();
-    let g = state.store.graph();
-    let linked_memories: Vec<Value> = g
-        .by_asset_uri
-        .get(&asset_uri.to_lowercase())
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|k| g.nodes_by_key.get(k))
-        .map(|m| json!({ "key": m.key, "title": m.title, "description": m.description }))
-        .collect();
-    mark_persisted_from_headers(state, headers);
-    state.emit("asset_updated", &asset_id, None, None);
+    let key = first_non_empty_trimmed(cmd.asset_id.clone(), cmd.uri.clone());
+    let explicit_rev = cmd.precondition.to_optional_revision();
+    let (asset_id, asset_uri, updated, changed) =
+        match commit_with_implicit_cas(explicit_rev.as_deref(), |exp_rev| {
+            attempt_describe_asset(state, req_ctx, &eff_cap, cmd.clone(), exp_rev)
+        }) {
+            Ok(Ok(v)) => v,
+            Ok(Err(r)) => return *r,
+            Err(e) => {
+                let current = key
+                    .as_deref()
+                    .and_then(|k| state.store.get_asset(k).ok().flatten())
+                    .filter(|a| {
+                        eff_cap.matches(&state.store.resolve_canonical_scope(&a.scope_id))
+                    })
+                    .map(|a| json!(a))
+                    .unwrap_or(Value::Null);
+                return control_plane_err_resp(ControlPlaneError::from_commit_error(e, current));
+            }
+        };
+    let linked_memories = collect_scoped_linked_memory_summaries(state, &asset_uri, &eff_cap);
+    if changed {
+        req_ctx.mark_persisted(state);
+        state.emit(
+            "asset_updated",
+            &asset_id,
+            None,
+            updated.as_ref().map(|a| a.revision.clone()),
+        );
+    }
     Json(json!({
         "status": "ok",
         "asset": updated,
@@ -208,42 +271,81 @@ pub(super) fn asset_action_describe(
     .into_response()
 }
 
-pub(super) fn asset_action_candidates(state: &AppState, req: &AssetManageBody) -> Response {
-    let st = req.status.as_deref().unwrap_or("pending");
-    let limit = req.limit.unwrap_or(50);
-    let candidates = state
-        .store
-        .list_asset_candidates(Some(st), limit)
-        .unwrap_or_default();
-    let folders = existing_virtual_folders(state);
-    Json(json!({
-        "candidates": candidates,
-        "total": candidates.len(),
-        "existing_folders": folders,
-    }))
-    .into_response()
+pub(super) async fn asset_action_candidates(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cmd: &AssetCandidatesCommand,
+) -> Response {
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, cmd.scope_id.as_deref()).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    match list_asset_candidates_with_folders(
+        &state.store,
+        cmd.status.as_deref(),
+        cmd.limit,
+        eff_cap.filter(),
+    ) {
+        Ok(res) => Json(json!({
+            "candidates": res.candidates,
+            "total": res.total,
+            "existing_folders": res.existing_folders,
+        }))
+        .into_response(),
+        Err(err) => control_plane_err_resp(err),
+    }
 }
 
-pub(super) fn asset_action_dismiss_candidate(state: &AppState, req: &AssetManageBody) -> Response {
-    let Some(p) = req.path.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return err_resp(StatusCode::BAD_REQUEST, "path is required");
-    };
-    let dismissed = state
-        .store
-        .set_asset_candidate_status(p.trim(), "dismissed")
-        .unwrap_or(false);
-    Json(json!({ "status": "ok", "dismissed": dismissed })).into_response()
+fn load_asset_or_resp(
+    state: &AppState,
+    key: &str,
+) -> std::result::Result<AssetRecord, Box<Response>> {
+    match state.store.get_asset(key) {
+        Ok(Some(asset)) => Ok(asset),
+        Ok(None) => Err(Box::new(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("asset not found: {}", key),
+        ))),
+        Err(e) => Err(Box::new(err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ))),
+    }
 }
 
-pub(super) async fn asset_action_list_objects(state: &AppState, req: AssetManageBody) -> Response {
-    let key = req.asset_id.or(req.uri).unwrap_or_default();
-    let Some(asset) = state.store.get_asset(&key).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", key));
+pub(super) async fn asset_action_dismiss_candidate(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cmd: &AssetDismissCandidateCommand,
+) -> Response {
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, None).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
     };
+    match dismiss_asset_candidate_with_cap(&state.store, &cmd.path, &eff_cap) {
+        Ok(dismissed) => Json(json!({ "status": "ok", "dismissed": dismissed })).into_response(),
+        Err(err) => control_plane_err_resp(err),
+    }
+}
+
+pub(super) async fn asset_action_list_objects(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cmd: AssetListObjectsCommand,
+) -> Response {
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, None).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let asset = match load_asset_or_resp(state, &cmd.key) {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if let Err(resp) = authorize_asset_in_scope(state, &eff_cap, &asset) {
+        return *resp;
+    }
     let (live_cfg, live_creds) = state.store.live_config_and_credentials();
-    let sub = req.prefix.as_deref().or(req.subpath.as_deref());
-    let limit = req.limit.unwrap_or(100);
-    match list_asset_objects(&live_cfg, &live_creds, &asset, sub, limit).await {
+    match list_asset_objects(&live_cfg, &live_creds, &asset, cmd.prefix.as_deref(), cmd.limit).await {
         Ok(objects) => Json(json!({
             "asset_id": asset.id,
             "uri": asset.uri,
@@ -255,25 +357,27 @@ pub(super) async fn asset_action_list_objects(state: &AppState, req: AssetManage
     }
 }
 
-pub(super) fn asset_action_discover(
+pub(super) async fn asset_action_discover(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &AssetManageBody,
+    req_ctx: &DaemonRequestContext,
+    cmd: &AssetDiscoverCommand,
 ) -> Response {
-    let (_, scope_filter) = resolve_read_scope(state, headers, None, false);
-    let mut list = state
-        .store
-        .list_assets_filtered(
-            req.query.as_deref(),
-            req.kind.as_deref(),
-            50,
-            &scope_filter,
-            req.include_inactive,
-        )
-        .unwrap_or_default();
-    if req.exclude_skills && req.kind.is_none() {
-        list.retain(|a| a.kind != "skill");
-    }
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, cmd.scope_id.as_deref()).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let exclude_kind = (cmd.exclude_skills && cmd.kind.is_none()).then_some("skill");
+    let list = match state.store.list_assets_filtered_excluding_kind(
+        cmd.query.as_deref(),
+        cmd.kind.as_deref(),
+        exclude_kind,
+        50,
+        eff_cap.filter(),
+        cmd.include_inactive,
+    ) {
+        Ok(items) => items,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let graph = state.store.graph();
     let mut linked_by_uri: HashMap<String, Vec<String>> = HashMap::new();
     let mut needs_description_count = 0usize;
@@ -282,7 +386,10 @@ pub(super) fn asset_action_discover(
             needs_description_count += 1;
         }
         if let Some(mems) = graph.by_asset_uri.get(&a.uri.to_lowercase()) {
-            linked_by_uri.insert(a.uri.clone(), mems.clone());
+            let filtered = filter_linked_memory_keys(state, &graph, mems, eff_cap.filter());
+            if !filtered.is_empty() {
+                linked_by_uri.insert(a.uri.clone(), filtered);
+            }
         }
     }
     Json(json!({
@@ -309,8 +416,9 @@ async fn access_materialize_asset(
                 .skill_fs_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(fresh) = state.store.get_asset(&asset.id).ok().flatten() else {
-                return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", asset.id));
+            let fresh = match load_asset_or_resp(state, &asset.id) {
+                Ok(a) => a,
+                Err(resp) => return *resp,
             };
             if let Some(msg) = inactive_asset_error_message(&fresh) {
                 return err_resp(StatusCode::CONFLICT, msg);
@@ -368,25 +476,27 @@ async fn access_materialize_asset(
     }
 }
 
-pub(super) async fn asset_action_access(state: &AppState, req: AssetManageBody) -> Response {
-    let key = req.asset_id.or(req.uri).unwrap_or_default();
-    let Some(asset) = state.store.get_asset(&key).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", key));
+pub(super) async fn asset_action_access(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cmd: AssetAccessCommand,
+) -> Response {
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, None).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
     };
-    let clean_sub = match validate_relative_subpath(req.subpath.as_deref().unwrap_or("")) {
+    let asset = match load_asset_or_resp(state, &cmd.key) {
+        Ok(a) => a,
+        Err(resp) => return *resp,
+    };
+    if let Err(resp) = authorize_asset_in_scope(state, &eff_cap, &asset) {
+        return *resp;
+    }
+    let clean_sub = match validate_relative_subpath(cmd.subpath.as_deref().unwrap_or("")) {
         Ok(s) => s,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let graph = state.store.graph();
-    let linked_memories: Vec<Value> = graph
-        .by_asset_uri
-        .get(&asset.uri.to_lowercase())
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|k| graph.nodes_by_key.get(k))
-        .map(|m| json!({ "key": m.key, "title": m.title, "description": m.description }))
-        .collect();
+    let linked_memories = collect_scoped_linked_memory_summaries(state, &asset.uri, &eff_cap);
     let (live_cfg, live_creds) = state.store.live_config_and_credentials();
     let health = json!(crate::asset_store::inspect_unified_asset_health(
         &state.store,
@@ -395,7 +505,7 @@ pub(super) async fn asset_action_access(state: &AppState, req: AssetManageBody) 
         &asset,
     ));
 
-    if req.materialize.unwrap_or(false) {
+    if cmd.materialize {
         return access_materialize_asset(state, asset, &clean_sub, health, linked_memories).await;
     }
     let has_inline = has_inline_skill_content(&asset.schema);
@@ -431,21 +541,40 @@ pub(super) async fn asset_action_access(state: &AppState, req: AssetManageBody) 
     .into_response()
 }
 
-pub(super) fn asset_action_lifecycle(
+pub(super) async fn asset_action_lifecycle(
     state: &AppState,
-    headers: &HeaderMap,
-    req: AssetManageBody,
+    req_ctx: &DaemonRequestContext,
+    cmd: AssetLifecycleCommand,
 ) -> Response {
-    let raw_key = req.asset_id.or(req.uri).unwrap_or_default();
-    let key = raw_key.trim();
-    if key.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "asset_id or uri is required");
-    }
+    let eff_cap = match resolve_asset_action_cap(state, req_ctx, None).await {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let key = cmd.key.as_str();
     let asset = match state.store.get_asset(key) {
         Ok(Some(a)) => Some(a),
-        Ok(None) => match state.store.resolve_skill_asset(key, &ScopeFilter::All) {
-            Ok(opt) => opt,
-            Err(e) if matches!(e.downcast_ref::<kernel_core::error::CoreError>(), Some(kernel_core::error::CoreError::Conflict(_))) => {
+        Ok(None) => match state.store.resolve_skill_asset(key, eff_cap.filter()) {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => match state.store.resolve_skill_asset(key, &ScopeFilter::All) {
+                Ok(opt) => opt,
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<CoreError>(),
+                        Some(CoreError::Conflict(_))
+                    ) =>
+                {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "asset '{}' is outside caller scope '{}'",
+                            key,
+                            eff_cap.filter().display_label()
+                        ),
+                    );
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            },
+            Err(e) if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Conflict(_))) => {
                 return err_resp(StatusCode::CONFLICT, e.to_string());
             }
             Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -455,18 +584,21 @@ pub(super) fn asset_action_lifecycle(
     let Some(asset) = asset else {
         return err_resp(StatusCode::NOT_FOUND, format!("asset not found: {}", key));
     };
-    let next_status = match req.action.as_str() {
-        "disable" => "disabled",
-        "deprecate" => "deprecated",
-        _ => "verified",
-    };
+    if let Err(resp) = authorize_asset_in_scope(state, &eff_cap, &asset) {
+        return *resp;
+    }
+    let next_status = cmd.action.next_status();
     let (updated, cache_purged) = match apply_asset_lifecycle_transition(
         state,
-        headers,
+        req_ctx,
         asset,
-        next_status,
-        req.reason.as_deref(),
-        req.replaced_by.as_deref(),
+        &eff_cap,
+        AssetLifecycleParams {
+            next_status,
+            reason: cmd.reason.as_deref(),
+            replaced_by: cmd.replaced_by.as_deref(),
+            precond: &cmd.precondition,
+        },
     ) {
         Ok(pair) => pair,
         Err(resp) => return *resp,

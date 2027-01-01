@@ -99,6 +99,7 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
         }
         let legacy_top = SyncManifest {
             protocol_v: 2,
+            min_cli_version: None,
             cipher: cipher.name().into(),
             key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,
@@ -132,6 +133,7 @@ fn p1_01_legacy_v1_rejected_and_v2_gap_defers_compaction_until_healed() -> Resul
         let (lm_http, lm_iso) = http_now();
         let v2_top = SyncManifest {
             protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+            min_cli_version: None,
             cipher: cipher.name().into(),
             key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,

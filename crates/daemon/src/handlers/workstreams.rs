@@ -1,13 +1,15 @@
-use super::request_ctx::{err_resp, resolve_read_scope};
+use super::request_ctx::{control_plane_err_resp, err_resp, reconcile_query_scope, DaemonRequestContext};
 use crate::state::{AppState, SpaceState};
 use crate::workstream_dag::WorkstreamRoadmapContext;
 use axum::extract::{Path, Query};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::{CallerReadCap, ScopePreset};
 use kernel_app::workstream::{
-    build_workstream_swimlane, collect_workstream_caution_lines as app_collect_caution_lines,
-    pending_correction_summaries,
+    build_workstream_activity_summary_from_parts,
+    collect_workstream_caution_lines as app_collect_caution_lines,
+    pending_correction_summaries_scoped,
 };
 use kernel_core::models::{TimelineEvent, Todo, Workstream};
 use kernel_core::scope::ScopeFilter;
@@ -17,12 +19,22 @@ use std::collections::HashMap;
 
 pub async fn list_workstreams(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let status = q.get("status").map(|s| s.as_str());
-    let (_, scope_filter) =
-        resolve_read_scope(&state, &headers, q.get("scope").map(|s| s.as_str()), true);
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::CollectionRead,
+            q.get("scope").map(|s| s.as_str()),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let scope_filter = cap.read_filter();
     match state
         .store
         .list_workstream_summaries(status, &scope_filter)
@@ -80,53 +92,121 @@ fn compute_workstream_effective_updated_at(
     )
 }
 
+struct WorkstreamDetailCore {
+    refs_preview: Vec<WorkstreamRefMeta>,
+    refs_total: usize,
+    todos: Vec<Todo>,
+    learnings: Vec<kernel_core::models::LearningRecord>,
+    learnings_total: usize,
+    timeline: Vec<TimelineEvent>,
+    activity_summary: kernel_app::workstream::WorkstreamActivitySummary,
+}
+
+fn load_workstream_detail_core(
+    store: &kernel_store::Store,
+    ws: &Workstream,
+    scope_filter: &ScopeFilter,
+) -> anyhow::Result<WorkstreamDetailCore> {
+    let (refs_preview, refs_total) = store.search_workstream_refs(&ws.id, None, 30, 0)?;
+    let todos = store.list_todos(Some(&ws.id), None, 100, scope_filter)?;
+    let (learnings, learnings_total, _) = store.search_learnings(
+        &kernel_store::LearningSearchFilter {
+            query: None,
+            status: None,
+            learning_type: None,
+            source_slug: Some(&ws.slug),
+            limit: 30,
+            offset: 0,
+        },
+        scope_filter,
+    )?;
+    let (timeline, tl_stats, evidence, pulse_ts) =
+        store.workstream_timeline_and_activity_scoped(&ws.id, 100, scope_filter)?;
+    let activity_summary =
+        build_workstream_activity_summary_from_parts(ws, &evidence, &tl_stats, &pulse_ts);
+    Ok(WorkstreamDetailCore {
+        refs_preview,
+        refs_total,
+        todos,
+        learnings,
+        learnings_total,
+        timeline,
+        activity_summary,
+    })
+}
+
+async fn resolve_ws_entity_read_cap(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    q: &HashMap<String, String>,
+) -> Result<CallerReadCap, Box<Response>> {
+    let req_scope = reconcile_query_scope(q)?;
+    let cap = req_ctx
+        .resolve_scope_cap(state, ScopePreset::CollectionRead, req_scope.as_deref())
+        .await?;
+    cap.effective_authority_cap(&state.store)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))
+}
+
+async fn load_authorized_workstream(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    id_or_slug: &str,
+    q: &HashMap<String, String>,
+) -> Result<(Workstream, CallerReadCap), Box<Response>> {
+    let eff_cap = resolve_ws_entity_read_cap(state, req_ctx, q).await?;
+    let ws = match state.store.get_workstream_by_id_or_slug(id_or_slug) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            return Err(Box::new(err_resp(
+                StatusCode::NOT_FOUND,
+                format!("workstream not found: {}", id_or_slug),
+            )));
+        }
+        Err(e) => return Err(Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))),
+    };
+    eff_cap
+        .ensure_entity_in_scope(&state.store, "workstream", id_or_slug, &ws.scope_id)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    Ok((ws, eff_cap))
+}
+
 pub async fn get_workstream_detail(
     SpaceState(state): SpaceState,
+    req_ctx: DaemonRequestContext,
     Path(id_or_slug): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(mut ws) = state
-        .store
-        .get_workstream_by_id_or_slug(&id_or_slug)
-        .ok()
-        .flatten()
-    else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", id_or_slug),
-        );
+    let (mut ws, eff_cap) = match load_authorized_workstream(&state, &req_ctx, &id_or_slug, &q).await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
-    let (refs_preview, refs_total) = state
-        .store
-        .search_workstream_refs(&ws.id, None, 30, 0)
-        .unwrap_or_default();
-    let todos = state
-        .store
-        .list_todos(Some(&ws.id), None, 100, &ScopeFilter::All)
-        .unwrap_or_default();
-    let (learnings, learnings_total, _) = state
-        .store
-        .search_learnings(
-            &kernel_store::LearningSearchFilter { query: None, status: None, learning_type: None, source_slug: Some(&ws.slug), limit: 30, offset: 0 },
-            &ScopeFilter::All,
-        )
-        .unwrap_or_default();
-    let timeline = state
-        .store
-        .list_timeline(Some(&ws.id), 100, &ScopeFilter::All)
-        .unwrap_or_default();
-    let pending_corrections = pending_correction_summaries(&state.store, &ws);
+    let scope_filter = eff_cap.filter();
+    let core = match load_workstream_detail_core(&state.store, &ws, scope_filter) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let pending_corrections = pending_correction_summaries_scoped(&state.store, &ws, scope_filter);
     let structured_artifacts =
-        crate::data_handlers::list_workstream_structured_artifacts(&state.store, &ws);
-    let linked_assets = crate::data_handlers::list_workstream_linked_assets(&state.store, &ws);
-    let active_views = crate::view_handlers::list_workstream_active_views(&state.store, &ws);
-    let roadmap = crate::workstream_dag::build_roadmap_context(&state.store, &ws);
-    let swimlane = build_workstream_swimlane(&state.store, &ws, chrono::Utc::now().timestamp_millis());
+        crate::data_handlers::list_workstream_structured_artifacts(&state.store, &ws, scope_filter);
+    let linked_assets =
+        crate::data_handlers::list_workstream_linked_assets(&state.store, &ws, scope_filter);
+    let active_views =
+        crate::view_handlers::list_workstream_active_views(&state.store, &ws, scope_filter);
+    crate::data_handlers::filter_workstream_linked_asset_uris(
+        &state.store,
+        &mut ws,
+        scope_filter,
+    );
+    let roadmap =
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, &ws, scope_filter);
     ws.updated_at = compute_workstream_effective_updated_at(
         &ws,
         &roadmap,
-        &todos,
-        &timeline,
-        &refs_preview,
+        &core.todos,
+        &core.timeline,
+        &core.refs_preview,
         &active_views,
     );
     Json(json!({
@@ -140,56 +220,32 @@ pub async fn get_workstream_detail(
         "structured_artifacts": structured_artifacts,
         "linked_assets": linked_assets,
         "active_views": active_views,
-        "refs_total": refs_total,
-        "refs_preview": refs_preview,
-        "todos": todos,
-        "learnings": learnings,
-        "learnings_total": learnings_total,
-        "timeline": timeline,
-        "swimlane": swimlane,
-    }))
-    .into_response()
-}
-
-pub async fn get_workstream_swimlane(
-    SpaceState(state): SpaceState,
-    Path(id_or_slug): Path<String>,
-) -> Response {
-    let Some(ws) = state
-        .store
-        .get_workstream_by_id_or_slug(&id_or_slug)
-        .ok()
-        .flatten()
-    else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", id_or_slug),
-        );
-    };
-    let swimlane = build_workstream_swimlane(&state.store, &ws, chrono::Utc::now().timestamp_millis());
-    Json(json!({
-        "workstream": ws,
-        "swimlane": swimlane,
+        "refs_total": core.refs_total,
+        "refs_preview": core.refs_preview,
+        "todos": core.todos,
+        "learnings": core.learnings,
+        "learnings_total": core.learnings_total,
+        "timeline": core.timeline,
+        "activity_summary": core.activity_summary,
     }))
     .into_response()
 }
 
 pub async fn get_workstream_dag(
     SpaceState(state): SpaceState,
+    req_ctx: DaemonRequestContext,
     Path(id_or_slug): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(ws) = state
-        .store
-        .get_workstream_by_id_or_slug(&id_or_slug)
-        .ok()
-        .flatten()
-    else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", id_or_slug),
-        );
+    let (mut ws, eff_cap) = match load_authorized_workstream(&state, &req_ctx, &id_or_slug, &q).await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
-    let roadmap = crate::workstream_dag::build_roadmap_context(&state.store, &ws);
+    let scope_filter = eff_cap.filter();
+    crate::data_handlers::filter_workstream_linked_asset_uris(&state.store, &mut ws, scope_filter);
+    let roadmap =
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, &ws, scope_filter);
     Json(json!({
         "workstream": ws,
         "dag": roadmap.sub_workstreams_dag,
@@ -203,16 +259,13 @@ pub async fn get_workstream_dag(
 
 pub async fn list_workstream_refs(
     SpaceState(state): SpaceState,
+    req_ctx: DaemonRequestContext,
     Path(id_or_slug): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(ws) = state
-        .store
-        .get_workstream_by_id_or_slug(&id_or_slug)
-        .ok()
-        .flatten()
-    else {
-        return err_resp(StatusCode::NOT_FOUND, "workstream not found");
+    let (ws, _eff_cap) = match load_authorized_workstream(&state, &req_ctx, &id_or_slug, &q).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
     let query = q.get("q").map(|s| s.as_str());
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
@@ -228,15 +281,13 @@ pub async fn list_workstream_refs(
 
 pub async fn get_workstream_ref(
     SpaceState(state): SpaceState,
+    req_ctx: DaemonRequestContext,
     Path((id_or_slug, ref_id)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(ws) = state
-        .store
-        .get_workstream_by_id_or_slug(&id_or_slug)
-        .ok()
-        .flatten()
-    else {
-        return err_resp(StatusCode::NOT_FOUND, "workstream not found");
+    let (ws, _eff_cap) = match load_authorized_workstream(&state, &req_ctx, &id_or_slug, &q).await {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
     match state.store.get_workstream_ref(&ws.id, &ref_id) {
         Ok(Some(r)) => Json(json!({ "ref": r })).into_response(),

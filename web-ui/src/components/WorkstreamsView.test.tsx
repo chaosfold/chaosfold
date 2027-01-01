@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { WorkstreamsView } from './WorkstreamsView';
 import { api } from '../lib/api';
+import * as clipboard from '../lib/clipboard';
 import type { Workstream, WorkstreamSummary } from '../types';
 import { makeSummary, makeWorkstream, makeRefMeta, makeRef, makeTodo, makeLearning, makeTimelineEvent, makeGraphNode } from '../test/workstreams/workstreamsFixtures';
 
@@ -29,15 +30,20 @@ describe('WorkstreamsView', () => {
     });
 
     const { rerender } = render(
-      <WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} />
+      <WorkstreamsView refreshTick={0} showInstallHint onOpenMemory={vi.fn()} />
     );
 
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledTimes(1);
     });
+    expect(screen.getAllByText('Agent-First Workstreams').length).toBeGreaterThanOrEqual(1);
     expect(
-      screen.getByText(/Select a workstream to explore its goal/i)
-    ).toBeInTheDocument();
+      screen.getAllByText(/Workstreams are tracked automatically by your coding agents/i).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('chaosfold install').length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.queryByText(/Select a workstream to explore its goal/i)
+    ).not.toBeInTheDocument();
 
     listSpy.mockResolvedValueOnce({
       workstreams: [
@@ -506,36 +512,17 @@ describe('WorkstreamsView', () => {
     });
   });
 
-  it('creates new workstreams via modal (validates blank slug, explicit title vs slug fallback, cancel/backdrop/stopPropagation)', async () => {
+  it('omits manual + New workstream creation button in Agent-First sidebar', async () => {
     const initialList = [makeSummary({ slug: 'alpha', title: 'Alpha Stream' })];
-    const listSpy = vi
-      .spyOn(api, 'listWorkstreams')
-      .mockResolvedValueOnce({ workstreams: initialList })
-      .mockResolvedValueOnce({
-        workstreams: [
-          ...initialList,
-          makeSummary({ id: 'ws-new', slug: 'new-ws', title: 'New Title' }),
-        ],
-      })
-      .mockResolvedValue({
-        workstreams: [
-          ...initialList,
-          makeSummary({ id: 'ws-new', slug: 'new-ws', title: 'New Title' }),
-          makeSummary({ id: 'ws-slug', slug: 'slug-only', title: 'slug-only' }),
-        ],
-      });
-
-    vi.spyOn(api, 'getWorkstreamDetail').mockImplementation(async (slug) => ({
-      workstream: makeWorkstream({ id: `id-${slug}`, slug, title: slug }),
+    const listSpy = vi.spyOn(api, 'listWorkstreams').mockResolvedValue({ workstreams: initialList });
+    vi.spyOn(api, 'getWorkstreamDetail').mockResolvedValue({
+      workstream: makeWorkstream({ id: 'id-alpha', slug: 'alpha', title: 'Alpha Stream' }),
       refs_total: 0,
       refs_preview: [],
       todos: [],
       learnings: [],
       learnings_total: 0,
       timeline: [],
-    }));
-    const manageSpy = vi.spyOn(api, 'manageWorkstream').mockResolvedValue({
-      workstream: makeWorkstream({ slug: 'new-ws' }),
     });
 
     render(<WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} />);
@@ -543,58 +530,134 @@ describe('WorkstreamsView', () => {
     await waitFor(() => {
       expect(listSpy).toHaveBeenCalledTimes(1);
     });
-
-    fireEvent.click(screen.getByRole('button', { name: /New/i }));
-    expect(screen.getByText('Create New Workstream')).toBeInTheDocument();
-    fireEvent.click(screen.getByText('Create New Workstream'));
-    expect(screen.getByText('Create New Workstream')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByText('Workstreams (1)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /New/i })).not.toBeInTheDocument();
     expect(screen.queryByText('Create New Workstream')).not.toBeInTheDocument();
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: /New/i }));
-    const backdrop = screen.getByText('Create New Workstream').closest('.fixed')!;
-    fireEvent.click(backdrop);
-    expect(screen.queryByText('Create New Workstream')).not.toBeInTheDocument();
+  it('shows error alert with Retry instead of zero-state onboarding when listWorkstreams fails', async () => {
+    const listSpy = vi
+      .spyOn(api, 'listWorkstreams')
+      .mockRejectedValueOnce(new Error('list 503'))
+      .mockResolvedValueOnce({ workstreams: [] });
 
-    fireEvent.click(screen.getByRole('button', { name: /New/i }));
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-    expect(manageSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByPlaceholderText(/Slug/i), { target: { value: ' new-ws ' } });
-    fireEvent.change(screen.getByPlaceholderText('Display title'), {
-      target: { value: ' New Title ' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('Primary goal…'), {
-      target: { value: ' Ship v1 ' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    render(<WorkstreamsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
 
     await waitFor(() => {
-      expect(manageSpy).toHaveBeenCalledWith({
-        action: 'create',
-        slug: 'new-ws',
-        title: 'New Title',
-        goal: 'Ship v1',
-        current_state: '# New Title\n\nShip v1',
-      });
+      expect(screen.getAllByRole('alert').some((el) => el.textContent?.includes('list 503'))).toBe(
+        true
+      );
     });
-    expect(screen.queryByText('Create New Workstream')).not.toBeInTheDocument();
+    expect(screen.queryByText('Agent-First Workstreams')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /^New$/i }));
-    fireEvent.change(screen.getByPlaceholderText(/Slug/i), { target: { value: 'slug-only' } });
-    fireEvent.change(screen.getByPlaceholderText('Primary goal…'), {
-      target: { value: 'Fallback goal' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-
+    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
     await waitFor(() => {
-      expect(manageSpy).toHaveBeenCalledWith({
-        action: 'create',
-        slug: 'slug-only',
-        title: 'slug-only',
-        goal: 'Fallback goal',
-        current_state: '# slug-only\n\nFallback goal',
-      });
+      expect(listSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getAllByText('Agent-First Workstreams').length).toBeGreaterThanOrEqual(1);
     });
+  });
+
+  it('surfaces error alert + guarded Retry when scope reconciliation fails and shares clipboard lock across responsive onboarding cards', async () => {
+    let resolveRetryList!: (v: { workstreams: WorkstreamSummary[] }) => void;
+    let resolveCopy!: (ok: boolean) => void;
+    const listSpy = vi
+      .spyOn(api, 'listWorkstreams')
+      .mockResolvedValueOnce({ workstreams: [makeSummary({ slug: 'alpha', title: 'Alpha Stream' })] })
+      .mockRejectedValueOnce(new Error('scope list 503'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveRetryList = res;
+          })
+      );
+    vi.spyOn(api, 'getWorkstreamDetail').mockResolvedValue({
+      workstream: makeWorkstream({ id: 'id-alpha', slug: 'alpha', title: 'Alpha Stream' }),
+      refs_total: 0,
+      refs_preview: [],
+      todos: [],
+      learnings: [],
+      learnings_total: 0,
+      timeline: [],
+    });
+    const copySpy = vi.spyOn(clipboard, 'copyTextWithFallback').mockImplementationOnce(
+      () =>
+        new Promise<boolean>((res) => {
+          resolveCopy = res;
+        })
+    );
+
+    const { rerender } = render(
+      <WorkstreamsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Alpha Stream' })).toBeInTheDocument();
+    });
+
+    // Bump scopeGen with a failing listWorkstreams -> MUST show error alerts + Retry (NOT stuck Loading workstreams…)
+    rerender(<WorkstreamsView refreshTick={0} scopeGen={1} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(
+        screen.getAllByRole('alert').filter((el) => el.textContent?.includes('scope list 503')).length
+      ).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.queryByText('Loading workstreams…')).not.toBeInTheDocument();
+
+    // Double-clicking Retry while in flight MUST issue only one list request and disable Retry buttons
+    const retryBtns = screen.getAllByRole('button', { name: 'Retry' });
+    fireEvent.click(retryBtns[0]);
+    fireEvent.click(retryBtns[0]);
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expect(screen.getAllByRole('button', { name: 'Retrying…' }).every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+
+    resolveRetryList({ workstreams: [] });
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Copy agent prompt/i }).length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Clicking Copy on one responsive onboarding card MUST disable all onboarding Copy buttons via shared lock
+    const copyBtns = screen.getAllByRole('button', { name: /Copy agent prompt/i });
+    fireEvent.click(copyBtns[0]);
+    fireEvent.click(copyBtns[1]);
+    expect(copySpy).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole('button', { name: /Copy agent prompt/i }).every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+
+    resolveCopy(true);
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: /Copied prompt/i }).length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('releases listRetrying immediately when an SSE refreshTick supersedes an in-flight Retry', async () => {
+    let resolveStalledRetry!: (v: { workstreams: WorkstreamSummary[] }) => void;
+    vi.spyOn(api, 'listWorkstreams')
+      .mockRejectedValueOnce(new Error('list 503'))
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveStalledRetry = res;
+          })
+      )
+      .mockResolvedValueOnce({ workstreams: [] });
+
+    const { rerender } = render(
+      <WorkstreamsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Click Retry -> starts stalled request #2
+    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
+    expect(screen.getAllByRole('button', { name: 'Retrying…' }).length).toBeGreaterThanOrEqual(1);
+
+    // SSE refreshTick=1 supersedes stalled Retry and resolves with empty list -> MUST render onboarding, NOT hang on Loading workstreams…
+    rerender(<WorkstreamsView refreshTick={1} scopeGen={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getAllByText('Agent-First Workstreams').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText('Loading workstreams…')).not.toBeInTheDocument();
+
+    // Settling the superseded Retry later MUST NOT break the current view
+    resolveStalledRetry({ workstreams: [] });
   });
 });

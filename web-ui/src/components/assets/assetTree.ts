@@ -1,7 +1,11 @@
-import type { AssetRecord, VirtualTreeNode } from '../../types';
+import type { AssetRecord, RecipeRecord, VirtualTreeNode } from '../../types';
 
 export type GroupByMode = 'tree' | 'kind' | 'tag' | 'status';
 export type CatalogLens = 'inspector' | 'gallery' | 'lineage';
+
+export function isSqlStudioRecipe(recipe: RecipeRecord): boolean {
+  return recipe.tier !== 'view_v1' && !recipe.uri.startsWith('view://');
+}
 
 export interface LinkedMemorySummary {
   key: string;
@@ -114,7 +118,7 @@ export function effectiveVirtualPath(asset: AssetRecord): string {
     const top = asset.remote_prefix.split('/').filter(Boolean)[0];
     return top ? `Cloud S3/${top}` : 'Cloud S3';
   }
-  if (asset.mount_name === 'local_fs' || asset.source_url.startsWith('file://')) {
+  if (asset.mount_name === 'local_fs' || Boolean(asset.remote_prefix)) {
     const raw = asset.remote_prefix || asset.source_url.replace(/^file:\/\//, '');
     const parent = meaningfulLocalParent(raw);
     return parent ? `Uncategorized/Local/${parent}` : 'Uncategorized/Local';
@@ -270,4 +274,100 @@ export function isDirectoryOrPrefixCollection(asset: AssetRecord): boolean {
 
 export function isBrowsableCollection(asset: AssetRecord): boolean {
   return isDirectoryOrPrefixCollection(asset) || asset.kind === 'parquet_dataset';
+}
+
+export function deterministicRecipeSlug(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+export function buildRecipeSlug(title: string): string {
+  return deterministicRecipeSlug(title) || String(Date.now());
+}
+
+export function resolveStaticRecipeUri(
+  editing: { uri: string } | null,
+  title: string
+): string | null {
+  if (editing) return editing.uri;
+  const slug = deterministicRecipeSlug(title.trim());
+  return slug ? `recipe://local/${slug}` : null;
+}
+
+export function conflictUriMatchesCurrent(
+  editingRecipe: { uri: string } | null,
+  recipeTitle: string,
+  conflictTargetUri: string | null,
+  conflictOriginTitle: string | null
+): boolean {
+  if (!conflictTargetUri) return false;
+  const currentStaticUri = resolveStaticRecipeUri(editingRecipe, recipeTitle);
+  return currentStaticUri
+    ? currentStaticUri === conflictTargetUri
+    : !editingRecipe && recipeTitle.trim() === conflictOriginTitle;
+}
+
+export function resolveRecipeSaveTarget(args: {
+  sql: string;
+  recipeTitle: string;
+  editingRecipe: { uri: string; revision: string } | null;
+  conflictTargetUri: string | null;
+  conflictOriginTitle: string | null;
+  forceOverwrite: boolean;
+  busy: boolean;
+  resolveOverwriteRevision: () => string | null;
+}): { trimmedTitle: string; targetUri: string; expectedRevision: string } | null {
+  const trimmedTitle = args.recipeTitle.trim();
+  if (!trimmedTitle || !args.sql.trim() || args.busy) return null;
+  const matchesConflict = conflictUriMatchesCurrent(
+    args.editingRecipe, args.recipeTitle, args.conflictTargetUri, args.conflictOriginTitle
+  );
+  if (args.forceOverwrite) {
+    if (!matchesConflict) return null;
+    const overwriteRev = args.resolveOverwriteRevision();
+    if (!overwriteRev || !args.conflictTargetUri) return null;
+    return { trimmedTitle, targetUri: args.conflictTargetUri, expectedRevision: overwriteRev };
+  }
+  if (matchesConflict) return null;
+  const targetUri = args.editingRecipe
+    ? args.editingRecipe.uri
+    : `recipe://local/${buildRecipeSlug(trimmedTitle)}`;
+  return { trimmedTitle, targetUri, expectedRevision: args.editingRecipe?.revision ?? '' };
+}
+
+export function extractConflictRecipe(body: unknown): RecipeRecord | null {
+  if (!body || typeof body !== 'object' || !('current' in body)) return null;
+  const current = (body as { current?: unknown }).current;
+  if (!current || typeof current !== 'object' || !('recipe' in current)) return null;
+  const rec = (current as { recipe?: unknown }).recipe;
+  if (!rec || typeof rec !== 'object') return null;
+  const r = rec as Record<string, unknown>;
+  if (
+    typeof r.uri !== 'string' ||
+    typeof r.title !== 'string' ||
+    typeof r.body !== 'string' ||
+    typeof r.revision !== 'string' ||
+    r.revision.trim().length === 0
+  ) {
+    return null;
+  }
+  return rec as RecipeRecord;
+}
+
+export function shouldResetUnboundTitleChange(
+  editingRecipe: { uri: string; revision: string } | null,
+  prevTitle: string,
+  nextTitle: string,
+  conflictTargetUri: string | null,
+  conflictOriginTitle: string | null
+): boolean {
+  if (editingRecipe) return false;
+  const prevUri = resolveStaticRecipeUri(null, prevTitle);
+  const nextUri = resolveStaticRecipeUri(null, nextTitle);
+  const leftConflict =
+    Boolean(conflictTargetUri) &&
+    !conflictUriMatchesCurrent(null, nextTitle, conflictTargetUri, conflictOriginTitle);
+  return leftConflict || prevUri !== nextUri || (!prevUri && !nextUri && prevTitle.trim() !== nextTitle.trim());
 }

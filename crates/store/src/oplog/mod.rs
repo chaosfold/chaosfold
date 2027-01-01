@@ -607,6 +607,18 @@ impl OpLogManager {
         bytes: &[u8],
         label: &str,
     ) -> Result<Vec<OpEnvelope>> {
+        Self::decode_and_validate_compressed_segment_with_source(
+            bytes,
+            label,
+            kernel_core::upgrade::UpgradeSource::Local,
+        )
+    }
+
+    pub fn decode_and_validate_compressed_segment_with_source(
+        bytes: &[u8],
+        label: &str,
+        source: kernel_core::upgrade::UpgradeSource,
+    ) -> Result<Vec<OpEnvelope>> {
         let decoded = kernel_core::limits::zstd_decode_bounded(
             bytes,
             kernel_core::limits::MAX_DECOMPRESSED_OPLOG_SEGMENT_BYTES,
@@ -619,10 +631,7 @@ impl OpLogManager {
             if line.trim().is_empty() {
                 continue;
             }
-            let env: OpEnvelope = serde_json::from_str(line)
-                .with_context(|| format!("parse op in {}", label))?;
-            validate_op_envelope(&env)?;
-            out.push(env);
+            out.push(decode_and_validate_op_line(line, label, source)?);
         }
         Ok(out)
     }
@@ -674,20 +683,45 @@ impl OpLogManager {
 }
 
 /// Unified strict schema version gate for `OpEnvelope` across WAL, sealed segments, and replay.
-pub fn validate_op_schema_v(schema_v: u16) -> Result<()> {
-    if schema_v != kernel_core::branding::OPLOG_SCHEMA_VERSION {
-        return Err(anyhow!(
-            "unsupported OpEnvelope schema_v {} (expected exact schema_v {})",
-            schema_v,
-            kernel_core::branding::OPLOG_SCHEMA_VERSION
-        ));
-    }
-    Ok(())
+pub fn validate_op_schema_v_with_source(
+    schema_v: u16,
+    source: kernel_core::upgrade::UpgradeSource,
+) -> Result<()> {
+    crate::capabilities::check_oplog_schema_version(u64::from(schema_v), source)
+}
+
+/// Decode a single OpLog JSON line with fast-path typed parsing and fallback minimal-discriminator
+/// probing so future `schema_v > MAX` envelopes with unfamiliar payloads yield `UpgradeRequiredError`.
+pub(crate) fn decode_and_validate_op_line(
+    line: &str,
+    label: &str,
+    source: kernel_core::upgrade::UpgradeSource,
+) -> Result<OpEnvelope> {
+    let env: OpEnvelope = match serde_json::from_str(line) {
+        Ok(env) => env,
+        Err(parse_err) => {
+            if let Some(upgrade_err) =
+                crate::capabilities::probe_oplog_line_upgrade_required(line, source)
+            {
+                return Err(upgrade_err);
+            }
+            return Err(anyhow::Error::new(parse_err).context(format!("parse op in {}", label)));
+        }
+    };
+    validate_op_envelope_with_source(&env, source)?;
+    Ok(env)
 }
 
 /// Validate inbound `OpEnvelope` schema version, outer replica_id, and HLC fixed-width sort domain (`D4`).
 pub fn validate_op_envelope(env: &OpEnvelope) -> Result<()> {
-    validate_op_schema_v(env.schema_v)?;
+    validate_op_envelope_with_source(env, kernel_core::upgrade::UpgradeSource::Local)
+}
+
+pub fn validate_op_envelope_with_source(
+    env: &OpEnvelope,
+    source: kernel_core::upgrade::UpgradeSource,
+) -> Result<()> {
+    validate_op_schema_v_with_source(env.schema_v, source)?;
     if env.replica_id.is_empty()
         || env.replica_id.len() > 128
         || env.replica_id.chars().any(char::is_control)

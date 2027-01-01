@@ -1,19 +1,28 @@
+import { useEffect, useState } from 'react';
 import { formatBytes } from '../../lib/api';
 import type { SkillInspectResponse } from '../../types';
+import { resolveRelativeDocPath } from '../markdown/markdownPreprocess';
 import { MarkdownView } from '../MarkdownView';
 
 interface SkillContentViewerProps {
   detail: SkillInspectResponse;
   viewMode: 'rendered' | 'raw';
   onViewModeChange: (mode: 'rendered' | 'raw') => void;
+  onSelectFile?: (file: string) => void;
 }
 
 export function SkillContentViewer({
   detail,
   viewMode,
   onViewModeChange,
+  onSelectFile,
 }: SkillContentViewerProps) {
   const isMarkdownFile = detail.selected_file.endsWith('.md');
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLinkError(null);
+  }, [detail.skill_id, detail.slug, detail.selected_file]);
 
   return (
     <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
@@ -53,8 +62,35 @@ export function SkillContentViewer({
         )}
       </div>
 
+      {linkError && (
+        <div
+          role="alert"
+          className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <span>{linkError}</span>
+          <button
+            type="button"
+            onClick={() => setLinkError(null)}
+            className="text-[11px] underline hover:no-underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {isMarkdownFile && viewMode === 'rendered' ? (
-        <MarkdownView content={detail.content} />
+        <MarkdownView
+          content={detail.content}
+          onNavigateRelative={(href) => {
+            const target = resolveRelativeDocPath(detail.selected_file, href);
+            if (target && detail.files.includes(target)) {
+              setLinkError(null);
+              onSelectFile?.(target);
+            } else {
+              setLinkError(`Referenced file "${href}" was not found in this skill package.`);
+            }
+          }}
+        />
       ) : (
         <pre className="font-mono-code max-h-[600px] overflow-auto rounded-xl bg-[#14171f] p-4 text-xs leading-relaxed text-slate-200">
           {detail.content.split('\n').map((line, idx) => (

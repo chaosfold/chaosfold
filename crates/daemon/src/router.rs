@@ -65,7 +65,6 @@ fn memory_and_workstream_routes() -> Router<AppState> {
         .route("/api/v1/workstreams/manage", post(handlers::workstream_manage))
         .route("/api/v1/workstreams/{id_or_slug}", get(handlers::get_workstream_detail))
         .route("/api/v1/workstreams/{id_or_slug}/dag", get(handlers::get_workstream_dag))
-        .route("/api/v1/workstreams/{id_or_slug}/swimlane", get(handlers::get_workstream_swimlane))
         .route("/api/v1/workstreams/{id_or_slug}/refs", get(handlers::list_workstream_refs))
         .route("/api/v1/workstreams/{id_or_slug}/refs/{ref_id}", get(handlers::get_workstream_ref))
         .route("/api/v1/todos", get(handlers::list_todos))
@@ -122,6 +121,9 @@ pub fn build_router(state: AppState, enforce_tcp_security: bool) -> Router {
     if enforce_tcp_security {
         router
             .with_state(state.clone())
+            .layer(middleware::from_fn(
+                handlers::validate_context_headers_middleware,
+            ))
             .layer(middleware::from_fn(tcp_gzip_middleware))
             .layer(middleware::from_fn_with_state(
                 state,
@@ -131,5 +133,8 @@ pub fn build_router(state: AppState, enforce_tcp_security: bool) -> Router {
         router
             .route("/api/v1/admin/shutdown", post(handlers::admin_shutdown))
             .with_state(state)
+            .layer(middleware::from_fn(
+                handlers::validate_context_headers_middleware,
+            ))
     }
 }

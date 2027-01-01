@@ -8,7 +8,6 @@ import {
   X,
 } from 'lucide-react';
 import { formatUpdatedMeta } from '../../lib/api';
-import { copyTextToClipboard } from '../../lib/searchSuggestions';
 import { todoPriorityBadgeClass } from '../../lib/todoSort';
 import {
   readinessBadgeMeta,
@@ -16,6 +15,7 @@ import {
 } from '../../lib/workstreamDag';
 import type { Todo } from '../../types';
 import { MarkdownView } from '../MarkdownView';
+import { HighlightedText } from '../markdown/HighlightedText';
 import { TodoAttachmentGallery } from '../TodoAttachments';
 import {
   summarizeTodoDescription,
@@ -111,11 +111,13 @@ export function TodoModalHeader({
   isEdit,
   displayPriority,
   copiedId,
+  copyErr,
   workstreamSlug,
   handlers,
   unassignedLabel,
   unassignedTitle,
-  onCopiedId,
+  highlightQuery = null,
+  onCopyId,
   onModeChange,
   onClose,
   onOpenWorkstream,
@@ -124,11 +126,13 @@ export function TodoModalHeader({
   isEdit: boolean;
   displayPriority: number;
   copiedId: boolean;
+  copyErr?: string | null;
   workstreamSlug?: string;
   handlers: TodoHandlerWorkstream[];
   unassignedLabel?: string | null;
   unassignedTitle?: string;
-  onCopiedId: () => void;
+  highlightQuery?: string | null;
+  onCopyId: () => void;
   onModeChange?: (mode: TodoModalMode) => void;
   onClose: () => void;
   onOpenWorkstream?: (slug: string) => void;
@@ -158,14 +162,16 @@ export function TodoModalHeader({
           <button
             type="button"
             aria-label={`Copy modal todo ID ${todo.id}`}
-            onClick={() => {
-              copyTextToClipboard(todo.id);
-              onCopiedId();
-            }}
+            onClick={onCopyId}
             className="font-mono-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)] hover:text-indigo-600"
           >
             {copiedId ? `${todo.id} · copied` : todo.id}
           </button>
+          {copyErr && (
+            <span role="alert" className="text-[10px] text-rose-600 dark:text-rose-400">
+              {copyErr}
+            </span>
+          )}
           {workstreamSlug && onOpenWorkstream && (
             <button
               type="button"
@@ -201,7 +207,7 @@ export function TodoModalHeader({
 
         {!isEdit && (
           <h2 className="mt-2 break-words text-base font-semibold leading-snug text-[var(--ink-primary)]">
-            {todo.title}
+            <HighlightedText text={todo.title} highlightQuery={highlightQuery} />
           </h2>
         )}
       </div>
@@ -231,22 +237,55 @@ export function TodoModalHeader({
   );
 }
 
-export function TodoModalViewBody({ todo }: { todo: Todo }) {
+export function TodoModalViewBody({
+  todo,
+  highlightQuery = null,
+  onClearHighlight,
+}: {
+  todo: Todo;
+  highlightQuery?: string | null;
+  onClearHighlight?: () => void;
+}) {
+  const trimmedHighlight = highlightQuery?.trim() ?? '';
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
       {todo.blocker_reason && (
         <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{todo.blocker_reason}</span>
+          <span>
+            <HighlightedText text={todo.blocker_reason} highlightQuery={highlightQuery} />
+          </span>
         </div>
       )}
 
       {todo.description.trim() ? (
-        <MarkdownView content={todo.description} />
+        <MarkdownView
+          content={todo.description}
+          highlightQuery={highlightQuery}
+          highlightDocId={`todo:${todo.id}`}
+          onClearHighlight={onClearHighlight}
+        />
       ) : (
-        <p className="text-xs italic text-[var(--ink-muted)]">
-          No Markdown description recorded for this todo.
-        </p>
+        <div className="space-y-2">
+          {trimmedHighlight && onClearHighlight && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200">
+              <span>
+                Highlighting <code className="font-mono-code font-semibold">{trimmedHighlight}</code>
+              </span>
+              <button
+                type="button"
+                onClick={onClearHighlight}
+                aria-label="Clear search highlight"
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-black/10 dark:hover:bg-white/10"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+          <p className="text-xs italic text-[var(--ink-muted)]">
+            No Markdown description recorded for this todo.
+          </p>
+        </div>
       )}
 
       <TodoAttachmentGallery attachments={todo.attachments} />

@@ -1,3 +1,20 @@
+mod errors;
+mod lifecycle;
+
+pub use errors::{find_uds_http_error, find_uds_upgrade_required, UdsHttpError};
+use errors::format_uds_http_error;
+
+pub use lifecycle::{
+    is_daemon_running, is_uds_healthz_matching_identity,
+    is_uds_healthz_matching_identity_with_timeout, is_uds_healthz_ok,
+    is_uds_healthz_ok_with_timeout, lock_daemon_startup, stop_running_daemon,
+    stop_running_daemon_for_upgrade_with_timeout, stop_running_daemon_with_timeout,
+    DaemonStartupLock, StopDaemonOutcome,
+};
+use lifecycle::{is_instance_lock_held, lock_daemon_startup_async, resolve_daemon_binary};
+#[cfg(test)]
+use lifecycle::resolve_daemon_binary_from;
+
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use fs2::FileExt;
@@ -8,14 +25,25 @@ use hyper_util::rt::TokioIo;
 use kernel_core::branding::{APP_VERSION, BUILD_GIT_SHA, CLI_BIN, DAEMON_LOG_NAME};
 use kernel_core::config::resolve_socket_path;
 use kernel_core::protocol::{
-    CLI_CLIENT_ID, HEADER_CLIENT, HEADER_CWD, HEADER_SCOPE, HEADER_SESSION_ID, HEADER_SPACE,
+    encode_context_header, CLI_CLIENT_ID, DAEMON_LOCK_CONTENTION_EXIT_CODE, HEADER_CLIENT,
+    HEADER_CWD, HEADER_CWD_B64, HEADER_SCOPE, HEADER_SCOPE_B64, HEADER_SESSION_ID, HEADER_SPACE,
+    MAX_CONTEXT_HEADER_CWD_BYTES, MAX_CONTEXT_HEADER_SCOPE_BYTES,
 };
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
+
+/// Outcome of probing the local daemon for dual-mode CLI command dispatch (`SEAM_05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonDispatchState {
+    Compatible,
+    NotRunning,
+}
 
 /// Lightweight HTTP/1.1 client over the local daemon's Unix Domain Socket (`run/daemon.sock`).
 #[derive(Debug, Clone)]
@@ -25,6 +53,7 @@ pub struct UdsClient {
     scope_id: Option<String>,
     cwd: Option<String>,
     space: Option<String>,
+    b64_context_verified: Arc<AtomicBool>,
 }
 
 impl UdsClient {
@@ -35,6 +64,7 @@ impl UdsClient {
             scope_id: None,
             cwd: None,
             space: None,
+            b64_context_verified: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -70,41 +100,118 @@ impl UdsClient {
         self.healthz_with_retry(1500, 3, 100).await
     }
 
+    /// Single-authority dual-mode CLI dispatch probe (`SEAM_05`): returns `Compatible` when a live
+    /// daemon matches this CLI's version/SHA, `NotRunning` when no daemon is reachable, and fails
+    /// closed with `Err` when a running daemon is on a stale/mismatched release.
+    pub async fn probe_daemon_for_dispatch(&self) -> Result<DaemonDispatchState> {
+        if self
+            .running_daemon_matches_expected(APP_VERSION, BUILD_GIT_SHA)
+            .await?
+        {
+            Ok(DaemonDispatchState::Compatible)
+        } else {
+            Ok(DaemonDispatchState::NotRunning)
+        }
+    }
+
+    /// Probe `/healthz` read-only without spawning or hot-restarting the daemon.
+    /// Returns `Ok(false)` when no daemon is reachable, `Ok(true)` when the running daemon matches
+    /// the invoking CLI release/SHA, and `Err` when a running daemon is on an older/different
+    /// release (refusing to hot-restart with CLI `HOME`/`CHAOSFOLD_SYNC_KEY` env overrides).
+    pub async fn running_daemon_matches_cli(&self) -> Result<bool> {
+        Ok(matches!(
+            self.probe_daemon_for_dispatch().await?,
+            DaemonDispatchState::Compatible
+        ))
+    }
+
+    pub(crate) async fn running_daemon_matches_expected(
+        &self,
+        expected_version: &str,
+        expected_sha: &str,
+    ) -> Result<bool> {
+        let Some(val) = self.healthz_json_with_retry(1500, 3, 100).await else {
+            return Ok(false);
+        };
+        if is_daemon_version_stale(&val, expected_version, expected_sha) {
+            let daemon_ver = val
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let daemon_sha = val
+                .get("git_sha")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(anyhow!(
+                "running daemon for {} is on release {} ({}) instead of CLI release {} ({}); refusing to hot-restart with CLI environment — restart the daemon explicitly with your intended environment (`{} serve --restart-if-running`) and retry",
+                self.home.display(),
+                daemon_ver,
+                daemon_sha,
+                expected_version,
+                expected_sha,
+                CLI_BIN
+            ));
+        }
+        if healthz_supports_b64_context(&val) {
+            self.b64_context_verified.store(true, Ordering::Release);
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn healthz_with_retry(
         &self,
         timeout_ms: u64,
         lock_retries: usize,
         retry_delay_ms: u64,
     ) -> bool {
-        if self.healthz_once(timeout_ms).await {
-            return true;
+        self.healthz_json_with_retry(timeout_ms, lock_retries, retry_delay_ms)
+            .await
+            .is_some()
+    }
+
+    async fn healthz_json_with_retry(
+        &self,
+        timeout_ms: u64,
+        lock_retries: usize,
+        retry_delay_ms: u64,
+    ) -> Option<Value> {
+        if let Some(val) = self.healthz_json_once(timeout_ms).await {
+            return Some(val);
         }
         if !is_daemon_running(&self.home) {
-            return false;
+            return None;
         }
         for _ in 0..lock_retries {
             tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-            if self.healthz_once(timeout_ms).await {
-                return true;
+            if let Some(val) = self.healthz_json_once(timeout_ms).await {
+                return Some(val);
             }
         }
-        false
+        None
     }
 
     async fn healthz_json_once(&self, timeout_ms: u64) -> Option<Value> {
+        // `/healthz` is intentionally context-free so non-ASCII workspace paths or scopes never
+        // break health/version probes (`S6_02`).
+        let req = UdsRawRequest {
+            method: Method::GET,
+            path_and_query: "/healthz",
+            body: None,
+            session_id: None,
+            if_match: None,
+            encoded_scope: None,
+            encoded_cwd: None,
+            include_space: false,
+        };
         match tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            self.request(Method::GET, "/healthz", None, None, None),
+            self.send_uds_http_request(req),
         )
         .await
         {
             Ok(Ok((StatusCode::OK, val))) => Some(val),
             _ => None,
         }
-    }
-
-    async fn healthz_once(&self, timeout_ms: u64) -> bool {
-        self.healthz_json_once(timeout_ms).await.is_some()
     }
 
     /// Ensure the local daemon is running, lazily spawning it guarded by OS `flock`
@@ -188,33 +295,33 @@ impl UdsClient {
 
     async fn wait_for_daemon_healthy(
         &self,
-        daemon_exe: &Path,
-        run_dir: &Path,
+        spec: WaitHealthySpec<'_>,
         mut spawned: Option<std::process::Child>,
-        total_timeout: Duration,
-        base_delay: Duration,
-        expected_version: &str,
-        expected_sha: &str,
     ) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + total_timeout;
+        let deadline = tokio::time::Instant::now() + spec.total_timeout;
         let mut attempt = 0u64;
         let mut spawn_attempts: usize = usize::from(spawned.is_some());
+        let mut exited_under_lock_contention = false;
         let mut last_stale_version: Option<String> = None;
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step_ms = base_delay
+        while tokio::time::Instant::now() < deadline {
+            let step_ms = spec
+                .base_delay
                 .as_millis()
                 .saturating_add((attempt * 25) as u128)
                 .min(250) as u64;
-            let sleep_dur =
-                Duration::from_millis(step_ms).min(deadline.saturating_duration_since(now));
+            let sleep_dur = Duration::from_millis(step_ms)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             tokio::time::sleep(sleep_dur).await;
             attempt += 1;
-            if let Some(val) = self.healthz_json_once(1500).await {
-                if !is_daemon_version_stale(&val, expected_version, expected_sha) {
+            let probe_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .clamp(1, 1500) as u64;
+            if let Some(val) = self.healthz_json_once(probe_ms).await {
+                if !is_daemon_version_stale(&val, spec.expected_version, spec.expected_sha) {
+                    if healthz_supports_b64_context(&val) {
+                        self.b64_context_verified.store(true, Ordering::Release);
+                    }
                     return Ok(());
                 }
                 last_stale_version = Some(format!(
@@ -223,39 +330,87 @@ impl UdsClient {
                     val.get("git_sha").and_then(Value::as_str)
                 ));
             }
-            if let Some(child) = spawned.as_mut() {
-                if let Ok(Some(exit_status)) = child.try_wait() {
-                    if !exit_status.success() && !is_instance_lock_held(run_dir) {
-                        return Err(anyhow!(
-                            "daemon {:?} exited with {} before becoming healthy on {:?}",
-                            daemon_exe,
-                            exit_status,
-                            self.sock_path
-                        ));
-                    }
-                    spawned = None;
-                }
+            if self.poll_spawned_daemon_exit(&spec, &mut spawned, spawn_attempts)? {
+                exited_under_lock_contention = true;
             }
-            // Reconsider spawning once if a transient offline CLI writer held
-            // `daemon.instance.lock` initially and exited without starting a daemon
-            // while readiness budget still remains.
+            let can_spawn = spawn_attempts == 0
+                || (exited_under_lock_contention
+                    && spawn_attempts < MAX_LOCK_CONTENTION_SPAWN_ATTEMPTS);
             if spawned.is_none()
-                && spawn_attempts == 0
+                && can_spawn
                 && tokio::time::Instant::now() < deadline
-                && !is_instance_lock_held(run_dir)
+                && !is_instance_lock_held(spec.run_dir)
             {
-                spawned = self.spawn_daemon_if_needed(daemon_exe, run_dir)?;
+                spawned = self.spawn_daemon_if_needed(spec.daemon_exe, spec.run_dir)?;
                 if spawned.is_some() {
                     spawn_attempts += 1;
+                    exited_under_lock_contention = false;
                 }
             }
         }
         Err(self.format_daemon_start_timeout(
-            daemon_exe,
-            expected_version,
-            expected_sha,
+            spec.daemon_exe,
+            spec.expected_version,
+            spec.expected_sha,
             last_stale_version,
         ))
+    }
+
+    fn poll_spawned_daemon_exit(
+        &self,
+        spec: &WaitHealthySpec<'_>,
+        spawned: &mut Option<std::process::Child>,
+        spawn_attempts: usize,
+    ) -> Result<bool> {
+        let Some(exit_status) = spawned.as_mut().and_then(|c| c.try_wait().ok().flatten()) else {
+            return Ok(false);
+        };
+        *spawned = None;
+        if !exit_status.success() {
+            let contended = exit_status.code() == Some(DAEMON_LOCK_CONTENTION_EXIT_CODE)
+                || is_instance_lock_held(spec.run_dir);
+            if contended && spawn_attempts < MAX_LOCK_CONTENTION_SPAWN_ATTEMPTS {
+                return Ok(true);
+            }
+            return Err(anyhow!(
+                "daemon {:?} exited with {} before becoming healthy on {:?}",
+                spec.daemon_exe,
+                exit_status,
+                self.sock_path
+            ));
+        }
+        Ok(false)
+    }
+
+    async fn stop_stale_daemon_before_restart(
+        &self,
+        run_dir: &Path,
+        deadline: std::time::Instant,
+        total_timeout: Duration,
+    ) -> Result<()> {
+        let remaining_for_stop = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining_for_stop.is_zero() {
+            return Err(anyhow!(
+                "timed out after {:?} before stopping stale daemon for {}",
+                total_timeout,
+                self.home.display()
+            ));
+        }
+        let stop_home = self.home.clone();
+        let stop_timeout = remaining_for_stop.min(Duration::from_secs(10));
+        let stop_res = tokio::task::spawn_blocking(move || {
+            stop_running_daemon_with_timeout(&stop_home, stop_timeout)
+        })
+        .await
+        .map_err(|e| anyhow!("daemon shutdown task failed: {e}"))?;
+        match stop_res {
+            Ok(true) if !is_instance_lock_held(run_dir) => Ok(()),
+            Ok(_) => Err(anyhow!(
+                "failed to stop stale daemon for {} (instance lock still held or UDS shutdown did not complete)",
+                self.home.display()
+            )),
+            Err(err) => Err(err.context("failed to stop stale daemon before hot-restart")),
+        }
     }
 
     pub(crate) async fn ensure_daemon_running_with_expected(
@@ -266,55 +421,81 @@ impl UdsClient {
         expected_version: &str,
         expected_sha: &str,
     ) -> Result<()> {
-        if let Some(val) = self.healthz_json_once(1500).await {
-            if !is_daemon_version_stale(&val, expected_version, expected_sha) {
-                return Ok(());
+        let deadline = std::time::Instant::now() + total_timeout;
+        let fast_probe_ms = total_timeout.as_millis().min(1500) as u64;
+        if fast_probe_ms > 0 {
+            if let Some(val) = self.healthz_json_once(fast_probe_ms).await {
+                if !is_daemon_version_stale(&val, expected_version, expected_sha) {
+                    return Ok(());
+                }
             }
         }
 
-        let _startup_lock = lock_daemon_startup(&self.home)?;
+        let _startup_lock = lock_daemon_startup_async(&self.home, deadline, base_delay).await?;
         let run_dir = self.home.join("run");
 
+        let remaining_after_lock = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining_after_lock.is_zero() {
+            return Err(anyhow!(
+                "timed out after {:?} waiting to start daemon for {}",
+                total_timeout,
+                self.home.display()
+            ));
+        }
+
         // Double-checked locking after acquiring flock; hot-restart once if daemon build drifted.
-        if let Some(val) = self.healthz_json_once(1500).await {
+        let probe_ms = remaining_after_lock.as_millis().clamp(1, 1500) as u64;
+        if let Some(val) = self.healthz_json_once(probe_ms).await {
             if !is_daemon_version_stale(&val, expected_version, expected_sha) {
                 return Ok(());
             }
-            let stop_home = self.home.clone();
-            let stop_timeout = total_timeout.min(Duration::from_secs(10));
-            let stop_res = tokio::task::spawn_blocking(move || {
-                stop_running_daemon_with_timeout(&stop_home, stop_timeout)
-            })
-            .await
-            .map_err(|e| anyhow!("daemon shutdown task failed: {e}"))?;
-            match stop_res {
-                Ok(true) if !is_instance_lock_held(&run_dir) => {}
-                Ok(_) => {
-                    return Err(anyhow!(
-                        "failed to stop stale daemon for {} (instance lock still held or UDS shutdown did not complete)",
-                        self.home.display()
-                    ));
-                }
-                Err(err) => {
-                    return Err(err.context("failed to stop stale daemon before hot-restart"));
-                }
-            }
+            self.stop_stale_daemon_before_restart(&run_dir, deadline, total_timeout)
+                .await?;
         }
 
+        let remaining_before_spawn = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining_before_spawn.is_zero() {
+            return Err(anyhow!(
+                "timed out after {:?} before spawning daemon for {}",
+                total_timeout,
+                self.home.display()
+            ));
+        }
         let spawned = self.spawn_daemon_if_needed(daemon_exe, &run_dir)?;
-        self.wait_for_daemon_healthy(
+        let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        let spec = WaitHealthySpec {
             daemon_exe,
-            &run_dir,
-            spawned,
-            total_timeout,
+            run_dir: &run_dir,
+            total_timeout: remaining_timeout,
             base_delay,
             expected_version,
             expected_sha,
-        )
-        .await
+        };
+        self.wait_for_daemon_healthy(spec, spawned).await
     }
 
-    pub async fn request(
+    /// Send an HTTP/1.1 request over the local daemon UDS and fail closed on any non-2xx status.
+    /// This is the default safe entry point for CLI and agent callers.
+    pub async fn request_ok(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<Value>,
+        session_id: Option<&str>,
+        if_match: Option<&str>,
+    ) -> Result<Value> {
+        let (status, val) = self
+            .request_raw(method, path_and_query, body, session_id, if_match)
+            .await?;
+        if status.is_success() {
+            return Ok(val);
+        }
+        Err(format_uds_http_error(status, &val))
+    }
+
+    /// Low-level HTTP/1.1 UDS request returning the raw `(StatusCode, Value)` without enforcing
+    /// HTTP 2xx success. Restricted by `ARCH-E016` to allowlisted status-inspecting callers.
+    pub async fn request_raw(
         &self,
         method: Method,
         path_and_query: &str,
@@ -322,6 +503,83 @@ impl UdsClient {
         session_id: Option<&str>,
         if_match: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
+        let (encoded_scope, encoded_cwd) = self.prepare_context_headers().await?;
+        self.send_uds_http_request(UdsRawRequest {
+            method,
+            path_and_query,
+            body,
+            session_id,
+            if_match,
+            encoded_scope,
+            encoded_cwd,
+            include_space: true,
+        })
+        .await
+    }
+
+    async fn ensure_b64_context_headers_supported(&self) -> Result<()> {
+        if self.b64_context_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(val) = self.healthz_json_once(1500).await else {
+            return Err(anyhow!(
+                "cannot verify daemon support for UTF-8 context headers on {:?}",
+                self.sock_path
+            ));
+        };
+        if !healthz_supports_b64_context(&val) {
+            return Err(anyhow!(
+                "running daemon for {} does not support UTF-8 companion headers (X-Kernel-*-B64); restart the daemon (`{} serve --restart-if-running`) and retry",
+                self.home.display(),
+                CLI_BIN
+            ));
+        }
+        self.b64_context_verified.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn prepare_context_headers(
+        &self,
+    ) -> Result<(Option<(&'static str, String)>, Option<(&'static str, String)>)> {
+        let encoded_scope = self
+            .scope_id
+            .as_deref()
+            .map(|s| {
+                encode_context_header(
+                    HEADER_SCOPE,
+                    HEADER_SCOPE_B64,
+                    s,
+                    MAX_CONTEXT_HEADER_SCOPE_BYTES,
+                )
+                .map_err(|e| anyhow!(e))
+            })
+            .transpose()?;
+        let encoded_cwd = self
+            .cwd
+            .as_deref()
+            .map(|c| {
+                encode_context_header(
+                    HEADER_CWD,
+                    HEADER_CWD_B64,
+                    c,
+                    MAX_CONTEXT_HEADER_CWD_BYTES,
+                )
+                .map_err(|e| anyhow!(e))
+            })
+            .transpose()?;
+        let uses_b64 = encoded_scope
+            .as_ref()
+            .is_some_and(|(k, _)| *k == HEADER_SCOPE_B64)
+            || encoded_cwd
+                .as_ref()
+                .is_some_and(|(k, _)| *k == HEADER_CWD_B64);
+        if uses_b64 {
+            self.ensure_b64_context_headers_supported().await?;
+        }
+        Ok((encoded_scope, encoded_cwd))
+    }
+
+    async fn send_uds_http_request(&self, req_spec: UdsRawRequest<'_>) -> Result<(StatusCode, Value)> {
         let stream = UnixStream::connect(&self.sock_path)
             .await
             .with_context(|| format!("connect UDS {:?}", self.sock_path))?;
@@ -331,30 +589,32 @@ impl UdsClient {
             let _ = conn.await;
         });
 
-        let payload = match body {
+        let payload = match req_spec.body {
             Some(v) => Bytes::from(serde_json::to_vec(&v)?),
             None => Bytes::new(),
         };
 
         let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
+            .method(req_spec.method)
+            .uri(req_spec.path_and_query)
             .header("Host", "localhost")
             .header("Content-Type", "application/json")
             .header(HEADER_CLIENT, CLI_CLIENT_ID);
-        if let Some(sid) = session_id {
+        if let Some(sid) = req_spec.session_id {
             builder = builder.header(HEADER_SESSION_ID, sid);
         }
-        if let Some(scope) = self.scope_id.as_deref() {
-            builder = builder.header(HEADER_SCOPE, scope);
+        if let Some((k, v)) = req_spec.encoded_scope {
+            builder = builder.header(k, v);
         }
-        if let Some(cwd) = self.cwd.as_deref() {
-            builder = builder.header(HEADER_CWD, cwd);
+        if let Some((k, v)) = req_spec.encoded_cwd {
+            builder = builder.header(k, v);
         }
-        if let Some(sp) = self.space.as_deref() {
-            builder = builder.header(HEADER_SPACE, sp);
+        if req_spec.include_space {
+            if let Some(sp) = self.space.as_deref() {
+                builder = builder.header(HEADER_SPACE, sp);
+            }
         }
-        if let Some(rev) = if_match {
+        if let Some(rev) = req_spec.if_match {
             builder = builder.header("If-Match", rev);
         }
 
@@ -372,13 +632,48 @@ impl UdsClient {
     }
 }
 
+struct WaitHealthySpec<'a> {
+    daemon_exe: &'a Path,
+    run_dir: &'a Path,
+    total_timeout: Duration,
+    base_delay: Duration,
+    expected_version: &'a str,
+    expected_sha: &'a str,
+}
+
+struct UdsRawRequest<'a> {
+    method: Method,
+    path_and_query: &'a str,
+    body: Option<Value>,
+    session_id: Option<&'a str>,
+    if_match: Option<&'a str>,
+    encoded_scope: Option<(&'static str, String)>,
+    encoded_cwd: Option<(&'static str, String)>,
+    include_space: bool,
+}
+
+fn healthz_supports_b64_context(val: &Value) -> bool {
+    val.get("b64_context_headers")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 use kernel_core::limits::MAX_DAEMON_LOG_BYTES;
 const DEFAULT_DAEMON_START_TIMEOUT_MS: u64 = 120_000;
 const MIN_DAEMON_START_TIMEOUT_MS: u64 = 1_000;
 const MAX_DAEMON_START_TIMEOUT_MS: u64 = 600_000;
+const MAX_LOCK_CONTENTION_SPAWN_ATTEMPTS: usize = 3;
 const ENV_DAEMON_START_TIMEOUT_MS: &str = "CHAOSFOLD_DAEMON_START_TIMEOUT_MS";
 
-fn resolve_daemon_start_timeout(env_val: Option<&str>) -> Duration {
+/// Resolve the configured daemon startup/restart readiness deadline from
+/// `CHAOSFOLD_DAEMON_START_TIMEOUT_MS` (shared by UDS auto-start and self-updater restarts).
+pub fn daemon_start_timeout() -> Duration {
+    resolve_daemon_start_timeout(std::env::var(ENV_DAEMON_START_TIMEOUT_MS).ok().as_deref())
+}
+
+/// Resolve a daemon startup/restart readiness deadline from an optional env value
+/// (shared by UDS auto-start and self-updater restarts, clamped to `[1s, 600s]`).
+pub fn resolve_daemon_start_timeout(env_val: Option<&str>) -> Duration {
     let ms = env_val
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_DAEMON_START_TIMEOUT_MS)
@@ -473,196 +768,6 @@ pub fn is_daemon_version_stale(
         .and_then(Value::as_str)
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
-}
-
-fn uds_http_response_sync(sock_path: &Path, method: &str, path: &str) -> Result<(u16, String)> {
-    use std::io::{Read, Write};
-    let mut stream = std::os::unix::net::UnixStream::connect(sock_path)
-        .with_context(|| format!("connect UDS {:?}", sock_path))?;
-    let io_timeout = Some(Duration::from_millis(1500));
-    let _ = stream.set_read_timeout(io_timeout);
-    let _ = stream.set_write_timeout(io_timeout);
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    let _ = stream.flush();
-    let mut raw = Vec::new();
-    let _ = stream.take(16 * 1024).read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status_line = head.lines().next().unwrap_or("");
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| anyhow!("invalid HTTP response over UDS: '{}'", status_line))?;
-    Ok((code, body.to_string()))
-}
-
-fn uds_http_status_sync(sock_path: &Path, method: &str, path: &str) -> Result<u16> {
-    uds_http_response_sync(sock_path, method, path).map(|(code, _)| code)
-}
-
-/// Synchronously verify that a live daemon on `sock_path` answers HTTP 200 to `GET /healthz`.
-pub fn is_uds_healthz_ok(sock_path: &Path) -> bool {
-    matches!(uds_http_status_sync(sock_path, "GET", "/healthz"), Ok(200))
-}
-
-/// Synchronously fetch `GET /healthz` over UDS and require POSITIVE build-identity equality for
-/// both `version` and (when non-empty) `git_sha` (`P1-06`). Rejects empty/incomplete payloads.
-pub fn is_uds_healthz_matching_identity(
-    sock_path: &Path,
-    expected_version: &str,
-    expected_sha: &str,
-) -> bool {
-    let Ok((200, body)) = uds_http_response_sync(sock_path, "GET", "/healthz") else {
-        return false;
-    };
-    let json_slice = body
-        .find('{')
-        .and_then(|s| body.rfind('}').map(|e| &body[s..=e]))
-        .unwrap_or(body.trim());
-    let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
-        return false;
-    };
-    let running_ver = val
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if running_ver != Some(expected_version) {
-        return false;
-    }
-    if !expected_sha.is_empty() {
-        let running_sha = val
-            .get("git_sha")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if running_sha != Some(expected_sha) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Gracefully stop the live daemon bound to `home`'s own Unix Domain Socket via
-/// `POST /api/v1/admin/shutdown` and wait until BOTH `run/daemon.instance.lock` is released AND
-/// the UDS socket stops answering `/healthz` (`P1-06`). Never signals an unverified OS PID.
-/// Returns `Ok(true)` when a running daemon stopped cleanly, `Ok(false)` when no daemon was
-/// running, and `Err(...)` when shutdown failed, was refused, or timed out.
-pub fn stop_running_daemon_with_timeout(home: &Path, timeout: Duration) -> Result<bool> {
-    let sock_path = resolve_socket_path(home);
-    match uds_http_status_sync(&sock_path, "POST", "/api/v1/admin/shutdown") {
-        Ok(200) => {}
-        Ok(code) => {
-            return Err(anyhow!(
-                "daemon on {:?} rejected /api/v1/admin/shutdown with HTTP {}",
-                sock_path,
-                code
-            ));
-        }
-        Err(err) => {
-            if !is_daemon_running(home) {
-                return Ok(false);
-            }
-            return Err(anyhow!(
-                "daemon instance lock is held for {} but UDS shutdown socket {:?} is unreachable: {}",
-                home.display(),
-                sock_path,
-                err
-            ));
-        }
-    }
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if !is_daemon_running(home) && !is_uds_healthz_ok(&sock_path) {
-            return Ok(true);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(anyhow!(
-                "timed out after {:?} waiting for daemon to exit and release run/daemon.instance.lock for {}",
-                timeout,
-                home.display()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Exclusive advisory lock guard on `<home>/run/daemon.lock` serializing daemon auto-start,
-/// installer restart (`serve --restart-if-running`), and self-update restarts.
-pub struct DaemonStartupLock(std::fs::File);
-
-impl Drop for DaemonStartupLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// Acquire the shared exclusive startup/restart coordination lock (`run/daemon.lock`) for `home`.
-pub fn lock_daemon_startup(home: &Path) -> Result<DaemonStartupLock> {
-    let run_dir = home.join("run");
-    std::fs::create_dir_all(&run_dir)?;
-    let lock_path = run_dir.join("daemon.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .context("open daemon.lock")?;
-    lock_file
-        .lock_exclusive()
-        .context("acquire flock on daemon.lock")?;
-    Ok(DaemonStartupLock(lock_file))
-}
-
-/// Gracefully stop the running daemon for `home` via its own UDS admin shutdown endpoint and wait
-/// up to 10 seconds for verified `run/daemon.instance.lock` release.
-pub fn stop_running_daemon(home: &Path) -> bool {
-    stop_running_daemon_with_timeout(home, Duration::from_secs(10)).unwrap_or(false)
-}
-
-/// Return `true` when a live daemon or offline writer currently holds `<home>/run/daemon.instance.lock`.
-pub fn is_daemon_running(home: &Path) -> bool {
-    is_instance_lock_held(&home.join("run"))
-}
-
-fn is_instance_lock_held(run_dir: &Path) -> bool {
-    let path = run_dir.join("daemon.instance.lock");
-    let Ok(file) = OpenOptions::new().read(true).open(path) else {
-        return false;
-    };
-    match file.try_lock_shared() {
-        Ok(()) => {
-            let _ = file.unlock();
-            false
-        }
-        Err(_) => true,
-    }
-}
-
-fn resolve_daemon_binary() -> PathBuf {
-    let cur = std::env::current_exe().ok();
-    resolve_daemon_binary_from(cur.as_deref())
-}
-
-fn resolve_daemon_binary_from(cur_exe: Option<&Path>) -> PathBuf {
-    let Some(exe) = cur_exe else {
-        return PathBuf::from(CLI_BIN);
-    };
-    if exe.file_name() == Some(std::ffi::OsStr::new(CLI_BIN)) && exe.is_file() {
-        return exe.to_path_buf();
-    }
-    if let Some(sibling) = exe
-        .parent()
-        .map(|dir| dir.join(CLI_BIN))
-        .filter(|p| p.is_file())
-    {
-        return sibling;
-    }
-    PathBuf::from(CLI_BIN)
 }
 
 #[cfg(test)]

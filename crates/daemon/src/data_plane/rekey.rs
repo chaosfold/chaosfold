@@ -1,6 +1,5 @@
 use super::crypto::{
-    blob_failure_reason, read_verified_local_blob, require_table_sync_key, resolve_table_sync_key,
-    resolve_todo_image_key, resolve_transcript_sync_key,
+    blob_failure_reason, read_verified_local_blob, require_table_sync_key, DataPlaneRunSnapshot,
 };
 use super::DataPlaneSyncReport;
 use anyhow::Result;
@@ -13,10 +12,10 @@ use std::collections::HashSet;
 
 fn preflight_transcripts(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
-    let _ = resolve_transcript_sync_key(store, cfg)?;
+    let _ = snap.resolve_transcript_sync_key()?;
     for chunk in store.list_transcript_chunks_for_sync()? {
         let blob_path = kernel_store::apply::safe_transcript_blob_path(
             store.data_store_dir(),
@@ -74,10 +73,10 @@ fn preflight_structured_artifact(
 
 fn preflight_tables_and_assets(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
-    let opt_key = resolve_table_sync_key(store, cfg)?;
+    let opt_key = snap.resolve_table_sync_key()?;
     let all_assets = store.list_all_non_deleted_assets()?;
     let mut need_key = false;
 
@@ -86,7 +85,7 @@ fn preflight_tables_and_assets(
             && matches!(ast.kind.as_str(), "structured_dataset" | "structured_json");
         let is_managed_cryst = ast.storage_mode == "managed" && ast.kind == "parquet_dataset";
         if is_managed_structured || is_managed_cryst {
-            need_key |= preflight_structured_artifact(store, cfg, ast, report);
+            need_key |= preflight_structured_artifact(store, &snap.cfg, ast, report);
         }
     }
     if need_key {
@@ -97,10 +96,10 @@ fn preflight_tables_and_assets(
 
 fn preflight_todo_images(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
-    let _ = resolve_todo_image_key(store, cfg)?;
+    let _ = snap.resolve_todo_image_key()?;
     let check_blobs: Vec<String> = store
         .list_all_todos_in_scope(&ScopeFilter::All)?
         .into_iter()
@@ -128,20 +127,20 @@ fn preflight_todo_images(
 
 pub(super) fn preflight_rekey_completeness(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     do_transcripts: bool,
     do_tables: bool,
     do_todo_images: bool,
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
     if do_transcripts {
-        preflight_transcripts(store, cfg, report)?;
+        preflight_transcripts(store, snap, report)?;
     }
     if do_tables {
-        preflight_tables_and_assets(store, cfg, report)?;
+        preflight_tables_and_assets(store, snap, report)?;
     }
     if do_todo_images {
-        preflight_todo_images(store, cfg, report)?;
+        preflight_todo_images(store, snap, report)?;
     }
     Ok(())
 }

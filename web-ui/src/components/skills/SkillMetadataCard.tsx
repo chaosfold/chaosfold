@@ -6,6 +6,7 @@ import type { SkillInspectResponse } from '../../types';
 interface SkillDeprecateFormProps {
   depReason: string;
   depReplacedBy: string;
+  actionBusy?: boolean;
   onReasonChange: (v: string) => void;
   onReplacedByChange: (v: string) => void;
   onCancel: () => void;
@@ -15,6 +16,7 @@ interface SkillDeprecateFormProps {
 function SkillDeprecateForm({
   depReason,
   depReplacedBy,
+  actionBusy,
   onReasonChange,
   onReplacedByChange,
   onCancel,
@@ -48,8 +50,9 @@ function SkillDeprecateForm({
         </button>
         <button
           type="button"
+          disabled={actionBusy}
           onClick={onConfirm}
-          className="rounded-lg bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500"
+          className="rounded-lg bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-50"
         >
           Confirm Deprecate
         </button>
@@ -61,23 +64,27 @@ function SkillDeprecateForm({
 function SkillActionButtons({
   detail,
   isInactive,
+  actionBusy,
   onToggleDeprecating,
   onMaterialize,
   onLifecycle,
 }: {
   detail: SkillInspectResponse;
   isInactive: boolean;
+  actionBusy?: boolean;
   onToggleDeprecating: () => void;
-  onMaterialize: (slug: string) => void;
-  onLifecycle: (action: 'disable' | 'enable' | 'deprecate', slug: string) => void;
+  onMaterialize: (target: string) => void;
+  onLifecycle: (action: 'disable' | 'enable' | 'deprecate', target: string) => void;
 }) {
+  const canonicalTarget = detail.skill_id || detail.uri || detail.slug;
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
       {isInactive ? (
         <button
           type="button"
-          onClick={() => onLifecycle('enable', detail.slug)}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500"
+          disabled={actionBusy}
+          onClick={() => onLifecycle('enable', canonicalTarget)}
+          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
         >
           Enable Skill
         </button>
@@ -85,23 +92,31 @@ function SkillActionButtons({
         <>
           <button
             type="button"
-            onClick={() => onMaterialize(detail.slug)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+            disabled={actionBusy || !detail.inline_portable}
+            title={
+              !detail.inline_portable
+                ? 'Only inline Control Plane skills can be materialized to local cache'
+                : undefined
+            }
+            onClick={() => onMaterialize(canonicalTarget)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5" />
             {detail.materialized ? 'Refresh Local Cache' : 'Materialize to Cache'}
           </button>
           <button
             type="button"
-            onClick={() => onLifecycle('disable', detail.slug)}
-            className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:border-amber-400 hover:text-amber-700"
+            disabled={actionBusy}
+            onClick={() => onLifecycle('disable', canonicalTarget)}
+            className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] hover:border-amber-400 hover:text-amber-700 disabled:opacity-50"
           >
             Disable
           </button>
           <button
             type="button"
+            disabled={actionBusy}
             onClick={onToggleDeprecating}
-            className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:border-rose-400 dark:text-rose-400"
+            className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:border-rose-400 disabled:opacity-50 dark:text-rose-400"
           >
             Deprecate
           </button>
@@ -114,6 +129,7 @@ function SkillActionButtons({
 interface SkillMetadataCardProps {
   detail: SkillInspectResponse;
   deprecating: boolean;
+  actionBusy?: boolean;
   depReason: string;
   depReplacedBy: string;
   matNotice: string | null;
@@ -129,6 +145,7 @@ interface SkillMetadataCardProps {
 export function SkillMetadataCard({
   detail,
   deprecating,
+  actionBusy,
   depReason,
   depReplacedBy,
   matNotice,
@@ -196,6 +213,7 @@ export function SkillMetadataCard({
         <SkillActionButtons
           detail={detail}
           isInactive={isInactive}
+          actionBusy={actionBusy}
           onToggleDeprecating={onToggleDeprecating}
           onMaterialize={onMaterialize}
           onLifecycle={onLifecycle}
@@ -220,16 +238,17 @@ export function SkillMetadataCard({
         <SkillDeprecateForm
           depReason={depReason}
           depReplacedBy={depReplacedBy}
+          actionBusy={actionBusy}
           onReasonChange={onDepReasonChange}
           onReplacedByChange={onDepReplacedByChange}
           onCancel={onCancelDeprecating}
-          onConfirm={() => onLifecycle('deprecate', detail.slug)}
+          onConfirm={() => onLifecycle('deprecate', detail.skill_id || detail.uri || detail.slug)}
         />
       )}
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-canvas)] px-3 py-2 text-xs">
         <code className="font-mono-code text-[11px] text-[var(--ink-primary)]">
-          {CLI_BIN} skill use {detail.slug}
+          {CLI_BIN} skill use {detail.uri || detail.slug}
         </code>
         {detail.local_dir && (
           <span className="truncate font-mono-code text-[11px] text-[var(--ink-muted)]">

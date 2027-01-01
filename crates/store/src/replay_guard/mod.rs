@@ -10,11 +10,10 @@
 //!    machine-local cache column.
 //! 3. Live SQLite row+column contents match rebuilt `Snapshot + OpLog` contents 100%.
 
-mod specs;
-
-pub use specs::{
-    FtsTableDigestSpec, DERIVED_FTS_SPECS, DERIVED_FTS_TABLES, ENGINE_BOOKKEEPING_TABLES,
-    MACHINE_LOCAL_EPHEMERAL_TABLES, REPLAYED_TABLE_SPECS,
+pub use crate::replay_specs::{
+    FtsTableDigestSpec, ReplayedTableSpec, TableReplayClass, DERIVED_FTS_SPECS,
+    DERIVED_FTS_TABLES, ENGINE_BOOKKEEPING_TABLES, MACHINE_LOCAL_EPHEMERAL_TABLES,
+    REPLAYED_TABLE_SPECS,
 };
 
 use crate::snapshot::sanitize_todo_attachments_json;
@@ -24,29 +23,6 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableReplayClass {
-    /// Persistent Control Plane domain table: MUST be covered by both `OpPayload` and `SnapshotRecord`.
-    ControlPlaneReplayed,
-    /// Deterministically hydrated from `ControlPlaneReplayed` chunk metadata + local content-addressed blobs.
-    DerivedBlobHydrated,
-    /// Deterministically rebuilt FTS5 virtual table (plus SQLite's internal `*_data/_idx/_content/_docsize/_config` backing tables).
-    DerivedFts,
-    /// Replay & snapshot frontier bookkeeping (`meta_state`, `applied_ops`).
-    EngineBookkeeping,
-    /// Explicitly exempted machine-local runtime/cache state (disposable across `cache/index.db` rebuilds).
-    MachineLocalEphemeral,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ReplayedTableSpec {
-    pub name: &'static str,
-    pub class: TableReplayClass,
-    pub pk_cols: &'static [&'static str],
-    pub replayed_cols: &'static [&'static str],
-    pub local_only_cols: &'static [&'static str],
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableStateDigest {

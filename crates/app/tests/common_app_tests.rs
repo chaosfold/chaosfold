@@ -2,7 +2,7 @@ use kernel_app::common::{
     canonicalize_existing_cwd, commit_with_implicit_cas, count_numeric_markdown_table_rows,
     guard_fields_mut, guard_json_value, guard_mut, guard_opt_mut, guard_opt_vec_mut, guard_text,
     guard_vec_mut, resolve_effective_session_id, resolve_optional_workstream_id,
-    resolve_read_scope, session_bound_workstream_id, validate_safe_path_segment,
+    CallerScopeCap, ScopePreset, session_bound_workstream_id, validate_safe_path_segment,
     workstream_matches_cwd, ControlPlaneError, GuardError, RequestFacts,
 };
 use kernel_core::models::Workstream;
@@ -183,17 +183,19 @@ fn request_helpers_validate_paths_tables_scopes_and_bindings() {
     );
 
     let empty_facts = RequestFacts::default();
-    let (active, filter) = resolve_read_scope(&store, &empty_facts, None, true);
-    assert_eq!(active, "personal");
-    assert_eq!(filter, ScopeFilter::All);
+    let cap_all =
+        CallerScopeCap::derive(&store, &empty_facts, ScopePreset::CollectionRead, None).unwrap();
+    assert_eq!(cap_all.active_scope(), "personal");
+    assert_eq!(cap_all.read_filter(), &ScopeFilter::All);
 
     let scoped_facts = RequestFacts {
         header_scope: Some("project:demo-lab".into()),
         ..Default::default()
     };
-    let (active2, filter2) = resolve_read_scope(&store, &scoped_facts, None, true);
-    assert_eq!(active2, "project:demo-lab");
-    assert!(filter2.matches("project:demo-lab"));
+    let cap_scoped =
+        CallerScopeCap::derive(&store, &scoped_facts, ScopePreset::CollectionRead, None).unwrap();
+    assert_eq!(cap_scoped.active_scope(), "project:demo-lab");
+    assert!(cap_scoped.read_filter().matches("project:demo-lab"));
 
     let (sid, explicit) = resolve_effective_session_id(&store, Some("sess_1"), None, "personal");
     assert_eq!((sid.as_str(), explicit), ("sess_1", true));
@@ -238,16 +240,55 @@ fn request_helpers_validate_paths_tables_scopes_and_bindings() {
         .bind_session_workstream("sess_1", ws_id, Some("/workspace/demo-lab"))
         .unwrap();
     assert_eq!(
-        session_bound_workstream_id(&store, "sess_1", false, Some("/workspace/demo-lab")),
+        session_bound_workstream_id(
+            &store,
+            "sess_1",
+            false,
+            Some("/workspace/demo-lab"),
+            cap_scoped.read_cap()
+        ),
         Some(ws_id.to_string())
     );
     assert_eq!(
-        session_bound_workstream_id(&store, "sess_1", false, Some("/workspace/other")),
+        session_bound_workstream_id(
+            &store,
+            "sess_1",
+            false,
+            Some("/workspace/other"),
+            cap_scoped.read_cap()
+        ),
         None
     );
     assert_eq!(
-        session_bound_workstream_id(&store, "sess_1", true, Some("/workspace/other")),
+        session_bound_workstream_id(
+            &store,
+            "sess_1",
+            true,
+            Some("/workspace/other"),
+            cap_scoped.read_cap()
+        ),
         Some(ws_id.to_string())
+    );
+    // Out-of-scope caller cannot read a bound workstream even with explicit session_id
+    let other_scope_cap = CallerScopeCap::derive(
+        &store,
+        &RequestFacts {
+            header_scope: Some("project:other-team".into()),
+            ..Default::default()
+        },
+        ScopePreset::ScopedAction,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        session_bound_workstream_id(
+            &store,
+            "sess_1",
+            true,
+            Some("/workspace/demo-lab"),
+            other_scope_cap.read_cap()
+        ),
+        None
     );
 
     assert_eq!(resolve_optional_workstream_id(&store, None).unwrap(), None);

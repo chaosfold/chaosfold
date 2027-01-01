@@ -1,0 +1,175 @@
+{
+  "expected_counts": {
+    "assets": 1,
+    "daily_notes": 1,
+    "eval_cases": 1,
+    "learnings": 1,
+    "memories": 3,
+    "sql_recipes_excluding_views": 1,
+    "timeline_events": 1,
+    "todos": 2,
+    "workstream_refs": 1,
+    "workstreams": 1
+  },
+  "expected_digests": {
+    "activation_citation_days": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "activation_pulses": {
+      "blake3_hash": "09a24287999cab07c2b6245a3cda9cccb327a674550c05fd474f8e9cfe0ea37f",
+      "row_count": 5
+    },
+    "activation_trace_feedbacks": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "activation_trace_targets": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "asset_id_aliases": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "assets": {
+      "blake3_hash": "de8c40d9b8e584a99ce0a3e689c6ee7013fc373b1f2e6197ababd30fb9dbd3bd",
+      "row_count": 1
+    },
+    "daily_notes": {
+      "blake3_hash": "4175c918d0fa0ff14289e22f3eadf784f373bb9c154f9139e07da91b4a9a38fc",
+      "row_count": 1
+    },
+    "dream_runs": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "entity_tombstones": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "eval_cases": {
+      "blake3_hash": "ac642f4ace78e2c9224f4ddb13a1adbb06b81d2b5b385e6d2409cda6bc37831e",
+      "row_count": 1
+    },
+    "eval_runs": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "learning_id_aliases": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "learnings": {
+      "blake3_hash": "601a87420d80881bbba5613d0edd9134fd2c619b79d181a0fe657502942d57d7",
+      "row_count": 1
+    },
+    "learnings_fts": {
+      "blake3_hash": "b34c3934fe4f7b00ceff2d5c1f60a3d3268ffb7efe79e6d5bef8a07f68293acc",
+      "row_count": 1
+    },
+    "memories": {
+      "blake3_hash": "3b2cf9b15d440feef3f461fab97fd97ffda392b7608c12fa637ba0ece95b5d04",
+      "row_count": 3
+    },
+    "memories_fts": {
+      "blake3_hash": "3af652900a695f5c4511eecc4e6581061c1eb92a300c08524f2e367046921662",
+      "row_count": 3
+    },
+    "memory_activation_stats": {
+      "blake3_hash": "5a4a8bb4b1afdc46b6bd2c86874bc02754e1cd3a50eab639705d216fad4ec5da",
+      "row_count": 3
+    },
+    "memory_content_versions": {
+      "blake3_hash": "f2216a56742ce1623794df1f0de2ae147b89aebec91df9dc70e597a4cbf11ef3",
+      "row_count": 3
+    },
+    "memory_edges": {
+      "blake3_hash": "4c567f477b8c7c908387a4d7900f8c72cac5f2e1e8120bbbd3f885ee6cba3bbd",
+      "row_count": 2
+    },
+    "memory_id_aliases": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "memory_retired_dots": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "memory_set_items": {
+      "blake3_hash": "264d1b6ac918f70bdb6fe2e835d5428c9d11dc343b8e7401ba6896d5cffed1a7",
+      "row_count": 2
+    },
+    "recall_traces": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "recipes": {
+      "blake3_hash": "f37659bb2a7191665caa6e059a51ff92acc7d94465e61c5f52290ca17faefcfa",
+      "row_count": 2
+    },
+    "reflection_proposals": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "scope_redirects": {
+      "blake3_hash": "4ef087b8e70b029932861d0dc0db629a2e41e9e6b7d32dd9c4a08151e74c225e",
+      "row_count": 1
+    },
+    "timeline_events": {
+      "blake3_hash": "61a446110e61094086ce5e2dc2e542c93047ec8344c1001255c6403e6186d301",
+      "row_count": 1
+    },
+    "todos": {
+      "blake3_hash": "73264ee8ce348d7ff68ad2ddf6afd1b24f22a47aec3a4c10aaf6217814b18d07",
+      "row_count": 2
+    },
+    "transcript_chunks": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "transcript_remote_objects": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "transcript_sessions": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "workstream_id_aliases": {
+      "blake3_hash": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "row_count": 0
+    },
+    "workstream_refs": {
+      "blake3_hash": "04a1e8fd46a4b87b5db3fd3fa87d91220fa937b3a089a2eeee998399f1da6f11",
+      "row_count": 1
+    },
+    "workstream_refs_fts": {
+      "blake3_hash": "b79da7b5cfc6f17c15c691c00714129b4bf65d7584e06dd38f3ac5a67dfd40e6",
+      "row_count": 1
+    },
+    "workstreams": {
+      "blake3_hash": "943a9eeeb00bb2a3d40ceabab1b598a4ecbba9b4431b6b61e6a7a3b3cde1be7d",
+      "row_count": 1
+    },
+    "workstreams_fts": {
+      "blake3_hash": "df0686207f2a1b602269b4fc9c7999548114b53f63f56621e8f2d50c6c182377",
+      "row_count": 1
+    }
+  },
+  "expected_raw_sha256": {
+    "snapshot_core.jsonl": "5ec721e53dc3c5d91e6fce3d5652090fb86a7324d830984492254b600d28a1db",
+    "snapshot_refs.jsonl": "3baa102f8b39c4d52b171c78a8f90b2995721bf9ce9cacb56f39673dda9af2df",
+    "tail_active.wal": "fb92a8caea77db7f0961da221e25d28e9d071cf90db408b4876ad83f273a380e",
+    "tail_sealed_ops.jsonl": "bf6c470a5c1df210fc1930a7afcce1d41b510c912d6479a52030565632d77291"
+  },
+  "fixture_version": "0.2.1",
+  "replica_id": "rep_01MB0VSK3TKXC2AFR7RXM8QZMJ",
+  "schema_versions": {
+    "oplog": 2,
+    "snapshot": 4,
+    "sqlite": 30,
+    "sync": 5
+  },
+  "snapshot_id": "snap-20261229121825-01mb0vsk7n93wkzc1jhg1cfpqj"
+}

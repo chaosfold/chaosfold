@@ -366,8 +366,8 @@ async fn cache_and_data_plane_endpoints() {
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "personal_storage".into(),
-        root: remote_dir.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: remote_dir.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: true,
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::XChaCha20Poly1305,
@@ -391,7 +391,7 @@ async fn cache_and_data_plane_endpoints() {
 
     // Create sync.key -> sync sweeps the local Parquet dataset & pushes under sync_tables=true
     write_key_file(
-        &resolve_key_path(dir.path(), "sync.key"),
+        &resolve_key_path(dir.path(), &"sync.key".into()).unwrap(),
         &generate_key_bytes(),
         true,
     )

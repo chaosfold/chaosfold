@@ -4,7 +4,8 @@ use super::dag::{
     check_parent_all_children_done, count_unfinished_children, find_newly_unblocked_dependents,
 };
 use super::dto::{
-    WorkstreamActionContext, WorkstreamManageBody, WorkstreamWritePermit, WorkstreamWriteResult,
+    ChangedTodo, WorkstreamActionContext, WorkstreamManageBody, WorkstreamWritePermit,
+    WorkstreamWriteResult,
 };
 use super::ops::{
     append_parent_todo_sync_op, append_ws_todo_cascade_ops, build_ws_upsert_op,
@@ -55,7 +56,6 @@ fn guard_workstream_upsert_req(
     guard_opt_mut(store, &mut req.title)?;
     guard_opt_mut(store, &mut req.goal)?;
     guard_opt_mut(store, &mut req.current_state)?;
-    guard_opt_mut(store, &mut req.stage)?;
     guard_vec_mut(store, &mut req.add_cautions)?;
     guard_opt_vec_mut(store, &mut req.cautions)?;
     guard_opt_vec_mut(store, &mut req.decisions)?;
@@ -168,33 +168,6 @@ fn build_ws_upsert_warnings_and_hint(
     )
 }
 
-fn maybe_push_ws_transition_op(
-    scoped_ops: &mut Vec<(String, OpPayload)>,
-    target_scope: &str,
-    existing: Option<&Workstream>,
-    prep: &WsResolvedPrep,
-    next_stage: Option<&str>,
-    next_blocked: bool,
-    now_ts: &str,
-) {
-    let Some(prev) = existing else {
-        return;
-    };
-    if let Some(tx_op) = super::swimlane::build_ws_transition_op(
-        super::swimlane::WsTransitionSpec {
-            ws_id: &prep.ws_id,
-            slug: &prep.slug,
-            prev,
-            next_status: &prep.ws_status.status,
-            next_stage,
-            next_blocked,
-            now_ts,
-        },
-    ) {
-        scoped_ops.push((target_scope.to_string(), tx_op));
-    }
-}
-
 fn resolve_ws_target_scope(
     req_scope: Option<&str>,
     existing: Option<&Workstream>,
@@ -203,14 +176,14 @@ fn resolve_ws_target_scope(
 ) -> String {
     req_scope
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all" && *s != "default")
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s))
         .map(ToString::to_string)
         .or_else(|| existing.map(|w| w.scope_id.clone()))
         .or_else(|| parent_ws.map(|p| p.scope_id.clone()))
         .unwrap_or_else(|| active_scope.to_string())
 }
 
-fn append_ws_core_and_transition_ops(
+fn build_ws_core_scoped_ops(
     ctx: &WorkstreamActionContext,
     req: &mut WorkstreamManageBody,
     existing: Option<&Workstream>,
@@ -218,22 +191,6 @@ fn append_ws_core_and_transition_ops(
     target_scope: &str,
     now_ts: &str,
 ) -> Vec<(String, OpPayload)> {
-    let next_stage = super::swimlane::extract_ws_stage(&prep.dag.provenance);
-    let next_blocked = req
-        .blockers
-        .as_ref()
-        .map(|b| !b.is_empty())
-        .unwrap_or_else(|| existing.is_some_and(|w| !w.blockers.is_empty()));
-    let mut scoped_ops = Vec::new();
-    maybe_push_ws_transition_op(
-        &mut scoped_ops,
-        target_scope,
-        existing,
-        prep,
-        next_stage.as_deref(),
-        next_blocked,
-        now_ts,
-    );
     let op = build_ws_upsert_op(
         ctx,
         req,
@@ -247,8 +204,7 @@ fn append_ws_core_and_transition_ops(
             now_ts,
         },
     );
-    scoped_ops.insert(0, (target_scope.to_string(), op));
-    scoped_ops
+    vec![(target_scope.to_string(), op)]
 }
 
 fn build_ws_scoped_ops_bundle(
@@ -264,7 +220,15 @@ fn build_ws_scoped_ops_bundle(
         prep.dag.parent_ws_obj.as_ref(),
         &ctx.active_scope,
     );
-    let scope_changed = existing.is_some_and(|w| w.scope_id != target_scope);
+    ctx.ambient_cap.ensure_entity_in_scope(
+        store,
+        "workstream",
+        &prep.slug,
+        &target_scope,
+    )?;
+    let target_scope_canon = store.resolve_canonical_scope(&target_scope);
+    let scope_changed = existing
+        .is_some_and(|w| store.resolve_canonical_scope(&w.scope_id) != target_scope_canon);
     let cascade_status = if req.complete_open_todos {
         Some("done")
     } else if req.cancel_open_todos {
@@ -273,7 +237,7 @@ fn build_ws_scoped_ops_bundle(
         None
     };
     let now_ts = now_utc_rfc3339();
-    let mut scoped_ops = append_ws_core_and_transition_ops(
+    let mut scoped_ops = build_ws_core_scoped_ops(
         ctx,
         req,
         existing,
@@ -289,25 +253,26 @@ fn build_ws_scoped_ops_bundle(
     let cascades = if existing.is_some() {
         append_ws_todo_cascade_ops(
             store,
+            &ctx.ambient_cap,
             &prep.ws_id,
             &target_scope,
             cascade_status,
             scope_changed,
             &now_ts,
             &mut out,
-        )
-        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+        )?
     } else {
         TodoCascadeCounts::default()
     };
     let synced_parent_todo = append_parent_todo_sync_op(
         store,
+        &ctx.ambient_cap,
         prep.ws_status.is_closing,
         prep.dag.next_parent_id.as_ref(),
         prep.dag.next_parent_todo_id.as_deref(),
         &now_ts,
         &mut out,
-    );
+    )?;
     let bundle = WsScopedOpsBundle {
         scoped_ops,
         rev_checks,
@@ -347,7 +312,10 @@ fn prepare_ws_upsert_locked(
     explicit_rev: Option<&str>,
     mut req: WorkstreamManageBody,
 ) -> Result<WsUpsertCommitInput, ControlPlaneError> {
-    if existing.is_none() {
+    if let Some(ex) = existing {
+        ctx.ambient_cap
+            .ensure_entity_in_scope(store, "workstream", &ex.slug, &ex.scope_id)?;
+    } else {
         validate_missing_ws_preconditions(&key, &req.action, explicit_rev)?;
     }
     let structured_only = existing.is_some()
@@ -358,7 +326,7 @@ fn prepare_ws_upsert_locked(
         .unwrap_or_else(|| format!("ws_{}", new_ulid()));
     let slug = existing.map(|w| w.slug.clone()).unwrap_or(key);
     let (cautions, pre_cap_count) = resolve_ws_cautions(&mut req, existing);
-    let mut dag = resolve_ws_dag_and_provenance(store, &ws_id, &mut req, existing)?;
+    let mut dag = resolve_ws_dag_and_provenance(store, &ctx.ambient_cap, &ws_id, &mut req, existing)?;
     let ws_status = resolve_ws_pin_and_status(
         &mut req,
         existing,
@@ -407,6 +375,78 @@ fn prepare_ws_upsert_locked(
     })
 }
 
+fn collect_changed_todos(
+    outcome_todos: &std::collections::HashMap<String, kernel_core::models::Todo>,
+    rev_checks: &[RevisionCheck],
+) -> Vec<ChangedTodo> {
+    let pre_todo_revs: std::collections::HashMap<&str, &str> = rev_checks
+        .iter()
+        .filter_map(|rc| match &rc.target {
+            RevisionTarget::Todo(tid) => Some((tid.as_str(), rc.expected_revision.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut changed: Vec<ChangedTodo> = outcome_todos
+        .values()
+        .filter(|t| pre_todo_revs.get(t.id.as_str()).copied() != Some(t.revision.as_str()))
+        .map(|t| ChangedTodo {
+            id: t.id.clone(),
+            workstream_id: t.workstream_id.clone(),
+            revision: t.revision.clone(),
+        })
+        .collect();
+    changed.sort_by(|a, b| a.id.cmp(&b.id));
+    changed
+}
+
+type CommittedWsUpsert = (
+    Option<Workstream>,
+    WsUpsertCommitInput,
+    Option<Workstream>,
+    Vec<ChangedTodo>,
+);
+
+fn commit_ws_upsert_cas(
+    store: &Store,
+    facts: &RequestFacts,
+    ctx: &WorkstreamActionContext,
+    key: &str,
+    explicit_rev: Option<&str>,
+    req: &WorkstreamManageBody,
+) -> Result<CommittedWsUpsert, ControlPlaneError> {
+    let committed = commit_with_implicit_cas(explicit_rev, |exp| {
+        let existing = store.get_workstream_by_id_or_slug(key)?;
+        let mut prepared = match prepare_ws_upsert_locked(
+            store, ctx, key.to_string(), existing.as_ref(), exp, req.clone(),
+        ) {
+            Ok(p) => p,
+            Err(err) => return Ok(Err(err)),
+        };
+        let ops = std::mem::take(&mut prepared.scoped_ops);
+        let outcome = store.commit_scoped_ops_checked_many_with_outcome(
+            facts.actor.clone(), ops, &prepared.rev_checks,
+        )?;
+        let committed_ws = outcome.workstreams.get(&prepared.ws_id).cloned();
+        if let Some(ref ws) = committed_ws {
+            prepared.ws_id = ws.id.clone();
+        }
+        let changed_todos = collect_changed_todos(&outcome.todos, &prepared.rev_checks);
+        Ok(Ok((existing, prepared, committed_ws, changed_todos)))
+    });
+    match committed {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(err)) => Err(err),
+        Err(e) => {
+            let current = store
+                .get_workstream_by_id_or_slug(key)
+                .ok()
+                .flatten()
+                .filter(|w| ctx.ambient_cap.matches(&store.resolve_canonical_scope(&w.scope_id)));
+            Err(ControlPlaneError::from_revision_or_internal(e, json!(current)))
+        }
+    }
+}
+
 pub fn upsert_workstream(
     store: &Store,
     _permit: WorkstreamWritePermit<'_>,
@@ -425,41 +465,13 @@ pub fn upsert_workstream(
         ));
     };
     let explicit_rev = facts
-        .if_match_revision
-        .clone()
-        .or_else(|| req.expected_revision.clone());
-    let committed = commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
-        let existing = store.get_workstream_by_id_or_slug(&key)?;
-        let mut prepared = match prepare_ws_upsert_locked(
-            store,
-            ctx,
-            key.clone(),
-            existing.as_ref(),
-            exp,
-            req.clone(),
-        ) {
-            Ok(p) => p,
-            Err(err) => return Ok(Err(err)),
-        };
-        let ops = std::mem::take(&mut prepared.scoped_ops);
-        let outcome = store.commit_scoped_ops_checked_many_with_outcome(
-            facts.actor.clone(),
-            ops,
-            &prepared.rev_checks,
-        )?;
-        let committed_ws = outcome.workstreams.get(&prepared.ws_id).cloned();
-        Ok(Ok((existing, prepared, committed_ws)))
-    });
-    let (existing, prepared, committed_ws) = match committed {
-        Ok(Ok(v)) => v,
-        Ok(Err(err)) => return Err(err),
-        Err(e) => {
-            return Err(ControlPlaneError::from_revision_or_internal(
-                e,
-                json!(store.get_workstream_by_id_or_slug(&key).ok().flatten()),
-            ));
-        }
-    };
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
+    let (existing, prepared, committed_ws, changed_todos) =
+        commit_ws_upsert_cas(store, facts, ctx, &key, explicit_rev.as_deref(), &req)?;
+    let previous_parent_workstream_id = existing
+        .as_ref()
+        .and_then(|w| w.parent_workstream_id.clone());
     update_ws_session_binding(
         store,
         ctx,
@@ -470,11 +482,17 @@ pub fn upsert_workstream(
     );
     let (unblocked_workstreams, parent_all_children_done, warnings, next_hint) =
         build_ws_upsert_warnings_and_hint(store, &prepared);
+    let parent_workstream_id = committed_ws
+        .as_ref()
+        .map(|w| w.parent_workstream_id.clone())
+        .unwrap_or(prepared.next_parent_id);
     Ok(WorkstreamWriteResult {
         ws_id: prepared.ws_id,
         workstream: committed_ws,
         session_id: ctx.sid.clone(),
-        parent_workstream_id: prepared.next_parent_id,
+        parent_workstream_id,
+        previous_parent_workstream_id,
+        changed_todos,
         completed_todos_count: prepared.cascades.completed,
         cancelled_todos_count: prepared.cascades.cancelled,
         migrated_todos_count: prepared.cascades.migrated,

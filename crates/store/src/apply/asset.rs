@@ -6,7 +6,7 @@ use super::{
     attach_tombstone_natural_key, enforce_asset_tombstone_in_tx, filter_asset_row_by_tombstone,
     load_owned_asset_by, load_tombstone, load_tombstones_by_natural_key, map_string_col0,
     merge_asset_rows_canonical, migrate_tombstone_alias, EntityTombstone, OwnedAssetRow,
-    KIND_ASSET, SELECT_OWNED_ASSET_BY_ID, SELECT_OWNED_ASSET_BY_URI,
+    KIND_ASSET, SELECT_OWNED_ASSET_BY_ID,
 };
 use anyhow::Result;
 use kernel_core::models::compute_revision;
@@ -148,12 +148,29 @@ pub struct AssetMutationOutcome {
     pub changed: bool,
 }
 
-pub(crate) fn resolve_asset_canonical_id_conn(
+fn alias_cycle_error(raw_id: &str, repeated: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cycle detected in asset_id_aliases involving '{repeated}' (origin '{raw_id}')"),
+        )),
+    )
+}
+
+fn walk_alias_chain_conn(
     conn: &Connection,
     raw_id: &str,
+    mut visited_out: Option<&mut Vec<String>>,
 ) -> rusqlite::Result<String> {
     let mut cur = raw_id.to_string();
-    for _ in 0..16 {
+    if let Some(ref mut out) = visited_out {
+        out.push(cur.clone());
+    }
+    let mut visited: Option<std::collections::HashSet<String>> = None;
+    let mut hops = 0usize;
+    loop {
         let next = conn
             .query_row(
                 "SELECT canonical_id FROM asset_id_aliases WHERE alias_id = ?1",
@@ -162,18 +179,52 @@ pub(crate) fn resolve_asset_canonical_id_conn(
             )
             .optional()?;
         match next {
-            Some(n) if n != cur => cur = n,
-            _ => break,
+            None => return Ok(cur),
+            Some(n) if n == cur => return Ok(cur),
+            Some(n) => {
+                hops += 1;
+                if hops > 1 {
+                    let set = visited.get_or_insert_with(|| {
+                        let mut s = std::collections::HashSet::with_capacity(4);
+                        s.insert(raw_id.to_string());
+                        s.insert(cur.clone());
+                        s
+                    });
+                    if !set.insert(n.clone()) {
+                        return Err(alias_cycle_error(raw_id, &n));
+                    }
+                }
+                if let Some(ref mut out) = visited_out {
+                    out.push(n.clone());
+                }
+                cur = n;
+            }
         }
     }
-    Ok(cur)
+}
+
+pub(crate) fn resolve_asset_canonical_id_conn(
+    conn: &Connection,
+    raw_id: &str,
+) -> rusqlite::Result<String> {
+    walk_alias_chain_conn(conn, raw_id, None)
 }
 
 pub(crate) fn resolve_asset_canonical_id(
     tx: &Transaction<'_>,
     raw_id: &str,
 ) -> rusqlite::Result<String> {
-    resolve_asset_canonical_id_conn(tx, raw_id)
+    walk_alias_chain_conn(tx, raw_id, None)
+}
+
+/// Walk the alias chain from `raw_id`, pushing every visited node (including intermediate hops)
+/// into `out` and returning the terminal canonical ID while failing closed on cycles.
+fn collect_alias_walk(
+    tx: &Transaction<'_>,
+    raw_id: &str,
+    out: &mut Vec<String>,
+) -> rusqlite::Result<String> {
+    walk_alias_chain_conn(tx, raw_id, Some(out))
 }
 
 pub(crate) fn record_asset_alias(
@@ -192,11 +243,45 @@ pub(crate) fn record_asset_alias(
         "UPDATE asset_id_aliases SET canonical_id = ?2 WHERE canonical_id = ?1",
         params![losing, canonical],
     )?;
+    // Ensure the chosen canonical root has no stale outgoing edge (e.g. from a non-minimal legacy
+    // chain `A -> B -> C` re-rooted onto `A`) and eliminate any self-loop rows.
+    tx.execute(
+        "DELETE FROM asset_id_aliases WHERE alias_id = ?1 OR alias_id = canonical_id",
+        [canonical],
+    )?;
     tx.execute(
         "UPDATE hydrated_cache_entries SET asset_id = ?2 WHERE asset_id = ?1",
         params![losing, canonical],
     )?;
     migrate_tombstone_alias(tx, KIND_ASSET, losing, canonical)?;
+    Ok(())
+}
+
+/// Single semantic authority for folding or rekeying a live `assets` row from `losing` onto
+/// `canon` without violating `PRIMARY KEY(id)` or `UNIQUE(uri)`: loads both rows, merges in
+/// memory when both exist, deletes `losing` FIRST, then updates `canon` in place.
+pub(crate) fn merge_or_rekey_asset_row_in_tx(
+    tx: &Transaction<'_>,
+    losing: &str,
+    canon: &str,
+) -> Result<()> {
+    if losing == canon {
+        return Ok(());
+    }
+    let Some(losing_row) = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, losing)? else {
+        return Ok(());
+    };
+    if let Some(canon_row) = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, canon)? {
+        let mut merged = merge_asset_rows_canonical(&canon_row, &losing_row)?;
+        merged.id = canon.to_string();
+        tx.execute("DELETE FROM assets WHERE id = ?1", [losing])?;
+        update_owned_asset_row_in_place(tx, canon, canon, &merged)?;
+    } else {
+        tx.execute(
+            "UPDATE assets SET id = ?2 WHERE id = ?1",
+            params![losing, canon],
+        )?;
+    }
     Ok(())
 }
 
@@ -262,63 +347,6 @@ fn min_str<'a>(a: &'a str, b: &'a str) -> &'a str {
     }
 }
 
-fn apply_asset_uri_collision(
-    tx: &Transaction<'_>,
-    op_id: &str,
-    incoming_id: &str,
-    by_uri: &OwnedAssetRow,
-    extra_row: Option<&OwnedAssetRow>,
-    row: &OwnedAssetRow,
-    asset_tomb: Option<&EntityTombstone>,
-    merge_lww: bool,
-) -> Result<AssetMutationOutcome> {
-    let canonical = min_str(&by_uri.id, incoming_id).to_string();
-    let losing = if canonical == by_uri.id {
-        incoming_id
-    } else {
-        by_uri.id.as_str()
-    };
-    record_asset_alias(tx, losing, &canonical)?;
-
-    let base_existing = match extra_row {
-        Some(ex) => merge_asset_rows_canonical(by_uri, ex)?,
-        None => by_uri.clone(),
-    };
-    let mut incoming_owned = row.clone();
-    incoming_owned.id = canonical.clone();
-    let mut merged = if merge_lww {
-        merge_asset_rows_canonical(&base_existing, &incoming_owned)?
-    } else {
-        incoming_owned.created_at =
-            min_str(&base_existing.created_at, &incoming_owned.created_at).to_string();
-        incoming_owned
-    };
-    merged.id = canonical.clone();
-    if let Some(t) = asset_tomb {
-        if !t.updated_at.is_empty() {
-            merged.created_at = t.updated_at.clone();
-        }
-        let _ = filter_asset_row_by_tombstone(&mut merged, t)?;
-    }
-
-    let content_changed = !merge_lww || merged != *by_uri || canonical != by_uri.id;
-    if content_changed {
-        update_owned_asset_row_in_place(tx, &by_uri.id, &canonical, &merged)?;
-    }
-    let metadata_or_prov_changed = !merge_lww
-        || merged.revision != by_uri.revision
-        || merged.hlc_sort != by_uri.hlc_sort
-        || merged.winner_op_id != by_uri.winner_op_id;
-    Ok(AssetMutationOutcome {
-        op_id: op_id.to_string(),
-        requested_id: row.id.clone(),
-        canonical_id: canonical,
-        uri: merged.uri,
-        revision: merged.revision,
-        changed: metadata_or_prov_changed,
-    })
-}
-
 fn apply_same_id_asset_update(
     tx: &Transaction<'_>,
     op_id: &str,
@@ -360,55 +388,81 @@ fn apply_same_id_asset_update(
     })
 }
 
-fn load_asset_by_id_and_uri(
-    tx: &Transaction<'_>,
-    incoming_id: &str,
-    uri: &str,
-) -> rusqlite::Result<(Option<OwnedAssetRow>, Option<OwnedAssetRow>)> {
-    let by_id = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, incoming_id)?;
-    let by_uri = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_URI, uri)?;
-    Ok((by_id, by_uri))
-}
-
 fn converge_asset_uri_tombstone_class(
     tx: &Transaction<'_>,
     incoming_id: &str,
     uri: &str,
-) -> Result<(String, Option<EntityTombstone>)> {
+) -> Result<(String, Option<EntityTombstone>, bool)> {
     attach_tombstone_natural_key(tx, KIND_ASSET, incoming_id, uri)?;
-    let mut class_ids: Vec<String> = vec![incoming_id.to_string()];
+    let mut raw_ids: Vec<String> = vec![incoming_id.to_string()];
     if let Some(live_id) = tx
         .query_row("SELECT id FROM assets WHERE uri = ?1 LIMIT 1", [uri], map_string_col0)
         .optional()?
     {
-        class_ids.push(live_id);
+        raw_ids.push(live_id);
     }
     for t in load_tombstones_by_natural_key(tx, KIND_ASSET, uri)? {
-        class_ids.push(t.entity_id);
+        raw_ids.push(t.entity_id);
+    }
+    let mut class_ids: Vec<String> = Vec::with_capacity(raw_ids.len() * 2);
+    for id in raw_ids {
+        let _ = collect_alias_walk(tx, &id, &mut class_ids)?;
     }
     class_ids.sort();
     class_ids.dedup();
     let canonical = class_ids[0].clone();
-    for other_id in &class_ids[1..] {
-        record_asset_alias(tx, other_id, &canonical)?;
-        let other_has_live = tx
-            .query_row("SELECT 1 FROM assets WHERE id = ?1", [other_id], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        let canon_has_live = tx
-            .query_row("SELECT 1 FROM assets WHERE id = ?1", [&canonical], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if other_has_live && !canon_has_live {
-            tx.execute("UPDATE assets SET id = ?2 WHERE id = ?1", params![other_id, &canonical])?;
+
+    let mut live_rows: Vec<OwnedAssetRow> = Vec::new();
+    let mut canon_has_live = false;
+    for cid in &class_ids {
+        if let Some(r) = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, cid)? {
+            if r.id == canonical {
+                canon_has_live = true;
+            }
+            live_rows.push(r);
         }
     }
+
+    for other_id in &class_ids[1..] {
+        record_asset_alias(tx, other_id, &canonical)?;
+    }
+
+    // Safe delete-before-update convergence: when multiple live rows exist across the merged
+    // equivalence class (e.g. `X/u` and `Y/v`), fold them in memory first, DELETE all losing
+    // live rows BEFORE updating/inserting `canonical` so SQLite `UNIQUE(uri)` is never violated
+    // even when a non-canonical row holds the winning URI.
+    let mut mutated_live = false;
+    if live_rows.len() > 1 {
+        let mut iter = live_rows.into_iter();
+        let mut merged = iter.next().expect("live_rows has at least two rows");
+        for next_row in iter {
+            merged = merge_asset_rows_canonical(&merged, &next_row)?;
+        }
+        merged.id = canonical.clone();
+        for other_id in &class_ids[1..] {
+            tx.execute("DELETE FROM assets WHERE id = ?1", [other_id])?;
+        }
+        if canon_has_live {
+            update_owned_asset_row_in_place(tx, &canonical, &canonical, &merged)?;
+        } else {
+            insert_owned_asset_row(tx, &merged)?;
+        }
+        mutated_live = true;
+    } else if let Some(only) = live_rows.into_iter().next() {
+        if only.id != canonical {
+            tx.execute(
+                "UPDATE assets SET id = ?2 WHERE id = ?1",
+                params![&only.id, &canonical],
+            )?;
+        }
+    }
+
     attach_tombstone_natural_key(tx, KIND_ASSET, &canonical, uri)?;
     let tomb = load_tombstone(tx, KIND_ASSET, &canonical)?;
     if let Some(ref t) = tomb {
         enforce_asset_tombstone_in_tx(tx, t)?;
     }
-    Ok((canonical, tomb))
+    Ok((canonical, tomb, mutated_live))
 }
 
 fn insert_new_asset_row(
@@ -436,6 +490,57 @@ fn insert_new_asset_row(
     })
 }
 
+/// Guard against stale historical renames (`A03`): when `resolved_id` already has a causally
+/// newer live row at a DIFFERENT URI (`cur_id.uri != row.uri && inc_key < cur_id.order_key()`),
+/// the incoming op predates `resolved_id` moving away from `row.uri`. It MUST NOT alias or merge
+/// whatever unrelated entity now occupies `row.uri`; it only reconciles against `cur_id` itself.
+fn try_apply_stale_rename_same_id(
+    tx: &Transaction<'_>,
+    op_id: &str,
+    resolved_id: &str,
+    row: &OwnedAssetRow,
+) -> Result<Option<AssetMutationOutcome>> {
+    let Some(cur_id) = load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, resolved_id)? else {
+        return Ok(None);
+    };
+    if cur_id.uri == row.uri || row.order_key() >= cur_id.order_key() {
+        return Ok(None);
+    }
+    // Preserve deterministic MIN-semilattice tombstone natural_key enrichment for `resolved_id`
+    // ONLY when `row.uri` is not claimed by another live asset or tombstone, so an unrelated
+    // entity occupying `row.uri` can never be poisoned into aliasing with `resolved_id`.
+    let uri_claimed_by_other = tx
+        .query_row(
+            "SELECT 1 FROM assets WHERE uri = ?1 AND id != ?2 LIMIT 1",
+            params![&row.uri, resolved_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+        || load_tombstones_by_natural_key(tx, KIND_ASSET, &row.uri)?
+            .iter()
+            .any(|t| t.entity_id != resolved_id);
+    if !uri_claimed_by_other {
+        attach_tombstone_natural_key(tx, KIND_ASSET, resolved_id, &row.uri)?;
+    }
+    let cur_tomb = load_tombstone(tx, KIND_ASSET, resolved_id)?;
+    if cur_tomb
+        .as_ref()
+        .is_some_and(|t| row.order_key() <= (1, t.hlc_sort.as_str(), t.source_op_id.as_str()))
+    {
+        return Ok(Some(AssetMutationOutcome {
+            op_id: op_id.to_string(),
+            requested_id: row.id.clone(),
+            canonical_id: resolved_id.to_string(),
+            uri: cur_id.uri,
+            revision: cur_id.revision,
+            changed: false,
+        }));
+    }
+    let out = apply_same_id_asset_update(tx, op_id, &cur_id, row, cur_tomb.as_ref(), true)?;
+    Ok(Some(out))
+}
+
 /// Single authoritative Asset upsert & convergence transition shared by incremental OpLog apply
 /// and snapshot restore/merge. Uses per-row normalized total order `(version_rank, hlc_sort,
 /// winner_op_id)` and deterministic `min(id)` canonicalization on natural-key (`uri`) collisions.
@@ -446,8 +551,14 @@ pub(crate) fn upsert_asset_canonical(
     merge_lww: bool,
 ) -> Result<AssetMutationOutcome> {
     let resolved_id = resolve_asset_canonical_id(tx, &row.id)?;
+    if merge_lww {
+        if let Some(stale_out) = try_apply_stale_rename_same_id(tx, op_id, &resolved_id, row)? {
+            return Ok(stale_out);
+        }
+    }
     let inc_key = row.order_key();
-    let (incoming_id, asset_tomb) = converge_asset_uri_tombstone_class(tx, &resolved_id, &row.uri)?;
+    let (incoming_id, asset_tomb, class_mutated) =
+        converge_asset_uri_tombstone_class(tx, &resolved_id, &row.uri)?;
     if asset_tomb
         .as_ref()
         .is_some_and(|t| inc_key <= (1, t.hlc_sort.as_str(), t.source_op_id.as_str()))
@@ -467,27 +578,12 @@ pub(crate) fn upsert_asset_canonical(
         .filter(|s| !s.is_empty())
         .unwrap_or(&row.created_at);
     let tomb_ref = asset_tomb.as_ref();
-    let (by_id, by_uri) = load_asset_by_id_and_uri(tx, &incoming_id, &row.uri)?;
-    let out = match (by_id, by_uri) {
-        (None, None) => {
-            insert_new_asset_row(tx, op_id, &incoming_id, eff_row_created, row, tomb_ref)?
-        }
-        (Some(cur), None) => apply_same_id_asset_update(tx, op_id, &cur, row, tomb_ref, merge_lww)?,
-        (Some(cur_id), Some(cur_uri)) if cur_id.id == cur_uri.id => {
-            apply_same_id_asset_update(tx, op_id, &cur_id, row, tomb_ref, merge_lww)?
-        }
-        (None, Some(cur_uri)) => apply_asset_uri_collision(
-            tx, op_id, &incoming_id, &cur_uri, None, row, tomb_ref, merge_lww,
-        )?,
-        (Some(cur_id), Some(_cur_uri)) if merge_lww && inc_key < cur_id.order_key() => {
-            apply_same_id_asset_update(tx, op_id, &cur_id, row, tomb_ref, true)?
-        }
-        (Some(cur_id), Some(cur_uri)) => {
-            tx.execute("DELETE FROM assets WHERE id = ?1", [&cur_id.id])?;
-            apply_asset_uri_collision(
-                tx, op_id, &cur_id.id, &cur_uri, Some(&cur_id), row, tomb_ref, merge_lww,
-            )?
-        }
+    let mut out = match load_owned_asset_by(tx, SELECT_OWNED_ASSET_BY_ID, &incoming_id)? {
+        None => insert_new_asset_row(tx, op_id, &incoming_id, eff_row_created, row, tomb_ref)?,
+        Some(cur) => apply_same_id_asset_update(tx, op_id, &cur, row, tomb_ref, merge_lww)?,
     };
+    if class_mutated {
+        out.changed = true;
+    }
     Ok(out)
 }

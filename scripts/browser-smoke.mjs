@@ -116,6 +116,201 @@ async function waitFor(fn, timeoutMs = 8000, desc = 'condition') {
   throw new Error(`Timed out waiting for: ${desc}`);
 }
 
+async function waitForSseNowRefresh(cdp, prevEventsIdx, label, expectedActivitySummary = null) {
+  await waitFor(
+    async () => {
+      const slice = cdp.events.slice(prevEventsIdx);
+      const sentIds = new Set(
+        slice
+          .filter((e) => e.method === 'Network.requestWillBeSent')
+          .map((e) => e.params?.requestId)
+          .filter(Boolean)
+      );
+      const finishedIds = new Set(
+        slice
+          .filter((e) => e.method === 'Network.loadingFinished')
+          .map((e) => e.params?.requestId)
+          .filter(Boolean)
+      );
+      let sawTodos = false;
+      const activityReqIds = [];
+      for (const e of slice) {
+        if (e.method !== 'Network.responseReceived' || e.params?.response?.status !== 200) continue;
+        const reqId = e.params?.requestId;
+        if (!reqId || !sentIds.has(reqId) || !finishedIds.has(reqId)) continue;
+        let pathname = '';
+        try {
+          pathname = new URL(String(e.params.response.url || '')).pathname;
+        } catch {
+          continue;
+        }
+        if (pathname === '/api/v1/todos') sawTodos = true;
+        if (pathname === '/api/v1/activity') activityReqIds.push(reqId);
+      }
+      if (!sawTodos || activityReqIds.length === 0) return false;
+      if (!expectedActivitySummary) return true;
+      for (const reqId of activityReqIds) {
+        try {
+          const bodyRes = await cdp.send('Network.getResponseBody', { requestId: reqId });
+          if (String(bodyRes?.body || '').includes(expectedActivitySummary)) {
+            return true;
+          }
+        } catch {
+          // response body may still be flushing or evicted; keep polling until a fresh one includes summary
+        }
+      }
+      return false;
+    },
+    8000,
+    label
+  );
+  // Allow React to commit state updates delivered by the completed SSE refresh responses.
+  await cdp.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+}
+
+function recordExpectedHttpErrorAfter(cdp, beforeIdx, expectedHttpErrors, spec) {
+  const slice = cdp.events.slice(beforeIdx);
+  const methodByReqId = new Map();
+  for (const e of slice) {
+    if (e.method === 'Network.requestWillBeSent' && e.params?.requestId) {
+      methodByReqId.set(
+        e.params.requestId,
+        String(e.params.request?.method || 'GET').toUpperCase()
+      );
+    }
+  }
+  const alreadyClaimed = new Set(expectedHttpErrors.map((e) => e.requestId).filter(Boolean));
+  const match = slice.find((e) => {
+    if (e.method !== 'Network.responseReceived') return false;
+    const reqId = e.params?.requestId;
+    if (!reqId || alreadyClaimed.has(reqId)) return false;
+    if (e.params?.response?.status !== spec.status) return false;
+    if (methodByReqId.get(reqId) !== spec.method) return false;
+    try {
+      return spec.pathPattern.test(new URL(String(e.params.response.url || '')).pathname);
+    } catch {
+      return false;
+    }
+  });
+  if (!match) {
+    throw new Error(
+      `Expected ${spec.method} ${spec.pathPattern} -> HTTP ${spec.status} (${spec.label}) after event #${beforeIdx}, but none was observed`
+    );
+  }
+  expectedHttpErrors.push({ ...spec, requestId: match.params.requestId });
+}
+
+function assertCdpClean(events, expectedHttpErrors, phaseLabel) {
+  const consoleErrors = events.filter(
+    (e) =>
+      (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error') ||
+      e.method === 'Runtime.exceptionThrown'
+  );
+  if (consoleErrors.length > 0) {
+    throw new Error(`[${phaseLabel}] Console/runtime errors detected: ${JSON.stringify(consoleErrors)}`);
+  }
+
+  const methodByReqId = new Map();
+  const urlByReqId = new Map();
+  for (const e of events) {
+    if (e.method === 'Network.requestWillBeSent' && e.params?.requestId) {
+      methodByReqId.set(
+        e.params.requestId,
+        e.params.request?.method ? String(e.params.request.method).toUpperCase() : 'UNKNOWN'
+      );
+      urlByReqId.set(e.params.requestId, String(e.params.request?.url || ''));
+    }
+  }
+
+  const unexpectedLoadingFailures = [];
+  for (const e of events) {
+    if (e.method !== 'Network.loadingFailed') continue;
+    const reqId = e.params?.requestId || null;
+    const rawUrl = urlByReqId.get(reqId) || '';
+    let pathname = rawUrl;
+    try {
+      pathname = new URL(rawUrl).pathname;
+    } catch {
+      // keep rawUrl if non-URL
+    }
+    const resourceType = String(e.params?.type || '');
+    const canceled = Boolean(e.params?.canceled);
+    const blockedReason = e.params?.blockedReason || null;
+    const method = methodByReqId.get(reqId) || 'UNKNOWN';
+    const isReadMethod = method === 'GET' || method === 'HEAD';
+    const isExpectedCanceledApiOrSse =
+      canceled &&
+      !blockedReason &&
+      isReadMethod &&
+      (pathname === '/api/v1/events' ||
+        (pathname.startsWith('/api/v1/') &&
+          (resourceType === 'Fetch' || resourceType === 'XHR' || resourceType === 'EventSource')));
+    if (!isExpectedCanceledApiOrSse) {
+      unexpectedLoadingFailures.push({
+        method,
+        type: resourceType,
+        url: rawUrl,
+        pathname,
+        canceled,
+        blockedReason,
+        errorText: e.params?.errorText || '',
+        requestId: reqId,
+      });
+    }
+  }
+  if (unexpectedLoadingFailures.length > 0) {
+    throw new Error(
+      `[${phaseLabel}] Unexpected Network.loadingFailed event(s) detected: ${JSON.stringify(
+        unexpectedLoadingFailures
+      )}`
+    );
+  }
+
+  const remaining = expectedHttpErrors.map((entry, idx) => ({ ...entry, idx, matched: false }));
+  const unexpectedHttpErrors = [];
+  for (const e of events) {
+    if (e.method !== 'Network.responseReceived') continue;
+    const status = e.params?.response?.status ?? 0;
+    if (status < 400) continue;
+    const reqId = e.params?.requestId || null;
+    const rawUrl = String(e.params?.response?.url || '');
+    let pathname = rawUrl;
+    try {
+      pathname = new URL(rawUrl).pathname;
+    } catch {
+      // keep rawUrl if non-URL
+    }
+    const method = methodByReqId.get(reqId) || 'UNKNOWN';
+    const slot = remaining.find(
+      (exp) =>
+        !exp.matched &&
+        (exp.requestId ? exp.requestId === reqId : true) &&
+        exp.method === method &&
+        exp.status === status &&
+        exp.pathPattern.test(pathname)
+    );
+    if (slot) {
+      slot.matched = true;
+    } else {
+      unexpectedHttpErrors.push({ method, status, url: rawUrl, pathname, requestId: reqId });
+    }
+  }
+
+  if (unexpectedHttpErrors.length > 0) {
+    throw new Error(
+      `[${phaseLabel}] Unexpected HTTP 4xx/5xx responses detected: ${JSON.stringify(unexpectedHttpErrors)}`
+    );
+  }
+  const unmatchedExpected = remaining.filter((exp) => !exp.matched);
+  if (unmatchedExpected.length > 0) {
+    throw new Error(
+      `[${phaseLabel}] Expected HTTP error(s) never observed (stale allowlist): ${JSON.stringify(
+        unmatchedExpected.map(({ method, status, label }) => ({ method, status, label }))
+      )}`
+    );
+  }
+}
+
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-smoke-home-'));
 const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-smoke-data-'));
 const tmpSandboxMem = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-smoke-sb-mem-'));
@@ -657,9 +852,9 @@ try {
 
   await assertCleanDom('Now');
 
-  // Verify Chaosfold Glass Duotone 3D C-Fold brand icon in topbar, favicon, and iOS apple-touch-icon
+  // Verify Chaosfold Glass Duotone 3D C-Fold brand icon in sidebar rail, favicon, and iOS apple-touch-icon
   const brandIconCheck = await cdp.eval(`(() => {
-    const svg = document.querySelector('header svg[data-testid="chaosfold-brand-mark"]');
+    const svg = document.querySelector('aside svg[data-testid="chaosfold-brand-mark"]');
     const rect = svg ? svg.getBoundingClientRect() : null;
     const iconHref = document.querySelector('link[rel="icon"]')?.getAttribute('href') || '';
     const pngIcons = Array.from(document.querySelectorAll('link[rel="icon"][type="image/png"]')).map((el) => ({
@@ -769,23 +964,31 @@ try {
       `[Now] /api/v1/assets called without exclude_skills=true: ${JSON.stringify(nowAssetReqs)}`
     );
   }
-  const todoComposerCheck = await cdp.eval(`(() => {
-    const prio = document.querySelector('select[aria-label="New todo priority"]');
-    const ws = document.querySelector('select[aria-label="New todo workstream"]');
+  const nowCockpitCheck = await cdp.eval(`(() => {
     const tabs = document.querySelector('[role="tablist"][aria-label="Filter todos by status"]');
-    const prioText = prio ? prio.options[prio.selectedIndex]?.text || '' : '';
-    const wsText = ws ? ws.options[ws.selectedIndex]?.text || '' : '';
-    const composerAboveTabs = !!(prio && tabs && (prio.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const sort = document.querySelector('[aria-label="Sort todos"]');
+    const group = document.querySelector('[aria-label="Group todos"]');
+    const hasRemovedComposer =
+      Boolean(document.querySelector('select[aria-label="New todo priority"]')) ||
+      Boolean(document.querySelector('select[aria-label="New todo workstream"]')) ||
+      Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Add Todo'));
+    const hasRemovedNowEdit = Boolean(document.querySelector('button[title="Edit todo"]'));
     return {
-      hasNewTodoLabel: (document.body.innerText || '').includes('NEW TODO') || (document.body.innerText || '').includes('New Todo'),
-      prioText,
-      wsText,
-      composerAboveTabs,
-      hasLegacyAnyWs: (document.body.innerText || '').includes('Any workstream'),
+      hasTabs: Boolean(tabs),
+      hasSort: Boolean(sort),
+      hasGroup: Boolean(group),
+      hasRemovedComposer,
+      hasRemovedNowEdit,
     };
   })()`);
-  if (!todoComposerCheck.hasNewTodoLabel || !todoComposerCheck.prioText.includes('Priority: P2') || !todoComposerCheck.wsText.includes('No workstream (optional)') || !todoComposerCheck.composerAboveTabs || todoComposerCheck.hasLegacyAnyWs) {
-    throw new Error(`[Now] Todo composer clarity invariant failed: ${JSON.stringify(todoComposerCheck)}`);
+  if (
+    !nowCockpitCheck.hasTabs ||
+    !nowCockpitCheck.hasSort ||
+    !nowCockpitCheck.hasGroup ||
+    nowCockpitCheck.hasRemovedComposer ||
+    nowCockpitCheck.hasRemovedNowEdit
+  ) {
+    throw new Error(`[Now] Agent-First Now cockpit invariant failed: ${JSON.stringify(nowCockpitCheck)}`);
   }
   // Verify Now Todo sort toggle: default Recent (newest P2 above older P1), switch to Priority (P1 above newer P2), survives live SSE
   const sortOldP1 = await apiPost('/api/v1/todos/manage', {
@@ -835,11 +1038,19 @@ try {
     6000,
     'Now Todo list switches to Priority sort with P1 above newer P2'
   );
+  const sseSortEventsBefore = cdp.events.length;
+  const sseSortPulseSummary = 'Concurrent SSE pulse while Now Todo Priority sort is active';
   await apiPost('/api/v1/timeline', {
-    summary: 'Concurrent SSE pulse while Now Todo Priority sort is active',
+    summary: sseSortPulseSummary,
     kind: 'note',
     workstream_id: wsCreated.workstream.id,
   });
+  await waitForSseNowRefresh(
+    cdp,
+    sseSortEventsBefore,
+    'Live SSE triggered Now refresh while Todo Priority sort is active',
+    sseSortPulseSummary
+  );
   await waitFor(
     () =>
       cdp.eval(
@@ -876,94 +1087,76 @@ try {
     6000,
     'Now Todo View Markdown Doc opens rich Markdown modal with handling workstream badge'
   );
+  const sseViewEventsBefore = cdp.events.length;
+  const sseViewPulseSummary = 'Concurrent SSE pulse while Todo Markdown modal is open';
   await apiPost('/api/v1/timeline', {
-    summary: 'Concurrent SSE pulse while Todo Markdown modal is open',
+    summary: sseViewPulseSummary,
     kind: 'note',
     workstream_id: wsCreated.workstream.id,
   });
+  await waitForSseNowRefresh(
+    cdp,
+    sseViewEventsBefore,
+    'Live SSE triggered Now refresh while Todo Markdown modal is open',
+    sseViewPulseSummary
+  );
   await waitFor(
     () => cdp.eval(`document.querySelector('[role="dialog"]')?.innerText.includes('Smoke Spec Heading')`),
     6000,
     'Todo Markdown modal survives live SSE update'
   );
-  // Flip Todo modal into spacious Split editor -> edit Markdown -> verify live Preview -> survives SSE -> Cancel closes
-  await cdp.eval(`document.querySelector('button[aria-label="Edit todo from document modal"]')?.click()`);
-  await waitFor(
-    () => cdp.eval(`Boolean(document.querySelector('[role="dialog"] textarea[aria-label="Edit todo description"]')) && document.querySelector('[role="dialog"]')?.innerText.toLowerCase().includes('live preview')`),
-    6000,
-    'Todo Edit opens spacious Split Markdown editor with Live Preview'
+  // Now Todo modal is inspect-only (no Edit button inside modal); close cleanly
+  const nowModalInspectOnly = await cdp.eval(
+    `!document.querySelector('[role="dialog"] button[aria-label="Edit todo from document modal"]')`
   );
-  await cdp.eval(`(() => {
-    const ta = document.querySelector('[role="dialog"] textarea[aria-label="Edit todo description"]');
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-    setter.call(ta, '## Live Edited Heading\\n\\n- Verified **instant preview** in spacious modal');
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`);
-  await waitFor(
-    () => cdp.eval(`document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading')`),
-    6000,
-    'Live Split preview renders edited Markdown immediately'
-  );
-  await cdp.eval(`Array.from(document.querySelectorAll('[aria-label="Todo editor view mode"] button')).find(b => b.innerText.trim() === 'Preview')?.click()`);
-  await waitFor(
-    () => cdp.eval(`!document.querySelector('[role="dialog"] textarea[aria-label="Edit todo description"]') && document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading')`),
-    6000,
-    'Preview tab switches modal to full-width Markdown preview of edited draft'
-  );
-  await apiPost('/api/v1/timeline', {
-    summary: 'Concurrent SSE pulse while Todo Markdown editor draft is open',
-    kind: 'note',
-    workstream_id: wsCreated.workstream.id,
-  });
-  await waitFor(
-    () => cdp.eval(`document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading')`),
-    6000,
-    'Unsaved Todo Markdown draft and Preview tab survive live SSE'
-  );
+  if (!nowModalInspectOnly) {
+    throw new Error('[Now] Todo Markdown modal on Now must be inspect-only without Edit button');
+  }
   await cdp.eval(`document.querySelector('button[aria-label="Close todo document"]')?.click()`);
   await waitFor(
     () => cdp.eval(`!document.querySelector('[role="dialog"]')`),
     4000,
     'Todo Markdown modal closes cleanly'
   );
-  // Attach a real 1x1 PNG screenshot in New Todo -> submit -> verify rendered <img> loads binary bytes & Lightbox opens/closes
-  await cdp.eval(`(() => {
-    const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-    const raw = atob(b64);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    const file = new File([bytes], 'smoke-shot.png', { type: 'image/png' });
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    const inp = document.querySelector('input[aria-label="Upload todo image"]');
-    inp.files = dt.files;
-    inp.dispatchEvent(new Event('change', { bubbles: true }));
-  })()`);
-  await waitFor(
-    () => cdp.eval(`document.body.innerText.includes('smoke-shot.png')`),
-    8000,
-    'Todo image uploaded and pending chip rendered'
-  );
-  await cdp.eval(`(() => {
-    const prio = document.querySelector('select[aria-label="New todo priority"]');
-    prio.value = '1';
-    prio.dispatchEvent(new Event('change', { bubbles: true }));
-    const inp = document.querySelector('input[placeholder="Add an actionable next step or blocker…"]');
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'Todo with real PNG attachment');
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
-    Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Add Todo')).click();
-  })()`);
+  // Seed standalone P1 Todo via API to verify Now renders it without triggering P1 urgent / Advance, supports inline P0-P3 priority triage via CAS update, shows unassigned/handler badges, and deletes cleanly
+  await apiPost('/api/v1/todos/manage', {
+    action: 'create',
+    title: 'Smoke Standalone API Todo',
+    priority: 1,
+    status: 'next',
+    clear_workstream: true,
+    source: 'agent',
+  });
   await waitFor(
     () =>
       cdp.eval(`(() => {
-        const btn = document.querySelector('button[title="Preview smoke-shot.png"]');
-        const img = btn?.querySelector('img');
         const txt = document.body.innerText || '';
-        return !!img && img.complete && img.naturalWidth === 1 && txt.includes('Todo with real PNG attachment') && !txt.includes('P1 urgent') && !txt.includes('Advance');
+        return txt.includes('Smoke Standalone API Todo') && !txt.includes('P1 urgent') && !txt.includes('Advance');
       })()`),
     8000,
-    'P1 Todo card renders loaded 1x1 PNG thumbnail without triggering P1 urgent / Advance in Needs Your Decision'
+    'API-seeded P1 Todo renders on Now without triggering P1 urgent / Advance'
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.querySelector('select[aria-label="Priority for Smoke Standalone API Todo"]')?.value === '1'`
+      ),
+    5000,
+    'Inline priority select visible on Now TodoCard'
+  );
+  await cdp.eval(`(() => {
+    const sel = document.querySelector('select[aria-label="Priority for Smoke Standalone API Todo"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(sel, '0');
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.querySelector('select[aria-label="Priority for Smoke Standalone API Todo"]')?.value === '0' && !document.querySelector('select[aria-label="Priority for Smoke Standalone API Todo"]')?.disabled`
+      ),
+    8000,
+    'Inline priority select updated Smoke Standalone API Todo to P0 cleanly'
   );
   const nowTodoBadges = await cdp.eval(`(() => ({
     hasNoWorkstream: Boolean(document.querySelector('span[title="Not linked to any workstream"]')),
@@ -974,17 +1167,11 @@ try {
   if (!nowTodoBadges.hasNoWorkstream || !nowTodoBadges.hasNoSubStream || !nowTodoBadges.hasRunningHandler) {
     throw new Error(`[Now] Todo handler/unassigned badges invariant failed: ${JSON.stringify(nowTodoBadges)}`);
   }
-  await cdp.eval(`document.querySelector('button[title="Preview smoke-shot.png"]').click()`);
+  await cdp.eval(`document.querySelector('button[aria-label="Delete todo Smoke Standalone API Todo"]')?.click()`);
   await waitFor(
-    () => cdp.eval(`!!document.querySelector('[role="dialog"][aria-label="Image preview: smoke-shot.png"]')`),
-    5000,
-    'Todo image Lightbox dialog opens'
-  );
-  await cdp.eval(`document.querySelector('button[aria-label="Close image preview"]').click()`);
-  await waitFor(
-    () => cdp.eval(`!document.querySelector('[role="dialog"][aria-label="Image preview: smoke-shot.png"]')`),
-    5000,
-    'Todo image Lightbox dialog closes'
+    () => cdp.eval(`!(document.body.innerText || '').includes('Smoke Standalone API Todo')`),
+    6000,
+    'Now TodoCard delete button removes standalone todo cleanly'
   );
   const noProjAgentCheck = await cdp.eval(`(() => {
     const text = document.body.innerText || '';
@@ -1026,7 +1213,7 @@ try {
   await waitFor(
     () =>
       cdp.eval(`(() => {
-        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'));
+        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'));
         const txt = wsHeading?.closest('section')?.innerText || '';
         const iMain = txt.indexOf('cf-core-server');
         const iBg = txt.indexOf('smoke-bg-stream');
@@ -1044,7 +1231,7 @@ try {
   await waitFor(
     () =>
       cdp.eval(`(() => {
-        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'));
+        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'));
         const txt = wsHeading?.closest('section')?.innerText || '';
         const iMain = txt.indexOf('cf-core-server');
         const iBg = txt.indexOf('smoke-bg-stream');
@@ -1064,7 +1251,7 @@ try {
   await waitFor(
     () =>
       cdp.eval(`(() => {
-        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'));
+        const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'));
         const txt = wsHeading?.closest('section')?.innerText || '';
         const iMain = txt.indexOf('cf-core-server');
         const iBg = txt.indexOf('smoke-bg-stream');
@@ -1075,7 +1262,7 @@ try {
   );
   // Verify Now Tier 2 left & right cards have balanced equal height without bottom empty void, and Timeline button jumps to Overview & Timeline
   const nowLayoutCheck = await cdp.eval(`(() => {
-    const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'));
+    const wsHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'));
     const todoHeading = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Todo & Blocker List'));
     const wsSec = wsHeading?.closest('section');
     const todoSec = todoHeading?.closest('section');
@@ -1144,7 +1331,7 @@ try {
   );
   // Switch Now Workstreams filter to `done` -> Reopen -> switch back to `active` -> 1-click Mark Done (now 0 open todos)
   await cdp.eval(`(() => {
-    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'))?.closest('section');
     Array.from(wsSec.querySelectorAll('button')).find(b => b.innerText.trim().toLowerCase() === 'done').click();
   })()`);
   await waitFor(
@@ -1154,7 +1341,7 @@ try {
   );
   await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Reopen')).click()`);
   await cdp.eval(`(() => {
-    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'))?.closest('section');
     Array.from(wsSec.querySelectorAll('button')).find(b => b.innerText.trim().toLowerCase() === 'active').click();
   })()`);
   await waitFor(
@@ -1197,7 +1384,7 @@ try {
   await cdp.eval(`window.history.back()`);
   await waitFor(
     () => cdp.eval(`(() => {
-      const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+      const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'))?.closest('section');
       return !!wsSec && document.body.innerText.includes('Today / Now') && Array.from(wsSec.querySelectorAll('button')).some(b => b.innerText.trim() === 'Timeline');
     })()`),
     6000,
@@ -1205,7 +1392,7 @@ try {
   );
 
   await cdp.eval(`(() => {
-    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Stage Progress'))?.closest('section');
+    const wsSec = Array.from(document.querySelectorAll('h2')).find(h => h.innerText.includes('Workstreams & Progress'))?.closest('section');
     Array.from(wsSec.querySelectorAll('button')).find(b => b.innerText.trim() === 'Timeline').click();
   })()`);
   await waitFor(
@@ -1339,7 +1526,7 @@ try {
 
   // Deep-link from Daily to Workstream -> verify no custom top-bar Back/Forward buttons, no numeric badges on top-bar nav buttons, URL query sync, full Page.reload preserving Workstreams view, and native history.back()/forward() across reloads!
   const customNavCheck = await cdp.eval(
-    `!document.querySelector('button[aria-label="Go back"]') && !document.querySelector('button[aria-label="Go forward"]') && Array.from(document.querySelectorAll('header nav button')).every(b => !/\\d/.test(b.innerText))`
+    `(() => { const btns = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button')); return btns.length === 8 && !document.querySelector('button[aria-label="Go back"]') && !document.querySelector('button[aria-label="Go forward"]') && btns.every(b => !/\\d/.test(b.innerText)); })()`
   );
   if (!customNavCheck) {
     throw new Error('Top-bar must neither show custom Go back / Go forward buttons nor numeric count badges on nav tabs');
@@ -1381,14 +1568,19 @@ try {
     'Native browser history.back() returns to Daily before continuing smoke'
   );
 
-  // Verify streamlined single-word top-bar navigation labels (Now | Daily | Workstreams | Views | Memory | Skills | Inbox | Assets) + zero horizontal overflow
+  // Verify streamlined grouped sidebar navigation labels (Work: Now|Daily|Workstreams, Knowledge: Memory|Skills|Inbox, Data: Views|Assets) + zero horizontal overflow + pixel-aligned 48px chrome header
   const navLabelsOk = await cdp.eval(`(() => {
-    const labels = Array.from(document.querySelectorAll('nav button')).map(b => b.innerText.trim());
+    const labels = Array.from(document.querySelectorAll('nav[aria-label="Primary navigation"] button')).map(b => b.innerText.trim());
     const noOverflow = document.documentElement.scrollWidth <= window.innerWidth;
-    return noOverflow && JSON.stringify(labels) === JSON.stringify(['Now', 'Daily', 'Workstreams', 'Views', 'Memory', 'Skills', 'Inbox', 'Assets']);
+    const header = document.querySelector('header');
+    const brandBtn = document.querySelector('aside svg[data-testid="chaosfold-brand-mark"]')?.closest('div');
+    const chromeAligned = header && brandBtn
+      ? Math.abs(header.getBoundingClientRect().height - brandBtn.getBoundingClientRect().height) <= 1
+      : false;
+    return noOverflow && chromeAligned && JSON.stringify(labels) === JSON.stringify(['Now', 'Daily', 'Workstreams', 'Memory', 'Skills', 'Inbox', 'Views', 'Assets']);
   })()`);
   if (!navLabelsOk) {
-    throw new Error('[TopNav] Expected exact streamlined nav labels Now|Daily|Workstreams|Views|Memory|Skills|Inbox|Assets without horizontal overflow');
+    throw new Error('[SideNav] Expected exact streamlined nav labels Now|Daily|Workstreams|Memory|Skills|Inbox|Views|Assets with aligned chrome header and zero horizontal overflow');
   }
 
   // Click Memory -> must default to Full Constellation (<svg> with nodes), show Islands (1) + Inbox (1), and allow one-click Attach Parent
@@ -1518,26 +1710,45 @@ try {
   })()`);
   await waitFor(
     () =>
-      cdp.eval(
-        `(document.body.textContent || '').includes('parents (2)') && !!document.querySelector('button[title="Detach parent alpha-service.stream-metrics"]')`
-      ),
+      cdp.eval(`(() => {
+        const drawer = document.querySelector('.fixed.inset-0');
+        if (!drawer) return false;
+        const txt = drawer.textContent || '';
+        const btns = Array.from(drawer.querySelectorAll('button')).map((b) => (b.textContent || '').trim());
+        return (
+          txt.includes('Smoke Island V3 Live SSE') &&
+          txt.includes('parents (2)') &&
+          btns.some((t) => t.includes('chaosfold.architecture')) &&
+          btns.some((t) => t.includes('alpha-service.stream-metrics')) &&
+          !drawer.querySelector('button[title^="Detach parent"]') &&
+          !drawer.querySelector('input[placeholder*="Target memory key"]') &&
+          !drawer.querySelector('input[placeholder*="Add search alias"]')
+        );
+      })()`),
     8000,
-    'MemoryInspector Graph Edges renders parents (2) with Detach buttons'
+    'MemoryInspector drawer renders read-only parents (2) navigation chips without manual alias/edge/detach CRUD forms'
   );
-  await cdp.eval(`document.querySelector('button[title="Detach parent alpha-service.stream-metrics"]').click()`);
+  await cdp.eval(`(() => {
+    const drawer = document.querySelector('.fixed.inset-0');
+    const parentBtn = Array.from(drawer.querySelectorAll('button')).find((b) =>
+      (b.textContent || '').includes('alpha-service.stream-metrics')
+    );
+    parentBtn.click();
+  })()`);
   await waitFor(
     () =>
-      cdp.eval(
-        `(document.body.textContent || '').includes('parents (1)') && !document.querySelector('button[title="Detach parent alpha-service.stream-metrics"]')`
-      ),
+      cdp.eval(`(() => {
+        const drawer = document.querySelector('.fixed.inset-0');
+        return Boolean(drawer) && (drawer.textContent || '').includes('alpha-service.stream-metrics') && !(drawer.textContent || '').includes('Smoke Island V3 Live SSE');
+      })()`),
     8000,
-    'Detaching secondary parent updates MemoryInspector to parents (1)'
+    'Clicking read-only parent chip inside MemoryInspector navigates to parent memory'
   );
   await cdp.eval(`document.querySelector('.fixed.inset-0').click()`);
   await waitFor(
     () => cdp.eval(`!document.querySelector('.fixed.inset-0')`),
     5000,
-    'MemoryInspector closed after parent detach verification'
+    'MemoryInspector closed after read-only parent verification'
   );
   await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('White-Box Search Lab')).click()`);
   await waitFor(
@@ -1560,7 +1771,7 @@ try {
     8000,
     'White-Box Search Lab renders inline Governing Router Guardrail and superseded_by warning'
   );
-  await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Inspect & Add Alias')).click()`);
+  await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Inspect Memory')).click()`);
   await waitFor(
     () =>
       cdp.eval(
@@ -1596,7 +1807,70 @@ try {
   );
   await assertCleanDom('Inbox & Evals');
 
-  // Click Workstreams -> default Overview & Timeline -> verify compact collapsible Workstream Cautions + Goal + Done/Doing/Next + Todo Enter-no-submit, inline Edit (surviving live SSE), Delete, and Timeline, then Spatial Board
+  // Global search -> navigate away -> click top-nav Memory -> resets cleanly to Full Constellation with cleared search input
+  await cdp.eval(`(() => {
+    const inp = document.querySelector('input[placeholder="White-box locate… (Enter)"]');
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'DataFusion');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  })()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `window.location.search.includes('tab=memory') && window.location.search.includes('memMode=locate') && window.location.search.includes('q=DataFusion')`
+      ),
+    6000,
+    'Global search opens Memory Studio in locate mode with URL query'
+  );
+  await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.trim() === 'Daily').click()`);
+  await waitFor(
+    () => cdp.eval(`window.location.search.includes('tab=daily')`),
+    5000,
+    'Navigated away from Memory locate to Daily'
+  );
+  await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.trim() === 'Memory').click()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `window.location.search === '?tab=memory' && document.querySelector('input[placeholder="White-box locate… (Enter)"]')?.value === '' && document.querySelectorAll('svg circle').length >= 3`
+      ),
+    8000,
+    'Clicking top-nav Memory resets sticky locate query and lands on Full Constellation'
+  );
+  // Verify genuine browser Back/Forward symmetry after Memory top-nav reset
+  await cdp.eval(`window.history.back()`);
+  await waitFor(
+    () => cdp.eval(`window.location.search.includes('tab=daily')`),
+    5000,
+    'Browser Back returns from reset Memory to Daily'
+  );
+  await cdp.eval(`window.history.back()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `window.location.search.includes('tab=memory') && window.location.search.includes('memMode=locate') && window.location.search.includes('q=DataFusion') && document.querySelector('input[placeholder*="Search memories, todos"]')?.value === 'DataFusion'`
+      ),
+    8000,
+    'Browser Back restores locate mode and query DataFusion cleanly'
+  );
+  await cdp.eval(`window.history.forward()`);
+  await waitFor(
+    () => cdp.eval(`window.location.search.includes('tab=daily')`),
+    5000,
+    'Browser Forward returns to Daily'
+  );
+  await cdp.eval(`window.history.forward()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `window.location.search === '?tab=memory' && document.querySelectorAll('svg circle').length >= 3`
+      ),
+    8000,
+    'Browser Forward returns to reset Full Constellation Memory'
+  );
+
+  // Click Workstreams -> default Overview & Timeline -> verify compact collapsible Workstream Cautions + Goal + Done/Doing/Next + Todo Enter-no-submit, PNG upload/Lightbox, Split/Preview Edit (surviving live SSE), Delete, and Timeline, then Spatial Board
   await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.trim() === 'Workstreams').click()`);
   await waitFor(
     () => cdp.eval(`(document.body.textContent || '').includes('Overview & Timeline') && !/Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(document.body.innerText) && Array.from(document.querySelectorAll('[title]')).some(el => /^Updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}/.test(el.getAttribute('title') || '') && /^(?:\\d+[mhd] ago|\\d{4}-\\d{2}-\\d{2})$/.test((el.textContent || '').trim())) && (document.body.textContent || '').includes('Execution DAG (3)') && document.body.innerText.includes('3 sub-streams') && document.body.innerText.includes('Wait: smoke-dag-w2') && (document.body.textContent || '').includes('Workstream Cautions (1/5)') && document.body.innerText.includes('1 caution') && document.body.innerText.includes('+1 pending dream') && document.body.innerText.includes('Keep DataFusion schema backward-compatible') && document.querySelector('button[aria-label="Toggle workstream cautions"]')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('input[placeholder="Add workstream caution (max 5)…"]') && (document.body.textContent || '').includes('Iteration Timeline') && document.body.innerText.includes('Delivered DataFusion SQL') && document.body.innerText.includes('abc1234') && document.body.innerText.includes('Adopted embedded Apache DataFusion')`),
@@ -1616,32 +1890,57 @@ try {
     setter.call(inp, 'Smoke Live Caution Added');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  // Verify pressing Enter in Workstream Todo input does NOT submit, clicking Add creates Todo, inline Edit survives live SSE & saves, and Delete removes Todo
-  await cdp.eval(`(() => {
-    const inp = document.querySelector('input[placeholder="Add todo for this workstream…"]');
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'Smoke Editable Todo');
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
-    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  })()`);
-  await new Promise((r) => setTimeout(r, 250));
-  const enterDidNotSubmit = await cdp.eval(
-    `document.querySelector('input[placeholder="Add todo for this workstream…"]')?.value === 'Smoke Editable Todo'`
-  );
-  if (!enterDidNotSubmit) {
-    throw new Error('[Workstreams] Pressing Enter in Todo input must NOT auto-submit');
+  // Verify Agent-First Workstreams Todos card omits manual composer on populated workstream, then seed a PNG-attached todo via daemon API and verify thumbnail, Lightbox, Split/Preview inline Edit surviving live SSE, and Delete
+  const wsTodoState = await cdp.eval(`(() => ({
+    hasManualInput: Boolean(document.querySelector('input[placeholder="Add todo for this workstream…"]')),
+    hasManualUpload: Boolean(document.querySelector('input[aria-label="Upload workstream todo image"]')),
+    hasFilter: Boolean(document.querySelector('input[aria-label="Filter workstream todos"]')),
+  }))()`);
+  if (wsTodoState.hasManualInput || wsTodoState.hasManualUpload || !wsTodoState.hasFilter) {
+    throw new Error(`[Workstreams] Populated Agent-First Todo card invariant failed, got ${JSON.stringify(wsTodoState)}`);
   }
-  await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Add').click()`);
+  const uploadedImgRes = await apiPost('/api/v1/todos/images', {
+    filename: 'smoke-shot.png',
+    data_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  });
+  await apiPost('/api/v1/todos/manage', {
+    action: 'create',
+    title: 'Smoke Editable Todo',
+    workstream_id: wsCreated.workstream.id,
+    status: 'next',
+    source: 'agent_extracted',
+    attachments: [uploadedImgRes.attachment],
+  });
   await waitFor(
-    () => cdp.eval(`!!document.querySelector('button[aria-label="Edit todo Smoke Editable Todo"]')`),
-    6000,
-    'Workstream Todo created via Add button'
+    () =>
+      cdp.eval(`(() => {
+        const btn = document.querySelector('button[title="Preview smoke-shot.png"]');
+        const img = btn?.querySelector('img');
+        return !!document.querySelector('button[aria-label="Edit todo Smoke Editable Todo"]') && !!img && img.complete && img.naturalWidth === 1;
+      })()`),
+    8000,
+    'Workstream Todo seeded via agent API renders with loaded 1x1 PNG thumbnail'
+  );
+  await cdp.eval(`document.querySelector('button[title="Preview smoke-shot.png"]').click()`);
+  await waitFor(
+    () => cdp.eval(`!!document.querySelector('[role="dialog"][aria-label="Image preview: smoke-shot.png"]')`),
+    5000,
+    'Workstream Todo image Lightbox dialog opens'
+  );
+  await cdp.eval(`document.querySelector('button[aria-label="Close image preview"]').click()`);
+  await waitFor(
+    () => cdp.eval(`!document.querySelector('[role="dialog"][aria-label="Image preview: smoke-shot.png"]')`),
+    5000,
+    'Workstream Todo image Lightbox dialog closes'
   );
   await cdp.eval(`document.querySelector('button[aria-label="Edit todo Smoke Editable Todo"]').click()`);
   await waitFor(
-    () => cdp.eval(`!!document.querySelector('input[aria-label="Edit todo title"]')`),
+    () =>
+      cdp.eval(
+        `!!document.querySelector('input[aria-label="Edit todo title"]') && document.querySelector('[role="dialog"]')?.innerText.toLowerCase().includes('live preview')`
+      ),
     5000,
-    'Workstream Todo inline editor opens'
+    'Workstream Todo spacious Split Markdown editor opens with Live Preview'
   );
   await cdp.eval(`(() => {
     const inp = document.querySelector('input[aria-label="Edit todo title"]');
@@ -1650,12 +1949,26 @@ try {
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const area = document.querySelector('textarea[aria-label="Edit todo description"]');
     const areaSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-    areaSetter.call(area, 'Expandable detail body only shown on click');
+    areaSetter.call(area, '## Live Edited Heading\\n\\nExpandable detail body only shown on click');
     area.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor(
+    () => cdp.eval(`document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading')`),
+    5000,
+    'Split Markdown live preview renders edited heading immediately'
+  );
+  await cdp.eval(`Array.from(document.querySelectorAll('[aria-label="Todo editor view mode"] button')).find(b => b.innerText.trim() === 'Preview')?.click()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `!document.querySelector('[role="dialog"] textarea[aria-label="Edit todo description"]') && document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading')`
+      ),
+    5000,
+    'Preview tab switches Workstream Todo modal to full-width preview'
+  );
   await apiPost('/api/v1/timeline', {
     summary: 'Concurrent SSE milestone during inline Todo edit',
-    details: 'Verifies inline Todo draft survives SSE refreshTick',
+    details: 'Verifies inline Todo draft & Preview mode survive SSE refreshTick',
     kind: 'milestone',
     workstream_id: wsCreated.workstream.id,
   });
@@ -1665,10 +1978,10 @@ try {
     'Live SSE milestone reflected while inline Todo editor stays open'
   );
   const todoDraftSurvived = await cdp.eval(
-    `document.querySelector('input[aria-label="Edit todo title"]')?.value === 'Smoke Edited Todo Saved' && document.querySelector('input[placeholder="Add workstream caution (max 5)…"]')?.value === 'Smoke Live Caution Added'`
+    `document.querySelector('input[aria-label="Edit todo title"]')?.value === 'Smoke Edited Todo Saved' && !document.querySelector('[role="dialog"] textarea[aria-label="Edit todo description"]') && document.querySelector('[role="dialog"]')?.innerText.includes('Live Edited Heading') && document.querySelector('input[placeholder="Add workstream caution (max 5)…"]')?.value === 'Smoke Live Caution Added'`
   );
   if (!todoDraftSurvived) {
-    throw new Error('[Workstreams] Live SSE event wiped unsaved inline Todo or Workstream Caution draft!');
+    throw new Error('[Workstreams] Live SSE event wiped unsaved inline Todo Preview draft or Workstream Caution draft!');
   }
   await cdp.eval(`Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim() === 'Add Caution').click()`);
   await waitFor(
@@ -2076,6 +2389,7 @@ try {
     8000,
     'Space switched to sandbox with default assets strictly isolated'
   );
+  // Keep in-document SPA navigation immediately after Space switch to verify live ?space=sandbox EventSource handoff without full page reload
   await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.includes('Workstreams')).click()`);
   await waitFor(
     () =>
@@ -2102,6 +2416,24 @@ try {
     () => cdp.eval(`document.body.innerText.includes('sandbox-live-sse.md')`),
     8000,
     'Live SSE event delivered inside sandbox space'
+  );
+  // Verify Agent-First Now empty-state onboarding cards in empty sandbox project scope (after live Space-switch SSE verification)
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=sandbox&tab=now&scope=${encodeURIComponent('project:git.example.com/sandbox')}`,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.body.innerText.includes('Agent-First Workstreams') && document.body.innerText.includes('Agent-First Todo Inbox') && document.body.innerText.includes('Record this plan as a Chaosfold todo')`
+      ),
+    8000,
+    'Empty sandbox project scope renders Agent-First Workstreams and Todo onboarding cards'
+  );
+  await cdp.send('Page.navigate', { url: `${baseUrl}/?space=sandbox&tab=workstreams` });
+  await waitFor(
+    () => cdp.eval(`document.body.innerText.includes('sandbox-corp-ws')`),
+    8000,
+    'Returned to sandbox All scopes before Memory Studio check'
   );
   // Verify Memory Studio under `All scopes` when `personal` has 0 memories (only `project:git.example.com/sandbox` has memories)
   await cdp.eval(`Array.from(document.querySelectorAll('nav button')).find(b => b.innerText.trim() === 'Memory').click()`);
@@ -2244,7 +2576,7 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `!window.location.search.includes('pair=') && document.body.innerText.includes('Chaosfold') && !document.body.innerText.includes('Unlock Local Chaosfold Workbench')`
+        `!window.location.search.includes('pair=') && !!document.querySelector('aside svg[data-testid="chaosfold-brand-mark"]') && !!document.querySelector('nav[aria-label="Primary navigation"]') && !document.body.innerText.includes('Unlock Local Chaosfold Workbench')`
       ),
     8000,
     'Single-use ?pair=<code> exchanged via POST /auth/exchange, stripped from URL, and unlocked Workbench'
@@ -2275,21 +2607,9 @@ try {
     throw new Error('Expected Chrome to receive Content-Encoding: gzip for /assets/*.js bundle');
   }
 
-  // Check zero console errors, zero uncaught exceptions, zero HTTP >= 400 responses
-  const consoleErrors = cdp.events.filter(
-    (e) =>
-      (e.method === 'Runtime.consoleAPICalled' && e.params?.type === 'error') ||
-      e.method === 'Runtime.exceptionThrown'
-  );
-  const httpErrors = cdp.events.filter(
-    (e) => e.method === 'Network.responseReceived' && e.params?.response?.status >= 400
-  );
-  if (consoleErrors.length > 0) {
-    throw new Error(`Console/runtime errors detected: ${JSON.stringify(consoleErrors)}`);
-  }
-  if (httpErrors.length > 0) {
-    throw new Error(`HTTP 4xx/5xx responses detected: ${JSON.stringify(httpErrors.map((e) => e.params.response))}`);
-  }
+  // Phase-1 zero-error check before starting intentional-409 concurrency regressions
+  assertCdpClean(cdp.events, [], 'phase-1');
+  const expectedHttpErrors = [];
 
   // Concurrent-edit optimistic concurrency regression:
   // Open Edit Doc -> edit goal -> mutate current_state remotely via API -> SSE delivers conflict warning ->
@@ -2333,6 +2653,7 @@ try {
     8000,
     'SSE surfaced remote conflict banner while preserving local goal draft'
   );
+  const wsConflictBeforeIdx = cdp.events.length;
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Save').click()`
   );
@@ -2344,6 +2665,12 @@ try {
     5000,
     'Save rejected with 409 Conflict instead of silently overwriting remote current_state'
   );
+  recordExpectedHttpErrorAfter(cdp, wsConflictBeforeIdx, expectedHttpErrors, {
+    method: 'POST',
+    pathPattern: /^\/api\/v1\/workstreams\/manage$/,
+    status: 409,
+    label: 'Workstream concurrent Edit Doc 409',
+  });
   const wsAfterConflict = await fetch(`${baseUrl}/api/v1/workstreams/cf-core-server`, {
     headers: { Authorization: `Bearer ${token}` },
   }).then((r) => r.json());
@@ -2713,17 +3040,20 @@ try {
     'Pending bg workstream rendered after release'
   );
 
-  // (e) Todo 409 conflict draft preservation + live SSE todo_deleted removal
+  // (e) Todo 409 conflict draft preservation + live SSE todo_deleted removal (in Workstreams Todo editor)
   const occTodo = await apiPost('/api/v1/todos/manage', {
     action: 'create',
     title: 'Smoke OCC Delete Target',
     status: 'inbox',
+    workstream_id: wsCreated.workstream.id,
   });
-  await cdp.send('Page.navigate', { url: `${baseUrl}/?space=default&tab=now` });
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=default&tab=workstreams&ws=cf-core-server`,
+  });
   await waitFor(
     () => cdp.eval(`Boolean(document.querySelector('button[aria-label="Edit todo Smoke OCC Delete Target"]'))`),
     8000,
-    'OCC Todo visible on Now dashboard'
+    'OCC Todo visible in Workstreams Todos card'
   );
   await cdp.eval(`document.querySelector('button[aria-label="Edit todo Smoke OCC Delete Target"]').click()`);
   await waitFor(
@@ -2742,6 +3072,7 @@ try {
     id: occTodo.todo.id,
     title: 'Remote OCC Todo Winner',
   });
+  const todoConflictBeforeIdx = cdp.events.length;
   await cdp.eval(`document.querySelector('button[aria-label="Save todo changes"]').click()`);
   await waitFor(
     () =>
@@ -2751,6 +3082,12 @@ try {
     6000,
     'Todo 409 conflict alert preserved unsaved title draft'
   );
+  recordExpectedHttpErrorAfter(cdp, todoConflictBeforeIdx, expectedHttpErrors, {
+    method: 'POST',
+    pathPattern: /^\/api\/v1\/todos\/manage$/,
+    status: 409,
+    label: 'Todo concurrent edit 409',
+  });
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Overwrite with My Draft').click()`
   );
@@ -2800,6 +3137,7 @@ try {
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({ title: 'Remote Memory Winner Title' }),
   });
+  const memConflictBeforeIdx = cdp.events.length;
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Save Changes').click()`
   );
@@ -2811,6 +3149,12 @@ try {
     6000,
     'MemoryInspector 409 preserved local draft and surfaced Reload/Overwrite banner'
   );
+  recordExpectedHttpErrorAfter(cdp, memConflictBeforeIdx, expectedHttpErrors, {
+    method: 'PUT',
+    pathPattern: /^\/api\/v1\/memories\/chaosfold\.architecture$/,
+    status: 409,
+    label: 'MemoryInspector concurrent edit 409',
+  });
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Reload Latest').click()`
   );
@@ -2853,6 +3197,7 @@ try {
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
     body: JSON.stringify({ headline: 'Remote Daily Winner Headline' }),
   });
+  const dailyConflictBeforeIdx = cdp.events.length;
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes('Save Daily Note')).click()`
   );
@@ -2864,6 +3209,12 @@ try {
     6000,
     'DailyView 409 preserved local headline draft and surfaced conflict banner'
   );
+  recordExpectedHttpErrorAfter(cdp, dailyConflictBeforeIdx, expectedHttpErrors, {
+    method: 'PUT',
+    pathPattern: /^\/api\/v1\/daily\/[^/]+$/,
+    status: 409,
+    label: 'DailyView concurrent edit 409',
+  });
   await cdp.eval(
     `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Overwrite with My Draft').click()`
   );
@@ -2907,7 +3258,911 @@ try {
     'AssetsSqlView reconciled selectedAsset metadata live via SSE'
   );
 
-  console.log('REAL-BROWSER SMOKE TEST PASSED (0 console/HTTP errors, 0 garbled DOM, Parquet table + Full Constellation + Canvas + Multi-Space Isolation + Concurrent Edit 409 [Workstream/Todo/Memory/Daily] + In-Flight SSE Race + Delayed POST Switch + Editor Generation + Stale-Switch Gate + Live todo_deleted & Asset SSE verified).');
+  // (i) W4 End-to-End Regressions: 422 Broken View Archive (SEAM_01), Canvas 409 Overwrite (S7_05),
+  //     Promote Append without clobbering existing memory (S7_01), and Create WS 409 (S7_02)
+  await apiPost('/api/v1/data/manage', {
+    action: 'put',
+    target: '@shared/ops/w4_smoke_metrics',
+    format: 'csv',
+    content: 'service,p99_ms\nSVC-A,110.5\nSVC-B,195.0\n',
+  });
+  await apiPost('/api/v1/views/manage', {
+    action: 'put',
+    target: '@shared/ops/w4_smoke_broken_view',
+    content: JSON.stringify({
+      schema_v: 1,
+      title: 'W4 Smoke Broken View',
+      inputs: { m: 'data://shared/ops/w4_smoke_metrics' },
+      queries: {
+        main: {
+          sql: 'SELECT service, p99_ms FROM m',
+          assertions: [{ id: 'min1', severity: 'error', rule: { type: 'min_rows', value: 1 } }],
+        },
+      },
+      blocks: [{ id: 'b', type: 'assertion_banner', query: 'main' }],
+    }),
+  });
+  await apiPost('/api/v1/assets/manage', {
+    action: 'disable',
+    asset_id: 'data://shared/ops/w4_smoke_metrics',
+    reason: 'retired for W4 SEAM_01 smoke test',
+  });
+  const brokenViewBeforeIdx = cdp.events.length;
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=default&tab=views&view=${encodeURIComponent('view://shared/ops/w4_smoke_broken_view')}`,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.body.innerText.includes('INACTIVE_INPUT_DATASET') && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Archive Broken View')`
+      ),
+    8000,
+    'W4 SEAM_01: 422 broken view surfaced diagnostics and Archive Broken View button'
+  );
+  recordExpectedHttpErrorAfter(cdp, brokenViewBeforeIdx, expectedHttpErrors, {
+    method: 'GET',
+    pathPattern: /^\/api\/v1\/views\/run$/,
+    status: 422,
+    label: 'W4 SEAM_01 broken view 422 diagnostics',
+  });
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Archive Broken View').click()`
+  );
+  await waitFor(
+    async () => {
+      const ls = await apiPost('/api/v1/views/manage', { action: 'ls', scope: 'all' });
+      return !(ls.items || []).some((v) => v.uri === 'view://shared/ops/w4_smoke_broken_view');
+    },
+    8000,
+    'W4 SEAM_01: Archive Broken View retired broken 422 view cleanly'
+  );
+
+  // W4 S7_05: WorkstreamCanvas 409 Conflict -> Reload Latest AND Overwrite recovery
+  await apiPost('/api/v1/workstreams/manage', {
+    action: 'create',
+    slug: 'w4-canvas-ws',
+    title: 'W4 Canvas Smoke',
+    goal: 'Verify Canvas 409 recovery',
+  });
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=default&tab=workstreams&ws=w4-canvas-ws&wsMode=canvas`,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Sticky Note'))`
+      ),
+    8000,
+    'W4 S7_05: WorkstreamCanvas loaded for w4-canvas-ws'
+  );
+  // Path 1: Reload Latest discards local draft and syncs to remote revision cleanly
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes('Sticky Note')).click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Save Canvas*'))`
+      ),
+    5000,
+    'W4 S7_05: Canvas marked dirty before Reload Latest conflict'
+  );
+  await apiPost('/api/v1/workstreams/manage', {
+    action: 'update',
+    slug: 'w4-canvas-ws',
+    goal: 'Concurrent remote update before reload',
+    canvas_layout: {
+      cards: [
+        {
+          id: 'remote-r2-card',
+          kind: 'note',
+          x: 80,
+          y: 80,
+          w: 280,
+          h: 160,
+          title: 'Remote R2 Card',
+          body: 'Updated remotely before reload',
+          color: 'indigo',
+        },
+      ],
+      edges: [],
+      viewport: { x: 0, y: 0, zoom: 0.92 },
+    },
+  });
+  const canvasReloadConflictIdx = cdp.events.length;
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes('Save Canvas*')).click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Reload Latest' && !b.disabled)`
+      ),
+    6000,
+    'W4 S7_05: Canvas 409 surfaced enabled Reload Latest button'
+  );
+  recordExpectedHttpErrorAfter(cdp, canvasReloadConflictIdx, expectedHttpErrors, {
+    method: 'POST',
+    pathPattern: /^\/api\/v1\/workstreams\/manage$/,
+    status: 409,
+    label: 'W4 S7_05 Canvas Reload Latest 409',
+  });
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Reload Latest').click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `!document.querySelector('[role="alert"]') && !Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Save Canvas*')) && Array.from(document.querySelectorAll('input')).some((i) => i.value === 'Remote R2 Card')`
+      ),
+    6000,
+    'W4 S7_05: Reload Latest cleared dirty state, cleared 409 banner, and rendered remote R2 card'
+  );
+  // Path 2: Overwrite persists sticky note under latest revision while preserving remote goal
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes('Sticky Note')).click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Save Canvas*'))`
+      ),
+    5000,
+    'W4 S7_05: Canvas marked dirty after adding sticky note for Overwrite'
+  );
+  await apiPost('/api/v1/workstreams/manage', {
+    action: 'update',
+    slug: 'w4-canvas-ws',
+    goal: 'Concurrent remote workstream update',
+  });
+  const canvasConflictBeforeIdx = cdp.events.length;
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes('Save Canvas*')).click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Reload Latest' && !b.disabled) && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Overwrite' && !b.disabled)`
+      ),
+    6000,
+    'W4 S7_05: Canvas 409 surfaced enabled Reload Latest and Overwrite buttons'
+  );
+  recordExpectedHttpErrorAfter(cdp, canvasConflictBeforeIdx, expectedHttpErrors, {
+    method: 'POST',
+    pathPattern: /^\/api\/v1\/workstreams\/manage$/,
+    status: 409,
+    label: 'W4 S7_05 Canvas concurrent save 409',
+  });
+  await cdp.eval(
+    `Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Overwrite').click()`
+  );
+  await waitFor(
+    () =>
+      cdp.eval(
+        `!document.querySelector('[role="alert"]') && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Saved to OpLog'))`
+      ),
+    6000,
+    'W4 S7_05: Canvas Overwrite saved cleanly with latest revision'
+  );
+  const postCanvasWs = await fetch(`${baseUrl}/api/v1/workstreams/w4-canvas-ws`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then((r) => r.json());
+  if (postCanvasWs.workstream?.goal !== 'Concurrent remote workstream update') {
+    throw new Error(
+      `W4 S7_05 regression: Overwrite clobbered remote goal: ${postCanvasWs.workstream?.goal}`
+    );
+  }
+  const savedCards = postCanvasWs.workstream?.canvas_layout?.cards || [];
+  const remoteCard = savedCards.find((c) => c.title === 'Remote R2 Card');
+  const noteCard = savedCards.find((c) => c.kind === 'note' && c.title === 'Synthesis Note');
+  if (!remoteCard?.id || !noteCard?.id || remoteCard.id === noteCard.id) {
+    throw new Error(
+      `W4 S7_05 regression: Canvas Overwrite missing distinct persisted card IDs (${JSON.stringify(savedCards)})`
+    );
+  }
+  const remoteCardId = remoteCard.id;
+  const noteCardId = noteCard.id;
+
+  // Wave U Real-Pointer CDP Canvas Interaction Check (numeric pan delta, same-card header drag + dirty flag, real-pointer overlapping-card SVG edge delete + reload persistence)
+  const canvasGeom = await cdp.eval(`(() => {
+    const bg = document.querySelector('.canvas-dot-grid');
+    const stage = bg?.firstElementChild;
+    const headers = Array.from(document.querySelectorAll('.canvas-dot-grid .cursor-move'));
+    const header = headers[0];
+    if (!bg || !stage || !header) return null;
+    window.__smokeDragCard = header.parentElement;
+    const bgRect = bg.getBoundingClientRect();
+    const emptyX = Math.round(bgRect.right - 40);
+    const emptyY = Math.round(bgRect.bottom - 60);
+    const hitBg = document.elementFromPoint(emptyX, emptyY);
+    const m = /translate\\(([\\-0-9.]+)px,\\s*([\\-0-9.]+)px\\)/.exec(stage.style.transform || '');
+    return {
+      emptyX,
+      emptyY,
+      bgHitMatchesContainer: hitBg === bg,
+      beforePanX: m ? Number(m[1]) : 0,
+      beforePanY: m ? Number(m[2]) : 0,
+      beforeTransform: stage.style.transform,
+      cardCount: headers.length,
+    };
+  })()`);
+  if (!canvasGeom || !canvasGeom.bgHitMatchesContainer || canvasGeom.cardCount < 2) {
+    throw new Error(
+      `Wave U Canvas hit-test regression: empty canvas background must not be intercepted by transformed stage (${JSON.stringify(canvasGeom)})`
+    );
+  }
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: canvasGeom.emptyX,
+    y: canvasGeom.emptyY,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: canvasGeom.emptyX - 45,
+    y: canvasGeom.emptyY - 25,
+    button: 'left',
+    buttons: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: canvasGeom.emptyX - 45,
+    y: canvasGeom.emptyY - 25,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(`(() => {
+        const tf = document.querySelector('.canvas-dot-grid')?.firstElementChild?.style.transform || '';
+        const m = /translate\\(([\\-0-9.]+)px,\\s*([\\-0-9.]+)px\\)/.exec(tf);
+        if (!m) return false;
+        const dx = Number(m[1]) - (${canvasGeom.beforePanX});
+        const dy = Number(m[2]) - (${canvasGeom.beforePanY});
+        return dx <= -20 && dy <= -10;
+      })()`),
+    4000,
+    'Wave U Canvas real-pointer pan shifted viewport transform by expected delta'
+  );
+  // Real-pointer card header drag moves the SAME connected card element and marks canvas dirty
+  const hdrPos = await cdp.eval(`(() => {
+    const card = window.__smokeDragCard;
+    const header = card?.querySelector('.cursor-move');
+    if (!card || !card.isConnected || !header) return null;
+    const r = header.getBoundingClientRect();
+    return {
+      x: Math.round(r.left + Math.min(40, r.width / 2)),
+      y: Math.round(r.top + r.height / 2),
+      beforeLeft: parseFloat(card.style.left || '0'),
+      beforeTop: parseFloat(card.style.top || '0'),
+    };
+  })()`);
+  if (!hdrPos) {
+    throw new Error('Wave U Canvas drag regression: tracked card element missing before drag');
+  }
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: hdrPos.x,
+    y: hdrPos.y,
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: hdrPos.x + 36,
+    y: hdrPos.y + 18,
+    button: 'left',
+    buttons: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: hdrPos.x + 36,
+    y: hdrPos.y + 18,
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(`(() => {
+        const card = window.__smokeDragCard;
+        if (!card || !card.isConnected) return false;
+        const dx = parseFloat(card.style.left || '0') - (${hdrPos.beforeLeft});
+        const dy = parseFloat(card.style.top || '0') - (${hdrPos.beforeTop});
+        const dirtyBtn = Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Save Canvas*'));
+        return dx >= 15 && dy >= 8 && dirtyBtn;
+      })()`),
+    4000,
+    'Wave U Canvas real-pointer card header drag moved same card by delta and marked Save Canvas*'
+  );
+  // Connect two cards via REAL CDP pointer clicks + elementFromPoint verification,
+  // save & reload FIRST to prove exact directed edge & card persistence, THEN delete via REAL CDP pointer click & verify removal persists
+  const clickButtonRealPointer = async (labelSubstring, desc) => {
+    const geom = await cdp.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find((b) => b.innerText.includes(${JSON.stringify(labelSubstring)}));
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      const x = Math.round(r.left + r.width / 2);
+      const y = Math.round(r.top + r.height / 2);
+      const hit = document.elementFromPoint(x, y);
+      return { x, y, hitMatches: Boolean(hit && btn.contains(hit)), hitTag: hit?.tagName || null };
+    })()`);
+    if (!geom || !geom.hitMatches) {
+      throw new Error(`Wave U Canvas toolbar hit-test regression for ${desc}: (${JSON.stringify(geom)})`);
+    }
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed', x: geom.x, y: geom.y, button: 'left', buttons: 1, clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased', x: geom.x, y: geom.y, button: 'left', buttons: 0, clickCount: 1,
+    });
+  };
+  const probeCardPoint = async (titleValue) =>
+    cdp.eval(`(() => {
+      const cards = Array.from(document.querySelectorAll('.canvas-dot-grid div.pointer-events-auto'));
+      const card = cards.find((c) => Array.from(c.querySelectorAll('input')).some((i) => i.value === ${JSON.stringify(titleValue)}));
+      if (!card) return null;
+      const r = card.getBoundingClientRect();
+      const candidates = [
+        [Math.round(r.left + Math.min(28, r.width / 4)), Math.round(r.top + Math.min(18, r.height / 4))],
+        [Math.round(r.right - Math.min(28, r.width / 4)), Math.round(r.top + Math.min(18, r.height / 4))],
+        [Math.round(r.right - Math.min(28, r.width / 4)), Math.round(r.bottom - Math.min(18, r.height / 4))],
+        [Math.round(r.left + r.width / 2), Math.round(r.bottom - Math.min(18, r.height / 4))],
+      ];
+      for (const [x, y] of candidates) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit && card.contains(hit) && !hit.closest('button,input,textarea,a')) {
+          return { x, y, hitMatchesCard: true, hitTag: hit.tagName };
+        }
+      }
+      for (const [x, y] of candidates) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit && card.contains(hit) && !hit.closest('button,a')) {
+          return { x, y, hitMatchesCard: true, hitTag: hit.tagName };
+        }
+      }
+      const [fx, fy] = candidates[0];
+      const hit = document.elementFromPoint(fx, fy);
+      return { x: fx, y: fy, hitMatchesCard: false, hitTag: hit?.tagName || null };
+    })()`);
+
+  await clickButtonRealPointer('Connect Cards', 'Connect Cards toggle');
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Connect: pick source'))`
+      ),
+    4000,
+    'Wave U Canvas entered Connect Mode'
+  );
+  const srcGeom = await probeCardPoint('Remote R2 Card');
+  if (!srcGeom || !srcGeom.hitMatchesCard) {
+    throw new Error(
+      `Wave U Canvas Connect Mode source hit-test regression: source card obscured (${JSON.stringify(srcGeom)})`
+    );
+  }
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: srcGeom.x, y: srcGeom.y, button: 'left', buttons: 1, clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: srcGeom.x, y: srcGeom.y, button: 'left', buttons: 0, clickCount: 1,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Click target card'))`
+      ),
+    4000,
+    'Wave U Canvas picked source card via real pointer in Connect Mode'
+  );
+  // Recompute target hit-test AFTER source selection raises source card to z-10
+  const dstGeom = await probeCardPoint('Synthesis Note');
+  if (!dstGeom || !dstGeom.hitMatchesCard) {
+    throw new Error(
+      `Wave U Canvas Connect Mode target hit-test regression after source z-10 elevation (${JSON.stringify(dstGeom)})`
+    );
+  }
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: dstGeom.x, y: dstGeom.y, button: 'left', buttons: 1, clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: dstGeom.x, y: dstGeom.y, button: 'left', buttons: 0, clickCount: 1,
+  });
+  const expectedEdgeSelector = `[aria-label="Remove link from Remote R2 Card to Synthesis Note"]`;
+  await waitFor(
+    () => cdp.eval(`Boolean(document.querySelector(${JSON.stringify(expectedEdgeSelector)}))`),
+    4000,
+    'Wave U Canvas Connect Mode created exact directed SVG edge control via real pointer'
+  );
+  const preSaveEdgeMeta = await cdp.eval(`(() => {
+    const all = Array.from(document.querySelectorAll('[data-edge-id]'));
+    const ctrl = document.querySelector(${JSON.stringify(expectedEdgeSelector)});
+    return { total: all.length, edgeId: ctrl?.getAttribute('data-edge-id') || null };
+  })()`);
+  if (!preSaveEdgeMeta || preSaveEdgeMeta.total !== 1 || !preSaveEdgeMeta.edgeId) {
+    throw new Error(
+      `Wave U Canvas pre-save edge identity regression: expected exactly 1 edge control with data-edge-id (${JSON.stringify(preSaveEdgeMeta)})`
+    );
+  }
+  const preSaveEdgeId = preSaveEdgeMeta.edgeId;
+  const exactEdgeSelector = `[data-edge-id="${preSaveEdgeId}"]${expectedEdgeSelector}`;
+  await clickButtonRealPointer('Save Canvas*', 'Save Canvas* after edge connect');
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Saved to OpLog'))`
+      ),
+    6000,
+    'Wave U Canvas saved connected edge to OpLog'
+  );
+  await cdp.eval(`window.__smokePreReload = true`);
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=default&tab=workstreams&ws=w4-canvas-ws&wsMode=canvas`,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `!window.__smokePreReload && Array.from(document.querySelectorAll('input')).some((i) => i.value === 'Remote R2 Card') && Array.from(document.querySelectorAll('input')).some((i) => i.value === 'Synthesis Note') && Boolean(document.querySelector(${JSON.stringify(exactEdgeSelector)}))`
+      ),
+    6000,
+    'Wave U Canvas exact directed edge and both cards persisted across reload'
+  );
+  const postConnectWs = await fetch(`${baseUrl}/api/v1/workstreams/w4-canvas-ws`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then((r) => r.json());
+  const postConnectCards = postConnectWs.workstream?.canvas_layout?.cards;
+  const postConnectEdges = postConnectWs.workstream?.canvas_layout?.edges;
+  if (
+    !Array.isArray(postConnectCards) ||
+    !Array.isArray(postConnectEdges) ||
+    !postConnectCards.some((c) => c.id === remoteCardId) ||
+    !postConnectCards.some((c) => c.id === noteCardId) ||
+    postConnectEdges.length !== 1 ||
+    postConnectEdges[0].id !== preSaveEdgeId ||
+    postConnectEdges[0].from !== remoteCardId ||
+    postConnectEdges[0].to !== noteCardId
+  ) {
+    throw new Error(
+      `Wave U Canvas persisted edge identity regression: expected single edge (${preSaveEdgeId}: ${remoteCardId} -> ${noteCardId}) and preserved card IDs, got cards=${JSON.stringify(postConnectCards)} edges=${JSON.stringify(postConnectEdges)}`
+    );
+  }
+  const edgeBtnGeom = await cdp.eval(`(() => {
+    const ctrl = document.querySelector(${JSON.stringify(exactEdgeSelector)});
+    if (!ctrl) return null;
+    const r = ctrl.getBoundingClientRect();
+    const cx = Math.round(r.left + r.width / 2);
+    const cy = Math.round(r.top + r.height / 2);
+    const hit = document.elementFromPoint(cx, cy);
+    return {
+      cx,
+      cy,
+      width: r.width,
+      height: r.height,
+      hitMatchesControl: Boolean(hit && ctrl.contains(hit)),
+      hitTag: hit?.tagName || null,
+    };
+  })()`);
+  if (!edgeBtnGeom || !edgeBtnGeom.hitMatchesControl) {
+    throw new Error(
+      `Wave U Canvas edge hit-test regression: edge delete control obscured from real pointer (${JSON.stringify(edgeBtnGeom)})`
+    );
+  }
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: edgeBtnGeom.cx, y: edgeBtnGeom.cy, button: 'left', buttons: 1, clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: edgeBtnGeom.cx, y: edgeBtnGeom.cy, button: 'left', buttons: 0, clickCount: 1,
+  });
+  await waitFor(
+    () => cdp.eval(`!document.querySelector(${JSON.stringify(exactEdgeSelector)}) && !document.querySelector(${JSON.stringify(expectedEdgeSelector)}) && document.querySelectorAll('[data-edge-id]').length === 0`),
+    4000,
+    'Wave U Canvas real-pointer click on SVG edge control removed exact directed connection cleanly'
+  );
+  await clickButtonRealPointer('Save Canvas*', 'Save Canvas* after edge removal');
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Saved to OpLog'))`
+      ),
+    6000,
+    'Wave U Canvas saved edge removal to OpLog'
+  );
+  await cdp.eval(`window.__smokePreReload = true`);
+  await cdp.send('Page.navigate', {
+    url: `${baseUrl}/?space=default&tab=workstreams&ws=w4-canvas-ws&wsMode=canvas`,
+  });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `!window.__smokePreReload && Array.from(document.querySelectorAll('input')).some((i) => i.value === 'Remote R2 Card') && Array.from(document.querySelectorAll('input')).some((i) => i.value === 'Synthesis Note') && !document.querySelector(${JSON.stringify(exactEdgeSelector)}) && !document.querySelector(${JSON.stringify(expectedEdgeSelector)}) && document.querySelectorAll('[data-edge-id]').length === 0`
+      ),
+    6000,
+    'Wave U Canvas edge removal persisted across reload while preserving both cards'
+  );
+  const postDeleteWs = await fetch(`${baseUrl}/api/v1/workstreams/w4-canvas-ws`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then((r) => r.json());
+  const postDeleteCards = postDeleteWs.workstream?.canvas_layout?.cards;
+  const postDeleteEdges = postDeleteWs.workstream?.canvas_layout?.edges;
+  if (
+    !Array.isArray(postDeleteCards) ||
+    !Array.isArray(postDeleteEdges) ||
+    !postDeleteCards.some((c) => c.id === remoteCardId) ||
+    !postDeleteCards.some((c) => c.id === noteCardId) ||
+    postDeleteEdges.length !== 0
+  ) {
+    throw new Error(
+      `Wave U Canvas persisted edge removal regression: expected 0 edges and preserved card IDs (${remoteCardId}, ${noteCardId}), got cards=${JSON.stringify(postDeleteCards)} edges=${JSON.stringify(postDeleteEdges)}`
+    );
+  }
+
+  // Agent-First Learning Inbox (/chaosfold-dream guidance, no Promote/Curated buttons, Archive persistence, and lazy truthful sub-tab badges)
+  // Seed 2 real Behavior Evals so Inbox badge MUST display exact "Behavior Evals (2)" before opening Evals tab
+  await apiPost('/api/v1/evals/manage', {
+    action: 'record',
+    case_id: 'SMOKE-EVAL-01',
+    question: 'Verify exact Inbox Behavior Evals badge count (1)',
+    answer: 'Badge must match real seeded eval count.',
+  });
+  await apiPost('/api/v1/evals/manage', {
+    action: 'record',
+    case_id: 'SMOKE-EVAL-02',
+    question: 'Verify exact Inbox Behavior Evals badge count (2)',
+    answer: 'Never render hardcoded 750 or stale 0.',
+  });
+  await apiPost('/api/v1/learnings', {
+    summary: 'Smoke Agent-First Learning',
+    details: 'Triaged via Archive in Agent-First Inbox.',
+    suggested_targets: ['chaosfold.architecture'],
+    learning_type: 'insight',
+  });
+  await cdp.send('Page.navigate', { url: `${baseUrl}/?space=default&tab=inbox` });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.body.innerText.includes('Smoke Agent-First Learning') && document.body.innerText.includes('Behavior Evals (2)')`
+      ),
+    8000,
+    'Learning inbox loaded smoke learning and exact Behavior Evals (2) badge before clicking Evals tab'
+  );
+  const inboxCheck = await cdp.eval(`(() => {
+    const txt = document.body.innerText || '';
+    const subBtns = Array.from(document.querySelectorAll('button')).map((b) => b.innerText.trim());
+    const cardBtns = Array.from(document.querySelectorAll('.rounded-2xl'))
+      .filter((c) => c.innerText.includes('Smoke Agent-First Learning'))
+      .flatMap((c) => Array.from(c.querySelectorAll('button')).map((b) => b.innerText.trim()));
+    return {
+      hasFake750: txt.includes('Behavior Evals (750)'),
+      hasPromoteBtn: subBtns.some((t) => t.includes('Promote to Memory')),
+      hasCuratedBtn: cardBtns.some((t) => /Curated/i.test(t)),
+      hasOpenEndedHostCopy: txt.includes('Claude Code, Codex, Cursor, Antigravity, or any connected agent'),
+      hasDreamBanner: txt.includes('Consolidate inbox learnings with your coding agent') && subBtns.some((t) => t.includes('Copy /chaosfold-dream')),
+      hasCopyForAgent: cardBtns.some((t) => t === 'Copy for Agent'),
+      reflectionsExact: subBtns.includes('Reflections'),
+      archiveExact: subBtns.includes('Cold Archive'),
+      tracesExact: subBtns.includes('Recall Traces'),
+      hasDishonestZero: subBtns.some((t) => /^(Reflections|Cold Archive|Recall Traces) \\(0\\)$/.test(t)),
+    };
+  })()`);
+  if (
+    inboxCheck.hasFake750 ||
+    inboxCheck.hasPromoteBtn ||
+    inboxCheck.hasCuratedBtn ||
+    !inboxCheck.hasOpenEndedHostCopy ||
+    !inboxCheck.hasDreamBanner ||
+    !inboxCheck.hasCopyForAgent ||
+    !inboxCheck.reflectionsExact ||
+    !inboxCheck.archiveExact ||
+    !inboxCheck.tracesExact ||
+    inboxCheck.hasDishonestZero
+  ) {
+    throw new Error(`Inbox Agent-First & lazy badge invariant failed: ${JSON.stringify(inboxCheck)}`);
+  }
+  await cdp.eval(`(() => {
+    const cards = Array.from(document.querySelectorAll('.rounded-2xl'));
+    const card = cards.find((c) => c.innerText.includes('Smoke Agent-First Learning'));
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => (b.getAttribute('aria-label') || '').startsWith('Archive '));
+    btn.click();
+  })()`);
+  await waitFor(
+    async () => {
+      const archivedList = await fetch(`${baseUrl}/api/v1/learnings?status=archived&limit=20`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }).then((r) => r.json());
+      return (archivedList.learnings || []).some(
+        (l) => l.summary === 'Smoke Agent-First Learning' && l.status === 'archived'
+      );
+    },
+    8000,
+    'Archive triage mutation persists in backend API'
+  );
+  // Opening Reflections tab loads proposals and reveals truthful numeric badge
+  await cdp.eval(`Array.from(document.querySelectorAll('button')).find((b) => b.innerText.trim() === 'Reflections').click()`);
+  await waitFor(
+    () =>
+      cdp.eval(
+        `Array.from(document.querySelectorAll('button')).some((b) => /^Reflections \\(\\d+\\+?\\)$/.test(b.innerText.trim()))`
+      ),
+    8000,
+    'Visiting Reflections tab reveals truthful loaded badge count'
+  );
+
+  // Agent-First Workstreams sidebar omits manual '+ New' button and 0-todo card hides empty filters, while backend still refuses duplicate slug with 409 Conflict
+  await cdp.send('Page.navigate', { url: `${baseUrl}/?space=default&tab=workstreams&ws=w4-canvas-ws` });
+  await waitFor(
+    () =>
+      cdp.eval(
+        `document.body.innerText.includes('WORKSTREAMS (') && !Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'New') && !document.querySelector('input[aria-label="Filter workstream todos"]') && document.body.innerText.includes('No todos linked yet — connected agents capture milestones and blockers automatically')`
+      ),
+    8000,
+    'W4 S7_02: Workstreams sidebar omits + New and 0-todo workstream hides empty todo filters'
+  );
+  const dupWsRes = await fetch(`${baseUrl}/api/v1/workstreams/manage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      action: 'create',
+      slug: 'w4-canvas-ws',
+      title: 'Duplicate Attempt',
+      goal: 'Should not clobber',
+      expected_revision: '',
+    }),
+  });
+  const dupWsBody = await dupWsRes.json().catch(() => ({}));
+  if (dupWsRes.status !== 409 || dupWsBody.error !== 'revision_conflict') {
+    throw new Error(
+      `W4 S7_02: duplicate workstream create expected 409 revision_conflict, got ${dupWsRes.status} ${JSON.stringify(dupWsBody)}`
+    );
+  }
+  const postDupWs = await fetch(`${baseUrl}/api/v1/workstreams/w4-canvas-ws`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then((r) => r.json());
+  if (postDupWs.workstream?.goal !== 'Concurrent remote workstream update') {
+    throw new Error(
+      `W4 S7_02 regression: Duplicate workstream create altered existing goal: ${postDupWs.workstream?.goal}`
+    );
+  }
+
+  // Wave U Interactive Closure Sweep: Real 2-Scope Isolation (project:demo-lab vs project:team-alpha) across Views, Assets, AND Skills
+  const scopeAlpha = 'project:demo-lab';
+  const scopeBeta = 'project:team-alpha';
+  for (const [key, title, scope] of [
+    ['demo-lab.scope-anchor', 'Demo Lab Scope Anchor', scopeAlpha],
+    ['team-alpha.scope-anchor', 'Team Alpha Scope Anchor', scopeBeta],
+  ]) {
+    const r = await fetch(`${baseUrl}/api/v1/memories/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'X-Kernel-Scope': scope,
+      },
+      body: JSON.stringify({
+        title,
+        description: `Anchor memory for ${scope} scope isolation sweep`,
+        body: `Anchor for ${scope}`,
+        layer: 'abstract',
+        is_init: true,
+        scope_id: scope,
+      }),
+    });
+    if (!r.ok) {
+      throw new Error(`Failed seeding scope anchor memory ${key}: ${r.status} ${await r.text()}`);
+    }
+  }
+  const alphaCsvPath = path.join(tmpData, 'scope-alpha.csv');
+  const betaCsvPath = path.join(tmpData, 'scope-beta.csv');
+  fs.writeFileSync(alphaCsvPath, 'svc,p99_ms\nALPHA_GW,12.5\n');
+  fs.writeFileSync(betaCsvPath, 'svc,p99_ms\nBETA_GW,24.5\n');
+  await apiPost(
+    '/api/v1/assets/register',
+    {
+      source_url: `file://${alphaCsvPath}`,
+      title: 'Scope Alpha Sentinel Asset',
+      virtual_path: 'ScopeSweep/Alpha',
+      scope_id: scopeAlpha,
+    },
+    { 'X-Kernel-Scope': scopeAlpha }
+  );
+  await apiPost(
+    '/api/v1/assets/register',
+    {
+      source_url: `file://${betaCsvPath}`,
+      title: 'Scope Beta Sentinel Asset',
+      virtual_path: 'ScopeSweep/Beta',
+      scope_id: scopeBeta,
+    },
+    { 'X-Kernel-Scope': scopeBeta }
+  );
+  await apiPost(
+    '/api/v1/data/manage',
+    {
+      action: 'put',
+      target: '@shared/ops/scope_alpha_tbl',
+      format: 'csv',
+      content: 'svc,p99_ms\nALPHA_GW,12.5\n',
+      scope_id: scopeAlpha,
+    },
+    { 'X-Kernel-Scope': scopeAlpha }
+  );
+  await apiPost(
+    '/api/v1/data/manage',
+    {
+      action: 'put',
+      target: '@shared/ops/scope_beta_tbl',
+      format: 'csv',
+      content: 'svc,p99_ms\nBETA_GW,24.5\n',
+      scope_id: scopeBeta,
+    },
+    { 'X-Kernel-Scope': scopeBeta }
+  );
+  await apiPost(
+    '/api/v1/views/manage',
+    {
+      action: 'put',
+      target: '@shared/ops/scope_alpha_view',
+      scope_id: scopeAlpha,
+      content: JSON.stringify({
+        schema_v: 1,
+        title: 'Scope Alpha Sentinel View',
+        inputs: { a: 'data://shared/ops/scope_alpha_tbl' },
+        queries: { main: { sql: 'SELECT svc, p99_ms FROM a' } },
+        blocks: [
+          {
+            id: 'tbl',
+            type: 'data_table',
+            query: 'main',
+            title: 'Alpha Grid',
+            row_key: 'svc',
+            columns: [{ key: 'svc', label: 'Service' }],
+          },
+        ],
+      }),
+    },
+    { 'X-Kernel-Scope': scopeAlpha }
+  );
+  await apiPost(
+    '/api/v1/views/manage',
+    {
+      action: 'put',
+      target: '@shared/ops/scope_beta_view',
+      scope_id: scopeBeta,
+      content: JSON.stringify({
+        schema_v: 1,
+        title: 'Scope Beta Sentinel View',
+        inputs: { b: 'data://shared/ops/scope_beta_tbl' },
+        queries: { main: { sql: 'SELECT svc, p99_ms FROM b' } },
+        blocks: [
+          {
+            id: 'tbl',
+            type: 'data_table',
+            query: 'main',
+            title: 'Beta Grid',
+            row_key: 'svc',
+            columns: [{ key: 'svc', label: 'Service' }],
+          },
+        ],
+      }),
+    },
+    { 'X-Kernel-Scope': scopeBeta }
+  );
+  const alphaSkillDir = path.join(tmpData, 'scope-alpha-skill');
+  const betaSkillDir = path.join(tmpData, 'scope-beta-skill');
+  fs.mkdirSync(alphaSkillDir, { recursive: true });
+  fs.mkdirSync(betaSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(alphaSkillDir, 'SKILL.md'),
+    '---\nname: scope-alpha-skill\ndescription: Scope Alpha Skill Sentinel\n---\n\n# Scope Alpha Sentinel Skill\n'
+  );
+  fs.writeFileSync(
+    path.join(betaSkillDir, 'SKILL.md'),
+    '---\nname: scope-beta-skill\ndescription: Scope Beta Skill Sentinel\n---\n\n# Scope Beta Sentinel Skill\n'
+  );
+  await apiPost(
+    '/api/v1/skills/manage',
+    {
+      action: 'save',
+      path: alphaSkillDir,
+      title: 'Scope Alpha Sentinel Skill',
+      scope: scopeAlpha,
+    },
+    { 'X-Kernel-Scope': scopeAlpha }
+  );
+  await apiPost(
+    '/api/v1/skills/manage',
+    {
+      action: 'save',
+      path: betaSkillDir,
+      title: 'Scope Beta Sentinel Skill',
+      scope: scopeBeta,
+    },
+    { 'X-Kernel-Scope': scopeBeta }
+  );
+
+  const selectTopScope = async (targetScope) => {
+    await cdp.eval(`(() => {
+      const sel = document.querySelector('select[aria-label="Active scope"]');
+      if (!sel) throw new Error('Active scope selector missing');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+      setter.call(sel, ${JSON.stringify(targetScope)});
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor(
+      () =>
+        cdp.eval(
+          `document.querySelector('select[aria-label="Active scope"]')?.value === ${JSON.stringify(targetScope)}`
+        ),
+      4000,
+      `Wave U Scope Sweep: switched Active scope to ${targetScope}`
+    );
+  };
+
+  const scopeSweepTabs = [
+    { tab: 'views', alphaText: 'Scope Alpha Sentinel View', betaText: 'Scope Beta Sentinel View' },
+    { tab: 'assets', alphaText: 'Scope Alpha Sentinel Asset', betaText: 'Scope Beta Sentinel Asset' },
+    { tab: 'skills', alphaText: 'Scope Alpha Sentinel Skill', betaText: 'Scope Beta Sentinel Skill' },
+  ];
+  for (const spec of scopeSweepTabs) {
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?space=default&tab=${spec.tab}` });
+    await waitFor(
+      () =>
+        cdp.eval(`(() => {
+          const sel = document.querySelector('select[aria-label="Active scope"]');
+          if (!sel) return false;
+          const vals = Array.from(sel.options).map((o) => o.value);
+          return vals.includes(${JSON.stringify(scopeAlpha)}) && vals.includes(${JSON.stringify(scopeBeta)});
+        })()`),
+      8000,
+      `Wave U Scope Sweep (${spec.tab}): both ${scopeAlpha} and ${scopeBeta} present in Active scope selector`
+    );
+    // SEAM_02: Under default "All scopes", project-scoped views/assets/skills MUST all be visible!
+    await selectTopScope('all');
+    await waitFor(
+      () =>
+        cdp.eval(
+          `document.body.innerText.includes(${JSON.stringify(spec.alphaText)}) && document.body.innerText.includes(${JSON.stringify(spec.betaText)})`
+        ),
+      8000,
+      `SEAM_02 (${spec.tab}): default All Scopes shows both ${spec.alphaText} and ${spec.betaText}`
+    );
+    await selectTopScope(scopeAlpha);
+    await waitFor(
+      () =>
+        cdp.eval(
+          `document.body.innerText.includes(${JSON.stringify(spec.alphaText)}) && !document.body.innerText.includes(${JSON.stringify(spec.betaText)})`
+        ),
+      8000,
+      `Wave U Scope Sweep (${spec.tab}): ${scopeAlpha} shows Alpha sentinel and excludes Beta sentinel`
+    );
+    await selectTopScope(scopeBeta);
+    await waitFor(
+      () =>
+        cdp.eval(
+          `document.body.innerText.includes(${JSON.stringify(spec.betaText)}) && !document.body.innerText.includes(${JSON.stringify(spec.alphaText)})`
+        ),
+      8000,
+      `Wave U Scope Sweep (${spec.tab}): ${scopeBeta} shows Beta sentinel and excludes Alpha sentinel`
+    );
+    await selectTopScope(scopeAlpha);
+    await waitFor(
+      () =>
+        cdp.eval(
+          `document.body.innerText.includes(${JSON.stringify(spec.alphaText)}) && !document.body.innerText.includes(${JSON.stringify(spec.betaText)})`
+        ),
+      8000,
+      `Wave U Scope Sweep (${spec.tab}): returning to ${scopeAlpha} restores Alpha and clears Beta`
+    );
+  }
+  await selectTopScope('all');
+
+  // End-of-suite CDP verification covering ALL concurrency/409/SSE regressions above
+  assertCdpClean(cdp.events, expectedHttpErrors, 'full-suite');
+
+  console.log('REAL-BROWSER SMOKE TEST PASSED (0 unexpected console/HTTP errors across full suite, 0 garbled DOM, Parquet table + Full Constellation + Canvas + Multi-Space Isolation + Concurrent Edit 409 [Workstream/Todo/Memory/Daily] + In-Flight SSE Race + Delayed POST Switch + Editor Generation + Stale-Switch Gate + Live todo_deleted & Asset SSE verified).');
 } finally {
   if (cdp) cdp.close();
   if (chromeProc) chromeProc.kill('SIGKILL');

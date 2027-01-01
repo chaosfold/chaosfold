@@ -429,6 +429,39 @@ pub(crate) async fn run_skill_materialize_checks(
         "---\nname: Scoped Skill v2.5\ndescription: Refreshed description v2.5\n---\n# Scoped Skill v2.5\n",
     )
     .unwrap();
+    // S4_01 regression: stale v1 cache baseline MUST NOT overwrite v2 persisted skill via `asset refresh`!
+    let (st_stale_ref, stale_ref_v) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "refresh", "uri": &sc_uri })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_stale_ref,
+        StatusCode::CONFLICT,
+        "stale cache must be rejected with 409 Conflict: {stale_ref_v}"
+    );
+
+    // Re-materialize the persisted v2 bundle (clearing the stale dirty cache dir) to bring the
+    // local cache baseline up to date, then edit locally and verify `asset refresh` succeeds while
+    // preserving `portable_rel_path`.
+    std::fs::remove_dir_all(&sc_cache_dir).unwrap();
+    let (st_remat, remat_v) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": &sc_uri, "scope": "all" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_remat, StatusCode::OK, "remat={remat_v}");
+    std::fs::write(
+        sc_cache_dir.join("SKILL.md"),
+        "---\nname: Scoped Skill v2.5\ndescription: Refreshed description v2.5\n---\n# Scoped Skill v2.5\n",
+    )
+    .unwrap();
     let (st_ref_rel, ref_rel_v) = call_json(
         &app,
         Method::POST,
@@ -437,7 +470,7 @@ pub(crate) async fn run_skill_materialize_checks(
         &[],
     )
     .await;
-    assert_eq!(st_ref_rel, StatusCode::OK);
+    assert_eq!(st_ref_rel, StatusCode::OK, "ref_rel_v={ref_rel_v}");
     assert_eq!(
         ref_rel_v["asset"]["description"],
         "Refreshed description v2.5"
@@ -446,6 +479,52 @@ pub(crate) async fn run_skill_materialize_checks(
         ref_rel_v["asset"]["schema"]["portable_rel_path"],
         "./skills/scoped-skill"
     );
+
+    // S4_01 regression: disabled skill MUST NOT be resurrected by `asset refresh`!
+    let (st_dis, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "disable", "target": &sc_uri, "reason": "paused", "scope": "all" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_dis, StatusCode::OK);
+    let (st_dis_ref, dis_ref_v) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "refresh", "uri": &sc_uri })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_dis_ref,
+        StatusCode::CONFLICT,
+        "disabled skill refresh must fail with 409: {dis_ref_v}"
+    );
+    assert_eq!(
+        state.store.get_asset(&sc_uri).unwrap().unwrap().verification_status,
+        "disabled"
+    );
+    let (st_en, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "enable", "target": &sc_uri, "scope": "all" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_en, StatusCode::OK);
+    let (st_remat_en, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({ "action": "use", "target": &sc_uri, "scope": "all" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_remat_en, StatusCode::OK);
 
     std::fs::write(
         sc_cache_dir.join("SKILL.md"),
@@ -464,7 +543,7 @@ pub(crate) async fn run_skill_materialize_checks(
         &[],
     )
     .await;
-    assert_eq!(st_rereg, StatusCode::OK);
+    assert_eq!(st_rereg, StatusCode::OK, "rereg_v={rereg_v}");
     assert_eq!(rereg_v["uri"], sc_uri);
     assert_eq!(
         rereg_v["schema"]["portable_rel_path"],
@@ -533,4 +612,139 @@ pub(crate) async fn run_skill_materialize_checks(
     )
     .await;
     assert_eq!(sc_mat_after["cache_hit"], true);
+}
+
+#[tokio::test]
+async fn w2_r1_asset_refresh_skips_control_plane_probe_without_cache_dir() {
+    use kernel_daemon::router::build_router;
+    use kernel_store::Store;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+    let app = build_router(state.clone(), false);
+
+    let src = dir.path().join("cp-skill-src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("SKILL.md"),
+        "---\nname: cp-probe-guard\ndescription: Control plane skill\n---\n# CP Skill\n",
+    )
+    .unwrap();
+    let (st_save, save_v) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": src.display().to_string(),
+            "slug": "cp-probe-guard"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_save, StatusCode::OK, "save_v={save_v}");
+    let uri = save_v["uri"].as_str().unwrap().to_string();
+
+    // Remove any cached copy so refresh hits the non-cache branch on a control_plane skill whose
+    // `source_url` is portable `./skills/cp-probe-guard` (NOT a path in daemon CWD!).
+    let cache_dir = state.store.cache_dir().join("skills/cp-probe-guard");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let (st_ref, ref_v) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "refresh", "uri": &uri })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_ref,
+        StatusCode::OK,
+        "control_plane skill refresh must NOT probe ./skills/<slug> in daemon CWD: {ref_v}"
+    );
+    assert_eq!(ref_v["refreshed"], false);
+
+    // Registering an external skill via `file://.../SKILL.md` with `inline_bundle: true`
+    // persists the expanded bundle directory as `source_url`, so a subsequent refresh (with no
+    // materialized cache) keeps companion scripts instead of collapsing to a single-file bundle!
+    let ext_skill_dir = dir.path().join("ext-multi-skill");
+    std::fs::create_dir_all(ext_skill_dir.join("scripts")).unwrap();
+    std::fs::write(
+        ext_skill_dir.join("SKILL.md"),
+        "---\nname: ext-multi-skill\ndescription: Multi-file skill\n---\n# Multi Skill\n",
+    )
+    .unwrap();
+    std::fs::write(ext_skill_dir.join("scripts/helper.sh"), "echo ok\n").unwrap();
+    let (st_reg_ext, reg_ext) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({
+            "action": "register",
+            "source_url": format!("file://{}", ext_skill_dir.join("SKILL.md").display()),
+            "inline_bundle": true
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg_ext, StatusCode::OK, "reg_ext={reg_ext}");
+    assert_eq!(reg_ext["object_count"], 2);
+    let ext_uri = reg_ext["uri"].as_str().unwrap().to_string();
+
+    let (st_ref_ext, ref_ext) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "refresh", "uri": &ext_uri })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ref_ext, StatusCode::OK, "ref_ext={ref_ext}");
+    assert_eq!(ref_ext["refreshed"], true);
+    assert_eq!(
+        ref_ext["asset"]["object_count"], 2,
+        "refresh must preserve companion script files"
+    );
+
+    // Directory path containing `#` (`skills/C#`) MUST NOT be corrupted by raw `file://`
+    // interpolation into resolving a sibling `C` directory on refresh!
+    let sibling_c = dir.path().join("C");
+    let hash_dir = dir.path().join("C#");
+    std::fs::create_dir_all(&sibling_c).unwrap();
+    std::fs::create_dir_all(&hash_dir).unwrap();
+    std::fs::write(sibling_c.join("SKILL.md"), "# Wrong Sibling C\n").unwrap();
+    std::fs::write(hash_dir.join("SKILL.md"), "# Right C-Sharp Skill\n").unwrap();
+    let (st_reg_hash, reg_hash) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({
+            "action": "register",
+            "source_url": hash_dir.display().to_string(),
+            "uri": "skill://workspace/csharp-skill",
+            "inline_bundle": true
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_reg_hash, StatusCode::OK, "reg_hash={reg_hash}");
+    let (st_ref_hash, ref_hash) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/assets/manage",
+        Some(json!({ "action": "refresh", "uri": "skill://workspace/csharp-skill" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_ref_hash, StatusCode::OK, "ref_hash={ref_hash}");
+    let content_md = ref_hash["asset"]["schema"]["files"]["SKILL.md"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        content_md.contains("Right C-Sharp Skill"),
+        "refresh of directory containing `#` must keep exact directory, got: {content_md}"
+    );
 }

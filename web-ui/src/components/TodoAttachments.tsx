@@ -16,7 +16,9 @@ interface TodoImageUploadButtonProps {
   onUploaded: (added: TodoAttachment[]) => void;
   onError: (msg: string | null) => void;
   captureIsCancelled?: () => () => boolean;
+  beginUpload?: () => () => void;
   compact?: boolean;
+  disabled?: boolean;
   inputAriaLabel?: string;
 }
 
@@ -24,27 +26,34 @@ export function TodoImageUploadButton({
   onUploaded,
   onError,
   captureIsCancelled,
+  beginUpload,
   compact = false,
+  disabled = false,
   inputAriaLabel = 'Upload todo image',
 }: TodoImageUploadButtonProps) {
-  const [uploading, setUploading] = useState(false);
+  const [activeUploads, setActiveUploads] = useState(0);
+  const activeTokensRef = useRef<Set<symbol>>(new Set());
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      activeTokensRef.current.clear();
     };
   }, []);
 
   const handleChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
-    if (files.length === 0) return;
+    if (disabled || files.length === 0) return;
     const targetSpace = getActiveSpace();
     const isOriginCancelled = captureIsCancelled?.();
     const isCancelled = () => !mountedRef.current || Boolean(isOriginCancelled?.());
-    setUploading(true);
+    const localToken = Symbol('btn-upload');
+    activeTokensRef.current.add(localToken);
+    setActiveUploads(activeTokensRef.current.size);
+    const endParentUpload = beginUpload?.();
     onError(null);
     try {
       const added = await uploadTodoImageFiles(files, {
@@ -59,16 +68,21 @@ export function TodoImageUploadButton({
         onError(err instanceof Error ? err.message : 'Image upload failed');
       }
     } finally {
-      if (mountedRef.current) {
-        setUploading(false);
+      endParentUpload?.();
+      if (activeTokensRef.current.delete(localToken) && mountedRef.current) {
+        setActiveUploads(activeTokensRef.current.size);
       }
     }
   };
 
+  const uploading = activeUploads > 0;
+
+  const isBusy = uploading || disabled;
+
   return (
     <label
       className={`inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-indigo-400 hover:text-[var(--ink-primary)] ${
-        uploading ? 'pointer-events-none opacity-55' : ''
+        isBusy ? 'pointer-events-none opacity-55' : ''
       }`}
       title="Attach screenshot or image (or paste with Cmd/Ctrl+V)"
     >
@@ -78,6 +92,7 @@ export function TodoImageUploadButton({
         type="file"
         accept="image/png,image/jpeg,image/webp,image/gif"
         multiple
+        disabled={disabled}
         aria-label={inputAriaLabel}
         onChange={(e) => void handleChange(e)}
         className="sr-only"
@@ -101,7 +116,11 @@ export function TodoPendingAttachments({
 
   return (
     <div className="space-y-1.5">
-      {error && <p className="text-[11px] text-rose-600 dark:text-rose-400">{error}</p>}
+      {error && (
+        <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">
+          {error}
+        </p>
+      )}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {attachments.map((att) => (
@@ -140,6 +159,19 @@ interface TodoAttachmentGalleryProps {
 export function TodoAttachmentGallery({ attachments }: TodoAttachmentGalleryProps) {
   const [preview, setPreview] = useState<TodoAttachment | null>(null);
 
+  useEffect(() => {
+    if (!preview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setPreview(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [preview]);
+
   if (!attachments || attachments.length === 0) return null;
 
   return (
@@ -165,6 +197,7 @@ export function TodoAttachmentGallery({ attachments }: TodoAttachmentGalleryProp
       {preview && (
         <div
           role="dialog"
+          aria-modal="true"
           aria-label={`Image preview: ${preview.filename}`}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-[2px]"
           onClick={() => setPreview(null)}

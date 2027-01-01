@@ -1,14 +1,19 @@
 use super::citations::{DailyCitationBuffer, SessionCueTracker};
-use super::registry::{SpaceRegistry, SpaceSlot};
+use super::registry::SpaceRegistry;
 use super::sync_runtime::SyncRuntime;
 use crate::data_plane::DataPlaneRuntime;
 use crate::hydrated_cache::HydratedCacheManager;
 use anyhow::Result;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel_core::models::{now_utc_rfc3339, ServerEvent};
+use kernel_core::protocol::{
+    decode_context_header, HEADER_CWD, HEADER_CWD_B64, HEADER_SCOPE, HEADER_SCOPE_B64,
+    MAX_CONTEXT_HEADER_CWD_BYTES, MAX_CONTEXT_HEADER_SCOPE_BYTES,
+};
 use kernel_store::Store;
 use kernel_sync::{CompactReport, SyncReport};
 use rand::RngCore;
@@ -46,6 +51,13 @@ pub struct WsWriteLockGuard<'a> {
 impl kernel_app::workstream::WorkstreamWriteLockGuard for WsWriteLockGuard<'_> {}
 
 impl AppState {
+    pub fn auth_cookie_name(&self) -> String {
+        kernel_core::protocol::auth_cookie_name_for_home(
+            self.registry.global_home(),
+            self.registry.is_demo_mode(),
+        )
+    }
+
     pub async fn lock_ws_write(&self) -> WsWriteLockGuard<'_> {
         WsWriteLockGuard {
             _guard: self.ws_write_lock.lock().await,
@@ -79,9 +91,8 @@ impl AppState {
         demo_mode: bool,
     ) -> Result<Self> {
         let auth_token = load_or_create_auth_token(store.run_dir())?;
-        let default_slot = SpaceSlot::from_store(store);
-        let registry =
-            SpaceRegistry::new(default_slot.clone(), auth_token, http_port, ui_dir, demo_mode);
+        let (registry, default_slot) =
+            SpaceRegistry::new(store, auth_token, http_port, ui_dir, demo_mode);
         Ok(registry.build_app_state(default_slot))
     }
 
@@ -102,11 +113,31 @@ impl AppState {
     }
 
     pub async fn trigger_sync(&self, force: bool) -> Result<SyncReport> {
+        self.trigger_sync_with_options(force, None, None).await
+    }
+
+    pub async fn trigger_sync_with_expected_key(
+        &self,
+        force: bool,
+        expected_key_fingerprint: Option<String>,
+    ) -> Result<SyncReport> {
+        self.trigger_sync_with_options(force, expected_key_fingerprint, None)
+            .await
+    }
+
+    pub async fn trigger_sync_with_options(
+        &self,
+        force: bool,
+        expected_key_fingerprint: Option<String>,
+        expected_sync_target: Option<String>,
+    ) -> Result<SyncReport> {
         let report = self
             .sync
-            .run_sync_with_shutdown(
+            .run_sync_with_options(
                 self.store.clone(),
                 force,
+                expected_key_fingerprint,
+                expected_sync_target,
                 Some(self.registry.subscribe_shutdown()),
             )
             .await?;
@@ -130,13 +161,24 @@ impl AppState {
         local_only: bool,
         prune_now: bool,
     ) -> Result<CompactReport> {
+        self.trigger_compact_with_expected_key(local_only, prune_now, None)
+            .await
+    }
+
+    pub async fn trigger_compact_with_expected_key(
+        &self,
+        local_only: bool,
+        prune_now: bool,
+        expected_key_fingerprint: Option<String>,
+    ) -> Result<CompactReport> {
         let _ = self.citations.flush(&self.store);
         let report = self
             .sync
-            .run_compact_with_shutdown(
+            .run_compact_with_options(
                 self.store.clone(),
                 local_only,
                 prune_now,
+                expected_key_fingerprint,
                 Some(self.registry.subscribe_shutdown()),
             )
             .await?;
@@ -187,22 +229,61 @@ impl FromRequestParts<AppState> for SpaceState {
             .query()
             .and_then(|q| extract_query_param(q, "space"));
         let explicit_sp = header_sp.or(query_sp);
-        let cwd = parts
-            .headers
-            .get(kernel_core::protocol::HEADER_CWD)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let cwd = match decode_cwd_header(&parts.headers) {
+            Ok(v) => v,
+            Err(msg) => {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response());
+            }
+        };
 
         match state
             .registry
-            .resolve(explicit_sp.as_deref(), cwd.as_deref())
+            .resolve_for_http(explicit_sp.as_deref(), cwd.as_deref())
         {
             Ok(resolved) => Ok(SpaceState(resolved)),
-            Err((code, msg)) => Err((code, Json(json!({ "error": msg }))).into_response()),
+            Err(err) => Err(err.into_response()),
         }
     }
+}
+
+pub fn decode_scope_header(headers: &HeaderMap) -> Result<Option<String>, String> {
+    let raw: Vec<&[u8]> = headers
+        .get_all(HEADER_SCOPE)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    let b64: Vec<&[u8]> = headers
+        .get_all(HEADER_SCOPE_B64)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &raw,
+        &b64,
+        MAX_CONTEXT_HEADER_SCOPE_BYTES,
+    )
+}
+
+pub fn decode_cwd_header(headers: &HeaderMap) -> Result<Option<String>, String> {
+    let raw: Vec<&[u8]> = headers
+        .get_all(HEADER_CWD)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    let b64: Vec<&[u8]> = headers
+        .get_all(HEADER_CWD_B64)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    decode_context_header(
+        HEADER_CWD,
+        HEADER_CWD_B64,
+        &raw,
+        &b64,
+        MAX_CONTEXT_HEADER_CWD_BYTES,
+    )
 }
 
 fn load_or_create_auth_token(run_dir: &Path) -> Result<String> {

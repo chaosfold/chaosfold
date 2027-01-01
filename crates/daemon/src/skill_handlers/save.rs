@@ -1,19 +1,19 @@
+use super::commands::SkillSaveCommand;
 use super::{
     bump_version_label, canonical_skill_cli_target, paths_same_location, resolve_bundle_target_dir,
-    SkillManageBody,
 };
 use crate::handlers::{
-    actor_from_headers, commit_with_implicit_cas, err_resp, guard_fields_mut,
-    guard_skill_bundle_mut, mark_persisted_from_headers, resolve_active_scope,
-    revision_conflict_resp,
+    commit_with_implicit_cas, control_plane_err_resp, err_resp, guard_fields_mut,
+    guard_skill_bundle_mut, DaemonRequestContext,
 };
 use crate::state::AppState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel_core::error::CoreError;
 use kernel_core::models::{new_ulid, now_utc_rfc3339, AssetDescriptor, AssetRecord, EdgeKind};
 use kernel_core::ops::OpPayload;
+use kernel_core::protocol::WritePrecondition;
 use kernel_core::skill_bundle::{
     collect_skill_bundle, derive_skill_cache_slug, detach_verified_host_skill_exposure,
     ensure_no_dual_skill_cache_dirs, ensure_skill_cache_writable, find_host_skill_exposures,
@@ -39,8 +39,8 @@ struct SaveBundleContext {
     when_to_use: String,
 }
 
-fn resolve_save_uri(req: &SkillManageBody, slug: &str) -> String {
-    match req.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_save_uri(cmd: &SkillSaveCommand, slug: &str) -> String {
+    match cmd.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) if u.starts_with("skill://") => u.to_string(),
         Some(u) => format!("skill://workspace/{}", derive_skill_cache_slug(u, slug)),
         None => format!("skill://workspace/{}", slug),
@@ -70,26 +70,20 @@ fn ensure_detach_source_safe(
 
 fn resolve_save_bundle_context(
     state: &AppState,
-    req: &SkillManageBody,
+    cmd: &SkillSaveCommand,
 ) -> HandlerResult<SaveBundleContext> {
-    let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(Box::new(err_resp(
-            StatusCode::BAD_REQUEST,
-            "path is required for skill save",
-        )));
-    };
-    let bundle_target = resolve_bundle_target_dir(raw_path);
+    let bundle_target = resolve_bundle_target_dir(&cmd.path);
     let mut bundle = collect_skill_bundle(&bundle_target)
         .map_err(|e| Box::new(err_resp(StatusCode::BAD_REQUEST, e.to_string())))?;
 
-    let raw_slug = req
+    let raw_slug = cmd
         .slug
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| derive_skill_cache_slug(s, &bundle.slug))
         .unwrap_or_else(|| bundle.slug.clone());
-    let uri = resolve_save_uri(req, &raw_slug);
+    let uri = resolve_save_uri(cmd, &raw_slug);
     let slug = derive_skill_cache_slug(&uri, &raw_slug);
 
     let existing = state
@@ -100,19 +94,19 @@ fn resolve_save_bundle_context(
         .as_ref()
         .map(|a| a.id.clone())
         .unwrap_or_else(|| format!("ast_{}", new_ulid()));
-    let mut title = req
+    let mut title = cmd
         .title
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| bundle.title.clone());
-    let mut description = req
+    let mut description = cmd
         .description
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!bundle.description.is_empty()).then(|| bundle.description.clone()))
         .or_else(|| existing.as_ref().map(|a| a.description.clone()))
         .unwrap_or_default();
-    let mut when_to_use = req
+    let mut when_to_use = cmd
         .when_to_use
         .clone()
         .filter(|s| !s.trim().is_empty())
@@ -126,7 +120,7 @@ fn resolve_save_bundle_context(
 
     guard_skill_bundle_mut(state, &mut bundle)?;
     guard_fields_mut(state, &mut [&mut title, &mut description, &mut when_to_use])?;
-    if req.detach_host && is_host_auto_skill_entry(&bundle_target) {
+    if cmd.detach_host && is_host_auto_skill_entry(&bundle_target) {
         ensure_detach_source_safe(&bundle_target, &bundle.files)?;
     }
 
@@ -221,10 +215,10 @@ fn build_skill_asset_upsert_op(
 
 fn prepare_save_ops(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &SkillManageBody,
+    cap: &kernel_app::common::CallerScopeCap,
+    cmd: &SkillSaveCommand,
     ctx: &SaveBundleContext,
-) -> PreparedSaveOps {
+) -> std::result::Result<PreparedSaveOps, Box<Response>> {
     let next_etag = format!("bundle:{}", &ctx.bundle.bundle_blake3[..16]);
     let changed = ctx.existing.as_ref().is_none_or(|a| a.etag != next_etag);
     let version = bump_version_label(
@@ -240,20 +234,19 @@ fn prepare_save_ops(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("./skills/{}", ctx.slug));
     let schema_json = ctx.bundle.to_schema_json(Some(&portable_rel));
-    let raw_target_scope = req
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all")
-        .map(ToString::to_string)
-        .or_else(|| {
-            ctx.existing
-                .as_ref()
-                .map(|a| a.scope_id.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| resolve_active_scope(state, headers));
-    let target_scope = state.store.resolve_canonical_scope(&raw_target_scope);
+    let fallback_scope = ctx
+        .existing
+        .as_ref()
+        .map(|a| a.scope_id.as_str())
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s))
+        .unwrap_or_else(|| cap.active_scope());
+    let target_scope = kernel_app::common::WriteScopeTarget::from_candidate_or_fallback(
+        &state.store,
+        cmd.scope.as_deref(),
+        fallback_scope,
+    )
+    .map_err(|e| Box::new(control_plane_err_resp(e)))?
+    .into_string();
     let src_path = portable_rel;
     let mut ops = vec![build_skill_asset_upsert_op(
         state,
@@ -263,21 +256,21 @@ fn prepare_save_ops(
         schema_json.clone(),
         version.clone(),
     )];
-    for mem_key in &req.link_memory_ids {
+    for mem_key in cmd.link_memory_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         ops.push(OpPayload::EdgeAdd {
-            src_id: mem_key.clone(),
+            src_id: mem_key.to_string(),
             kind: EdgeKind::RoutesSkill,
             dst_id: ctx.uri.clone(),
         });
     }
-    PreparedSaveOps {
+    Ok(PreparedSaveOps {
         is_cache,
         changed,
         version,
         schema_json,
         target_scope,
         ops,
-    }
+    })
 }
 
 struct HostExposureOutcome {
@@ -289,7 +282,7 @@ struct HostExposureOutcome {
 
 fn discover_exposures_for_save(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     ctx: &SaveBundleContext,
 ) -> Vec<PathBuf> {
     let store_dir = state.store.store_dir();
@@ -297,12 +290,7 @@ fn discover_exposures_for_save(
         .map(PathBuf::from)
         .filter(|h| store_dir.starts_with(h))
         .or_else(|| infer_host_user_home(store_dir));
-    let req_cwd = headers
-        .get(kernel_core::protocol::HEADER_CWD)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let req_cwd = req_ctx.raw_cwd().map(PathBuf::from);
     find_host_skill_exposures(
         &ctx.bundle_target,
         &ctx.slug,
@@ -313,12 +301,12 @@ fn discover_exposures_for_save(
 
 fn preflight_detach_cache_if_needed(
     state: &AppState,
-    headers: &HeaderMap,
+    _req_ctx: &DaemonRequestContext,
     ctx: &SaveBundleContext,
     schema_json: &Value,
     detach_host: bool,
 ) -> HandlerResult<()> {
-    if !detach_host || discover_exposures_for_save(state, headers, ctx).is_empty() {
+    if !detach_host {
         return Ok(());
     }
     match ensure_skill_cache_writable(state.store.cache_dir(), &ctx.uri, &ctx.id, schema_json) {
@@ -388,13 +376,13 @@ fn detach_verified_exposures(
 
 fn process_host_exposures(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     ctx: &SaveBundleContext,
     schema_json: &Value,
     detach_host: bool,
 ) -> HostExposureOutcome {
-    let exposures = discover_exposures_for_save(state, headers, ctx);
-    if detach_host && !exposures.is_empty() {
+    let exposures = discover_exposures_for_save(state, req_ctx, ctx);
+    if detach_host {
         return detach_verified_exposures(state, ctx, schema_json, exposures);
     }
     HostExposureOutcome {
@@ -474,75 +462,203 @@ fn preflight_cache_target_ownership(state: &AppState, ctx: &SaveBundleContext) -
     Ok(())
 }
 
-fn commit_save_with_cas(
+struct CommittedSaveReceipt {
+    ctx: SaveBundleContext,
+    prepared: PreparedSaveOps,
+    asset_changed: bool,
+    revision_changed: bool,
+    committed_changed: bool,
+    committed_revision: Option<String>,
+}
+
+fn verify_committed_skill_save(
+    outcome: &kernel_store::CommitOutcome,
+    ctx: &mut SaveBundleContext,
+) -> std::result::Result<(bool, Option<String>), Box<Response>> {
+    let asset_changed = outcome.assets.iter().any(|a| a.changed);
+    if let Some(canonical_id) = outcome.canonical_asset_id(&ctx.id) {
+        ctx.id = canonical_id.to_string();
+    }
+    let committed_asset = outcome.asset_record(&ctx.id);
+    let hash_matches = committed_asset.is_some_and(|a| {
+        kernel_core::skill_bundle::effective_skill_bundle_hash(&a.schema).as_deref()
+            == Some(ctx.bundle.bundle_blake3.as_str())
+    });
+    if !asset_changed || !hash_matches {
+        return Err(Box::new(err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "skill save for '{}' was superseded by a newer revision or tombstone",
+                ctx.uri
+            ),
+        )));
+    }
+    Ok((asset_changed, committed_asset.map(|a| a.revision.clone())))
+}
+
+fn ensure_skill_save_within_caller_scope(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &SkillManageBody,
-) -> std::result::Result<(SaveBundleContext, PreparedSaveOps), Box<Response>> {
-    let mut prep_err: Option<Box<Response>> = None;
-    let mut last_uri = String::new();
-    let res = commit_with_implicit_cas(None, |_| {
-        let mut ctx = match resolve_save_bundle_context(state, req) {
-            Ok(c) => c,
-            Err(resp) => {
-                prep_err = Some(resp);
-                return Ok(None);
-            }
+    cap: &kernel_app::common::CallerScopeCap,
+    ctx: &SaveBundleContext,
+    target_scope: &str,
+    link_memory_ids: &[String],
+) -> std::result::Result<(), Box<Response>> {
+    let ambient_cap = cap
+        .ambient_read_cap(&state.store, true)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    if let Some(ex) = ctx.existing.as_ref() {
+        ambient_cap
+            .ensure_entity_in_scope(&state.store, "skill", &ctx.uri, &ex.scope_id)
+            .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    }
+    ambient_cap
+        .ensure_entity_in_scope(&state.store, "skill", &ctx.uri, target_scope)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    let graph = state.store.graph();
+    for mem_key in link_memory_ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let target = graph
+            .resolve_key(mem_key)
+            .and_then(|k| graph.nodes_by_key.get(k))
+            .map(|n| (n.key.clone(), n.scope_id.clone()));
+        let target = match target {
+            Some(v) => Some(v),
+            None => state
+                .store
+                .get_memory(mem_key)
+                .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?
+                .map(|m| (m.key, m.scope_id)),
         };
-        last_uri = ctx.uri.clone();
-        let expected_revision = ctx
-            .existing
+        if let Some((canon_key, scope_id)) = target {
+            ambient_cap
+                .ensure_entity_in_scope(&state.store, "memory", &canon_key, &scope_id)
+                .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_skill_save_revision_precond(
+    precond: &WritePrecondition,
+    existing: Option<&AssetRecord>,
+) -> std::result::Result<(), Box<Response>> {
+    if let Err(mm) = precond.check_revision(existing.map(|a| a.revision.as_str())) {
+        return Err(Box::new(control_plane_err_resp(
+            kernel_app::common::ControlPlaneError::RevisionConflict {
+                expected: mm.expected,
+                actual: mm.actual,
+                current: json!(existing),
+            },
+        )));
+    }
+    Ok(())
+}
+
+fn attempt_commit_save_once(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cap: &kernel_app::common::CallerScopeCap,
+    cmd: &SkillSaveCommand,
+    precond: &WritePrecondition,
+    exp_rev: Option<&str>,
+    last_uri: &mut String,
+) -> anyhow::Result<std::result::Result<CommittedSaveReceipt, Box<Response>>> {
+    let mut ctx = match resolve_save_bundle_context(state, cmd) {
+        Ok(c) => c,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    *last_uri = ctx.uri.clone();
+    let prepared = match prepare_save_ops(state, cap, cmd, &ctx) {
+        Ok(p) => p,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    if let Err(resp) = ensure_skill_save_within_caller_scope(
+        state,
+        cap,
+        &ctx,
+        &prepared.target_scope,
+        &cmd.link_memory_ids,
+    ) {
+        return Ok(Err(resp));
+    }
+    if let Err(resp) = check_skill_save_revision_precond(precond, ctx.existing.as_ref()) {
+        return Ok(Err(resp));
+    }
+    let expected_revision = exp_rev.map(ToString::to_string).unwrap_or_else(|| {
+        ctx.existing
             .as_ref()
             .map(|a| a.revision.clone())
-            .unwrap_or_default();
-        let prepared = prepare_save_ops(state, headers, req, &ctx);
-        if prepared.is_cache {
-            if let Err(resp) = preflight_cache_target_ownership(state, &ctx) {
-                prep_err = Some(resp);
-                return Ok(None);
-            }
-        }
-        if let Err(resp) = preflight_detach_cache_if_needed(
-            state,
-            headers,
-            &ctx,
-            &prepared.schema_json,
-            req.detach_host,
-        ) {
-            prep_err = Some(resp);
-            return Ok(None);
-        }
-        let chk = RevisionCheck {
-            target: RevisionTarget::Asset(ctx.uri.clone()),
-            expected_revision,
-        };
-        let outcome = state.store.commit_ops_checked_with_outcome(
-            actor_from_headers(headers, "api"),
-            Some(&prepared.target_scope),
-            prepared.ops.clone(),
-            Some(&chk),
-        )?;
-        if let Some(canonical_id) = outcome.canonical_asset_id(&ctx.id) {
-            ctx.id = canonical_id.to_string();
-        }
-        Ok(Some((ctx, prepared)))
+            .unwrap_or_default()
     });
-    if let Some(resp) = prep_err {
-        return Err(resp);
+    if prepared.is_cache {
+        if let Err(resp) = preflight_cache_target_ownership(state, &ctx) {
+            return Ok(Err(resp));
+        }
     }
-    match res {
-        Ok(Some(v)) => Ok(v),
-        Ok(None) => unreachable!("prep_err always set when None"),
+    if let Err(resp) = preflight_detach_cache_if_needed(
+        state,
+        req_ctx,
+        &ctx,
+        &prepared.schema_json,
+        cmd.detach_host,
+    ) {
+        return Ok(Err(resp));
+    }
+    let chk = RevisionCheck {
+        target: RevisionTarget::Asset(ctx.uri.clone()),
+        expected_revision,
+    };
+    let outcome = state.store.commit_ops_checked_with_outcome(
+        req_ctx.actor("api"),
+        Some(&prepared.target_scope),
+        prepared.ops.clone(),
+        &chk,
+    )?;
+    let (asset_changed, committed_revision) = match verify_committed_skill_save(&outcome, &mut ctx) {
+        Ok(v) => v,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    let revision_changed =
+        ctx.existing.as_ref().map(|a| a.revision.as_str()) != committed_revision.as_deref();
+    let committed_changed = (asset_changed && (prepared.changed || revision_changed))
+        || !cmd.link_memory_ids.is_empty();
+    Ok(Ok(CommittedSaveReceipt {
+        ctx,
+        prepared,
+        asset_changed,
+        revision_changed,
+        committed_changed,
+        committed_revision,
+    }))
+}
+
+fn commit_save_with_cas(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cap: &kernel_app::common::CallerScopeCap,
+    cmd: &SkillSaveCommand,
+    precond: &WritePrecondition,
+) -> std::result::Result<CommittedSaveReceipt, Box<Response>> {
+    let explicit_rev = precond.to_optional_revision();
+    let mut last_uri = String::new();
+    match commit_with_implicit_cas(explicit_rev.as_deref(), |exp_rev| {
+        attempt_commit_save_once(state, req_ctx, cap, cmd, precond, exp_rev, &mut last_uri)
+    }) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(resp)) => Err(resp),
         Err(e) => {
-            if let Some(resp) = revision_conflict_resp(
-                &e,
-                json!(state.store.get_asset(&last_uri).ok().flatten()),
-            ) {
-                return Err(Box::new(resp));
-            }
-            Err(Box::new(err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                e.to_string(),
+            let ambient_cap = cap.ambient_read_cap(&state.store, true).ok();
+            let current = state
+                .store
+                .get_asset(&last_uri)
+                .ok()
+                .flatten()
+                .filter(|a| {
+                    ambient_cap
+                        .as_ref()
+                        .is_some_and(|c| c.matches(&state.store.resolve_canonical_scope(&a.scope_id)))
+                });
+            Err(Box::new(control_plane_err_resp(
+                kernel_app::common::ControlPlaneError::from_commit_error(e, json!(current)),
             )))
         }
     }
@@ -552,6 +668,7 @@ fn build_save_response(
     state: &AppState,
     ctx: &SaveBundleContext,
     prepared: &PreparedSaveOps,
+    reported_changed: bool,
     exp_outcome: HostExposureOutcome,
     all_routed_keys: Vec<String>,
 ) -> Response {
@@ -594,7 +711,7 @@ fn build_save_response(
         "title": ctx.title,
         "description": ctx.description,
         "version": prepared.version,
-        "changed": prepared.changed,
+        "changed": reported_changed,
         "file_count": ctx.bundle.files.len(),
         "total_bytes": ctx.bundle.total_bytes,
         "bundle_blake3": ctx.bundle.bundle_blake3,
@@ -609,19 +726,28 @@ fn build_save_response(
     .into_response()
 }
 
-pub(super) fn handle_save(state: &AppState, headers: &HeaderMap, req: SkillManageBody) -> Response {
+pub(super) fn handle_save(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cap: &kernel_app::common::CallerScopeCap,
+    cmd: SkillSaveCommand,
+) -> Response {
     let _skill_guard = state
         .skill_fs_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (ctx, prepared) = match commit_save_with_cas(state, headers, &req) {
+    let receipt = match commit_save_with_cas(state, req_ctx, cap, &cmd, &cmd.precondition) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    mark_persisted_from_headers(state, headers);
-    state.emit("asset_registered", &ctx.id, None, None);
+    let ctx = receipt.ctx;
+    let prepared = receipt.prepared;
+    if receipt.committed_changed {
+        req_ctx.mark_persisted(state);
+        state.emit("asset_registered", &ctx.id, None, receipt.committed_revision);
+    }
 
-    if prepared.is_cache {
+    if prepared.is_cache && receipt.asset_changed {
         if let Err(err) = sync_bundle_manifest(
             &ctx.bundle_target,
             &ctx.uri,
@@ -634,17 +760,34 @@ pub(super) fn handle_save(state: &AppState, headers: &HeaderMap, req: SkillManag
 
     let exp_outcome = process_host_exposures(
         state,
-        headers,
+        req_ctx,
         &ctx,
         &prepared.schema_json,
-        req.detach_host,
+        cmd.detach_host,
     );
-    let all_routed_keys: Vec<String> = state
-        .store
-        .graph()
+    let ambient_cap = match cap.ambient_read_cap(&state.store, true) {
+        Ok(c) => c,
+        Err(e) => return control_plane_err_resp(e),
+    };
+    let graph = state.store.graph();
+    let all_routed_keys: Vec<String> = graph
         .by_asset_uri
         .get(&ctx.uri.to_lowercase())
         .cloned()
-        .unwrap_or_default();
-    build_save_response(state, &ctx, &prepared, exp_outcome, all_routed_keys)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|k| {
+            graph.nodes_by_key.get(k).is_some_and(|m| {
+                ambient_cap.matches(&state.store.resolve_canonical_scope(&m.scope_id))
+            })
+        })
+        .collect();
+    build_save_response(
+        state,
+        &ctx,
+        &prepared,
+        prepared.changed || receipt.revision_changed,
+        exp_outcome,
+        all_routed_keys,
+    )
 }

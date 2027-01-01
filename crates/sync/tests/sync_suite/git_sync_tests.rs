@@ -239,7 +239,7 @@ fn encrypted_xchacha20_two_macs_and_key_mismatch_guards() {
     let store_b = Arc::new(Store::open(&mac_b_home).unwrap());
 
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(&mac_a_home, "sync.key"), &key, false).unwrap();
+    write_key_file(&resolve_key_path(&mac_a_home, &"sync.key".into()).unwrap(), &key, false).unwrap();
 
     let mut cfg_enc = git_sync_cfg(&bare);
     cfg_enc.encryption = SyncEncryptionMode::XChaCha20Poly1305;
@@ -270,13 +270,13 @@ fn encrypted_xchacha20_two_macs_and_key_mismatch_guards() {
 
     // Mac B with wrong key must fail closed on key fingerprint mismatch
     let wrong_key = generate_key_bytes();
-    write_key_file(&resolve_key_path(&mac_b_home, "sync.key"), &wrong_key, true).unwrap();
+    write_key_file(&resolve_key_path(&mac_b_home, &"sync.key".into()).unwrap(), &wrong_key, true).unwrap();
     let eng_b_wrong = SyncEngine::new(store_b.clone(), cfg_enc.clone());
     let err_key = eng_b_wrong.sync_once(false).unwrap_err().to_string();
     assert!(err_key.contains("key fingerprint mismatch"));
 
     // Mac B with matching key succeeds and decrypts cleanly
-    write_key_file(&resolve_key_path(&mac_b_home, "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(&mac_b_home, &"sync.key".into()).unwrap(), &key, true).unwrap();
     let eng_b_ok = SyncEngine::new(store_b.clone(), cfg_enc);
     let rb = eng_b_ok.sync_once(false).unwrap();
     assert_eq!(rb.pulled_segments, 1);
@@ -398,6 +398,7 @@ fn real_git_non_fast_forward_push_and_guardrails() {
     enc_b.extend_from_slice(b"seg-b");
     let manifest = SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: "xchacha20poly1305".into(),
         key_fingerprint: Some("test-fp".into()),
         latest_snapshot: None,

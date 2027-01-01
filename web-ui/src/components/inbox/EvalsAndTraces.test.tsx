@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { InboxEvalsView } from '../InboxEvalsView';
-import { api } from '../../lib/api';
+import { api, ApiError, setActiveScopeFilter } from '../../lib/api';
 import type { ReflectionProposal } from '../../types';
 import {
   makeEval,
@@ -13,6 +13,7 @@ import {
 describe('InboxEvalsView Behavior Evals, Recall Traces & Stale Guards', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    setActiveScopeFilter('all');
   });
 
   it('handles Behavior Evals tab: empty state, search, status select, pagination, and all inspector branches', async () => {
@@ -56,7 +57,11 @@ describe('InboxEvalsView Behavior Evals, Recall Traces & Stale Guards', () => {
     const onOpenMemory = vi.fn();
     const { rerender } = render(<InboxEvalsView refreshTick={0} onOpenMemory={onOpenMemory} />);
 
-    expect(screen.getByRole('button', { name: /Behavior Evals \(750\)/ })).toBeInTheDocument();
+    // Before prefetch resolves, Behavior Evals omits dishonest (0)
+    expect(screen.getByRole('button', { name: 'Behavior Evals' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Behavior Evals (0)' })).toBeInTheDocument();
+    });
 
     fireEvent.click(screen.getByRole('button', { name: /Behavior Evals/ }));
     await waitFor(() => {
@@ -233,9 +238,24 @@ describe('InboxEvalsView Behavior Evals, Recall Traces & Stale Guards', () => {
         forbidden_facts: ['Use LegacyLog for EU'],
         source_memory_ids: ['telemetry.span.data'],
         tags: ['ui'],
+        expected_revision: '',
       });
       expect(screen.queryByRole('button', { name: 'Save Eval Case' })).not.toBeInTheDocument();
     });
+
+    // S7_12: duplicate case_id returning 409 keeps form open with inline alert and draft intact
+    recordEvalSpy.mockRejectedValueOnce(new ApiError(409, 'revision_conflict'));
+    fireEvent.click(screen.getByRole('button', { name: '+ New' }));
+    fireEvent.change(screen.getByPlaceholderText(/case_id/), { target: { value: 'CASE-PASS' } });
+    fireEvent.change(screen.getByPlaceholderText('Question to verify…'), {
+      target: { value: 'Duplicate question' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Eval Case' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/already exists \(409 Conflict\)/);
+    });
+    expect(screen.getByDisplayValue('CASE-PASS')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Duplicate question')).toBeInTheDocument();
   });
 
   it('handles Recall Traces tab (empty state, all outcome styles, optional fields) and switching back to Learning Inbox', async () => {
@@ -439,11 +459,241 @@ describe('InboxEvalsView Behavior Evals, Recall Traces & Stale Guards', () => {
     await Promise.resolve();
     expect(screen.queryByText('ses_stale_detail')).not.toBeInTheDocument();
 
-    // Switching to Traces when api.traces rejects handles rejection without crashing
+    // Switching to Traces when api.traces rejects surfaces inline alert without fake empty state
     vi.spyOn(api, 'traces').mockRejectedValueOnce(new Error('transient trace error'));
     fireEvent.click(screen.getByRole('button', { name: /Recall Traces/ }));
     await waitFor(() => {
-      expect(screen.getByText(/No recall traces logged yet/)).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent(/transient trace error/);
     });
+    expect(screen.queryByText(/No recall traces logged yet/)).not.toBeInTheDocument();
+  });
+
+  it('S7b_01: handles Object.prototype keys (constructor, toString, __proto__) as eval case_ids without crashing', async () => {
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    const protoCases = [
+      makeEval({ id: 'ev_ctor', case_id: 'constructor', question: 'Constructor edge case?' }),
+      makeEval({ id: 'ev_tostr', case_id: 'toString', question: 'toString edge case?' }),
+      makeEval({ id: 'ev_proto', case_id: '__proto__', question: 'Proto edge case?' }),
+    ];
+    vi.spyOn(api, 'listEvals').mockResolvedValue({
+      eval_cases: protoCases,
+      total: 3,
+      latest_runs: [
+        {
+          run_id: 'run_proto',
+          case_id: 'toString',
+          scope_id: 'personal',
+          verdict: 'pass',
+          trace_id: 'trc_proto',
+          summary: {},
+          ran_at: '2026-02-01T00:00:00Z',
+        },
+      ],
+    });
+
+    render(<InboxEvalsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /Behavior Evals/ }));
+    await waitFor(() => {
+      expect(screen.getAllByText('Constructor edge case?').length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText(/Latest Verdict:/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /toString edge case/ }));
+    await waitFor(() => {
+      expect(screen.getByText('Latest Verdict: PASS')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Proto edge case/ }));
+    await waitFor(() => {
+      expect(screen.getAllByText('Proto edge case?').length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText(/Latest Verdict:/)).not.toBeInTheDocument();
+  });
+
+  it('distinguishes generic 409 conflict from revision_conflict when creating evals', async () => {
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    vi.spyOn(api, 'listEvals').mockResolvedValue({
+      eval_cases: [],
+      total: 0,
+      latest_runs: [],
+    });
+    vi.spyOn(api, 'recordEval').mockRejectedValueOnce(
+      new ApiError(409, 'Policy lock active on this scope', {
+        error: 'policy_locked',
+        message: 'Policy lock active on this scope',
+      })
+    );
+
+    render(<InboxEvalsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: /Behavior Evals/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: '+ New' })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: '+ New' }));
+    fireEvent.change(screen.getByPlaceholderText(/case_id/), {
+      target: { value: 'eval_policy_409' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('Question to verify…'), {
+      target: { value: 'Does generic 409 keep its message?' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Eval Case' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Policy lock active on this scope/);
+    });
+    expect(screen.getByRole('alert')).not.toHaveTextContent(/already exists/);
+  });
+
+  it('prevents stale eval badge prefetch from overwriting fresh list total and releases creating lock on scope-filter switch', async () => {
+    setActiveScopeFilter('all');
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    let resolveStaleBadge!: (v: Awaited<ReturnType<typeof api.listEvals>>) => void;
+    vi.spyOn(api, 'listEvals').mockImplementation((params) => {
+      if (params?.limit === 1) {
+        return new Promise((r) => {
+          resolveStaleBadge = r;
+        });
+      }
+      return Promise.resolve({
+        eval_cases: [makeEval({ id: 'ev_1', case_id: 'CASE-1', question: 'Live question?' })],
+        total: 12,
+        latest_runs: [],
+      });
+    });
+
+    let resolveCreate!: (v: Awaited<ReturnType<typeof api.recordEval>>) => void;
+    vi.spyOn(api, 'recordEval').mockImplementationOnce(
+      () => new Promise((r) => { resolveCreate = r; })
+    );
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+
+    // Immediately switch to Behavior Evals while initial badge prefetch (limit: 1) is still in flight
+    fireEvent.click(screen.getByRole('button', { name: 'Behavior Evals' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Behavior Evals (12)' })).toBeInTheDocument();
+    });
+
+    // Late stale badge prefetch resolves with old total: 1 -> MUST NOT clobber Behavior Evals (12)!
+    await act(async () => {
+      resolveStaleBadge({ eval_cases: [], total: 1 });
+    });
+    expect(screen.getByRole('button', { name: 'Behavior Evals (12)' })).toBeInTheDocument();
+
+    // Creating eval when scope filter changes mid-flight without scopeGen bump still releases Save button
+    fireEvent.click(screen.getByRole('button', { name: '+ New' }));
+    fireEvent.change(screen.getByPlaceholderText(/case_id/), { target: { value: 'eval_scope_rel' } });
+    fireEvent.change(screen.getByPlaceholderText('Question to verify…'), {
+      target: { value: 'Releases creating?' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Eval Case' }));
+    expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled();
+
+    setActiveScopeFilter('project:team-alpha');
+    try {
+      await act(async () => {
+        resolveCreate({
+          ok: true,
+          eval_case: makeEval({ id: 'ev_new', case_id: 'eval_scope_rel' }),
+        });
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Save Eval Case' })).not.toBeDisabled();
+      });
+    } finally {
+      setActiveScopeFilter('all');
+    }
+  });
+
+  it('keeps newer inactive badge total when switching Evals -> Learning Inbox while older listEvals is in flight', async () => {
+    setActiveScopeFilter('all');
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    let resolveOldList!: (v: Awaited<ReturnType<typeof api.listEvals>>) => void;
+    let resolveNewBadge!: (v: Awaited<ReturnType<typeof api.listEvals>>) => void;
+    let badgeCalls = 0;
+    vi.spyOn(api, 'listEvals').mockImplementation((params) => {
+      if (params?.limit === 1) {
+        badgeCalls += 1;
+        if (badgeCalls === 1) return Promise.resolve({ eval_cases: [], total: 10 });
+        return new Promise((r) => {
+          resolveNewBadge = r;
+        });
+      }
+      return new Promise((r) => {
+        resolveOldList = r;
+      });
+    });
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Behavior Evals (10)' })).toBeInTheDocument();
+    });
+
+    // Open Behavior Evals (starts slow unfiltered listEvals with stale total 10), then switch back to Learning Inbox (starts newer badge prefetch total 11)
+    fireEvent.click(screen.getByRole('button', { name: 'Behavior Evals (10)' }));
+    fireEvent.click(screen.getByRole('button', { name: /Learning Inbox/ }));
+
+    // Older list resolves BEFORE newer badge -> MUST NOT cancel newer badge or overwrite with 10 once 11 arrives!
+    await act(async () => {
+      resolveOldList({ eval_cases: [], total: 10 });
+    });
+    await act(async () => {
+      resolveNewBadge({ eval_cases: [], total: 11 });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Behavior Evals (11)' })).toBeInTheDocument();
+    });
+  });
+
+  it('commits unfiltered Behavior Evals badge even if user starts filtering before initial listEvals resolves', async () => {
+    setActiveScopeFilter('all');
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    let resolveUnfiltered!: (v: Awaited<ReturnType<typeof api.listEvals>>) => void;
+    let resolveFiltered!: (v: Awaited<ReturnType<typeof api.listEvals>>) => void;
+    vi.spyOn(api, 'listEvals').mockImplementation((params) => {
+      if (params?.limit === 1) return new Promise(() => {});
+      if (params?.q) {
+        return new Promise((r) => {
+          resolveFiltered = r;
+        });
+      }
+      return new Promise((r) => {
+        resolveUnfiltered = r;
+      });
+    });
+
+    render(<InboxEvalsView refreshTick={0} scopeGen={0} onOpenMemory={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Behavior Evals' }));
+    fireEvent.change(screen.getByPlaceholderText(/Search .* behavior eval cases/i), {
+      target: { value: 'raft' },
+    });
+
+    await act(async () => {
+      resolveUnfiltered({ eval_cases: [makeEval({ id: 'ev_u', case_id: 'CASE-U' })], total: 9 });
+      resolveFiltered({ eval_cases: [makeEval({ id: 'ev_f', case_id: 'CASE-F' })], total: 1 });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Behavior Evals (9)' })).toBeInTheDocument();
+      expect(screen.getAllByText('CASE-F').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.queryByText('CASE-U')).not.toBeInTheDocument();
   });
 });

@@ -14,7 +14,7 @@ pub use types::*;
 
 use crate::replica::{atomic_write_bytes, atomic_write_json};
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use kernel_core::hlc::Hlc;
 use kernel_core::models::TodoAttachment;
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -24,6 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+const _: () = assert!(SNAPSHOT_FORMAT_VERSION == crate::capabilities::CURRENT_SNAPSHOT_FORMAT_VERSION);
 pub const REFS_BUCKET_COUNT: usize = 8;
 pub use kernel_core::limits::MAX_RAW_SNAPSHOT_CHUNK_BYTES as MAX_RAW_CHUNK_BYTES;
 
@@ -89,7 +90,8 @@ impl SnapshotManager {
         if retention_days == 0 {
             return Ok(PrunePlan::default());
         }
-        let proc_cutoff = (now_dt - Duration::days(retention_days as i64))
+        let proc_cutoff = kernel_core::models::checked_sub_days_utc(now_dt, i64::from(retention_days))
+            .ok_or_else(|| anyhow!("retention_days {} out of supported date range", retention_days))?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let recall_traces: Vec<(String, String)> = {
             let mut stmt = conn.prepare(
@@ -100,10 +102,12 @@ impl SnapshotManager {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let learnings: Vec<PruneLearningCandidate> = {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT id, hlc_sort, status, promoted_memory_ids_json, timestamp FROM learnings
-                 WHERE status != 'inbox' AND timestamp < ?1",
-            )?;
+                 WHERE {} AND timestamp < ?1",
+                crate::schema::REVIEWED_LEARNING_STATUS_SQL
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([&proc_cutoff], |r| {
                 Ok(PruneLearningCandidate {
                     id: r.get(0)?,
@@ -137,6 +141,41 @@ impl SnapshotManager {
         })
     }
 
+    fn prune_learning_candidate(tx: &Transaction<'_>, lrn: &PruneLearningCandidate) -> Result<usize> {
+        let nat_key: String = tx
+            .query_row(
+                "SELECT COALESCE(external_dl_id, '') FROM learnings WHERE id = ?1",
+                [&lrn.id],
+                |r| r.get(0),
+            )
+            .ok()
+            .unwrap_or_default();
+        let del_sql = format!(
+            "DELETE FROM learnings WHERE id = ?1 AND hlc_sort = ?2 AND status = ?3 AND promoted_memory_ids_json = ?4 AND {}",
+            crate::schema::REVIEWED_LEARNING_STATUS_SQL
+        );
+        let del = tx.execute(
+            &del_sql,
+            rusqlite::params![&lrn.id, &lrn.hlc_sort, &lrn.status, &lrn.promoted_json],
+        )?;
+        if del == 0 {
+            return Ok(0);
+        }
+        let fts_del = tx.execute("DELETE FROM learnings_fts WHERE learning_id = ?1", [&lrn.id])?;
+        crate::apply::mark_tombstone_pruned(tx, &crate::apply::TombstoneUpsert {
+            entity_kind: crate::apply::KIND_LEARNING,
+            entity_id: &lrn.id,
+            natural_key: &nat_key,
+            hlc_sort: &lrn.hlc_sort,
+            source_op_id: "",
+            terminal_status: &lrn.status,
+            pruned_through_hlc: &lrn.hlc_sort,
+            payload_json: &lrn.promoted_json,
+            updated_at: "",
+        })?;
+        Ok(del + fts_del)
+    }
+
     /// Execute a previously captured `PrunePlan` using exact per-row preconditions and preserving
     /// monotonic `entity_tombstones.pruned_through_hlc` suppression fences so neither old offline
     /// snapshots nor subsequent status-only/feedback ops can cause replica divergence (`P1-02`).
@@ -168,26 +207,9 @@ impl SnapshotManager {
             }
         }
         for lrn in &plan.learnings {
-            let nat_key: String = tx
-                .query_row(
-                    "SELECT COALESCE(external_dl_id, '') FROM learnings WHERE id = ?1",
-                    [&lrn.id],
-                    |r| r.get(0),
-                )
-                .ok()
-                .unwrap_or_default();
-            let del = tx.execute(
-                "DELETE FROM learnings WHERE id = ?1 AND hlc_sort = ?2 AND status = ?3 AND promoted_memory_ids_json = ?4",
-                rusqlite::params![&lrn.id, &lrn.hlc_sort, &lrn.status, &lrn.promoted_json],
-            )?;
+            let del = Self::prune_learning_candidate(tx, lrn)?;
             if del > 0 {
-                pruned += del + tx.execute("DELETE FROM learnings_fts WHERE learning_id = ?1", [&lrn.id])?;
-                crate::apply::mark_tombstone_pruned(tx, &crate::apply::TombstoneUpsert {
-                    entity_kind: crate::apply::KIND_LEARNING, entity_id: &lrn.id, natural_key: &nat_key,
-                    hlc_sort: &lrn.hlc_sort, source_op_id: "", terminal_status: &lrn.status,
-                    pruned_through_hlc: &lrn.hlc_sort,
-                    payload_json: &lrn.promoted_json, updated_at: "",
-                })?;
+                pruned += del;
             } else {
                 mismatch = true;
             }
@@ -250,13 +272,21 @@ impl SnapshotManager {
     }
 
     pub fn validate_manifest_contract(manifest: &SnapshotManifest) -> Result<()> {
-        if manifest.format_v != SNAPSHOT_FORMAT_VERSION {
-            return Err(anyhow!(
-                "unsupported snapshot format_v {} (expected exact format_v {})",
-                manifest.format_v,
-                SNAPSHOT_FORMAT_VERSION
-            ));
-        }
+        Self::validate_manifest_contract_with_source(
+            manifest,
+            kernel_core::upgrade::UpgradeSource::Local,
+        )
+    }
+
+    pub fn validate_manifest_contract_with_source(
+        manifest: &SnapshotManifest,
+        source: kernel_core::upgrade::UpgradeSource,
+    ) -> Result<()> {
+        crate::capabilities::check_snapshot_format_version(
+            u64::from(manifest.format_v),
+            manifest.min_cli_version.clone(),
+            source,
+        )?;
         if !manifest.covered_frontier.is_empty() && manifest.covered_segment_names.is_empty() {
             return Err(anyhow!(
                 "invalid snapshot manifest '{}': non-empty covered_frontier requires exact covered_segment_names",
@@ -503,6 +533,40 @@ impl SnapshotManager {
         Self::activate_local_snapshot(store_dir, &manifest.snapshot_id)
     }
 
+    pub fn parse_manifest_bytes_checked(
+        raw: &[u8],
+        source: kernel_core::upgrade::UpgradeSource,
+    ) -> Result<SnapshotManifest> {
+        parse_snapshot_manifest_checked(raw, source)
+    }
+
+    pub fn load_local_manifest_by_id(
+        store_dir: &Path,
+        snapshot_id: &str,
+    ) -> Result<SnapshotManifest> {
+        let m_path = Self::manifest_path(store_dir, snapshot_id);
+        if !m_path.exists() {
+            return Err(anyhow!(
+                "local snapshot manifest '{}' does not exist",
+                snapshot_id
+            ));
+        }
+        let raw_m = fs::read(&m_path)
+            .with_context(|| format!("read local snapshot manifest '{}'", m_path.display()))?;
+        let manifest = Self::parse_manifest_bytes_checked(
+            &raw_m,
+            kernel_core::upgrade::UpgradeSource::Local,
+        )?;
+        if manifest.snapshot_id != snapshot_id {
+            return Err(anyhow!(
+                "local snapshot manifest id mismatch: expected '{}', manifest has '{}'",
+                snapshot_id,
+                manifest.snapshot_id
+            ));
+        }
+        Ok(manifest)
+    }
+
     pub fn load_latest_local_manifest(store_dir: &Path) -> Result<Option<SnapshotManifest>> {
         let ptr_path = Self::latest_pointer_path(store_dir);
         if !ptr_path.exists() {
@@ -518,17 +582,7 @@ impl SnapshotManager {
                 ptr.snapshot_id
             ));
         }
-        let raw_m = fs::read_to_string(&m_path).context("read local snapshot manifest")?;
-        let manifest: SnapshotManifest =
-            serde_json::from_str(&raw_m).context("parse local snapshot manifest")?;
-        if manifest.snapshot_id != ptr.snapshot_id {
-            return Err(anyhow!(
-                "local snapshot manifest id mismatch: latest.json references '{}', manifest has '{}'",
-                ptr.snapshot_id,
-                manifest.snapshot_id
-            ));
-        }
-        Self::validate_manifest_contract(&manifest)?;
+        let manifest = Self::load_local_manifest_by_id(store_dir, &ptr.snapshot_id)?;
         Ok(Some(manifest))
     }
 
@@ -546,6 +600,77 @@ impl SnapshotManager {
         )
     }
 
+    fn verify_gc_candidate_manifest(path: &Path, fname: &str) -> Result<()> {
+        let cand_raw = fs::read(path)
+            .with_context(|| format!("refusing to GC: failed reading candidate manifest {fname}"))?;
+        let cand_val: serde_json::Value = serde_json::from_slice(&cand_raw).with_context(|| {
+            format!("refusing to GC local snapshots: candidate manifest {fname} is not valid JSON")
+        })?;
+        crate::capabilities::probe_snapshot_manifest_header(
+            &cand_val,
+            kernel_core::upgrade::UpgradeSource::Local,
+        )
+        .with_context(|| {
+            format!(
+                "refusing to GC local snapshots: candidate manifest {fname} uses incompatible format"
+            )
+        })
+    }
+
+    fn collect_gc_manifests(
+        store_dir: &Path,
+        m_dir: &Path,
+        keep_snapshot_id: &str,
+        protected_snapshot_ids: &HashSet<String>,
+    ) -> Result<(HashSet<String>, Vec<(PathBuf, String)>)> {
+        let keep_path = Self::manifest_path(store_dir, keep_snapshot_id);
+        if !keep_path.exists() {
+            return Err(anyhow!(
+                "refusing to GC local snapshots: target manifest '{}' does not exist",
+                keep_snapshot_id
+            ));
+        }
+        let raw = fs::read(&keep_path).context("read keep snapshot manifest")?;
+        let m = Self::parse_manifest_bytes_checked(
+            &raw,
+            kernel_core::upgrade::UpgradeSource::Local,
+        )
+        .context("parse keep snapshot manifest")?;
+        let mut referenced_hashes: HashSet<String> =
+            m.chunks.into_iter().map(|ch| ch.blake3_hash).collect();
+        let mut keep_fnames: HashSet<String> =
+            HashSet::from([format!("{}.json", keep_snapshot_id)]);
+        for pid in protected_snapshot_ids {
+            keep_fnames.insert(format!("{}.json", pid));
+            let p_path = Self::manifest_path(store_dir, pid);
+            if p_path.exists() {
+                let p_raw = fs::read(&p_path)
+                    .with_context(|| format!("read protected snapshot manifest '{}'", pid))?;
+                let pm = Self::parse_manifest_bytes_checked(
+                    &p_raw,
+                    kernel_core::upgrade::UpgradeSource::Local,
+                )
+                .with_context(|| {
+                    format!("refusing to GC: protected manifest '{}' unreadable", pid)
+                })?;
+                referenced_hashes.extend(pm.chunks.into_iter().map(|ch| ch.blake3_hash));
+            }
+        }
+        let mut removable = Vec::new();
+        for entry in fs::read_dir(m_dir)? {
+            let p = entry?.path();
+            let fname = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if fname.ends_with(".json") && !keep_fnames.contains(&fname) {
+                Self::verify_gc_candidate_manifest(&p, &fname)?;
+                removable.push((p, fname));
+            }
+        }
+        Ok((referenced_hashes, removable))
+    }
+
     /// Garbage-collect superseded local snapshot manifests and unreferenced local chunk files,
     /// protecting both `keep_snapshot_id` and any in-flight staged snapshot IDs (`B03-6`).
     pub fn gc_old_local_snapshots_protecting_with_warnings(
@@ -558,40 +683,18 @@ impl SnapshotManager {
         if !m_dir.exists() && !c_dir.exists() {
             return Ok((0, Vec::new()));
         }
-        let keep_path = Self::manifest_path(store_dir, keep_snapshot_id);
-        if !keep_path.exists() {
-            return Err(anyhow!(
-                "refusing to GC local snapshots: target manifest '{}' does not exist",
-                keep_snapshot_id
-            ));
-        }
-        let raw = fs::read_to_string(&keep_path).context("read keep snapshot manifest")?;
-        let m: SnapshotManifest =
-            serde_json::from_str(&raw).context("parse keep snapshot manifest")?;
-        let mut referenced_hashes: HashSet<String> =
-            m.chunks.into_iter().map(|ch| ch.blake3_hash).collect();
-        let mut keep_fnames: HashSet<String> = HashSet::from([format!("{}.json", keep_snapshot_id)]);
-        for pid in protected_snapshot_ids {
-            keep_fnames.insert(format!("{}.json", pid));
-            let p_path = Self::manifest_path(store_dir, pid);
-            if let Ok(p_raw) = fs::read_to_string(&p_path) {
-                if let Ok(pm) = serde_json::from_str::<SnapshotManifest>(&p_raw) {
-                    referenced_hashes.extend(pm.chunks.into_iter().map(|ch| ch.blake3_hash));
-                }
-            }
-        }
+        let (referenced_hashes, removable_manifests) =
+            Self::collect_gc_manifests(store_dir, &m_dir, keep_snapshot_id, protected_snapshot_ids)?;
 
         let mut removed = 0usize;
         let mut warnings = Vec::new();
-        for entry in fs::read_dir(&m_dir)? {
-            let p = entry?.path();
-            let fname = p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if fname.ends_with(".json") && !keep_fnames.contains(&fname) {
-                remove_file_or_warn(&p, &format!("old snapshot manifest {}", fname), &mut removed, &mut warnings);
-            }
+        for (p, fname) in removable_manifests {
+            remove_file_or_warn(
+                &p,
+                &format!("old snapshot manifest {}", fname),
+                &mut removed,
+                &mut warnings,
+            );
         }
         if c_dir.exists() {
             for entry in fs::read_dir(&c_dir)? {
@@ -684,6 +787,18 @@ impl SnapshotManager {
             forked_replicas,
         )
     }
+}
+
+pub fn parse_snapshot_manifest_checked(
+    raw: &[u8],
+    source: kernel_core::upgrade::UpgradeSource,
+) -> Result<SnapshotManifest> {
+    let val: serde_json::Value = serde_json::from_slice(raw).context("parse snapshot manifest")?;
+    crate::capabilities::probe_snapshot_manifest_header(&val, source)?;
+    let manifest: SnapshotManifest =
+        serde_json::from_value(val).context("parse snapshot manifest")?;
+    SnapshotManager::validate_manifest_contract_with_source(&manifest, source)?;
+    Ok(manifest)
 }
 
 fn remove_file_or_warn(path: &Path, label: &str, removed: &mut usize, warnings: &mut Vec<String>) {

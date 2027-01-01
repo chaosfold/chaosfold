@@ -5,10 +5,15 @@ import { TONE_BADGE_CLASSES } from './viewFormatters';
 
 interface DynamicViewHeaderProps {
   snapshot: ViewSnapshot;
-  onArchiveBroken: (uri: string) => void;
+  archiving?: boolean;
+  onArchiveBroken: (uri: string, revision?: string) => void;
 }
 
-export function DynamicViewHeader({ snapshot, onArchiveBroken }: DynamicViewHeaderProps) {
+export function DynamicViewHeader({
+  snapshot,
+  archiving = false,
+  onArchiveBroken,
+}: DynamicViewHeaderProps) {
   const updatedMeta = formatUpdatedMeta(snapshot.updated_at || snapshot.generated_at);
 
   return (
@@ -71,11 +76,13 @@ export function DynamicViewHeader({ snapshot, onArchiveBroken }: DynamicViewHead
 
       {!snapshot.passed && (
         <button
-          onClick={() => onArchiveBroken(snapshot.uri)}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
+          type="button"
+          disabled={archiving}
+          onClick={() => onArchiveBroken(snapshot.uri, snapshot.revision)}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Archive className="h-3.5 w-3.5" />
-          Archive Broken View
+          {archiving ? 'Archiving…' : 'Archive Broken View'}
         </button>
       )}
     </div>

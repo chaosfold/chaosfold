@@ -266,10 +266,25 @@ export async function runLargeScaleSmoke({ chromeBin, daemonBin, rootDir }) {
     await assertClean('Now');
 
     await cdp.eval(`(() => {
-      const inp = document.querySelector('input[placeholder*="actionable next step"]');
-      if (!inp) throw new Error('Missing new-todo input on NowDashboard');
+      if (document.querySelector('input[placeholder*="Log a milestone"]')) {
+        throw new Error('Milestone input should be collapsed behind Log note toggle by default');
+      }
+      const toggleBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => (b.textContent || '').trim() === 'Log note'
+      );
+      if (!toggleBtn) throw new Error('Missing Log note toggle button on NowDashboard');
+      toggleBtn.click();
+    })()`);
+    await waitFor(
+      () => cdp.eval(`Boolean(document.querySelector('input[placeholder*="Log a milestone"]'))`),
+      4000,
+      'Milestone input expanded after clicking Log note'
+    );
+    await cdp.eval(`(() => {
+      const inp = document.querySelector('input[placeholder*="Log a milestone"]');
+      if (!inp) throw new Error('Missing milestone input on NowDashboard');
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      setter.call(inp, 'Scale Unsaved Todo Draft');
+      setter.call(inp, 'Scale Unsaved Milestone Draft');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     await apiReq('POST', '/api/v1/todos/manage', {
@@ -286,9 +301,9 @@ export async function runLargeScaleSmoke({ chromeBin, daemonBin, rootDir }) {
       'NowDashboard received live SSE todo under 200-todo load'
     );
     const nowDraft = await cdp.eval(
-      `document.querySelector('input[placeholder*="actionable next step"]')?.value || ''`
+      `document.querySelector('input[placeholder*="Log a milestone"]')?.value || ''`
     );
-    if (nowDraft !== 'Scale Unsaved Todo Draft') {
+    if (nowDraft !== 'Scale Unsaved Milestone Draft') {
       throw new Error(`[scale-smoke] NowDashboard SSE clobbered unsaved draft: ${JSON.stringify(nowDraft)}`);
     }
 
@@ -376,6 +391,55 @@ export async function runLargeScaleSmoke({ chromeBin, daemonBin, rootDir }) {
       throw new Error(
         `[scale-smoke] HTTP >=400 responses: ${JSON.stringify(
           badHttp.slice(0, 3).map((e) => ({ url: e.params?.response?.url, status: e.params?.response?.status }))
+        )}`
+      );
+    }
+
+    const urlByReqId = new Map();
+    const methodByReqId = new Map();
+    for (const e of cdp.events) {
+      if (e.method === 'Network.requestWillBeSent' && e.params?.requestId) {
+        urlByReqId.set(e.params.requestId, String(e.params.request?.url || ''));
+        methodByReqId.set(
+          e.params.requestId,
+          e.params.request?.method ? String(e.params.request.method).toUpperCase() : 'UNKNOWN'
+        );
+      }
+    }
+    const loadingFailed = cdp.events.filter((e) => {
+      if (e.method !== 'Network.loadingFailed') return false;
+      const reqId = e.params?.requestId || '';
+      const rawUrl = urlByReqId.get(reqId) || '';
+      const method = methodByReqId.get(reqId) || 'UNKNOWN';
+      let pathname = rawUrl;
+      try {
+        pathname = new URL(rawUrl).pathname;
+      } catch {
+        // keep rawUrl
+      }
+      const resourceType = String(e.params?.type || '');
+      const canceled = Boolean(e.params?.canceled);
+      const blockedReason = e.params?.blockedReason || null;
+      const isReadMethod = method === 'GET' || method === 'HEAD';
+      const expectedCancel =
+        canceled &&
+        !blockedReason &&
+        isReadMethod &&
+        (pathname === '/api/v1/events' ||
+          (pathname.startsWith('/api/v1/') &&
+            (resourceType === 'Fetch' || resourceType === 'XHR' || resourceType === 'EventSource')));
+      return !expectedCancel;
+    });
+    if (loadingFailed.length > 0) {
+      throw new Error(
+        `[scale-smoke] Unexpected Network.loadingFailed: ${JSON.stringify(
+          loadingFailed.slice(0, 3).map((e) => ({
+            url: urlByReqId.get(e.params?.requestId || '') || '',
+            type: e.params?.type,
+            errorText: e.params?.errorText,
+            canceled: e.params?.canceled,
+            blockedReason: e.params?.blockedReason,
+          }))
         )}`
       );
     }

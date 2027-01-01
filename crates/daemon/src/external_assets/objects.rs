@@ -1,5 +1,7 @@
 use super::build_cloud_operator;
-use super::local::{local_file_etag, resolve_confined_local_path, validate_relative_subpath};
+use super::local::{
+    local_file_etag, resolve_confined_local_path, validate_relative_subpath, ConfinedCloudKey,
+};
 use super::{AssetObjectEntry, CloudOperatorResult};
 use anyhow::{anyhow, Result};
 use kernel_core::config::{Config, CredentialsFile};
@@ -156,13 +158,11 @@ async fn list_cloud_objects(
         CloudOperatorResult::CredentialsRequired { hint, .. } => return Err(anyhow!(hint)),
         CloudOperatorResult::NotCloud => return Ok(Vec::new()),
     };
-    let mut full_prefix = if clean_sub.is_empty() {
-        parsed.path.clone()
-    } else if parsed.path.is_empty() || parsed.path.ends_with('/') {
-        format!("{}{}", parsed.path, clean_sub)
-    } else {
-        format!("{}/{}", parsed.path, clean_sub)
-    };
+    let mut full_prefix = ConfinedCloudKey::join(
+        &parsed.path,
+        (!clean_sub.is_empty()).then_some(clean_sub),
+    )?
+    .into_string();
     if !full_prefix.is_empty() && !full_prefix.ends_with('/') {
         full_prefix.push('/');
     }

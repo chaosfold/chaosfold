@@ -5,7 +5,7 @@ use super::tailscale::{
     teardown_managed_serve_rule, TailscaleNodeInfo,
 };
 use super::{RemoteAction, TailscaleAction};
-use crate::agent_cmds::{print_stdout_line, uds_client_for_space};
+use crate::agent_cmds::{try_print_stdout_line, uds_client_for_space};
 use anyhow::{bail, Result};
 use http::Method;
 use kernel_core::branding::DEFAULT_SPACE_ID;
@@ -63,22 +63,22 @@ fn print_pair_output(out: &PairOutput<'_>) -> Result<()> {
             "remote_active": out.is_remote,
         });
         let rendered = serde_json::to_string_pretty(&payload)?;
-        print_stdout_line(&rendered);
+        try_print_stdout_line(&rendered)?;
         return Ok(());
     }
     if !out.no_qr {
         let qr = render_terminal_qr(out.pair_url)?;
-        print_stdout_line(&qr);
+        try_print_stdout_line(&qr)?;
     }
-    print_stdout_line(&format!("Pair URL : {}", out.pair_url));
-    print_stdout_line(&format!(
+    try_print_stdout_line(&format!("Pair URL : {}", out.pair_url))?;
+    try_print_stdout_line(&format!(
         "Security : Single-use · expires in {}s ({})",
         out.ttl_secs, out.expires_at
-    ));
+    ))?;
     if !out.is_remote {
-        print_stdout_line(
+        try_print_stdout_line(
             "Tip      : Run `chaosfold remote tailscale on` first to generate a phone/iPad Tailscale URL.",
-        );
+        )?;
     }
     Ok(())
 }
@@ -97,8 +97,8 @@ async fn run_pair_action(
     let space = resolved.space.as_str();
     let client = uds_client_for_space(home, space);
     client.ensure_daemon_running().await?;
-    let (status, resp) = client
-        .request(
+    let resp = client
+        .request_ok(
             Method::POST,
             "/api/v1/auth/pair",
             Some(json!({ "ttl_secs": ttl })),
@@ -106,13 +106,6 @@ async fn run_pair_action(
             None,
         )
         .await?;
-    if status.as_u16() >= 400 {
-        let msg = resp
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("failed to create pairing code");
-        bail!("{}", msg);
-    }
     let code = resp
         .get("code")
         .and_then(Value::as_str)
@@ -128,7 +121,7 @@ async fn run_pair_action(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (base_url, is_remote) = resolve_pair_base_url(&resp, url.as_deref());
+    let (base_url, is_remote) = resolve_pair_base_url(&resp, url.as_deref())?;
     let include_space = explicit_space.is_some() || space != DEFAULT_SPACE_ID;
     let pair_url = if include_space {
         format!("{}/?pair={}&space={}", base_url, code, space)
@@ -148,11 +141,16 @@ async fn run_pair_action(
     })
 }
 
-fn resolve_pair_base_url(resp: &Value, explicit_url: Option<&str>) -> (String, bool) {
+fn resolve_pair_base_url(resp: &Value, explicit_url: Option<&str>) -> Result<(String, bool)> {
     let http_port = resp
         .get("http_port")
         .and_then(Value::as_u64)
         .unwrap_or(kernel_core::branding::DEFAULT_HTTP_PORT as u64);
+    if http_port == 0 {
+        bail!(
+            "daemon HTTP listener is disabled (http_port = 0); set a non-zero http_port in config.toml"
+        );
+    }
     let remote_url = resp
         .get("remote")
         .and_then(|r| r.get("url"))
@@ -161,11 +159,11 @@ fn resolve_pair_base_url(resp: &Value, explicit_url: Option<&str>) -> (String, b
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     if let Some(u) = explicit_url.map(str::trim).filter(|s| !s.is_empty()) {
-        (u.trim_end_matches('/').to_string(), true)
+        Ok((u.trim_end_matches('/').to_string(), true))
     } else if let Some(ru) = remote_url {
-        (ru.trim_end_matches('/').to_string(), true)
+        Ok((ru.trim_end_matches('/').to_string(), true))
     } else {
-        (format!("http://127.0.0.1:{}", http_port), false)
+        Ok((format!("http://127.0.0.1:{}", http_port), false))
     }
 }
 
@@ -253,38 +251,38 @@ fn print_tailscale_on_output(
             "snippets": snippets,
         });
         let rendered = serde_json::to_string_pretty(&payload)?;
-        print_stdout_line(&rendered);
+        try_print_stdout_line(&rendered)?;
         return Ok(());
     }
 
-    print_stdout_line(&format!(
+    try_print_stdout_line(&format!(
         "Tailscale remote access enabled ({} mode): {}",
         next_state.mode, next_state.url
-    ));
-    print_stdout_line(
+    ))?;
+    try_print_stdout_line(
         "Dynamic allowlist updated in run/remote.state.json (daemon reloads automatically; no config.toml allowed_hosts needed).",
-    );
+    )?;
     if !overlap.is_empty() {
-        print_stdout_line(&format!(
+        try_print_stdout_line(&format!(
             "Cleanup hint: you can now remove redundant config.toml allowed_hosts entries: {}",
             overlap.join(", ")
-        ));
+        ))?;
     }
-    print_stdout_line(
+    try_print_stdout_line(
         "Next: run `chaosfold remote pair` to scan a 60s single-use QR code on iPad/iPhone.",
-    );
+    )?;
     Ok(())
 }
 
 fn run_tailscale_off(home: &Path, as_json: bool) -> Result<()> {
     let Some(prev) = load_remote_state(home) else {
         if as_json {
-            print_stdout_line(&serde_json::to_string_pretty(&json!({
+            try_print_stdout_line(&serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "already_disabled": true,
-            }))?);
+            }))?)?;
         } else {
-            print_stdout_line("Tailscale remote access is already disabled.");
+            try_print_stdout_line("Tailscale remote access is already disabled.")?;
         }
         return Ok(());
     };
@@ -292,17 +290,17 @@ fn run_tailscale_off(home: &Path, as_json: bool) -> Result<()> {
     teardown_managed_serve_rule(&bin, &prev)?;
     clear_remote_state(home)?;
     if as_json {
-        print_stdout_line(&serde_json::to_string_pretty(&json!({
+        try_print_stdout_line(&serde_json::to_string_pretty(&json!({
             "ok": true,
             "disabled": true,
             "removed_mode": prev.mode,
             "removed_serve_port": prev.serve_port,
-        }))?);
+        }))?)?;
     } else {
-        print_stdout_line(&format!(
+        try_print_stdout_line(&format!(
             "Tailscale remote access disabled (removed managed {} port {} rule and cleared run/remote.state.json).",
             prev.mode, prev.serve_port
-        ));
+        ))?;
     }
     Ok(())
 }
@@ -334,12 +332,11 @@ fn run_tailscale_status(home: &Path, cfg: &Config, as_json: bool) -> Result<()> 
             "snippets": snippets,
         });
         let rendered = serde_json::to_string_pretty(&payload)?;
-        print_stdout_line(&rendered);
+        try_print_stdout_line(&rendered)?;
         return Ok(());
     }
 
-    print_tailscale_status_text(state.as_ref(), node.as_ref(), &overlap, &snippets);
-    Ok(())
+    print_tailscale_status_text(state.as_ref(), node.as_ref(), &overlap, &snippets)
 }
 
 fn print_tailscale_status_text(
@@ -347,33 +344,46 @@ fn print_tailscale_status_text(
     node: Option<&TailscaleNodeInfo>,
     overlap: &[String],
     snippets: &Value,
-) {
+) -> Result<()> {
     if let Some(st) = state {
-        print_stdout_line(&format!(
+        try_print_stdout_line(&format!(
             "Remote Tailscale : enabled ({} mode -> {})",
             st.mode, st.url
-        ));
+        ))?;
     } else {
-        print_stdout_line("Remote Tailscale : disabled");
+        try_print_stdout_line("Remote Tailscale : disabled")?;
     }
     if let Some(n) = node {
-        print_stdout_line(&format!(
+        try_print_stdout_line(&format!(
             "Tailscale Node   : {} (state={}, https_cert_ready={}, corp_dns={:?})",
             n.dns_name,
             n.backend_state,
             n.has_https_cert(),
             n.corp_dns
-        ));
+        ))?;
     } else {
-        print_stdout_line("Tailscale Node   : unavailable");
+        try_print_stdout_line("Tailscale Node   : unavailable")?;
     }
     if !overlap.is_empty() {
-        print_stdout_line(&format!("Legacy overlap   : {}", overlap.join(", ")));
+        try_print_stdout_line(&format!("Legacy overlap   : {}", overlap.join(", ")))?;
     }
     if let Some(hr) = snippets.get("host_rule").and_then(Value::as_str) {
-        print_stdout_line(&format!("\nRouting guidance : {}", hr));
+        try_print_stdout_line(&format!("\nRouting guidance : {}", hr))?;
     }
     if let Some(sd) = snippets.get("split_dns").and_then(Value::as_str) {
-        print_stdout_line(&format!("Split-DNS note   : {} (CorpDNS=false)", sd));
+        try_print_stdout_line(&format!("Split-DNS note   : {} (CorpDNS=false)", sd))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pair_base_url_rejects_disabled_http_port_zero() {
+        let resp = json!({ "http_port": 0 });
+        let err = resolve_pair_base_url(&resp, None).unwrap_err().to_string();
+        assert!(err.contains("http_port = 0"), "unexpected error: {err}");
     }
 }

@@ -20,9 +20,9 @@ fn partial_segment_batch_failure_retry_and_corrupt_cached_chunk_recovery() -> Re
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.key_file = shared_test_key_path(&bucket_dir);
+    cfg.key_file = shared_test_key_path(&bucket_dir).into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = bucket_dir.to_string_lossy().to_string();
+    cfg.opendal.root = bucket_dir.to_string_lossy().to_string().into();
     cfg.opendal.single_writer = true;
 
     // 1. Peer A publishes two separate valid segments to real OpenDAL fs remote
@@ -122,9 +122,9 @@ fn local_compacted_snapshot_reconciles_empty_and_divergent_remotes() -> Result<(
     let mut cfg_empty = SyncConfig::default();
     cfg_empty.enabled = true;
     cfg_empty.backend = "opendal".into();
-    cfg_empty.key_file = shared_test_key_path(&empty_bucket);
+    cfg_empty.key_file = shared_test_key_path(&empty_bucket).into();
     cfg_empty.opendal.provider = "fs".into();
-    cfg_empty.opendal.root = empty_bucket.to_string_lossy().to_string();
+    cfg_empty.opendal.root = empty_bucket.to_string_lossy().to_string().into();
     cfg_empty.opendal.single_writer = true;
 
     let home_a = tmp.path().join("peer_empty_a");
@@ -161,9 +161,9 @@ fn local_compacted_snapshot_reconciles_empty_and_divergent_remotes() -> Result<(
     let mut cfg_div = SyncConfig::default();
     cfg_div.enabled = true;
     cfg_div.backend = "opendal".into();
-    cfg_div.key_file = shared_test_key_path(&div_bucket);
+    cfg_div.key_file = shared_test_key_path(&div_bucket).into();
     cfg_div.opendal.provider = "fs".into();
-    cfg_div.opendal.root = div_bucket.to_string_lossy().to_string();
+    cfg_div.opendal.root = div_bucket.to_string_lossy().to_string().into();
     cfg_div.opendal.single_writer = true;
 
     let home_c = tmp.path().join("peer_div_c");
@@ -237,9 +237,9 @@ fn sync_cursor_never_acknowledges_segment_sealed_mid_push() -> Result<()> {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.key_file = shared_test_key_path(&bucket);
+    cfg.key_file = shared_test_key_path(&bucket).into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = bucket.to_string_lossy().to_string();
+    cfg.opendal.root = bucket.to_string_lossy().to_string().into();
 
     struct MidPushSealRemote {
         inner: OpenDalControlPlaneRemote,
@@ -367,9 +367,9 @@ fn multi_machine_compaction_skips_zombie_reupload_local_only_publishes_and_opend
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.key_file = shared_test_key_path(&bucket);
+    cfg.key_file = shared_test_key_path(&bucket).into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = bucket.to_string_lossy().to_string();
+    cfg.opendal.root = bucket.to_string_lossy().to_string().into();
     cfg.opendal.single_writer = true;
     cfg.compact_gc_grace_secs = 0;
 

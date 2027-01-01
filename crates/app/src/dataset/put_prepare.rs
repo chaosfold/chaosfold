@@ -18,7 +18,7 @@ use kernel_data::{
     ingest_tabular_bytes_to_parquet, materialize_sql_to_parquet, merge_preserved_decimal_types,
     parquet_satisfies_pk,
 };
-use kernel_store::dataset::{DatasetView, WritePrecondition};
+use kernel_store::dataset::{check_asset_precondition, DatasetView, WritePrecondition};
 use kernel_store::{
     extract_asset_conflict_branches, extract_head_publication_id_for_asset,
     next_version_label_from_asset, resolve_requested_conflict_ack_tokens, Store,
@@ -40,7 +40,7 @@ pub struct PutDatasetItem {
     pub title: Option<String>,
     pub description: Option<String>,
     pub note: Option<String>,
-    pub derived_from: Vec<String>,
+    pub derived_from: Option<Vec<String>>,
     pub workstream: Option<String>,
     pub encrypt: bool,
     pub scope: Option<String>,
@@ -124,7 +124,7 @@ pub fn validate_resolve_conflicts_request(
             "`--resolve-conflicts` requires `--expected-revision` (or `If-Match`) matching the conflict state you inspected".into(),
         ));
     }
-    if let Err(mm) = precond.check(Some(existing)) {
+    if let Err(mm) = check_asset_precondition(&precond, Some(existing)) {
         let code = DatasetConflictCode::for_asset(Some(existing));
         return Err(DatasetError::conflict(DatasetConflict::from_store(
             store,
@@ -272,8 +272,11 @@ async fn materialize_pk_ledger_payload(
 async fn materialize_sql_payload(
     runtime: &dyn DatasetRuntimePort,
     sql_query: &str,
+    scope_override: Option<&kernel_core::scope::ScopeFilter>,
 ) -> Result<MaterializedPutPayload, DatasetError> {
-    let sources = runtime.resolve_complete_sql_sources(sql_query, &[], None).await?;
+    let sources = runtime
+        .resolve_complete_sql_sources_scoped(sql_query, &[], None, scope_override)
+        .await?;
     let mat = materialize_sql_to_parquet(
         &sources,
         sql_query,
@@ -463,15 +466,14 @@ fn resolve_put_metadata(
     let req_scope = item.scope.as_deref().or(default_scope);
     let target_scope = req_scope
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all")
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s))
         .map(ToString::to_string)
         .or_else(|| owner_ws.map(|w| w.scope_id.clone()))
         .or_else(|| existing.map(|a| a.scope_id.clone()))
         .unwrap_or_else(|| kernel_core::branding::DEFAULT_SCOPE_ID.to_string());
-    let next_derived: Vec<String> = if !item.derived_from.is_empty() {
-        item.derived_from.clone()
-    } else {
-        existing.map(|a| a.derived_from.clone()).unwrap_or_default()
+    let next_derived: Vec<String> = match item.derived_from {
+        Some(ref list) => list.clone(),
+        None => existing.map(|a| a.derived_from.clone()).unwrap_or_default(),
     };
     let eff_role = explicit_role.or_else(|| {
         existing
@@ -518,7 +520,7 @@ fn check_expected_version_and_revision(
         }
     }
     let precond = WritePrecondition::from_optional_revision(item.expected_revision.as_deref());
-    if let Err(mm) = precond.check(existing) {
+    if let Err(mm) = check_asset_precondition(&precond, existing) {
         return Err(DatasetError::conflict(DatasetConflict::from_store(
             store,
             uri,
@@ -589,14 +591,52 @@ async fn materialize_put_payload(
     runtime: &dyn DatasetRuntimePort,
     item: &PutDatasetItem,
     existing: Option<&AssetRecord>,
+    sql_scope_override: Option<&kernel_core::scope::ScopeFilter>,
 ) -> Result<MaterializedPutPayload, DatasetError> {
     if !item.pk.is_empty() {
         materialize_pk_ledger_payload(runtime, item, existing).await
     } else if let Some(sql_query) = item.sql.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        materialize_sql_payload(runtime, sql_query).await
+        materialize_sql_payload(runtime, sql_query, sql_scope_override).await
     } else {
         materialize_raw_payload(store, item).await
     }
+}
+
+fn resolve_item_sql_scope_override(
+    store: &Store,
+    ctx: &PreparePutContext<'_>,
+    item: &PutDatasetItem,
+    has_scoped_owner: bool,
+    target_scope: &str,
+) -> Option<kernel_core::scope::ScopeFilter> {
+    let req_scope = item
+        .scope
+        .as_deref()
+        .or(ctx.default_scope)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(req_sc) = req_scope {
+        let base = if kernel_core::scope::is_scope_filter_keyword(req_sc) {
+            target_scope
+        } else {
+            req_sc
+        };
+        let filter = kernel_core::scope::build_scope_filter(
+            &store.resolve_canonical_scope(base),
+            ctx.live_cfg.scope_mode,
+            Some(req_sc),
+        );
+        return Some(store.resolve_scope_filter(filter));
+    }
+    if has_scoped_owner {
+        let filter = kernel_core::scope::build_scope_filter(
+            &store.resolve_canonical_scope(target_scope),
+            ctx.live_cfg.scope_mode,
+            None,
+        );
+        return Some(store.resolve_scope_filter(filter));
+    }
+    None
 }
 
 fn resolve_effective_pk_columns(
@@ -621,33 +661,30 @@ fn resolve_effective_pk_columns(
     Vec::new()
 }
 
-pub(crate) async fn prepare_data_put_candidate(
-    store: &Store,
+struct FinalizePreparedPutArgs {
+    parsed: ParsedDataUri,
+    owner_ws: Option<Workstream>,
+    existing: Option<AssetRecord>,
+    meta: PutMetadata,
+    payload: MaterializedPutPayload,
+    resolved_publication_ids: Vec<String>,
+}
+
+fn finalize_prepared_data_put(
     runtime: &dyn DatasetRuntimePort,
     ctx: &PreparePutContext<'_>,
     item: &PutDatasetItem,
     used_sql_tables: &mut HashSet<String>,
+    args: FinalizePreparedPutArgs,
 ) -> Result<PreparedDataPut, DatasetError> {
-    let explicit_role = parse_data_role(item.role.as_deref())?;
-    let (parsed, owner_ws, existing) = resolve_put_target_context(
-        store,
-        item,
-        ctx.explicit_outer_ws,
-        ctx.default_bound_slug,
-    )?;
-    let resolved_publication_ids =
-        validate_data_put_preconditions(store, item, &parsed, existing.as_ref())?;
-    let meta = resolve_put_metadata(
-        store,
-        item,
-        &parsed,
-        owner_ws.as_ref(),
-        existing.as_ref(),
-        explicit_role,
-        ctx.default_scope,
-    )?;
-
-    let payload = materialize_put_payload(store, runtime, item, existing.as_ref()).await?;
+    let FinalizePreparedPutArgs {
+        parsed,
+        owner_ws,
+        existing,
+        meta,
+        payload,
+        resolved_publication_ids,
+    } = args;
     ensure_compatible_data_kind(existing.as_ref(), payload.kind)?;
     let eff_pk_cols = resolve_effective_pk_columns(&item.pk, meta.eff_pk_cols, &payload);
     let sql_table = if payload.kind == "structured_dataset" {
@@ -666,7 +703,6 @@ pub(crate) async fn prepare_data_put_candidate(
             &payload.blake3_hash,
             !resolved_publication_ids.is_empty(),
         )?;
-
     Ok(PreparedDataPut {
         parsed,
         owner_ws,
@@ -697,4 +733,117 @@ pub(crate) async fn prepare_data_put_candidate(
         want_encrypt,
         source_path: item.path.clone(),
     })
+}
+
+fn ensure_put_within_caller_scope(
+    store: &Store,
+    runtime: &dyn DatasetRuntimePort,
+    uri: &str,
+    target_scope: &str,
+    owner_ws: Option<&Workstream>,
+    existing: Option<&AssetRecord>,
+) -> Result<(), DatasetError> {
+    let Some(cap) = runtime.caller_read_cap() else {
+        return Ok(());
+    };
+    let canon_target = store
+        .try_resolve_canonical_scope(target_scope)
+        .map_err(DatasetError::internal)?;
+    if !cap.matches(&canon_target) {
+        return Err(DatasetError::Forbidden(format!(
+            "cannot write dataset '{}' into scope '{}' outside caller scope",
+            uri, canon_target
+        )));
+    }
+    if let Some(ws) = owner_ws {
+        let canon_ws = store
+            .try_resolve_canonical_scope(&ws.scope_id)
+            .map_err(DatasetError::internal)?;
+        if !cap.matches(&canon_ws) {
+            return Err(DatasetError::Forbidden(format!(
+                "cannot attach dataset '{}' to workstream '{}' in scope '{}' outside caller scope",
+                uri, ws.slug, canon_ws
+            )));
+        }
+    }
+    if let Some(ex) = existing {
+        let canon_ex = store
+            .try_resolve_canonical_scope(&ex.scope_id)
+            .map_err(DatasetError::internal)?;
+        if !cap.matches(&canon_ex) {
+            return Err(DatasetError::Forbidden(format!(
+                "cannot overwrite dataset '{}' owned by scope '{}' outside caller scope",
+                uri, canon_ex
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_data_put_candidate(
+    store: &Store,
+    runtime: &dyn DatasetRuntimePort,
+    ctx: &PreparePutContext<'_>,
+    item: &PutDatasetItem,
+    used_sql_tables: &mut HashSet<String>,
+) -> Result<PreparedDataPut, DatasetError> {
+    let explicit_role = parse_data_role(item.role.as_deref())?;
+    let (parsed, owner_ws, existing) = resolve_put_target_context(
+        store,
+        item,
+        ctx.explicit_outer_ws,
+        ctx.default_bound_slug,
+    )?;
+    let meta = resolve_put_metadata(
+        store,
+        item,
+        &parsed,
+        owner_ws.as_ref(),
+        existing.as_ref(),
+        explicit_role,
+        ctx.default_scope,
+    )?;
+    ensure_put_within_caller_scope(
+        store,
+        runtime,
+        &parsed.base_uri,
+        &meta.target_scope,
+        owner_ws.as_ref(),
+        existing.as_ref(),
+    )?;
+    let resolved_publication_ids =
+        validate_data_put_preconditions(store, item, &parsed, existing.as_ref())?;
+    let has_scoped_owner = owner_ws.is_some()
+        || existing
+            .as_ref()
+            .is_some_and(|a| a.scope_id != kernel_core::branding::DEFAULT_SCOPE_ID);
+    let item_sql_scope = resolve_item_sql_scope_override(
+        store,
+        ctx,
+        item,
+        has_scoped_owner,
+        &meta.target_scope,
+    );
+    let payload = materialize_put_payload(
+        store,
+        runtime,
+        item,
+        existing.as_ref(),
+        item_sql_scope.as_ref(),
+    )
+    .await?;
+    finalize_prepared_data_put(
+        runtime,
+        ctx,
+        item,
+        used_sql_tables,
+        FinalizePreparedPutArgs {
+            parsed,
+            owner_ws,
+            existing,
+            meta,
+            payload,
+            resolved_publication_ids,
+        },
+    )
 }

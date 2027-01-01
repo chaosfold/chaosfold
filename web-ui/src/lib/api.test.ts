@@ -75,10 +75,17 @@ describe('api.ts', () => {
     window.history.replaceState({}, '', '/dashboard');
     expect(await bootstrapAuthFromUrl()).toBe(false);
 
-    // Token present, exchange fails
+    // Token present, exchange rejected (401) -> strips ?token= immediately (security fix)
     window.history.replaceState({}, '', '/dashboard?token=bad&tab=workstreams');
-    fetchMock.mockResolvedValueOnce({ ok: false });
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 401 });
     expect(await bootstrapAuthFromUrl()).toBe(false);
+    expect(window.location.search).toBe('?tab=workstreams');
+
+    // Token present, transient offline (503) -> preserves ?token= for retry
+    window.history.replaceState({}, '', '/dashboard?token=retryme&tab=workstreams');
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503 });
+    expect(await bootstrapAuthFromUrl()).toBe(false);
+    expect(window.location.search).toBe('?token=retryme&tab=workstreams');
 
     // Token present with extra query param + hash, exchange succeeds
     window.history.replaceState({}, '', '/dashboard?token=good&tab=workstreams#sec1');
@@ -113,6 +120,20 @@ describe('api.ts', () => {
     fetchMock.mockResolvedValueOnce({ ok: false });
     expect(await bootstrapAuthFromUrl()).toBe(false);
     expect(window.location.search).toBe('');
+
+    // S7_07: network throw or 5xx preserves ?pair= / ?token= so retry after daemon boot succeeds
+    window.history.replaceState({}, '', '/dashboard?pair=pair_offline&tab=now');
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    expect(await bootstrapAuthFromUrl()).toBe(false);
+    expect(window.location.search).toBe('?pair=pair_offline&tab=now');
+
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 503 });
+    expect(await bootstrapAuthFromUrl()).toBe(false);
+    expect(window.location.search).toBe('?pair=pair_offline&tab=now');
+
+    fetchMock.mockResolvedValueOnce({ ok: true });
+    expect(await bootstrapAuthFromUrl()).toBe(true);
+    expect(window.location.search).toBe('?tab=now');
   });
 
   it('subscribes to SSE events, handles open/error/valid/invalid messages and cleanup', () => {
@@ -429,6 +450,21 @@ describe('api.ts', () => {
     await api.runSql('SELECT 1', 10);
     await api.listRecipes();
 
+    // Scoped POST reads (listRecipes & searchTranscripts) forward active scope in JSON body
+    setActiveScopeFilter('project:beta/repo');
+    await api.listRecipes();
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({
+      action: 'list_recipes',
+      scope: 'project:beta/repo',
+    });
+    await api.searchTranscripts('needle', undefined, 15);
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body))).toEqual({
+      query: 'needle',
+      limit: 15,
+      scope: 'project:beta/repo',
+    });
+    setActiveScopeFilter('all');
+
     // fetchAssetText success (with & without subpath / content-type) and failure
     fetchMock.mockResolvedValueOnce({
       ok: true,
@@ -606,13 +642,17 @@ describe('api.ts', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     await api.listViews();
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({ action: 'ls' });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      action: 'ls',
+      scope: 'all',
+    });
 
     await api.listViews({ mount: 'nav', include_inactive: true });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body as string)).toEqual({
       action: 'ls',
       mount: 'nav',
       include_inactive: true,
+      scope: 'all',
     });
 
     await api.runView('view://shared/ops/slo_monitor');
@@ -657,5 +697,289 @@ describe('api.ts', () => {
     await api.uploadTodoImage('alpha-shot.png', 'iVBORw0KGgo=', { space: 'team-alpha' });
     const headersAlpha = fetchMock.mock.calls[1][1].headers as Record<string, string>;
     expect(headersAlpha[HEADERS.space]).toBe('team-alpha');
+  });
+
+  it('merges custom HeadersInit without clobbering space, scope, or Content-Type headers', async () => {
+    const { req } = await import('./api/client');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    setActiveSpace('team-alpha');
+    setActiveScopeFilter('project:demo-lab/app');
+
+    // Plain Record headers must not clobber X-Kernel-Space / X-Kernel-Scope / Content-Type
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { 'If-Match': '"rev_123"' },
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/status?scope=project%3Ademo-lab%2Fapp',
+      expect.objectContaining({
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          [HEADERS.space]: 'team-alpha',
+          [HEADERS.scope]: 'project:demo-lab/app',
+          'If-Match': '"rev_123"',
+        },
+      })
+    );
+
+    // Headers instance + case-insensitive Content-Type override must deduplicate cleanly
+    const hdrObj = new Headers();
+    hdrObj.set('Content-Type', 'text/plain');
+    hdrObj.set('X-Custom-Header', 'abc');
+    await req('/api/v1/assets/manage', {
+      method: 'POST',
+      headers: hdrObj,
+      body: 'raw',
+    });
+    const call2Headers = fetchMock.mock.calls[1][1].headers as Record<string, string>;
+    expect(call2Headers['Content-Type']).toBeUndefined();
+    expect(call2Headers['content-type']).toBe('text/plain');
+    expect(call2Headers['x-custom-header']).toBe('abc');
+    expect(call2Headers[HEADERS.space]).toBe('team-alpha');
+    expect(call2Headers[HEADERS.scope]).toBe('project:demo-lab/app');
+
+    // Tuple-array HeadersInit merges cleanly alongside spaceOverride
+    await req('/api/v1/status', {
+      spaceOverride: 'default',
+      headers: [['X-Tuple-Key', 'v1']],
+    });
+    const call3Headers = fetchMock.mock.calls[2][1].headers as Record<string, string>;
+    expect(call3Headers[HEADERS.space]).toBeUndefined();
+    expect(call3Headers['Content-Type']).toBe('application/json');
+    expect(call3Headers['X-Tuple-Key']).toBe('v1');
+    expect(call3Headers[HEADERS.scope]).toBe('project:demo-lab/app');
+
+    // Explicit caller X-Kernel-Scope header overrides appended ?scope= and never duplicates existing ?scope=
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { [HEADERS.scope]: 'personal' },
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/status?scope=personal',
+      expect.objectContaining({
+        headers: expect.objectContaining({ [HEADERS.scope]: 'personal' }),
+      })
+    );
+    await req('/api/v1/status?scope=explicit', { method: 'GET' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/status?scope=explicit',
+      expect.anything()
+    );
+
+    // FormData body omits default JSON Content-Type so browser sets multipart boundary
+    const form = new FormData();
+    form.append('k', 'v');
+    await req('/api/v1/upload', {
+      method: 'POST',
+      headers: { 'If-Match': '"rev_1"' },
+      body: form,
+    });
+    const callFormHeaders = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]
+      .headers as Record<string, string>;
+    expect(callFormHeaders['Content-Type']).toBeUndefined();
+    expect(callFormHeaders['If-Match']).toBe('"rev_1"');
+    expect(callFormHeaders[HEADERS.space]).toBe('team-alpha');
+
+    // S6_02: non-ASCII project scope encodes to X-Kernel-Scope-B64 (strictly ASCII) without raw duplicate,
+    // and caller-supplied fetchInit headers merge cleanly without overwriting companion context headers.
+    setActiveScopeFilter('project:local/中文项目-12345678');
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { 'X-Custom-Trace': 'trace-w3' },
+    });
+    const cjkCallHeaders = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]
+      .headers as Record<string, string>;
+    expect(cjkCallHeaders[HEADERS.scope]).toBeUndefined();
+    expect(cjkCallHeaders[HEADERS.scopeB64]).toBe(
+      'cHJvamVjdDpsb2NhbC_kuK3mlofpobnnm64tMTIzNDU2Nzg'
+    );
+    expect(cjkCallHeaders[HEADERS.space]).toBe('team-alpha');
+    expect(cjkCallHeaders['X-Custom-Trace']).toBe('trace-w3');
+    // Explicit non-ASCII caller X-Kernel-Scope header also upgrades safely to X-Kernel-Scope-B64
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { [HEADERS.scope]: 'project:local/测试-🚀' },
+    });
+    const callerCjkHeaders = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]
+      .headers as Record<string, string>;
+    expect(callerCjkHeaders[HEADERS.scope]).toBeUndefined();
+    expect(callerCjkHeaders[HEADERS.scopeB64]).toBe('cHJvamVjdDpsb2NhbC_mtYvor5Ut8J-agA');
+
+    // Explicit caller lowercase x-kernel-scope-b64 overrides activeScopeFilter cleanly
+    // without emitting conflicting raw/b64 duplicates, and derives ?scope= from the decoded value
+    setActiveScopeFilter('project:demo-lab/ascii');
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { 'x-kernel-scope-b64': 'cHJvamVjdDpsb2NhbC_mtYvor5Ut8J-agA' },
+    });
+    const b64OverrideCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    const b64OverrideHeaders = b64OverrideCall[1].headers as Record<string, string>;
+    expect(b64OverrideHeaders[HEADERS.scope]).toBeUndefined();
+    expect(b64OverrideHeaders['x-kernel-scope-b64']).toBeUndefined();
+    expect(b64OverrideHeaders[HEADERS.scopeB64]).toBe('cHJvamVjdDpsb2NhbC_mtYvor5Ut8J-agA');
+    expect(b64OverrideCall[0]).toBe(
+      `/api/v1/status?scope=${encodeURIComponent('project:local/测试-🚀')}`
+    );
+
+    // Non-ASCII whitespace-only header omits both raw and *-B64 instead of emitting an empty B64 header
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { [HEADERS.scope]: '\u00a0' },
+    });
+    const wsOnlyHeaders = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]
+      .headers as Record<string, string>;
+    expect(wsOnlyHeaders[HEADERS.scope]).toBeUndefined();
+    expect(wsOnlyHeaders[HEADERS.scopeB64]).toBeUndefined();
+
+    // ASCII scope wrapped in Unicode whitespace trims in-place before fetch()
+    await req('/api/v1/status', {
+      method: 'GET',
+      headers: { [HEADERS.scope]: '\u3000project:demo-lab/ascii\u3000' },
+    });
+    const trimmedAsciiHeaders = fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]
+      .headers as Record<string, string>;
+    expect(trimmedAsciiHeaders[HEADERS.scope]).toBe('project:demo-lab/ascii');
+    expect(trimmedAsciiHeaders[HEADERS.scopeB64]).toBeUndefined();
+
+    setActiveScopeFilter('all');
+    setActiveSpace('default');
+  });
+
+  it('SEAM_02: dataApi.listViews and listRecipes send explicit scope=all under default All Scopes', async () => {
+    setActiveSpace('default');
+    setActiveScopeFilter('all');
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ok', total: 0, items: [], recipes: [] }),
+    });
+
+    await api.listViews();
+    const viewsCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    expect(viewsCall[0]).toBe('/api/v1/views/manage');
+    expect(JSON.parse(viewsCall[1].body as string)).toEqual({
+      action: 'ls',
+      scope: 'all',
+    });
+
+    await api.listRecipes();
+    const recipesCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1];
+    expect(recipesCall[0]).toBe('/api/v1/query');
+    expect(JSON.parse(recipesCall[1].body as string)).toEqual({
+      action: 'list_recipes',
+      scope: 'all',
+    });
+
+    // When a specific scope filter is active, listViews forwards it; explicit param overrides it.
+    setActiveScopeFilter('project:demo-lab');
+    await api.listViews();
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'ls',
+      scope: 'project:demo-lab',
+    });
+
+    await api.listViews({ scope: 'personal' });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'ls',
+      scope: 'personal',
+    });
+
+    // Blank explicitScope falls back cleanly to active scope filter (or 'all') rather than sending "".
+    await api.listViews({ scope: '   ' });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'ls',
+      scope: 'project:demo-lab',
+    });
+    setActiveScopeFilter('all');
+    await api.listViews({ scope: '' });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'ls',
+      scope: 'all',
+    });
+  });
+
+  it('runSql, materializeQuery, and runAssertions propagate active scope and omit under all', async () => {
+    setActiveSpace('default');
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    });
+
+    setActiveScopeFilter('project:demo-lab');
+    await api.runSql('SELECT 1', 50);
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'query_sql',
+      sql: 'SELECT 1',
+      limit: 50,
+      scope: 'project:demo-lab',
+    });
+
+    await api.materializeQuery({ sql: 'SELECT 1', slug: 'metrics' });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'materialize',
+      sql: 'SELECT 1',
+      slug: 'metrics',
+      scope: 'project:demo-lab',
+    });
+
+    await api.runAssertions({ target_table: 'metrics', assertions: [] });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'run_assertions',
+      target_table: 'metrics',
+      assertions: [],
+      scope: 'project:demo-lab',
+    });
+
+    // Under default All Scopes, omit `scope` in POST body so daemon falls back to default read scope.
+    setActiveScopeFilter('all');
+    await api.runSql('SELECT 1', 25);
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'query_sql',
+      sql: 'SELECT 1',
+      limit: 25,
+    });
+
+    await api.materializeQuery({ sql: 'SELECT 1', slug: 'metrics' });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'materialize',
+      sql: 'SELECT 1',
+      slug: 'metrics',
+    });
+
+    await api.runAssertions({ target_table: 'metrics', assertions: [] });
+    expect(
+      JSON.parse(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1].body as string)
+    ).toEqual({
+      action: 'run_assertions',
+      target_table: 'metrics',
+      assertions: [],
+    });
   });
 });

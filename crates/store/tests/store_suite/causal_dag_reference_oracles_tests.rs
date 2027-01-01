@@ -1393,6 +1393,229 @@ fn r7_oracle_activation_fallback_receipt_alias_recall_cap_and_manifest_guards() 
     assert_eq!(out.workstreams["ws_zzz_alias"].id, "ws_aaa_canon");
     assert_eq!(out.recipe_records["rcp_zzz_alias"].id, "rcp_aaa_canon");
 
+    // 5a-2. CommitOutcome transactional AssetRecord receipts (direct, URI-collision alias, and deleted suppression).
+    let asset_seed = store.commit_ops_with_outcome(
+        ActorRef::default(),
+        Some("personal"),
+        vec![OpPayload::AssetUpsert {
+            id: "ast_aaa_canon".into(),
+            uri: "data://shared/demo/receipt_test".into(),
+            title: "First Asset".into(),
+            description: "d1".into(),
+            kind: "parquet".into(),
+            storage_mode: "managed".into(),
+            source_url: String::new(),
+            mount_name: String::new(),
+            remote_prefix: String::new(),
+            local_blob_sha256: "a".repeat(64),
+            mime_type: "application/vnd.apache.parquet".into(),
+            byte_size: 128,
+            object_count: 1,
+            etag: String::new(),
+            schema: json!([]),
+            descriptor: kernel_core::models::AssetDescriptor::default(),
+            current_version: "v1".into(),
+            tags: vec!["demo".into()],
+            derived_from: vec![],
+            provenance: json!({}),
+            verification_status: "verified".into(),
+            timestamp: "2026-02-01T00:00:00Z".into(),
+        }],
+    )?;
+    let seeded_rec = asset_seed
+        .asset_record("ast_aaa_canon")
+        .expect("direct asset_record receipt by id");
+    assert_eq!(seeded_rec.id, "ast_aaa_canon");
+    assert_eq!(seeded_rec.title, "First Asset");
+    assert_eq!(
+        asset_seed
+            .asset_record("data://shared/demo/receipt_test")
+            .expect("direct asset_record receipt by uri")
+            .revision,
+        seeded_rec.revision
+    );
+
+    let asset_alias_out = store.commit_ops_with_outcome(
+        ActorRef::default(),
+        Some("personal"),
+        vec![OpPayload::AssetUpsert {
+            id: "ast_zzz_alias".into(),
+            uri: "data://shared/demo/receipt_test".into(),
+            title: "Merged Asset".into(),
+            description: "d2".into(),
+            kind: "parquet".into(),
+            storage_mode: "managed".into(),
+            source_url: String::new(),
+            mount_name: String::new(),
+            remote_prefix: String::new(),
+            local_blob_sha256: "b".repeat(64),
+            mime_type: "application/vnd.apache.parquet".into(),
+            byte_size: 256,
+            object_count: 1,
+            etag: String::new(),
+            schema: json!([]),
+            descriptor: kernel_core::models::AssetDescriptor::default(),
+            current_version: "v2".into(),
+            tags: vec!["demo".into()],
+            derived_from: vec![],
+            provenance: json!({}),
+            verification_status: "verified".into(),
+            timestamp: "2026-02-01T00:02:00Z".into(),
+        }],
+    )?;
+    assert_eq!(
+        asset_alias_out
+            .asset_record("ast_zzz_alias")
+            .expect("aliased asset receipt")
+            .id,
+        "ast_aaa_canon"
+    );
+    assert_eq!(
+        asset_alias_out.asset_records["data://shared/demo/receipt_test"].title,
+        "Merged Asset"
+    );
+    assert_ne!(
+        asset_alias_out.asset_records["ast_aaa_canon"].revision,
+        seeded_rec.revision
+    );
+
+    // Same-batch AssetUpsert + AssetDelete must not emit a phantom active AssetRecord receipt.
+    let asset_del_out = store.commit_ops_with_outcome(
+        ActorRef::default(),
+        Some("personal"),
+        vec![
+            OpPayload::AssetUpsert {
+                id: "ast_ephemeral".into(),
+                uri: "data://shared/demo/ephemeral_receipt".into(),
+                title: "Temp".into(),
+                description: String::new(),
+                kind: "parquet".into(),
+                storage_mode: "managed".into(),
+                source_url: String::new(),
+                mount_name: String::new(),
+                remote_prefix: String::new(),
+                local_blob_sha256: String::new(),
+                mime_type: "application/octet-stream".into(),
+                byte_size: 0,
+                object_count: 0,
+                etag: String::new(),
+                schema: json!([]),
+                descriptor: kernel_core::models::AssetDescriptor::default(),
+                current_version: "v1".into(),
+                tags: vec![],
+                derived_from: vec![],
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-02-01T00:03:00Z".into(),
+            },
+            OpPayload::AssetDelete {
+                id: "ast_ephemeral".into(),
+                timestamp: "2026-02-01T00:03:01Z".into(),
+            },
+        ],
+    )?;
+    assert!(asset_del_out.asset_record("ast_ephemeral").is_none());
+
+    // Moving + deleting asset A while asset B takes over A's old URI in the same batch must
+    // NEVER map deleted asset A's ID to unrelated asset B.
+    let asset_uri_reuse_out = store.commit_ops_with_outcome(
+        ActorRef::default(),
+        Some("personal"),
+        vec![
+            OpPayload::AssetUpsert {
+                id: "ast_reuse_a".into(),
+                uri: "data://shared/demo/uri_u".into(),
+                title: "A on U".into(),
+                description: String::new(),
+                kind: "parquet".into(),
+                storage_mode: "managed".into(),
+                source_url: String::new(),
+                mount_name: String::new(),
+                remote_prefix: String::new(),
+                local_blob_sha256: String::new(),
+                mime_type: "application/octet-stream".into(),
+                byte_size: 0,
+                object_count: 0,
+                etag: String::new(),
+                schema: json!([]),
+                descriptor: kernel_core::models::AssetDescriptor::default(),
+                current_version: "v1".into(),
+                tags: vec![],
+                derived_from: vec![],
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-02-01T00:04:00Z".into(),
+            },
+            OpPayload::AssetUpsert {
+                id: "ast_reuse_a".into(),
+                uri: "data://shared/demo/uri_v".into(),
+                title: "A moved to V".into(),
+                description: String::new(),
+                kind: "parquet".into(),
+                storage_mode: "managed".into(),
+                source_url: String::new(),
+                mount_name: String::new(),
+                remote_prefix: String::new(),
+                local_blob_sha256: String::new(),
+                mime_type: "application/octet-stream".into(),
+                byte_size: 0,
+                object_count: 0,
+                etag: String::new(),
+                schema: json!([]),
+                descriptor: kernel_core::models::AssetDescriptor::default(),
+                current_version: "v2".into(),
+                tags: vec![],
+                derived_from: vec![],
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-02-01T00:04:01Z".into(),
+            },
+            OpPayload::AssetUpsert {
+                id: "ast_reuse_b".into(),
+                uri: "data://shared/demo/uri_u".into(),
+                title: "B claims U".into(),
+                description: String::new(),
+                kind: "parquet".into(),
+                storage_mode: "managed".into(),
+                source_url: String::new(),
+                mount_name: String::new(),
+                remote_prefix: String::new(),
+                local_blob_sha256: String::new(),
+                mime_type: "application/octet-stream".into(),
+                byte_size: 0,
+                object_count: 0,
+                etag: String::new(),
+                schema: json!([]),
+                descriptor: kernel_core::models::AssetDescriptor::default(),
+                current_version: "v1".into(),
+                tags: vec![],
+                derived_from: vec![],
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-02-01T00:04:02Z".into(),
+            },
+            OpPayload::AssetDelete {
+                id: "ast_reuse_a".into(),
+                timestamp: "2026-02-01T00:04:03Z".into(),
+            },
+        ],
+    )?;
+    assert!(asset_uri_reuse_out.asset_record("ast_reuse_a").is_none());
+    assert_eq!(
+        asset_uri_reuse_out
+            .asset_record("ast_reuse_b")
+            .expect("B receipt present")
+            .uri,
+        "data://shared/demo/uri_u"
+    );
+    assert_eq!(
+        asset_uri_reuse_out
+            .asset_record("data://shared/demo/uri_u")
+            .expect("URI U maps strictly to B")
+            .id,
+        "ast_reuse_b"
+    );
+
     // 5b. CommitOutcome receipts for DailyNote, Todo, EvalCase + post-commit WAL auto-seal warning.
     let out_more = store.commit_ops_with_outcome(
         ActorRef::default(),

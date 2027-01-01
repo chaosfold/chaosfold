@@ -336,3 +336,317 @@ fn locate_surfaces_todos_by_exact_id_and_keywords() {
     assert_eq!(by_singular.related_evidence.len(), 1);
     assert_eq!(by_singular.related_evidence[0].id, "tod_01UNRELATE00000000000005");
 }
+
+#[test]
+fn s3_09_catalog_search_matches_snowball_inflected_terms() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let now = now_utc_rfc3339();
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                OpPayload::AssetUpsert {
+                    id: "ast_s309".into(),
+                    uri: "data://demo-lab/indexing_pipeline".into(),
+                    title: "Automated Indexing Pipeline".into(),
+                    description: "Continuous document indexing throughput".into(),
+                    kind: "structured_table".into(),
+                    storage_mode: "managed".into(),
+                    source_url: String::new(),
+                    mount_name: String::new(),
+                    remote_prefix: String::new(),
+                    local_blob_sha256: String::new(),
+                    mime_type: "application/vnd.apache.parquet".into(),
+                    byte_size: 1024,
+                    object_count: 1,
+                    etag: String::new(),
+                    schema: json!({}),
+                    descriptor: Default::default(),
+                    current_version: "v1".into(),
+                    tags: vec!["indexing".into()],
+                    derived_from: vec![],
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: now.clone(),
+                },
+                OpPayload::RecipeUpsert {
+                    id: "rcp_s309_view".into(),
+                    uri: "view://nav/deployment-benchmarks".into(),
+                    title: "Deployment Benchmarks".into(),
+                    description: "Tracks rolling deployments across regions".into(),
+                    tier: "view_v1".into(),
+                    body: "{}".into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    version: 1,
+                    timestamp: now.clone(),
+                },
+                OpPayload::EvalCaseUpsert {
+                    id: "evc_s309".into(),
+                    case_id: "evc_s309".into(),
+                    suite: "demo".into(),
+                    case_type: "qa".into(),
+                    question: "How does request batching improve latency?".into(),
+                    description: "Batching evaluation".into(),
+                    active_answer_id: "ans_1".into(),
+                    current_answer: json!({ "summary": "batching amortizes lock overhead" }),
+                    answer_history: json!([]),
+                    evidence: json!([]),
+                    diagnostics: json!({}),
+                    tags: vec!["batching".into()],
+                    status: "active".into(),
+                    timestamp: now.clone(),
+                },
+                OpPayload::TodoUpsert {
+                    id: "tod_s309".into(),
+                    workstream_id: None,
+                    title: "Investigate caching regressions".into(),
+                    description: "Audit cache invalidation paths".into(),
+                    status: "open".into(),
+                    priority: 2,
+                    due_at: None,
+                    source: "user".into(),
+                    blocker_reason: String::new(),
+                    tags: vec!["caching".into()],
+                    attachments: vec![],
+                    timestamp: now,
+                },
+            ],
+        )
+        .unwrap();
+
+    let retriever = WhiteBoxRetriever::new(&store);
+    let asset_res = retriever
+        .locate(LocateRequest {
+            query: Some("indexed".into()),
+            scopes: vec!["assets".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(asset_res
+        .related_evidence
+        .iter()
+        .any(|h| h.entity_type == "asset" && h.id == "data://demo-lab/indexing_pipeline"));
+
+    let view_res = retriever
+        .locate(LocateRequest {
+            query: Some("deploying".into()),
+            scopes: vec!["views".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(view_res
+        .related_evidence
+        .iter()
+        .any(|h| h.entity_type == "view" && h.id == "view://nav/deployment-benchmarks"));
+
+    let eval_res = retriever
+        .locate(LocateRequest {
+            query: Some("batched".into()),
+            scopes: vec!["evals".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(eval_res
+        .related_evidence
+        .iter()
+        .any(|h| h.entity_type == "eval_case" && h.id == "evc_s309"));
+
+    let todo_res = retriever
+        .locate(LocateRequest {
+            query: Some("cached".into()),
+            scopes: vec!["todos".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(todo_res
+        .related_evidence
+        .iter()
+        .any(|h| h.entity_type == "todo" && h.id == "tod_s309"));
+}
+
+#[test]
+fn s3_10_locate_transcripts_enforces_scope_filter() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let path_a = dir.path().join("repo-a.jsonl");
+    let path_b = dir.path().join("repo-b.jsonl");
+    std::fs::write(
+        &path_a,
+        format!(
+            "{}\n",
+            json!({"role": "user", "timestamp": "2026-02-10T01:00:00Z", "content": "Investigate quasar_transcript_token in repo A"})
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &path_b,
+        format!(
+            "{}\n",
+            json!({"role": "user", "timestamp": "2026-02-10T02:00:00Z", "content": "Investigate quasar_transcript_token in repo B"})
+        ),
+    )
+    .unwrap();
+
+    store
+        .upsert_session(
+            "ses_repo_a",
+            "generic",
+            "/demo/repo-a",
+            "/demo/repo-a",
+            "project:team-alpha/repo-a",
+        )
+        .unwrap();
+    store
+        .upsert_session(
+            "ses_repo_b",
+            "generic",
+            "/demo/repo-b",
+            "/demo/repo-b",
+            "project:team-alpha/repo-b",
+        )
+        .unwrap();
+
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &path_a,
+            host_hint: "generic",
+            session_id_override: Some("ses_repo_a"),
+            workstream_id: None,
+            cwd: "/demo/repo-a",
+            repo_root: "/demo/repo-a",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &path_b,
+            host_hint: "generic",
+            session_id_override: Some("ses_repo_b"),
+            workstream_id: None,
+            cwd: "/demo/repo-b",
+            repo_root: "/demo/repo-b",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+
+    let retriever = WhiteBoxRetriever::new(&store);
+    let scoped = retriever
+        .locate(LocateRequest {
+            query: Some("quasar_transcript_token".into()),
+            scopes: vec!["transcripts".into()],
+            scope: Some(ScopeFilter::Exact {
+                scope_id: "project:team-alpha/repo-a".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(scoped.related_evidence.len(), 1);
+    assert!(scoped.related_evidence[0].id.starts_with("ses_repo_a#"));
+
+    let all = retriever
+        .locate(LocateRequest {
+            query: Some("quasar_transcript_token".into()),
+            scopes: vec!["transcripts".into()],
+            scope: Some(ScopeFilter::All),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.related_evidence.len(), 2);
+}
+
+#[test]
+fn transcript_turn_hits_use_kwic_window_for_deep_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let filler = "neutral background prose for demo-lab service_metrics latency analysis. ".repeat(12);
+    let long_turn = format!(
+        "{}Use atomic_write_bytes instead of direct fs::write in storage.",
+        filler
+    );
+    let path = dir.path().join("kwic-session.jsonl");
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            json!({"role": "assistant", "content": long_turn, "timestamp": "2026-01-17T08:00:00Z"})
+        ),
+    )
+    .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &path,
+            host_hint: "generic",
+            session_id_override: Some("ses_kwic_1"),
+            workstream_id: None,
+            cwd: "/demo/repo",
+            repo_root: "/demo/repo",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+
+    let hits = search_transcript_turns(&store, "fs::write", None, 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0].snippet.contains("fs::write"),
+        "expected KWIC snippet centered on deep match, got: {}",
+        hits[0].snippet
+    );
+    assert!(hits[0].snippet.starts_with('…'));
+
+    // Unicode lowercase expansion ('İ' -> 'i' + combining dot) and 1-char CJK must map back to original char offsets
+    let expanded_turn = format!(
+        "{} needle_after_unicode {} 锁 {}",
+        "İ".repeat(130),
+        "tail context ".repeat(35),
+        "after cjk ".repeat(10),
+    );
+    let uni_path = dir.path().join("kwic-unicode.jsonl");
+    std::fs::write(
+        &uni_path,
+        format!(
+            "{}\n",
+            json!({"role": "assistant", "content": expanded_turn, "timestamp": "2026-01-17T08:01:00Z"})
+        ),
+    )
+    .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &uni_path,
+            host_hint: "generic",
+            session_id_override: Some("ses_kwic_unicode"),
+            workstream_id: None,
+            cwd: "/demo/repo",
+            repo_root: "/demo/repo",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+
+    let uni_hits = search_transcript_turns(&store, "needle_after_unicode", Some("ses_kwic_unicode"), 5).unwrap();
+    assert_eq!(uni_hits.len(), 1);
+    assert!(
+        uni_hits[0].snippet.contains("needle_after_unicode"),
+        "KWIC snippet drifted after Unicode lowercase expansion: {}",
+        uni_hits[0].snippet
+    );
+    let cjk_hits = search_transcript_turns(&store, "锁", Some("ses_kwic_unicode"), 5).unwrap();
+    assert_eq!(cjk_hits.len(), 1);
+    assert!(
+        cjk_hits[0].snippet.contains('锁'),
+        "KWIC snippet skipped 1-char CJK term: {}",
+        cjk_hits[0].snippet
+    );
+
+    // Greek final sigma ("ΟΣ") must normalize identically for haystack and needle in KWIC extraction
+    let sigma_doc = format!("{} trailing ΟΣ", "alpha beta ".repeat(40));
+    let sigma_kwic = crate::fts::extract_kwic_snippet(&sigma_doc, "", &["ΟΣ".to_string()], 60);
+    assert!(
+        sigma_kwic.contains("ΟΣ"),
+        "expected Greek final-sigma KWIC window around match, got: {sigma_kwic}"
+    );
+}

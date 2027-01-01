@@ -288,7 +288,8 @@ describe('WorkstreamsView SSE & lifecycle', () => {
       expect(manageSpy).toHaveBeenCalledWith({
         action: 'update',
         slug: 'alpha',
-        remove_cautions: ['Group overnight jobs by reporting date'],
+        cautions: [],
+        expected_revision: 'rev-1',
       });
       expect(screen.getByText('• Curated Caution Live')).toBeInTheDocument();
     });
@@ -319,7 +320,7 @@ describe('WorkstreamsView SSE & lifecycle', () => {
     expect(screen.getByText('C1')).toBeInTheDocument();
     fireEvent.click(betaToggle);
     const cappedInput = screen.getByPlaceholderText(
-      'Max 5 cautions reached — remove or consolidate via chaosfold dream'
+      'Max 5 cautions reached — remove or consolidate via /chaosfold-dream'
     );
     expect(cappedInput).toBeDisabled();
     expect(cappedInput).toHaveValue('');

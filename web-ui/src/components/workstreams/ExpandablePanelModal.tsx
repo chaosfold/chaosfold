@@ -22,6 +22,7 @@ export function ExpandablePanelModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);

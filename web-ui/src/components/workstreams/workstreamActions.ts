@@ -1,74 +1,77 @@
-import { api } from '../../lib/api';
-import type { CanvasLayout, Todo, TodoAttachment, Workstream } from '../../types';
+import { api, getActiveSpace } from '../../lib/api';
+import type { CanvasLayout, Todo, Workstream } from '../../types';
 import type { TodoEditPayload } from '../TodoDetailModal';
 import type { WorkstreamGuards } from './useWorkstreamData';
+
+function captureWorkstreamActionContext(guards: WorkstreamGuards, slug: string) {
+  const originSpace = getActiveSpace();
+  const originScopeGen = guards.scopeGenRef.current;
+  const originNavGen = guards.navGenRef.current;
+  return {
+    sameScope: () =>
+      getActiveSpace() === originSpace && guards.scopeGenRef.current === originScopeGen,
+    sameNav: () =>
+      getActiveSpace() === originSpace &&
+      guards.scopeGenRef.current === originScopeGen &&
+      guards.navGenRef.current === originNavGen &&
+      guards.selectedSlugRef.current === slug,
+  };
+}
 
 export async function saveCanvasLayoutAction(
   slug: string,
   layout: CanvasLayout,
   expectedRevision: string | undefined,
-  loadDetail: (slug: string) => Promise<void>
+  guards: WorkstreamGuards,
+  loadDetail: (slug: string) => Promise<unknown>
 ): Promise<string | undefined> {
+  const ctx = captureWorkstreamActionContext(guards, slug);
   const res = await api.manageWorkstream({
     action: 'update',
     slug,
     canvas_layout: layout,
     expected_revision: expectedRevision,
   });
-  await loadDetail(slug);
+  if (ctx.sameNav()) {
+    try {
+      await loadDetail(slug);
+    } catch {
+      // Preserve committed revision receipt even if post-commit detail refresh fails transiently
+    }
+  }
   return res.workstream?.revision;
-}
-
-export async function addWorkstreamTodoAction(
-  detail: Workstream | null,
-  quickTodo: string,
-  quickTodoAttachments: TodoAttachment[],
-  guards: WorkstreamGuards,
-  clearQuickTodo: (expectedDraftGen?: number) => void,
-  loadDetail: (slug: string) => Promise<void>,
-  loadList: () => Promise<void>,
-  draftGen?: number
-) {
-  const title = quickTodo.trim() || quickTodoAttachments[0]?.filename || '';
-  if (!detail || detail.slug !== guards.selectedSlugRef.current || !title) return;
-  const targetSlug = detail.slug;
-  const navGen = guards.navGenRef.current;
-  const res = await api.manageTodo({
-    action: 'create',
-    title,
-    workstream_id: detail.id,
-    status: 'next',
-    source: 'user',
-    ...(quickTodoAttachments.length > 0 ? { attachments: quickTodoAttachments } : {}),
-  });
-  guards.runIfNav(navGen, () => clearQuickTodo(draftGen));
-  await Promise.all([
-    loadDetail(targetSlug),
-    ...(res.reopened_workstream ? [loadList()] : []),
-  ]);
 }
 
 export async function toggleWorkstreamTodoAction(
   slug: string,
   todo: Todo,
-  loadDetail: (slug: string) => Promise<void>,
+  guards: WorkstreamGuards,
+  loadDetail: (slug: string) => Promise<unknown>,
   loadList: () => Promise<void>
 ) {
+  const ctx = captureWorkstreamActionContext(guards, slug);
   const res = await api.manageTodo({
     action: 'update',
     id: todo.id,
     status: todo.status === 'done' ? 'next' : 'done',
+    ...(todo.status === 'blocked' ? { blocker_reason: '' } : {}),
     expected_revision: todo.revision,
   });
-  await Promise.all([loadDetail(slug), ...(res.reopened_workstream ? [loadList()] : [])]);
+  if (!ctx.sameScope()) return;
+  await Promise.allSettled([
+    ...(ctx.sameNav() ? [loadDetail(slug)] : []),
+    ...(res.reopened_workstream ? [loadList()] : []),
+  ]);
 }
 
 export async function saveEditTodoAction(
   slug: string,
   todo: Todo,
   payload: TodoEditPayload,
-  loadDetail: (slug: string) => Promise<void>
+  guards: WorkstreamGuards,
+  loadDetail: (slug: string) => Promise<unknown>
 ): Promise<Todo> {
+  const ctx = captureWorkstreamActionContext(guards, slug);
   const res = await api.manageTodo({
     action: 'update',
     id: todo.id,
@@ -78,21 +81,27 @@ export async function saveEditTodoAction(
     attachments: payload.attachments,
     expected_revision: payload.expected_revision,
   });
-  await loadDetail(slug);
+  if (ctx.sameNav()) {
+    await loadDetail(slug).catch(() => {});
+  }
   return res.todo;
 }
 
 export async function deleteWorkstreamTodoAction(
   slug: string,
   todo: Todo,
-  loadDetail: (slug: string) => Promise<void>
+  guards: WorkstreamGuards,
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
+  const ctx = captureWorkstreamActionContext(guards, slug);
   await api.manageTodo({
     action: 'delete',
     id: todo.id,
     expected_revision: todo.revision,
   });
-  await loadDetail(slug);
+  if (ctx.sameNav()) {
+    await loadDetail(slug).catch(() => {});
+  }
 }
 
 export async function addWorkstreamCautionAction(
@@ -100,23 +109,34 @@ export async function addWorkstreamCautionAction(
   newCaution: string,
   guards: WorkstreamGuards,
   clearNewCaution: () => void,
-  loadDetail: (slug: string) => Promise<void>
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
   const text = newCaution.trim();
   if (!text) return;
-  const navGen = guards.navGenRef.current;
+  const ctx = captureWorkstreamActionContext(guards, slug);
   await api.manageWorkstream({ action: 'update', slug, add_cautions: [text] });
-  guards.runIfNav(navGen, clearNewCaution);
-  await loadDetail(slug);
+  if (!ctx.sameNav()) return;
+  clearNewCaution();
+  await loadDetail(slug).catch(() => {});
 }
 
 export async function removeWorkstreamCautionAction(
-  slug: string,
-  caution: string,
-  loadDetail: (slug: string) => Promise<void>
+  current: Workstream,
+  cautionIndex: number,
+  guards: WorkstreamGuards,
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
-  await api.manageWorkstream({ action: 'update', slug, remove_cautions: [caution] });
-  await loadDetail(slug);
+  const ctx = captureWorkstreamActionContext(guards, current.slug);
+  const nextCautions = (current.cautions ?? []).filter((_, idx) => idx !== cautionIndex);
+  await api.manageWorkstream({
+    action: 'update',
+    slug: current.slug,
+    cautions: nextCautions,
+    expected_revision: current.revision,
+  });
+  if (ctx.sameNav()) {
+    await loadDetail(current.slug).catch(() => {});
+  }
 }
 
 export async function setWorkstreamStatusAction(
@@ -126,9 +146,9 @@ export async function setWorkstreamStatusAction(
   guards: WorkstreamGuards,
   clearConfirm: () => void,
   loadList: () => Promise<void>,
-  loadDetail: (slug: string) => Promise<void>
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
-  const navGen = guards.navGenRef.current;
+  const ctx = captureWorkstreamActionContext(guards, slug);
   await api.manageWorkstream({
     action: 'update',
     slug,
@@ -139,8 +159,9 @@ export async function setWorkstreamStatusAction(
         ? { cancel_open_todos: true }
         : {}),
   });
-  guards.runIfNav(navGen, clearConfirm);
-  await Promise.all([loadList(), loadDetail(slug)]);
+  if (!ctx.sameScope()) return;
+  if (ctx.sameNav()) clearConfirm();
+  await Promise.allSettled([loadList(), ...(ctx.sameNav() ? [loadDetail(slug)] : [])]);
 }
 
 export async function toggleWorkstreamPinAction(
@@ -149,12 +170,13 @@ export async function toggleWorkstreamPinAction(
   guards: WorkstreamGuards,
   clearConfirm: () => void,
   loadList: () => Promise<void>,
-  loadDetail: (slug: string) => Promise<void>
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
-  const navGen = guards.navGenRef.current;
+  const ctx = captureWorkstreamActionContext(guards, slug);
   await api.manageWorkstream({ action: currentlyPinned ? 'unpin' : 'pin', slug });
-  guards.runIfNav(navGen, clearConfirm);
-  await Promise.all([loadList(), loadDetail(slug)]);
+  if (!ctx.sameScope()) return;
+  if (ctx.sameNav()) clearConfirm();
+  await Promise.allSettled([loadList(), ...(ctx.sameNav() ? [loadDetail(slug)] : [])]);
 }
 
 export async function clearWorkstreamBlockersAction(
@@ -162,9 +184,9 @@ export async function clearWorkstreamBlockersAction(
   guards: WorkstreamGuards,
   clearConfirm: () => void,
   loadList: () => Promise<void>,
-  loadDetail: (slug: string) => Promise<void>
+  loadDetail: (slug: string) => Promise<unknown>
 ) {
-  const navGen = guards.navGenRef.current;
+  const ctx = captureWorkstreamActionContext(guards, current.slug);
   await api.manageWorkstream({
     action: 'update',
     slug: current.slug,
@@ -172,6 +194,7 @@ export async function clearWorkstreamBlockersAction(
     ...(current.status === 'blocked' ? { status: 'active' } : {}),
     expected_revision: current.revision,
   });
-  guards.runIfNav(navGen, clearConfirm);
-  await Promise.all([loadList(), loadDetail(current.slug)]);
+  if (!ctx.sameScope()) return;
+  if (ctx.sameNav()) clearConfirm();
+  await Promise.allSettled([loadList(), ...(ctx.sameNav() ? [loadDetail(current.slug)] : [])]);
 }

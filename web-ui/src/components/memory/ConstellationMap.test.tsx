@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryStudioView } from '../MemoryStudioView';
 import { api } from '../../lib/api';
+import * as clipboard from '../../lib/clipboard';
 import type {
   GraphOverviewEdge,
   GraphOverviewNode,
@@ -365,6 +366,113 @@ describe('MemoryStudioView Full Constellation Map', () => {
     await waitFor(() => {
       expect(ovSpy).toHaveBeenCalledTimes(2);
       expect(screen.getByRole('option', { name: 'Edges: all (3)' })).toBeInTheDocument();
+    });
+  });
+
+  it('renders centered Agent-First empty overlay on 0-node constellation, hides canvas hint, handles copy & scopeGen reset, and keeps Error != Empty', async () => {
+    const copySpy = vi
+      .spyOn(clipboard, 'copyTextWithFallback')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    vi.spyOn(api, 'navigate').mockResolvedValue(makeNavigateResponse());
+    vi.spyOn(api, 'graphOverview')
+      .mockResolvedValueOnce(makeOverview([], []))
+      .mockResolvedValueOnce(makeOverview([], []))
+      .mockRejectedValueOnce(new Error('graph 503'));
+
+    const { rerender } = render(
+      <MemoryStudioView initialMode="map" scopeGen={0} refreshTick={0} onOpenMemory={vi.fn()} />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Agent-First Memory Graph')).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Click a node to spotlight/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Copy agent prompt to seed memories/i }));
+    await waitFor(() => {
+      expect(copySpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: /Copied prompt/i })).toBeInTheDocument();
+    });
+
+    // scopeGen bump resets copied state cleanly
+    rerender(
+      <MemoryStudioView initialMode="map" scopeGen={1} refreshTick={1} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: /Copy agent prompt to seed memories/i })
+      ).toBeInTheDocument();
+    });
+
+    // Clipboard failure surfaces accessible alert
+    fireEvent.click(screen.getByRole('button', { name: /Copy agent prompt to seed memories/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not copy prompt to clipboard.');
+    });
+
+    // Overview load error MUST render role="alert" + Retry, NOT zero-state onboarding
+    rerender(
+      <MemoryStudioView initialMode="map" scopeGen={2} refreshTick={2} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('graph 503');
+    });
+    expect(screen.queryByText('Agent-First Memory Graph')).not.toBeInTheDocument();
+  });
+
+  it('surfaces overviewError with Retry over both cached 0-node overview and populated cached overview', async () => {
+    vi.spyOn(api, 'navigate').mockResolvedValue(makeNavigateResponse());
+    const ovSpy = vi
+      .spyOn(api, 'graphOverview')
+      .mockRejectedValueOnce(new Error('initial 503'))
+      .mockResolvedValueOnce(makeOverview([], []))
+      .mockRejectedValueOnce(new Error('cached-empty refresh 503'))
+      .mockResolvedValueOnce(makeOverview([makeOverviewNode({ key: 'alpha.init', title: 'Alpha Init' })], []))
+      .mockRejectedValueOnce(new Error('cached-populated refresh 502'))
+      .mockResolvedValueOnce(makeOverview([makeOverviewNode({ key: 'alpha.init', title: 'Alpha Init' })], []));
+
+    const { container, rerender } = render(
+      <MemoryStudioView initialMode="map" scopeGen={0} refreshTick={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('initial 503');
+    });
+
+    // Retry loads cached 0-node overview (and enters foreground retry state)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByText('Agent-First Memory Graph')).toBeInTheDocument();
+    });
+
+    // Refresh fails while cached overview has 0 nodes -> MUST show centered alert + Retry, not blank void
+    rerender(
+      <MemoryStudioView initialMode="map" scopeGen={0} refreshTick={1} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('cached-empty refresh 503');
+    });
+    expect(screen.queryByText('Agent-First Memory Graph')).not.toBeInTheDocument();
+
+    // Retry recovers to populated graph
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('g[data-node="true"]').length).toBe(1);
+    });
+
+    // Refresh fails while cached overview has populated nodes -> MUST keep graph visible AND show inline alert + Retry
+    rerender(
+      <MemoryStudioView initialMode="map" scopeGen={0} refreshTick={2} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('cached-populated refresh 502');
+    });
+    expect(container.querySelectorAll('g[data-node="true"]').length).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(ovSpy).toHaveBeenCalledTimes(6);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 });

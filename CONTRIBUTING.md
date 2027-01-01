@@ -13,7 +13,7 @@ Chaosfold is currently developed and maintained under a **solo-maintainer model*
 ## Never Share Sensitive Data in Issues
 
 When filing an issue, **never** paste:
-- `cfg1_` or `cfge1_` configuration bundles,
+- `cfg1_`, `cfge1_`, or `cfge2_` configuration bundles,
 - `auth.token` values or remote pairing URLs / QR codes,
 - raw conversation transcripts, private repository paths, or screenshots containing real credentials.
 

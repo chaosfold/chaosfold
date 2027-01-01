@@ -7,10 +7,10 @@ mod resolve;
 
 pub use matching::{normalize_path_pattern, normalize_remote_prefix, remote_matches_prefix};
 pub use resolve::{
-    list_space_configs, resolve_space, resolve_space_for_cwd, resolve_space_for_cwd_and_remotes,
-    resolve_space_from_inputs, resolve_space_paths, resolve_space_paths_with_home,
+    list_space_configs, reject_reserved_default_space, resolve_space, resolve_space_for_cwd,
+    resolve_space_for_cwd_and_remotes, resolve_space_from_inputs, resolve_space_paths,
+    resolve_space_paths_with_home, validate_space_layouts, validate_space_layouts_with_home,
     SpaceResolveInputs,
-    validate_space_layouts, validate_space_layouts_with_home,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,32 +63,52 @@ pub fn validate_space_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Expand leading `~` or `~/...` using the current process `HOME`.
+/// Expand leading `~`, `~/`, or `~\` using the current process `HOME`.
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let home = std::env::var("HOME").ok();
     expand_tilde_with_home(raw, home.as_deref())
 }
 
 pub fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(h) = home.filter(|s| !s.is_empty()) {
-        if trimmed == "~" {
-            return PathBuf::from(h);
-        }
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            return PathBuf::from(h).join(rest);
-        }
-    }
-    PathBuf::from(trimmed)
+    crate::config::expand_tilde_str_with_home(raw, home)
 }
 
-/// Canonicalize existing paths or lexically normalize non-existent paths without requiring disk access.
+/// Canonicalize existing paths or canonicalize the deepest existing ancestor and lexically
+/// normalize the remaining suffix (so deleted worktrees under symlinked roots and macOS
+/// `/tmp` -> `/private/tmp` paths compare identically without turning relative nonexistent paths
+/// into absolute paths).
 pub fn normalize_path_comparable(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
+    let comps: Vec<Component<'_>> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let is_abs = path.is_absolute();
+    for split in (1..comps.len()).rev() {
+        if !is_abs && !comps[..split].iter().any(|c| matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let mut prefix = PathBuf::new();
+        for c in &comps[..split] {
+            prefix.push(c.as_os_str());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(&prefix) {
+            for c in &comps[split..] {
+                match c {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        canon.pop();
+                    }
+                    other => canon.push(other.as_os_str()),
+                }
+            }
+            return canon;
+        }
+    }
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    for comp in comps {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {

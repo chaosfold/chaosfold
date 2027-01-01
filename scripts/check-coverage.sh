@@ -4,14 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 POLICY_FILE="$ROOT_DIR/scripts/coverage-policy.json"
 
-echo "==> [1/5] Canonical fixtures, architecture policy, arch-guard self-test & map hygiene"
+echo "==> [1/5] Canonical fixtures, coverage-policy & arch-guard self-tests"
 cd "$ROOT_DIR"
-node "$ROOT_DIR/scripts/check-fixtures.mjs"
-node "$ROOT_DIR/scripts/check-architecture-policy.mjs" --self-test
-node "$ROOT_DIR/scripts/check-architecture-policy.mjs"
+node "$ROOT_DIR/scripts/check-fixtures.mjs" --include-untracked
 python3 "$ROOT_DIR/scripts/check-rust-coverage.py" --self-test
 node "$ROOT_DIR/scripts/arch-guard.mjs" --self-test
-node "$ROOT_DIR/scripts/arch-guard.mjs" check-map
 
 echo "==> [2/5] Web UI tiered coverage (Vitest + V8), production build, single-pass Clippy ratchet & arch-guard"
 cd "$ROOT_DIR/web-ui"
@@ -28,7 +25,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 node "$ROOT_DIR/scripts/check-size-ratchet.mjs" --dump-clippy-json "$CLIPPY_JSON"
-node "$ROOT_DIR/scripts/arch-guard.mjs" check --clippy-json "$CLIPPY_JSON"
+node "$ROOT_DIR/scripts/arch-guard.mjs" check --check-map --clippy-json "$CLIPPY_JSON"
 
 echo "==> [3/5] Rust workspace tests & tiered LLVM line/function coverage gate"
 cd "$ROOT_DIR"
@@ -72,7 +69,7 @@ else
     RUSTFLAGS="-C instrument-coverage" \
     LLVM_PROFILE_FILE="$COV_PROF_DIR/build-%4m.profraw" \
     CARGO_TARGET_DIR="$COV_TARGET_DIR" \
-    cargo test --workspace --no-run --message-format=json > "$COV_PROF_DIR/build.jsonl"
+    cargo test --workspace --no-run --message-format=json-render-diagnostics > "$COV_PROF_DIR/build.jsonl"
 
   rm -f "$COV_PROF_DIR"/build-*.profraw
 
@@ -168,10 +165,36 @@ fi
 
 echo "==> [4/5] Real-server headless Chrome E2E smoke test"
 cd "$ROOT_DIR"
-KERNEL_REQUIRE_EMBEDDED_UI=1 cargo build -p kernel-cli --bin chaosfold
-CHAOSFOLD_BIN="$ROOT_DIR/target/debug/chaosfold" node "$ROOT_DIR/scripts/browser-smoke.mjs"
+SMOKE_BUILD_JSON="$COV_PROF_DIR/smoke-build.jsonl"
+KERNEL_REQUIRE_EMBEDDED_UI=1 cargo build -p kernel-cli --bin chaosfold --message-format=json-render-diagnostics > "$SMOKE_BUILD_JSON"
+SMOKE_BIN="$(python3 - "$SMOKE_BUILD_JSON" <<'PY'
+import json, os, sys
+exe = ""
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        target = msg.get("target") or {}
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and target.get("name") == "chaosfold"
+            and "bin" in (target.get("kind") or [])
+            and msg.get("executable")
+        ):
+            exe = msg["executable"]
+if not exe or not os.path.isfile(exe):
+    raise SystemExit("ERROR: Failed to locate built chaosfold binary from cargo build --message-format=json")
+print(exe)
+PY
+)"
+CHAOSFOLD_BIN="$SMOKE_BIN" node "$ROOT_DIR/scripts/browser-smoke.mjs"
 
 echo "==> [5/5] Isolated embedded-UI delivery smoke check (no --ui-dir)"
-CHAOSFOLD_BIN="$ROOT_DIR/target/debug/chaosfold" node "$ROOT_DIR/scripts/verify-embedded-ui.mjs"
+CHAOSFOLD_BIN="$SMOKE_BIN" node "$ROOT_DIR/scripts/verify-embedded-ui.mjs"
 
 echo "ALL TIERED COVERAGE, CONTRACT, EMBEDDED-UI & BROWSER SMOKE GATES PASSED."

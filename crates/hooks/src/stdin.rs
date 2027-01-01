@@ -40,10 +40,18 @@ pub(crate) fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
 /// Cursor `workspace_roots: []`) or when the fallback process directory is inside a host plugin folder.
 pub fn resolve_hook_cwd(host: HostKind, v: &Value, fallback_cwd: &str) -> String {
     let explicit = match host {
-        HostKind::Antigravity => first_non_empty_array_str(v, "workspacePaths")
-            .or_else(|| pick_str(v, &["cwd", "workspacePath"])),
-        HostKind::Cursor => first_non_empty_array_str(v, "workspace_roots")
-            .or_else(|| pick_str(v, &["cwd", "working_directory", "workspacePath"])),
+        HostKind::Antigravity => {
+            if v.get("workspacePaths").and_then(Value::as_array).is_some() {
+                return first_non_empty_array_str(v, "workspacePaths").unwrap_or_default();
+            }
+            pick_str(v, &["cwd", "workspacePath"])
+        }
+        HostKind::Cursor => {
+            if v.get("workspace_roots").and_then(Value::as_array).is_some() {
+                return first_non_empty_array_str(v, "workspace_roots").unwrap_or_default();
+            }
+            pick_str(v, &["cwd", "working_directory", "workspacePath"])
+        }
         HostKind::Codex | HostKind::Claude => pick_str(v, &["cwd", "working_directory"]),
     };
     if let Some(dir) = explicit {

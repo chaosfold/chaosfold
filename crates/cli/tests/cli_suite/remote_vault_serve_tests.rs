@@ -227,22 +227,8 @@ exit 0
     .unwrap();
 
     // 5. Real in-process daemon: test `chaosfold remote pair` (default remote URL + QR, `--json`, `--url` override + `--no-qr`, and localhost fallback after `off`)
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let d_home = home.path().to_path_buf();
-    let daemon_task = tokio::spawn(async move {
-        let _ = kernel_daemon::run_daemon_with_shutdown(&d_home, Some(0), None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    let uds = UdsClient::new(home.path());
-    for _ in 0..80 {
-        if uds.healthz().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(uds.healthz().await);
+    let (_http_port, tx, daemon_task) =
+        crate::cli_harness::spawn_inprocess_daemon_with_ephemeral_port(home.path()).await;
 
     run(RemoteAction::Pair {
         ttl: 60,
@@ -412,22 +398,8 @@ async fn cli_vault_export_and_import_cover_offline_daemon_flags_and_errors() {
     assert!(offline_out.join("INDEX.md").is_file());
 
     // 3. Start real in-process daemon and test UDS import (text + json + 400 error) & export (json + 400 error)
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let d_home = home.path().to_path_buf();
-    let daemon_task = tokio::spawn(async move {
-        let _ = kernel_daemon::run_daemon_with_shutdown(&d_home, Some(0), None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    let uds = UdsClient::new(home.path());
-    for _ in 0..80 {
-        if uds.healthz().await {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(uds.healthz().await);
+    let (_http_port, tx, daemon_task) =
+        crate::cli_harness::spawn_inprocess_daemon_with_ephemeral_port(home.path()).await;
 
     let src_vault = work.path().join("src_obsidian");
     fs::create_dir_all(&src_vault).unwrap();
@@ -676,4 +648,279 @@ async fn skill_save_detects_project_host_exposure_via_kernel_cwd_header() {
         .args(["-TERM", &daemon.id().to_string()])
         .status();
     let _ = daemon.wait();
+}
+
+fn strip_git_repo_env_std(cmd: &mut Command) -> &mut Command {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn strip_git_repo_env_tokio(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+#[tokio::test]
+async fn cli_import_context_headers_sessions_and_locate_help() {
+    let home = short_tempdir();
+    let work = short_tempdir();
+    let bin = cli_bin();
+
+    // Verify `chaosfold locate --help` clearly distinguishes `--scope` vs `--project-scope`.
+    let help_out = Command::new(bin)
+        .args(["locate", "--help"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success());
+    let help_str = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_str.contains("Entity categories to search") && help_str.contains("excludes transcripts"),
+        "missing --scope help clarification: {help_str}"
+    );
+    assert!(
+        help_str.contains("logical project scope filter") && help_str.contains("defaults to all projects"),
+        "missing --project-scope help clarification: {help_str}"
+    );
+
+    // Seed an isolated Git repo so ambient CWD resolves to `project:example.com/demo-lab/import-app`.
+    let repo_dir = work.path().join("import-app");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let mut init_cmd = Command::new("git");
+    strip_git_repo_env_std(&mut init_cmd)
+        .current_dir(&repo_dir)
+        .args(["init", "-q"]);
+    assert!(init_cmd.status().unwrap().success());
+    let mut remote_cmd = Command::new("git");
+    strip_git_repo_env_std(&mut remote_cmd)
+        .current_dir(&repo_dir)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/demo-lab/import-app.git",
+        ]);
+    assert!(remote_cmd.status().unwrap().success());
+
+    let vault_a = work.path().join("vault-a");
+    fs::create_dir_all(&vault_a).unwrap();
+    fs::write(vault_a.join("arch.md"), "# Arch Note\n\nAmbient project note.\n").unwrap();
+
+    let vault_b = work.path().join("vault-b");
+    fs::create_dir_all(&vault_b).unwrap();
+    fs::write(vault_b.join("habit.md"), "# Personal Habit\n\nExplicit personal note.\n").unwrap();
+
+    // Seed dirty touches on two sessions BEFORE starting daemon (single-writer lock invariant).
+    {
+        let store = kernel_store::Store::open(home.path()).unwrap();
+        store
+            .record_session_touch("ses_import_explicit", "src/lib.rs")
+            .unwrap();
+        store
+            .record_session_touch("ses_import_env_only", "src/main.rs")
+            .unwrap();
+    }
+
+    let (_http_port, tx, daemon_task) =
+        crate::cli_harness::spawn_inprocess_daemon_with_ephemeral_port(home.path()).await;
+    let uds = UdsClient::new(home.path());
+
+    let stop_touched = |sid: &str| {
+        let uds = uds.clone();
+        let cwd = repo_dir.to_string_lossy().into_owned();
+        let sid = sid.to_string();
+        async move {
+            let v = uds
+                .request_ok(
+                    http::Method::POST,
+                    "/api/v1/hooks",
+                    Some(serde_json::json!({
+                        "host": "claude",
+                        "event": "stop",
+                        "session_id": sid,
+                        "cwd": cwd
+                    })),
+                    Some(&sid),
+                    None,
+                )
+                .await
+                .unwrap();
+            v["touched_count"].as_u64().expect("numeric touched_count")
+        }
+    };
+
+    // 1. `--dry-run` MUST NOT clear dirty touches on `ses_import_explicit`.
+    let mut dry_cmd = tokio::process::Command::new(bin);
+    let dry = strip_git_repo_env_tokio(&mut dry_cmd)
+        .current_dir(&repo_dir)
+        .env_remove("CHAOSFOLD_SCOPE")
+        .env_remove("CHAOSFOLD_SESSION_ID")
+        .env_remove("CLAUDE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "--session-id",
+            "ses_import_explicit",
+            "import",
+            vault_a.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "dry-run import failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        stop_touched("ses_import_explicit").await > 0,
+        "dry-run must not clear session dirty touches"
+    );
+
+    // 2. Real import WITHOUT `--scope-id` with explicit `--session-id`:
+    //    must assign ambient `project:example.com/demo-lab/import-app` scope AND clear `ses_import_explicit`!
+    let mut live_explicit_cmd = tokio::process::Command::new(bin);
+    let live_explicit = strip_git_repo_env_tokio(&mut live_explicit_cmd)
+        .current_dir(&repo_dir)
+        .env_remove("CHAOSFOLD_SCOPE")
+        .env_remove("CHAOSFOLD_SESSION_ID")
+        .env_remove("CLAUDE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "--session-id",
+            "ses_import_explicit",
+            "import",
+            vault_a.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        live_explicit.status.success(),
+        "live import failed: {}",
+        String::from_utf8_lossy(&live_explicit.stderr)
+    );
+    assert_eq!(
+        stop_touched("ses_import_explicit").await,
+        0,
+        "real import must clear explicit session dirty touches"
+    );
+
+    // 3. Zero-change import (all notes excluded -> 0 memories/edges/skills mutated) must NOT clear dirty touches!
+    uds.request_ok(
+        http::Method::POST,
+        "/api/v1/hooks",
+        Some(serde_json::json!({
+            "host": "claude",
+            "event": "post_tool_use",
+            "session_id": "ses_import_explicit",
+            "cwd": repo_dir.to_string_lossy(),
+            "tool_name": "Write",
+            "touched_target": "src/unchanged.rs"
+        })),
+        Some("ses_import_explicit"),
+        None,
+    )
+    .await
+    .unwrap();
+    let vault_empty = work.path().join("vault-empty");
+    fs::create_dir_all(&vault_empty).unwrap();
+    let mut unchanged_cmd = tokio::process::Command::new(bin);
+    let unchanged = strip_git_repo_env_tokio(&mut unchanged_cmd)
+        .current_dir(&repo_dir)
+        .env_remove("CHAOSFOLD_SCOPE")
+        .env_remove("CHAOSFOLD_SESSION_ID")
+        .env_remove("CLAUDE_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "--session-id",
+            "ses_import_explicit",
+            "import",
+            vault_empty.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(unchanged.status.success());
+    let unchanged_rep: serde_json::Value = serde_json::from_slice(&unchanged.stdout).unwrap();
+    assert_eq!(unchanged_rep["memories_created"], 0);
+    assert_eq!(unchanged_rep["edges_created"], 0);
+    assert!(
+        stop_touched("ses_import_explicit").await > 0,
+        "unchanged import must not clear dirty touches"
+    );
+
+    // 4. Env-only `CLAUDE_SESSION_ID` + explicit `--scope-id personal` override:
+    //    must persist under `personal` AND clear `ses_import_env_only` dirty touches!
+    let mut live_env_cmd = tokio::process::Command::new(bin);
+    let live_env = strip_git_repo_env_tokio(&mut live_env_cmd)
+        .current_dir(&repo_dir)
+        .env_remove("CHAOSFOLD_SCOPE")
+        .env_remove("CHAOSFOLD_SESSION_ID")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env("CLAUDE_SESSION_ID", "ses_import_env_only")
+        .args([
+            "--home",
+            home.path().to_str().unwrap(),
+            "import",
+            vault_b.to_str().unwrap(),
+            "--scope-id",
+            "personal",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        live_env.status.success(),
+        "env-session import failed: {}",
+        String::from_utf8_lossy(&live_env.stderr)
+    );
+    assert_eq!(
+        stop_touched("ses_import_env_only").await,
+        0,
+        "env-only session must clear dirty touches"
+    );
+
+    let _ = tx.send(());
+    let _ = daemon_task.await;
+
+    // Verify persisted memory scopes directly in store after daemon shutdown.
+    let store = kernel_store::Store::open(home.path()).unwrap();
+    let arch_mem = store.get_memory("obsidian.arch").unwrap().expect("imported arch note");
+    assert_eq!(arch_mem.scope_id, "project:example.com/demo-lab/import-app");
+    let habit_mem = store.get_memory("obsidian.habit").unwrap().expect("imported habit note");
+    assert_eq!(habit_mem.scope_id, "personal");
 }

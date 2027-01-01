@@ -1,8 +1,5 @@
-use super::request_ctx::{
-    control_plane_err_resp, extract_request_facts, mark_persisted_from_headers,
-};
+use super::request_ctx::{control_plane_err_resp, DaemonRequestContext};
 use crate::state::AppState;
-use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel_app::workstream::{
@@ -18,23 +15,33 @@ fn emit_ws_upsert_events(state: &AppState, res: &WorkstreamWriteResult) {
         Some(res.ws_id.clone()),
         res.workstream.as_ref().map(|w| w.revision.clone()),
     );
-    if let Some(ref pid) = res.parent_workstream_id {
-        state.emit("workstream_updated", pid, Some(pid.clone()), None);
-    }
-    if res.completed_todos_count + res.cancelled_todos_count + res.migrated_todos_count > 0
-        || res.synced_parent_todo.is_some()
+    let mut notified_parents = std::collections::BTreeSet::new();
+    for pid in res
+        .parent_workstream_id
+        .iter()
+        .chain(res.previous_parent_workstream_id.iter())
     {
-        state.emit("todo_updated", &res.ws_id, Some(res.ws_id.clone()), None);
+        if pid != &res.ws_id && notified_parents.insert(pid.as_str()) {
+            state.emit("workstream_updated", pid, Some(pid.clone()), None);
+        }
+    }
+    for ct in &res.changed_todos {
+        state.emit(
+            "todo_updated",
+            &ct.id,
+            ct.workstream_id.clone(),
+            Some(ct.revision.clone()),
+        );
     }
 }
 
 pub(super) async fn ws_action_upsert(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     ctx: &WorkstreamActionContext,
     req: WorkstreamManageBody,
 ) -> Response {
-    let facts = extract_request_facts(headers, "api");
+    let facts = req_ctx.request_facts("api");
     // Serialize workstream create/update read -> DAG validation -> CAS commit so concurrent
     // requests or background sync cannot introduce cycles or silently drop edits (`P1-06`).
     let result = {
@@ -44,7 +51,7 @@ pub(super) async fn ws_action_upsert(
     };
     match result {
         Ok(res) => {
-            mark_persisted_from_headers(state, headers);
+            req_ctx.mark_persisted(state);
             emit_ws_upsert_events(state, &res);
             Json(json!({
                 "workstream": res.workstream,

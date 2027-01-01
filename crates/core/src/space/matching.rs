@@ -1,4 +1,5 @@
-use super::{expand_tilde_with_home, normalize_path_comparable};
+use super::normalize_path_comparable;
+use crate::config::try_expand_tilde_str_with_home;
 use std::path::PathBuf;
 
 fn strip_authority_host(authority: &str) -> &str {
@@ -152,6 +153,6 @@ pub fn normalize_path_pattern(raw: &str, user_home: Option<&str>) -> Option<Path
     if s.is_empty() {
         return None;
     }
-    let expanded = expand_tilde_with_home(s, user_home);
+    let expanded = try_expand_tilde_str_with_home(s, user_home).ok()?;
     Some(normalize_path_comparable(&expanded))
 }

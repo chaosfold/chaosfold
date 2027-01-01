@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { WorkstreamCanvas } from '../WorkstreamCanvas';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import type { CanvasLayout } from '../../types';
 import { makeWorkstream, makeRefMeta, makeGraphNode, makeAsset, firePointer } from '../../test/workstreams/canvasFixtures';
 
@@ -465,5 +465,160 @@ describe('WorkstreamCanvas interactions & OCC', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /Saved to OpLog/i }));
     await waitFor(() => expect(saveCalls).toEqual(['rev-1', 'rev-2']));
+  });
+
+  it('S7_05 R1: Reload Latest preserves draft on reload failure and never advances loadedRevRef if user edits during async graphOverview', async () => {
+    let resolveReloadGraph!: (v: Awaited<ReturnType<typeof api.graphOverview>>) => void;
+    const graphSpy = vi
+      .spyOn(api, 'graphOverview')
+      .mockResolvedValueOnce({ init_keys: [], domain_counts: {}, edges: [], nodes: [] })
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveReloadGraph = res;
+          })
+      );
+    const saveRevs: (string | undefined)[] = [];
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce((_layout: CanvasLayout, rev?: string) => {
+        saveRevs.push(rev);
+        return Promise.reject(
+          new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+        );
+      })
+      .mockImplementationOnce((_layout: CanvasLayout, rev?: string) => {
+        saveRevs.push(rev);
+        return Promise.reject(
+          new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+        );
+      });
+    const onReloadLatest = vi
+      .fn()
+      .mockResolvedValueOnce(undefined) // background refresh after 1st 409
+      .mockRejectedValueOnce(new Error('reload network failed'))
+      .mockResolvedValueOnce(undefined);
+
+    const wsV1 = makeWorkstream({ id: 'ws-reload-r1', revision: 'rev-1', canvas_layout: {} });
+    const { rerender } = render(
+      <WorkstreamCanvas
+        workstream={wsV1}
+        refsPreview={[]}
+        todos={[]}
+        onSaveLayout={onSave}
+        onReloadLatest={onReloadLatest}
+        onOpenMemory={vi.fn()}
+        onOpenRef={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save Canvas' })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Save Canvas\*/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument()
+    );
+
+    // 1. Failing Reload Latest keeps local draft & conflict banner intact and surfaces error
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
+    await waitFor(() =>
+      expect(screen.getByText('reload network failed')).toBeInTheDocument()
+    );
+    expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Synthesis Note')).toBeInTheDocument();
+
+    // 2. Remote updates to rev-2 with empty layout; Reload Latest starts async graphOverview,
+    // user edits BEFORE graphOverview resolves -> loadedRevRef MUST stay 'rev-1' (never silently save old draft under 'rev-2')!
+    rerender(
+      <WorkstreamCanvas
+        workstream={makeWorkstream({ id: 'ws-reload-r1', revision: 'rev-2', canvas_layout: {} })}
+        refsPreview={[]}
+        todos={[]}
+        onSaveLayout={onSave}
+        onReloadLatest={onReloadLatest}
+        onOpenMemory={vi.fn()}
+        onOpenRef={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
+    await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
+    // User adds another note while async auto-seed graphOverview is still pending
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    resolveReloadGraph({ init_keys: [], domain_counts: {}, edges: [], nodes: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Saving now MUST still send 'rev-1' (not 'rev-2')
+    fireEvent.click(screen.getByRole('button', { name: /Save Canvas\*/ }));
+    await waitFor(() => expect(saveRevs).toEqual(['rev-1', 'rev-1']));
+
+    // 3. Regression: when Reload Latest is superseded by SSE (returns false),
+    // local draft & conflict banner MUST remain intact instead of discarding draft onto stale R1!
+    onReloadLatest.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
+    await waitFor(() =>
+      expect(screen.getByText(/Reload was superseded by a live refresh/)).toBeInTheDocument()
+    );
+    expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();
+  });
+
+  it('editing after a 409 conflict preserves conflict banner and Overwrite succeeds with fresh revision', async () => {
+    const saveCalls: Array<{ expectedRev?: string; cardCount: number }> = [];
+    const onSaveLayout = vi
+      .fn()
+      .mockImplementationOnce((layout: CanvasLayout, expectedRev?: string) => {
+        saveCalls.push({ expectedRev, cardCount: (layout.cards ?? []).length });
+        return Promise.reject(
+          new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+        );
+      })
+      .mockImplementationOnce((layout: CanvasLayout, expectedRev?: string) => {
+        saveCalls.push({ expectedRev, cardCount: (layout.cards ?? []).length });
+        return Promise.resolve();
+      });
+
+    const wsV1 = makeWorkstream({
+      id: 'ws-a10-conflict',
+      revision: 'rev-1',
+      canvas_layout: {
+        cards: [{ id: 'c1', kind: 'goal', x: 50, y: 50, w: 300, h: 140, title: 'Base Card' }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 0.92 },
+      },
+    });
+
+    render(
+      <WorkstreamCanvas
+        workstream={wsV1}
+        refsPreview={[]}
+        todos={[]}
+        onSaveLayout={onSaveLayout}
+        onOpenMemory={vi.fn()}
+        onOpenRef={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Base Card')).toBeInTheDocument());
+
+    // First edit + Save triggers 409 with authoritative actual revision `rev-2`.
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Save Canvas\*/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Overwrite' })).toBeInTheDocument()
+    );
+
+    // User edits canvas again AFTER 409 -> conflict banner & Overwrite MUST remain intact!
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    expect(screen.getByRole('button', { name: 'Overwrite' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();
+
+    // Clicking Overwrite commits the updated draft (3 cards) using authoritative `rev-2`.
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
+    await waitFor(() => {
+      expect(saveCalls).toEqual([
+        { expectedRev: 'rev-1', cardCount: 2 },
+        { expectedRev: 'rev-2', cardCount: 3 },
+      ]);
+    });
+    expect(screen.queryByRole('button', { name: 'Overwrite' })).not.toBeInTheDocument();
   });
 });

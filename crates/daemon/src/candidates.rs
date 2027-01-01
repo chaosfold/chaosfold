@@ -166,8 +166,12 @@ fn resolve_local_candidate_path(raw: &str, cwd: &str) -> String {
     }
 }
 
-/// Extract potential data file/directory paths or cloud object-storage URLs from a PostToolUse target or command.
+/// Extract potential data file/directory paths or cloud object-storage URLs from a PostToolUse
+/// target or command using strictly lexical inspection (zero filesystem syscalls on Tokio worker
+/// threads; all local `metadata`/`read_dir` checks run behind `FsProbeGuard` in
+/// `evaluate_data_candidate_async`, `S5_07`).
 pub fn extract_candidate_targets(raw_target: &str, cwd: &str) -> Vec<String> {
+    const MAX_CMD_CANDIDATES: usize = 32;
     let trimmed = raw_target.trim();
     if trimmed.is_empty() || trimmed.starts_with("tool:") {
         return Vec::new();
@@ -202,12 +206,17 @@ pub fn extract_candidate_targets(raw_target: &str, cwd: &str) -> Vec<String> {
                 || clean.starts_with("./")
                 || clean.starts_with("../")
                 || clean.starts_with("file://");
-            if has_data_extension(p).is_some() || (looks_like_path && p.is_dir()) {
+            let looks_like_dir_candidate =
+                looks_like_path && (clean.ends_with('/') || p.extension().is_none());
+            if has_data_extension(p).is_some()
+                || (looks_like_dir_candidate && !is_noise_path(p, false))
+            {
                 out.push(resolved);
             }
         }
         out.sort();
         out.dedup();
+        out.truncate(MAX_CMD_CANDIDATES);
         return out;
     }
     if let Some(cloud) = normalize_cloud_url(trimmed) {
@@ -490,6 +499,17 @@ mod tests {
         );
         assert_eq!(sigs.len(), 2);
         assert!(detect_external_data_signals("cargo test --workspace").is_empty());
+
+        // S5_07: extract_candidate_targets is strictly lexical (no synchronous p.is_dir() syscall),
+        // emitting nonexistent path-like directory candidates for FsProbeGuard while skipping code files.
+        let lex_dirs = extract_candidate_targets(
+            "cmd:ls /nonexistent/tcc_dir /nonexistent/code.rs ./rel_exports/ /tmp/node_modules/ignored",
+            "/ws",
+        );
+        assert!(lex_dirs.contains(&"/nonexistent/tcc_dir".to_string()));
+        assert!(lex_dirs.contains(&"/ws/./rel_exports/".to_string()));
+        assert!(!lex_dirs.iter().any(|s| s.ends_with("code.rs")));
+        assert!(!lex_dirs.iter().any(|s| s.contains("node_modules")));
     }
 
     #[tokio::test]

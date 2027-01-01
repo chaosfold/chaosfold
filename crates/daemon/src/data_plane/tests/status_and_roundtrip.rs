@@ -62,7 +62,7 @@ async fn data_plane_status_resolution_covers_local_cloud_providers_and_errors() 
     cfg.mounts
         .insert("fs_empty".into(), mk_mount("fs", "", "", ""));
     cfg.data_plane.mount_name = "fs_empty".into();
-    cfg.data_plane.root = String::new();
+    cfg.data_plane.root = String::new().into();
     write_config(dir.path(), &cfg);
     assert!(!data_plane_status(&store).unwrap().ready);
 
@@ -124,9 +124,9 @@ async fn data_plane_status_resolution_covers_local_cloud_providers_and_errors() 
     let shared_root = dir.path().join("shared_dp");
     cfg.data_plane.mount_name = String::new();
     cfg.data_plane.share_sync_opendal = true;
-    cfg.data_plane.root = String::new();
+    cfg.data_plane.root = String::new().into();
     cfg.sync.opendal.provider = "fs".into();
-    cfg.sync.opendal.root = shared_root.to_string_lossy().to_string();
+    cfg.sync.opendal.root = shared_root.to_string_lossy().to_string().into();
     write_config(dir.path(), &cfg);
     let shared_st = data_plane_status(&store).unwrap();
     assert!(shared_st.ready);
@@ -140,9 +140,9 @@ async fn data_plane_status_resolution_covers_local_cloud_providers_and_errors() 
     std::fs::write(shared_root.join(".cf-mounted"), b"ok").unwrap();
     assert!(data_plane_status(&store).unwrap().ready);
 
-    cfg.sync.opendal.mount_sentinel = String::new();
+    cfg.sync.opendal.mount_sentinel = String::new().into();
     let unmounted_nested = dir.path().join("disconnected_nas/sub_dp");
-    cfg.sync.opendal.root = unmounted_nested.to_string_lossy().to_string();
+    cfg.sync.opendal.root = unmounted_nested.to_string_lossy().to_string().into();
     write_config(dir.path(), &cfg);
     assert!(!data_plane_status(&store).unwrap().ready);
     assert!(!dir.path().join("disconnected_nas").exists());
@@ -166,8 +166,8 @@ async fn two_replica_encrypted_transcript_and_table_sync_roundtrip() {
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "personal_storage".into(),
-            root: remote_bucket.path().to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: remote_bucket.path().to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: true,
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
@@ -208,8 +208,8 @@ async fn two_replica_encrypted_transcript_and_table_sync_roundtrip() {
 
     // Provision identical 32-byte XChaCha20-Poly1305 key on Replica A and Replica B
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key, true).unwrap();
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     // Replica A pushes encrypted transcript
     let rep_a = sync_data_plane(&store_a, DataPlaneSyncRequest::default())
@@ -295,7 +295,7 @@ async fn two_replica_encrypted_transcript_and_table_sync_roundtrip() {
             sync_transcripts: Some(true),
             sync_tables: Some(false),
             sync_todo_images: None,
-            rekey: false, verify_remote_budget: None
+            rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await

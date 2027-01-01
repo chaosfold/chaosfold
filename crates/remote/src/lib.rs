@@ -18,5 +18,8 @@ pub use config::{
     detect_volume_mountpoint, non_empty, normalize_key_prefix, resolve_secret_with_creds,
 };
 pub use control_plane::ControlPlaneObjectStore;
-pub use data_plane::{resolve_data_plane, DataPlaneObjectStore, DataPlaneResolveOutcome};
+pub use data_plane::{
+    resolve_data_plane, resolve_read_only_data_plane, DataPlaneObjectStore,
+    DataPlaneResolveOutcome,
+};
 pub use types::{CasWriteOutcome, RemoteCapabilities, RemoteListEntry, RemoteObjectMeta};

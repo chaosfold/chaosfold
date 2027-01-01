@@ -20,13 +20,17 @@ fn enqueue_purged_chunk_cleanup(
 ) {
     if let Some(root) = store_dir {
         if let Some(blob_path) = safe_transcript_blob_path(root, blob_rel_path) {
-            dirty.purge_plan.files.push(blob_path);
+            if kernel_core::atomic_fs::is_real_path_under_dir(root, &blob_path) {
+                dirty.purge_plan.files.push(blob_path);
+            }
         }
-        dirty.purge_plan.dirs.push(
-            root.join("blobs")
-                .join("transcripts")
-                .join(crate::store::sanitize_session_dir_name(session_id)),
-        );
+        let dir = root
+            .join("blobs")
+            .join("transcripts")
+            .join(crate::store::sanitize_session_dir_name(session_id));
+        if kernel_core::atomic_fs::is_real_path_under_dir(root, &dir) {
+            dirty.purge_plan.dirs.push(dir);
+        }
     }
 }
 
@@ -333,11 +337,12 @@ struct ChunkCountRow {
 /// Pass 2 computes deduplicated total turn coverage and adds only non-overlapping fallback counts
 /// for legacy non-bitmap chunks (subtracting exact positions already covered in `[start..=end]`).
 fn compute_logical_session_counts(chunks: &[ChunkCountRow]) -> (i64, i64, i64) {
+    let valid: Vec<&ChunkCountRow> = chunks.iter().filter(|ch| ch.start <= ch.end).collect();
     let mut user_turns: BTreeSet<i64> = BTreeSet::new();
     let mut signal_turns: BTreeSet<i64> = BTreeSet::new();
-    let mut has_user_bitmap = Vec::with_capacity(chunks.len());
-    let mut has_signal_bitmap = Vec::with_capacity(chunks.len());
-    for ch in chunks {
+    let mut has_user_bitmap = Vec::with_capacity(valid.len());
+    let mut has_signal_bitmap = Vec::with_capacity(valid.len());
+    for ch in &valid {
         let user_exact =
             kernel_core::models::decode_turn_offset_bitmap(ch.start, &ch.user_turn_bitmap);
         has_user_bitmap.push(user_exact.is_some());
@@ -355,7 +360,7 @@ fn compute_logical_session_counts(chunks: &[ChunkCountRow]) -> (i64, i64, i64) {
     let mut total_turns = 0i64;
     let mut fallback_user = 0i64;
     let mut fallback_signal = 0i64;
-    for (idx, ch) in chunks.iter().enumerate() {
+    for (idx, ch) in valid.iter().enumerate() {
         let (added_turns, is_full_chunk) = match covered_end {
             None => {
                 covered_end = Some(ch.end);
@@ -623,7 +628,9 @@ fn apply_transcript_session_purged(
         };
         for rel in blob_rels {
             if let Some(safe_path) = safe_transcript_blob_path(root, &rel) {
-                dirty.purge_plan.files.push(safe_path);
+                if kernel_core::atomic_fs::is_real_path_under_dir(root, &safe_path) {
+                    dirty.purge_plan.files.push(safe_path);
+                }
             }
         }
         // Only remove the sanitized directory if it is now empty (never remove_dir_all,
@@ -632,7 +639,9 @@ fn apply_transcript_session_purged(
             .join("blobs")
             .join("transcripts")
             .join(crate::store::sanitize_session_dir_name(session_id));
-        dirty.purge_plan.dirs.push(dir);
+        if kernel_core::atomic_fs::is_real_path_under_dir(root, &dir) {
+            dirty.purge_plan.dirs.push(dir);
+        }
     }
     // Canonical purged row (`B07-6`): scrubs all path/host/scope/timestamp metadata so
     // `Chunk -> Purge`, `Purge -> Chunk`, and snapshot merge produce 100% identical digests.
@@ -687,7 +696,9 @@ pub(super) fn apply_transcript_op(
                     key_fingerprint: key_fingerprint.as_deref().unwrap_or(""),
                     updated_at: timestamp,
                 },
-            )
+            )?;
+            dirty.purge_plan.transcript_remote_objects_changed = true;
+            Ok(())
         }
         OpPayload::TranscriptRemoteObjectDeleted {
             destination_id, remote_key, state, timestamp,
@@ -708,7 +719,9 @@ pub(super) fn apply_transcript_op(
                     key_fingerprint: "",
                     updated_at: timestamp,
                 },
-            )
+            )?;
+            dirty.purge_plan.transcript_remote_objects_changed = true;
+            Ok(())
         }
         _ => unreachable!(),
     }
@@ -837,8 +850,28 @@ pub(crate) fn index_transcript_chunk_bytes(
     Ok(turn_ids)
 }
 
+fn collect_real_transcript_dir_blobs(
+    dir_path: &Path,
+    live_blob_paths: &std::collections::HashSet<std::path::PathBuf>,
+    plan: &mut super::PurgeFilePlan,
+) {
+    if !kernel_core::atomic_fs::is_real_dir(dir_path) {
+        return;
+    }
+    for (name, p) in kernel_core::atomic_fs::read_real_dir_entries(dir_path) {
+        if kernel_core::atomic_fs::is_real_file(&p)
+            && !live_blob_paths.contains(&p)
+            && name.ends_with(".jsonl.zst")
+        {
+            plan.files.push(p);
+        }
+    }
+    plan.dirs.push(dir_path.to_path_buf());
+}
+
 /// Collect local `.jsonl.zst` blob files belonging to sessions marked `purged = 1` in `new_conn`
 /// so snapshot restores / merges purge pre-existing local blobs ONLY after shadow DB swap succeeds.
+/// Validates real non-symlink directories and protects live chunk paths against filesystem aliases.
 pub(crate) fn collect_purged_session_blobs_for_swap(
     prev_conn: Option<&rusqlite::Connection>,
     new_conn: &rusqlite::Connection,
@@ -863,39 +896,52 @@ pub(crate) fn collect_purged_session_blobs_for_swap(
             .map(|sid| crate::store::sanitize_session_dir_name(&sid))
             .collect()
     };
+    let live_blob_paths: std::collections::HashSet<std::path::PathBuf> = {
+        let mut stmt = new_conn.prepare(
+            "SELECT tc.blob_rel_path
+             FROM transcript_chunks tc
+             JOIN transcript_sessions ts ON ts.session_id = tc.session_id
+             WHERE ts.purged = 0",
+        )?;
+        let rows = stmt.query_map([], super::map_string_col0)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|rel| safe_transcript_blob_path(data_store_dir, &rel))
+            .collect()
+    };
+    let blobs_dir = data_store_dir.join("blobs");
+    let transcripts_root = blobs_dir.join("transcripts");
+    let safe_root = kernel_core::atomic_fs::is_real_dir(&blobs_dir)
+        && kernel_core::atomic_fs::is_real_dir(&transcripts_root);
     for sid in &purged_ids {
-        if let Some(prev) = prev_conn {
-            let mut stmt =
-                prev.prepare("SELECT blob_rel_path FROM transcript_chunks WHERE session_id = ?1")?;
-            let rels: Vec<String> = stmt
-                .query_map([sid], super::map_string_col0)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for rel in rels {
-                if let Some(safe_path) = safe_transcript_blob_path(data_store_dir, &rel) {
-                    plan.files.push(safe_path);
-                }
-            }
-        }
-        let safe_dir = crate::store::sanitize_session_dir_name(sid);
-        let dir_path = data_store_dir
-            .join("blobs")
-            .join("transcripts")
-            .join(&safe_dir);
-        if !live_dirs.contains(&safe_dir) {
-            if let Ok(entries) = std::fs::read_dir(&dir_path) {
-                for ent in entries.flatten() {
-                    let p = ent.path();
-                    if p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.ends_with(".jsonl.zst"))
-                    {
-                        plan.files.push(p);
+        if safe_root {
+            if let Some(prev) = prev_conn {
+                let mut stmt = prev
+                    .prepare("SELECT blob_rel_path FROM transcript_chunks WHERE session_id = ?1")?;
+                let rels: Vec<String> = stmt
+                    .query_map([sid], super::map_string_col0)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for rel in rels {
+                    if let Some(safe_path) = safe_transcript_blob_path(data_store_dir, &rel) {
+                        if !live_blob_paths.contains(&safe_path)
+                            && kernel_core::atomic_fs::is_real_path_under_dir(
+                                data_store_dir,
+                                &safe_path,
+                            )
+                        {
+                            plan.files.push(safe_path);
+                        }
                     }
                 }
             }
+            let safe_dir = crate::store::sanitize_session_dir_name(sid);
+            let dir_path = transcripts_root.join(&safe_dir);
+            if !live_dirs.contains(&safe_dir) {
+                collect_real_transcript_dir_blobs(&dir_path, &live_blob_paths, plan);
+            } else if kernel_core::atomic_fs::is_real_dir(&dir_path) {
+                plan.dirs.push(dir_path);
+            }
         }
-        plan.dirs.push(dir_path);
     }
     Ok(())
 }

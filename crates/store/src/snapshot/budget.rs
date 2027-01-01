@@ -90,17 +90,43 @@ fn check_record_budget(
     Ok(())
 }
 
+/// Build a null-safe SQLite byte-length sum expression over every replayed column declared in
+/// `REPLAYED_TABLE_SPECS` for `table` (minus `exclude_cols`), preventing hand-maintained column
+/// drift and SQLite `LENGTH(CAST(NULL AS BLOB))` sum poisoning (`S2_04`).
+fn replayed_len_expr(table: &str, exclude_cols: &[&str]) -> String {
+    let spec = crate::replay_specs::REPLAYED_TABLE_SPECS
+        .iter()
+        .find(|s| s.name == table)
+        .expect("budget table must exist in REPLAYED_TABLE_SPECS");
+    spec.replayed_cols
+        .iter()
+        .filter(|c| !exclude_cols.contains(c))
+        .map(|c| format!("COALESCE(LENGTH(CAST(\"{c}\" AS BLOB)), 0)"))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn replayed_len_sql(table: &str, pk_where: &str, exclude_cols: &[&str]) -> String {
+    format!(
+        "SELECT {} FROM \"{}\" WHERE {}",
+        replayed_len_expr(table, exclude_cols),
+        table,
+        pk_where
+    )
+}
+
 fn query_len_and_check(
     tx: &Transaction<'_>,
     table: &str,
+    pk_col: &str,
     key: &str,
-    len_sql: &str,
     row_sql: &str,
     mapper: fn(&rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord>,
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
+    let len_sql = replayed_len_sql(table, &format!("\"{pk_col}\" = ?1"), &[]);
     let Some(raw_len) = tx
-        .query_row(len_sql, [key], |r| r.get::<_, i64>(0))
+        .query_row(&len_sql, [key], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(());
@@ -128,21 +154,24 @@ fn check_workstream_budget(
             |r| r.get::<_, String>(0),
         )
         .optional()?;
+    let tomb_id = target.as_deref().unwrap_or(canonical.as_str());
+    check_entity_tombstone_budget(tx, crate::apply::KIND_WORKSTREAM, tomb_id, max_chunk_bytes)?;
+    if tomb_id != canonical {
+        check_entity_tombstone_budget(
+            tx,
+            crate::apply::KIND_WORKSTREAM,
+            &canonical,
+            max_chunk_bytes,
+        )?;
+    }
     let Some(ws_id) = target else {
         return Ok(());
     };
     query_len_and_check(
         tx,
         "workstreams",
+        "id",
         &ws_id,
-        "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                LENGTH(CAST(slug AS BLOB))+LENGTH(CAST(title AS BLOB))+\
-                LENGTH(CAST(goal AS BLOB))+LENGTH(CAST(current_state AS BLOB))+\
-                LENGTH(CAST(decisions_json AS BLOB))+LENGTH(CAST(blockers_json AS BLOB))+\
-                LENGTH(CAST(open_questions_json AS BLOB))+LENGTH(CAST(next_steps_json AS BLOB))+\
-                LENGTH(CAST(touched_files_json AS BLOB))+LENGTH(CAST(provenance_json AS BLOB))+\
-                LENGTH(CAST(repo_refs_json AS BLOB))+LENGTH(CAST(canvas_layout_json AS BLOB))+\
-                LENGTH(CAST(cautions_json AS BLOB)) FROM workstreams WHERE id = ?1",
         "SELECT id, scope_id, raw_scope_id, slug, title, status, goal, current_state,
                 decisions_json, blockers_json, open_questions_json, next_steps_json,
                 touched_files_json, provenance_json, repo_refs_json, canvas_layout_json,
@@ -160,14 +189,9 @@ fn check_workstream_ref_budget(
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
     let ws_id = crate::apply::resolve_workstream_canonical_id(tx, workstream_id)?;
+    let len_sql = replayed_len_sql("workstream_refs", "workstream_id = ?1 AND name = ?2", &[]);
     let Some(raw_len) = tx
-        .query_row(
-            "SELECT LENGTH(CAST(name AS BLOB))+LENGTH(CAST(description AS BLOB))+\
-                    LENGTH(CAST(content_md AS BLOB))+LENGTH(CAST(metadata_json AS BLOB))
-             FROM workstream_refs WHERE workstream_id = ?1 AND name = ?2",
-            [&ws_id, name],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&len_sql, [&ws_id, name], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(());
@@ -208,17 +232,9 @@ fn check_memory_budget(
     let Some(mem_id) = target else {
         return Ok(());
     };
+    let len_sql = replayed_len_sql("memories", "id = ?1", &["conflict_branches_json"]);
     let Some(raw_len) = tx
-        .query_row(
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(key AS BLOB))+LENGTH(CAST(name AS BLOB))+LENGTH(CAST(title AS BLOB))+\
-                    LENGTH(CAST(description AS BLOB))+LENGTH(CAST(body AS BLOB))+\
-                    LENGTH(CAST(pattern_key AS BLOB))+LENGTH(CAST(component AS BLOB))+\
-                    LENGTH(CAST(provenance_json AS BLOB))+LENGTH(CAST(body_base_op_id AS BLOB))
-             FROM memories WHERE id = ?1",
-            [&mem_id],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&len_sql, [&mem_id], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(());
@@ -249,16 +265,11 @@ fn check_memory_mv_records_budget(
     mem_id: &str,
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
-    let max_head_len: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(
-                LENGTH(CAST(dot_op_id AS BLOB))+LENGTH(CAST(title AS BLOB))+\
-                LENGTH(CAST(description AS BLOB))+LENGTH(CAST(body AS BLOB))
-             ), 0) FROM memory_content_versions WHERE memory_id = ?1",
-            [mem_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let head_len_sql = format!(
+        "SELECT COALESCE(MAX({}), 0) FROM memory_content_versions WHERE memory_id = ?1",
+        replayed_len_expr("memory_content_versions", &[])
+    );
+    let max_head_len: i64 = tx.query_row(&head_len_sql, [mem_id], |r| r.get(0))?;
     if might_exceed_snapshot_budget(max_head_len.max(0) as usize, max_chunk_bytes) {
         let mut stmt = tx.prepare(
             "SELECT memory_id, dot_op_id, replica_id, hlc_sort, updated_at, title, description, body
@@ -309,20 +320,19 @@ fn check_asset_budget(
             |r| r.get::<_, String>(0),
         )
         .optional()?;
+    let tomb_id = target.as_deref().unwrap_or(canonical.as_str());
+    check_entity_tombstone_budget(tx, crate::apply::KIND_ASSET, tomb_id, max_chunk_bytes)?;
+    if tomb_id != canonical {
+        check_entity_tombstone_budget(tx, crate::apply::KIND_ASSET, &canonical, max_chunk_bytes)?;
+    }
     let Some(asset_id) = target else {
         return Ok(());
     };
     query_len_and_check(
         tx,
         "assets",
+        "id",
         &asset_id,
-        "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                LENGTH(CAST(uri AS BLOB))+LENGTH(CAST(title AS BLOB))+\
-                LENGTH(CAST(description AS BLOB))+LENGTH(CAST(source_url AS BLOB))+\
-                LENGTH(CAST(remote_prefix AS BLOB))+LENGTH(CAST(schema_json AS BLOB))+\
-                LENGTH(CAST(descriptor_json AS BLOB))+LENGTH(CAST(tags_json AS BLOB))+\
-                LENGTH(CAST(derived_from_json AS BLOB))+LENGTH(CAST(provenance_json AS BLOB))
-         FROM assets WHERE id = ?1",
         "SELECT id, scope_id, raw_scope_id, uri, title, description, kind, storage_mode, source_url,
                 mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size,
                 object_count, etag, schema_json, descriptor_json, current_version,
@@ -353,13 +363,8 @@ fn check_recipe_budget(
     query_len_and_check(
         tx,
         "recipes",
+        "id",
         &recipe_id,
-        "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                LENGTH(CAST(uri AS BLOB))+LENGTH(CAST(title AS BLOB))+\
-                LENGTH(CAST(description AS BLOB))+LENGTH(CAST(body AS BLOB))+\
-                LENGTH(CAST(input_assets_json AS BLOB))+LENGTH(CAST(output_asset AS BLOB))+\
-                LENGTH(CAST(assertions_json AS BLOB))+LENGTH(CAST(provenance_json AS BLOB))
-         FROM recipes WHERE id = ?1",
         "SELECT id, scope_id, raw_scope_id, uri, title, description, tier, version, body,
                 input_assets_json, output_asset, assertions_json, provenance_json,
                 verification_status, revision, hlc_sort, winner_op_id, updated_at, deleted
@@ -367,6 +372,48 @@ fn check_recipe_budget(
         |r| Ok(SnapshotRecord::Recipe(map_recipe_snap_row(r)?)),
         max_chunk_bytes,
     )
+}
+
+fn check_learning_budget(
+    tx: &Transaction<'_>,
+    id: &str,
+    external_dl_id: Option<&str>,
+    max_chunk_bytes: SnapshotRecordBudget,
+) -> Result<()> {
+    let canonical = crate::apply::resolve_learning_canonical_id(tx, id)?;
+    let norm_dl = external_dl_id.map(str::trim).filter(|s| !s.is_empty());
+    let target = tx
+        .query_row(
+            "SELECT id FROM learnings WHERE id = ?1 OR (?2 IS NOT NULL AND external_dl_id = ?2) LIMIT 1",
+            rusqlite::params![&canonical, norm_dl],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let check_id = target.as_deref().unwrap_or(canonical.as_str());
+    check_entity_tombstone_budget(tx, crate::apply::KIND_LEARNING, check_id, max_chunk_bytes)?;
+    if check_id != canonical {
+        check_entity_tombstone_budget(
+            tx,
+            crate::apply::KIND_LEARNING,
+            &canonical,
+            max_chunk_bytes,
+        )?;
+    }
+    if let Some(lrn_id) = target {
+        query_len_and_check(
+            tx,
+            "learnings",
+            "id",
+            &lrn_id,
+            "SELECT id, scope_id, raw_scope_id, external_dl_id, timestamp, source_workstream_id,
+                    source_slug, source_sections, learning_type, pattern_key, summary,
+                    details, why_reusable, suggested_targets_json, related_files_json,
+                    see_also, status, promoted_memory_ids_json, hlc_sort FROM learnings WHERE id = ?1",
+            |r| Ok(SnapshotRecord::Learning(map_learning_snap_row(r)?)),
+            max_chunk_bytes,
+        )?;
+    }
+    Ok(())
 }
 
 fn check_knowledge_budget(
@@ -378,44 +425,25 @@ fn check_knowledge_budget(
         OpPayload::TodoUpsert { id, .. } => query_len_and_check(
             tx,
             "todos",
+            "id",
             id,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(title AS BLOB))+LENGTH(CAST(description AS BLOB))+\
-                    LENGTH(CAST(blocker_reason AS BLOB))+LENGTH(CAST(tags_json AS BLOB))+\
-                    LENGTH(CAST(attachments_json AS BLOB)) FROM todos WHERE id = ?1",
             "SELECT id, scope_id, raw_scope_id, workstream_id, title, description, status, priority,
                     due_at, source, blocker_reason, tags_json, attachments_json, revision, hlc_sort,
                     winner_op_id, created_at, updated_at, deleted FROM todos WHERE id = ?1",
             |r| Ok(SnapshotRecord::Todo(map_todo_snap_row(r)?)),
             max_chunk_bytes,
         ),
-        OpPayload::LearningCapture { id, .. } | OpPayload::LearningUpdateStatus { id, .. } => {
-            query_len_and_check(
-                tx,
-                "learnings",
-                id,
-                "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                        LENGTH(CAST(summary AS BLOB))+LENGTH(CAST(details AS BLOB))+\
-                        LENGTH(CAST(why_reusable AS BLOB))+LENGTH(CAST(suggested_targets_json AS BLOB))+\
-                        LENGTH(CAST(related_files_json AS BLOB))+LENGTH(CAST(see_also AS BLOB))+\
-                        LENGTH(CAST(promoted_memory_ids_json AS BLOB)) FROM learnings WHERE id = ?1",
-                "SELECT id, scope_id, raw_scope_id, external_dl_id, timestamp, source_workstream_id,
-                        source_slug, source_sections, learning_type, pattern_key, summary,
-                        details, why_reusable, suggested_targets_json, related_files_json,
-                        see_also, status, promoted_memory_ids_json, hlc_sort FROM learnings WHERE id = ?1",
-                |r| Ok(SnapshotRecord::Learning(map_learning_snap_row(r)?)),
-                max_chunk_bytes,
-            )
+        OpPayload::LearningCapture {
+            id, external_dl_id, ..
+        } => check_learning_budget(tx, id, external_dl_id.as_deref(), max_chunk_bytes),
+        OpPayload::LearningUpdateStatus { id, .. } => {
+            check_learning_budget(tx, id, None, max_chunk_bytes)
         }
         OpPayload::TimelineAppend { id, .. } => query_len_and_check(
             tx,
             "timeline_events",
+            "id",
             id,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(summary AS BLOB))+LENGTH(CAST(details AS BLOB))+\
-                    LENGTH(CAST(files_json AS BLOB))+LENGTH(CAST(commit_sha AS BLOB))+\
-                    LENGTH(CAST(metadata_json AS BLOB))
-             FROM timeline_events WHERE id = ?1",
             "SELECT id, scope_id, raw_scope_id, timestamp, workstream_id, todo_id, kind, summary,
                     details, files_json, commit_sha, metadata_json FROM timeline_events WHERE id = ?1",
             |r| Ok(SnapshotRecord::TimelineEvent(map_timeline_event_snap_row(r)?)),
@@ -529,32 +557,31 @@ fn check_reflection_and_daily_budget(
 ) -> Result<()> {
     match payload {
         OpPayload::ReflectionProposalUpsert { id, .. }
-        | OpPayload::ReflectionProposalResolve { id, .. } => query_len_and_check(
-            tx,
-            "reflection_proposals",
-            id,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(title AS BLOB))+LENGTH(CAST(rationale AS BLOB))+\
-                    LENGTH(CAST(target_memory_key AS BLOB))+LENGTH(CAST(payload_json AS BLOB))+\
-                    LENGTH(CAST(source_trace_ids_json AS BLOB))+\
-                    LENGTH(CAST(source_learning_ids_json AS BLOB))+\
-                    LENGTH(CAST(source_turn_refs_json AS BLOB))
-             FROM reflection_proposals WHERE id = ?1",
-            "SELECT id, scope_id, raw_scope_id, kind, status, title, rationale, target_memory_key,
-                    payload_json, source_trace_ids_json, source_learning_ids_json,
-                    source_turn_refs_json, dream_run_id, created_at, resolved_at, hlc_sort
-             FROM reflection_proposals WHERE id = ?1",
-            |r| Ok(SnapshotRecord::ReflectionProposal(map_reflection_proposal_snap_row(r)?)),
-            max_chunk_bytes,
-        ),
+        | OpPayload::ReflectionProposalResolve { id, .. } => {
+            check_entity_tombstone_budget(
+                tx,
+                crate::apply::KIND_REFLECTION_PROPOSAL,
+                id,
+                max_chunk_bytes,
+            )?;
+            query_len_and_check(
+                tx,
+                "reflection_proposals",
+                "id",
+                id,
+                "SELECT id, scope_id, raw_scope_id, kind, status, title, rationale, target_memory_key,
+                        payload_json, source_trace_ids_json, source_learning_ids_json,
+                        source_turn_refs_json, dream_run_id, created_at, resolved_at, hlc_sort
+                 FROM reflection_proposals WHERE id = ?1",
+                |r| Ok(SnapshotRecord::ReflectionProposal(map_reflection_proposal_snap_row(r)?)),
+                max_chunk_bytes,
+            )
+        }
         OpPayload::DreamRunUpsert { run_id, .. } => query_len_and_check(
             tx,
             "dream_runs",
+            "run_id",
             run_id,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(sessions_covered_json AS BLOB))+\
-                    LENGTH(CAST(session_watermarks_json AS BLOB))+LENGTH(CAST(notes AS BLOB))
-             FROM dream_runs WHERE run_id = ?1",
             "SELECT run_id, scope_id, raw_scope_id, mode, status, executor, lease_expires_at,
                     sessions_covered_json, session_watermarks_json, turns_scanned, proposals_created, notes,
                     started_at, completed_at FROM dream_runs WHERE run_id = ?1",
@@ -564,11 +591,8 @@ fn check_reflection_and_daily_budget(
         OpPayload::DailyNoteUpsert { date, .. } => query_len_and_check(
             tx,
             "daily_notes",
+            "date",
             date,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(headline AS BLOB))+LENGTH(CAST(summary AS BLOB))+\
-                    LENGTH(CAST(user_notes AS BLOB))+LENGTH(CAST(highlights_json AS BLOB))+\
-                    LENGTH(CAST(tags_json AS BLOB)) FROM daily_notes WHERE date = ?1",
             "SELECT date, scope_id, raw_scope_id, headline, summary, user_notes,
                     highlights_json, tags_json, revision, hlc_sort, updated_at
              FROM daily_notes WHERE date = ?1",
@@ -598,13 +622,8 @@ fn check_eval_case_budget(
     query_len_and_check(
         tx,
         "eval_cases",
+        "id",
         &eval_id,
-        "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                LENGTH(CAST(case_id AS BLOB))+LENGTH(CAST(description AS BLOB))+\
-                LENGTH(CAST(question AS BLOB))+LENGTH(CAST(current_answer_json AS BLOB))+\
-                LENGTH(CAST(answer_history_json AS BLOB))+LENGTH(CAST(evidence_json AS BLOB))+\
-                LENGTH(CAST(diagnostics_json AS BLOB))+LENGTH(CAST(tags_json AS BLOB))
-         FROM eval_cases WHERE id = ?1",
         "SELECT id, scope_id, raw_scope_id, case_id, suite, case_type, status, description, question,
                 active_answer_id, current_answer_json, answer_history_json,
                 evidence_json, diagnostics_json, tags_json, hlc_sort, updated_at
@@ -626,9 +645,8 @@ fn check_eval_and_daily_budget(
         OpPayload::EvalRunAppend { run_id, .. } => query_len_and_check(
             tx,
             "eval_runs",
+            "run_id",
             run_id,
-            "SELECT LENGTH(CAST(scope_id AS BLOB))+LENGTH(CAST(raw_scope_id AS BLOB))+\
-                    LENGTH(CAST(summary_json AS BLOB)) FROM eval_runs WHERE run_id = ?1",
             "SELECT run_id, case_id, scope_id, raw_scope_id, verdict, trace_id, summary_json, ran_at
              FROM eval_runs WHERE run_id = ?1",
             |r| Ok(SnapshotRecord::EvalRun(map_eval_run_snap_row(r)?)),
@@ -638,10 +656,8 @@ fn check_eval_and_daily_budget(
             query_len_and_check(
                 tx,
                 "recall_traces",
+                "trace_id",
                 trace_id,
-                "SELECT LENGTH(CAST(question AS BLOB))+LENGTH(CAST(steps_json AS BLOB))+\
-                        LENGTH(CAST(notes AS BLOB))+LENGTH(CAST(missing_target AS BLOB))
-                 FROM recall_traces WHERE trace_id = ?1",
                 "SELECT trace_id, session_id, question, steps_json, outcome, notes,
                         missing_target, created_at, updated_at FROM recall_traces WHERE trace_id = ?1",
                 |r| Ok(SnapshotRecord::RecallTrace(map_recall_trace_snap_row(r)?)),
@@ -658,14 +674,11 @@ fn check_activation_trace_facts_budget(
     trace_id: &str,
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
-    let max_target_len: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(LENGTH(CAST(trace_id AS BLOB))+LENGTH(CAST(raw_target AS BLOB))), 0)
-             FROM activation_trace_targets WHERE trace_id = ?1",
-            [trace_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let target_len_sql = format!(
+        "SELECT COALESCE(MAX({}), 0) FROM activation_trace_targets WHERE trace_id = ?1",
+        replayed_len_expr("activation_trace_targets", &[])
+    );
+    let max_target_len: i64 = tx.query_row(&target_len_sql, [trace_id], |r| r.get(0))?;
     if might_exceed_snapshot_budget(max_target_len.max(0) as usize, max_chunk_bytes) {
         let mut stmt = tx.prepare(
             "SELECT trace_id, raw_target FROM activation_trace_targets WHERE trace_id = ?1",
@@ -710,14 +723,13 @@ fn check_entity_tombstone_budget(
     entity_id: &str,
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
+    let len_sql = replayed_len_sql(
+        "entity_tombstones",
+        "entity_kind = ?1 AND entity_id = ?2",
+        &[],
+    );
     let Some(raw_len) = tx
-        .query_row(
-            "SELECT LENGTH(CAST(entity_kind AS BLOB))+LENGTH(CAST(entity_id AS BLOB))+\
-                    LENGTH(CAST(natural_key AS BLOB))+LENGTH(CAST(payload_json AS BLOB))
-             FROM entity_tombstones WHERE entity_kind = ?1 AND entity_id = ?2",
-            [entity_kind, entity_id],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&len_sql, [entity_kind, entity_id], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(());
@@ -754,12 +766,8 @@ fn check_transcript_session_budget(
     query_len_and_check(
         tx,
         "transcript_sessions",
+        "session_id",
         session_id,
-        "SELECT LENGTH(CAST(session_id AS BLOB))+LENGTH(CAST(scope_id AS BLOB))+\
-                LENGTH(CAST(raw_scope_id AS BLOB))+LENGTH(CAST(host AS BLOB))+\
-                LENGTH(CAST(cwd AS BLOB))+LENGTH(CAST(repo_root AS BLOB))+\
-                COALESCE(LENGTH(CAST(workstream_id AS BLOB)), 0)
-         FROM transcript_sessions WHERE session_id = ?1",
         "SELECT session_id, scope_id, raw_scope_id, host, cwd, repo_root, workstream_id,
                 turn_count, user_turn_count, signal_count, dreamed_up_to_turn, first_ts,
                 last_ts, purged FROM transcript_sessions WHERE session_id = ?1",
@@ -774,15 +782,13 @@ fn check_transcript_remote_object_budget(
     remote_key: &str,
     max_chunk_bytes: SnapshotRecordBudget,
 ) -> Result<()> {
+    let len_sql = replayed_len_sql(
+        "transcript_remote_objects",
+        "destination_id = ?1 AND remote_key = ?2",
+        &[],
+    );
     let Some(raw_len) = tx
-        .query_row(
-            "SELECT LENGTH(CAST(destination_id AS BLOB))+LENGTH(CAST(remote_key AS BLOB))+\
-                    LENGTH(CAST(session_id AS BLOB))+LENGTH(CAST(chunk_id AS BLOB))+\
-                    LENGTH(CAST(blake3_hash AS BLOB))+LENGTH(CAST(key_fingerprint AS BLOB))
-             FROM transcript_remote_objects WHERE destination_id = ?1 AND remote_key = ?2",
-            [destination_id, remote_key],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&len_sql, [destination_id, remote_key], |r| r.get::<_, i64>(0))
         .optional()?
     else {
         return Ok(());
@@ -831,10 +837,8 @@ fn check_tombstone_and_transcript_budget(
         OpPayload::ScopeMerged { from_scope, .. } => query_len_and_check(
             tx,
             "scope_redirects",
+            "from_scope",
             from_scope,
-            "SELECT LENGTH(CAST(from_scope AS BLOB))+LENGTH(CAST(to_scope AS BLOB))+\
-                    LENGTH(CAST(source_op_id AS BLOB))
-             FROM scope_redirects WHERE from_scope = ?1",
             "SELECT from_scope, to_scope, hlc_sort, source_op_id, updated_at
              FROM scope_redirects WHERE from_scope = ?1",
             |r| Ok(SnapshotRecord::ScopeRedirect(map_scope_redirect_snap_row(r)?)),
@@ -849,13 +853,8 @@ fn check_tombstone_and_transcript_budget(
             query_len_and_check(
                 tx,
                 "transcript_chunks",
+                "chunk_id",
                 chunk_id,
-                "SELECT LENGTH(CAST(chunk_id AS BLOB))+LENGTH(CAST(session_id AS BLOB))+\
-                        LENGTH(CAST(blob_rel_path AS BLOB))+LENGTH(CAST(blake3_hash AS BLOB))+\
-                        COALESCE(LENGTH(CAST(raw_workstream_id AS BLOB)), 0)+\
-                        LENGTH(CAST(user_turn_bitmap AS BLOB))+\
-                        LENGTH(CAST(signal_turn_bitmap AS BLOB))
-                 FROM transcript_chunks WHERE chunk_id = ?1",
                 "SELECT chunk_id, session_id, blob_rel_path, blake3_hash, start_turn_index,
                         end_turn_index, turn_count, user_turn_count, signal_count,
                         raw_workstream_id, user_turn_bitmap, signal_turn_bitmap, created_at
@@ -1344,5 +1343,234 @@ mod tests {
                 err
             );
         }
+    }
+
+    #[test]
+    fn s2_04_budget_catches_aliased_learnings_tombstones_and_nullable_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_and_init(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+
+        // 1. Learning alias + external_dl_id collision: `lrn_z` aliases to `lrn_a` via `DL-budget-1`,
+        //    and a huge `pattern_key` (previously omitted column!) + huge `promoted_memory_ids`
+        //    tombstone payload via losing alias `lrn_z` MUST fail closed!
+        let env_cap_a = OpEnvelope {
+            op_id: "op_s204_a".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_200_100, 0, "rep_a"),
+            replica_id: "rep_a".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::LearningCapture {
+                id: "lrn_a".into(),
+                external_dl_id: Some("DL-budget-1".into()),
+                timestamp: "2026-01-15T00:00:00Z".into(),
+                source_workstream_id: None,
+                source_slug: String::new(),
+                source_sections: String::new(),
+                learning_type: "correction".into(),
+                pattern_key: "p".into(),
+                summary: "base".into(),
+                details: String::new(),
+                why_reusable: String::new(),
+                suggested_targets: vec![],
+                related_files: vec![],
+                see_also: String::new(),
+                status: "inbox".into(),
+                promoted_memory_ids: vec![],
+            },
+        };
+        let env_cap_z = OpEnvelope {
+            op_id: "op_s204_z".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_200_200, 0, "rep_b"),
+            replica_id: "rep_b".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::LearningCapture {
+                id: "lrn_z".into(),
+                external_dl_id: Some("DL-budget-1".into()),
+                timestamp: "2026-01-15T00:00:01Z".into(),
+                source_workstream_id: None,
+                source_slug: String::new(),
+                source_sections: String::new(),
+                learning_type: "correction".into(),
+                pattern_key: "K".repeat(12_000),
+                summary: "short".into(),
+                details: String::new(),
+                why_reusable: String::new(),
+                suggested_targets: vec![],
+                related_files: vec![],
+                see_also: String::new(),
+                status: "inbox".into(),
+                promoted_memory_ids: vec![],
+            },
+        };
+        apply_ops_batch_in_tx(&tx, &[env_cap_a, env_cap_z.clone()]).unwrap();
+        // `lrn_z` merged into `lrn_a`; checking with limit 8_000 MUST catch the oversized `pattern_key` on `lrn_a`!
+        let err_cap = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_cap_z),
+            8_000,
+        )
+        .unwrap_err();
+        assert!(err_cap.to_string().contains("learnings"));
+
+        // LearningUpdateStatus using losing alias ID `lrn_z` with huge promoted list MUST fail on tombstone/row budget!
+        let env_upd_z = OpEnvelope {
+            op_id: "op_s204_u".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_200_300, 0, "rep_b"),
+            replica_id: "rep_b".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::LearningUpdateStatus {
+                id: "lrn_z".into(),
+                status: "promoted".into(),
+                promoted_memory_ids: vec!["M".repeat(20_000)],
+            },
+        };
+        apply_ops_batch_in_tx(&tx, std::slice::from_ref(&env_upd_z)).unwrap();
+        let err_upd = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_upd_z),
+            16_000,
+        )
+        .unwrap_err();
+        assert!(
+            err_upd.to_string().contains("entity_tombstones")
+                || err_upd.to_string().contains("learnings"),
+            "unexpected err: {err_upd}"
+        );
+
+        // 2. RecallTraceUpsert with NULL `missing_target` + large `question` must NOT be NULL-poisoned!
+        let env_trace = OpEnvelope {
+            op_id: "op_s204_t".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_200_400, 0, "rep_a"),
+            replica_id: "rep_a".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::RecallTraceUpsert {
+                trace_id: "trc_null_safe".into(),
+                session_id: None,
+                question: "Q".repeat(12_000),
+                step: None,
+                outcome: None,
+                notes: None,
+                missing_target: None,
+                timestamp: "2026-01-15T00:00:02Z".into(),
+            },
+        };
+        apply_ops_batch_in_tx(&tx, std::slice::from_ref(&env_trace)).unwrap();
+        let err_trc = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_trace),
+            8_000,
+        )
+        .unwrap_err();
+        assert!(err_trc.to_string().contains("recall_traces"));
+
+        // 3. ReflectionProposalResolve checks entity_tombstones even when no live proposal row exists!
+        let env_prop_res = OpEnvelope {
+            op_id: "op_s204_p".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_200_500, 0, "rep_a"),
+            replica_id: "rep_a".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::ReflectionProposalResolve {
+                id: "prp_orphan_tomb".into(),
+                status: "rejected".into(),
+                timestamp: "2026-01-15T00:00:03Z".into(),
+            },
+        };
+        apply_ops_batch_in_tx(&tx, std::slice::from_ref(&env_prop_res)).unwrap();
+        let err_prop = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_prop_res),
+            64,
+        )
+        .unwrap_err();
+        assert!(err_prop.to_string().contains("entity_tombstones"));
+    }
+
+    #[test]
+    fn memory_set_item_edge_and_compressed_snapshot_budgets_enforce_limits() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_and_init(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+
+        let env_set = OpEnvelope {
+            op_id: "op_b_set_1".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_201_100, 0, "rep_a"),
+            replica_id: "rep_a".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::MemorySetAdd {
+                memory_id: "mem_b_1".into(),
+                field: kernel_core::models::MemorySetField::Tags,
+                value: "T".repeat(1_000),
+            },
+        };
+        let env_edge = OpEnvelope {
+            op_id: "op_b_edge_1".into(),
+            schema_v: kernel_core::branding::OPLOG_SCHEMA_VERSION,
+            hlc: Hlc::new(1_768_435_201_200, 0, "rep_a"),
+            replica_id: "rep_a".into(),
+            scope_id: "personal".into(),
+            actor: ActorRef::default(),
+            payload: OpPayload::EdgeAdd {
+                src_id: "mem_b_1".into(),
+                kind: kernel_core::models::EdgeKind::Related,
+                dst_id: "mem_b_".to_string() + &"D".repeat(1_000),
+            },
+        };
+        apply_ops_batch_in_tx(&tx, &[env_set.clone(), env_edge.clone()]).unwrap();
+
+        let err_set = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_set),
+            512,
+        )
+        .unwrap_err();
+        assert!(err_set.to_string().contains("memory_set_items"), "unexpected: {err_set}");
+
+        let err_edge = validate_committed_rows_fit_snapshot_budget_limit(
+            &tx,
+            std::slice::from_ref(&env_edge),
+            512,
+        )
+        .unwrap_err();
+        assert!(err_edge.to_string().contains("memory_edges"), "unexpected: {err_edge}");
+
+        // Compressed-bytes limit branch: raw fits max_raw, but incompressible bytes exceed max_compressed
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noisy = String::with_capacity(6_000);
+        for _ in 0..6_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            noisy.push((b'A' + (x % 26) as u8) as char);
+        }
+        let rec = SnapshotRecord::MemorySetItem(crate::snapshot::MemorySetItemSnapRow {
+            memory_id: "mem_b_1".into(),
+            field: "tags".into(),
+            value: noisy,
+            last_hlc: "0".into(),
+            winner_op_id: "op_b_set_1".into(),
+            deleted: 0,
+        });
+        let tight_compressed = SnapshotRecordBudget {
+            max_raw: 64 * 1024,
+            max_compressed: 512,
+        };
+        let err_comp = check_record_budget("memory_set_items", "mem_b_1", &rec, tight_compressed)
+            .unwrap_err();
+        assert!(
+            err_comp.to_string().contains("compressed bytes"),
+            "expected compressed budget failure, got: {err_comp}"
+        );
     }
 }

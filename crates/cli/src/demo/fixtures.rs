@@ -44,10 +44,6 @@ pub(crate) const TIMELINE_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../fixtures/demo/workstreams/timeline.json"
 ));
-pub(crate) const STAGE_TRANSITIONS_JSON: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/demo/workstreams/stage_transitions.json"
-));
 pub(crate) const SESSIONS_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../fixtures/demo/workstreams/sessions.json"
@@ -317,16 +313,6 @@ pub(crate) struct TimelineSpec {
     pub(crate) details: String,
     pub(crate) files: Vec<String>,
     pub(crate) commit_sha: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct StageTransitionSpec {
-    pub(crate) id: String,
-    pub(crate) hours_ago: f64,
-    pub(crate) workstream_id: String,
-    pub(crate) todo_id: Option<String>,
-    pub(crate) summary: String,
-    pub(crate) metadata: Value,
 }
 
 #[derive(Deserialize)]

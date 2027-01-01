@@ -6,14 +6,15 @@ use super::gather::{
 };
 use super::ALLOWED_PROPOSAL_KINDS;
 use crate::state::AppState;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use kernel_core::models::{new_ulid, Workstream};
+use kernel_core::error::CoreError;
+use kernel_core::models::{checked_sub_days_utc, new_ulid, Workstream};
 use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_core::scope::ScopeFilter;
 use kernel_store::graph::MemoryGraph;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 fn build_dream_rubric() -> Value {
     json!({
@@ -35,23 +36,17 @@ fn build_gather_section(
     slice_budget: usize,
     now_dt: DateTime<Utc>,
 ) -> Result<(Value, bool)> {
-    let signaled_turns: Vec<_> = state
+    let signaled_turns = state
         .store
-        .list_undreamed_signaled_turns_asc(200)?
-        .into_iter()
-        .filter(|t| {
-            sessions
-                .session_watermarks
-                .get(&t.session_id)
-                .is_some_and(|&max_turn| t.turn_index <= max_turn)
-        })
-        .collect();
+        .list_undreamed_signaled_turns_for_sessions(&sessions.session_watermarks, 200)?;
     let (high_signal_slices, truncated) =
         build_high_signal_slices(state, &signaled_turns, slice_budget)?;
     let recent_traces = state.store.list_recall_traces(50)?;
     let missed_traces = collect_missed_traces(&recent_traces);
 
-    let stale_obs_cutoff = (Utc::now() - Duration::days(30)).to_rfc3339();
+    let stale_obs_cutoff = checked_sub_days_utc(Utc::now(), 30)
+        .ok_or_else(|| anyhow::anyhow!("failed to compute 30-day stale observation cutoff"))?
+        .to_rfc3339();
     let inbox_summary = state
         .store
         .inbox_learning_summary(&stale_obs_cutoff, &ScopeFilter::All)?;
@@ -95,14 +90,98 @@ fn json_char_count(v: &Value) -> usize {
     v.to_string().chars().count()
 }
 
+fn pop_packet_arrays_to_budget(
+    packet: &mut Value,
+    paths: &[(&str, &str)],
+    budget_chars: usize,
+) -> bool {
+    for &(section, field) in paths {
+        while json_char_count(packet) > budget_chars {
+            let popped = packet
+                .get_mut(section)
+                .and_then(|s| s.get_mut(field))
+                .and_then(|v| v.as_array_mut())
+                .and_then(Vec::pop);
+            let Some(popped_val) = popped else {
+                break;
+            };
+            if section == "gather" && field == "undreamed_sessions" {
+                if let Some(sid) = popped_val.get("session_id").and_then(|v| v.as_str()) {
+                    if let Some(wm) = packet
+                        .get_mut("gather")
+                        .and_then(|g| g.get_mut("session_watermarks"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        wm.remove(sid);
+                    }
+                }
+            }
+        }
+        if json_char_count(packet) <= budget_chars {
+            return true;
+        }
+    }
+    false
+}
+
+fn evict_excess_sessions_preserving_one(packet: &mut Value, budget_chars: usize) -> bool {
+    while json_char_count(packet) > budget_chars {
+        let cur_len = packet
+            .get("gather")
+            .and_then(|g| g.get("undreamed_sessions"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if cur_len <= 1 {
+            break;
+        }
+        let popped = packet
+            .get_mut("gather")
+            .and_then(|g| g.get_mut("undreamed_sessions"))
+            .and_then(Value::as_array_mut)
+            .and_then(Vec::pop);
+        if let Some(sid) = popped
+            .as_ref()
+            .and_then(|v| v.get("session_id"))
+            .and_then(Value::as_str)
+        {
+            if let Some(wm) = packet
+                .get_mut("gather")
+                .and_then(|g| g.get_mut("session_watermarks"))
+                .and_then(Value::as_object_mut)
+            {
+                wm.remove(sid);
+            }
+            if let Some(slices) = packet
+                .get_mut("gather")
+                .and_then(|g| g.get_mut("high_signal_slices"))
+                .and_then(Value::as_array_mut)
+            {
+                slices.retain(|sl| {
+                    let sl_sid = sl.get("session_id").and_then(Value::as_str).or_else(|| {
+                        sl.get("anchor_ref")
+                            .and_then(Value::as_str)
+                            .and_then(|a| a.rsplit_once('#'))
+                            .map(|(s, _)| s)
+                    });
+                    sl_sid != Some(sid)
+                });
+            }
+        }
+    }
+    json_char_count(packet) <= budget_chars
+}
+
 /// Enforce the hard total Unicode character ceiling on the entire compiled `DreamPacket` (`P2-03`)
-/// by trimming lower-priority optional arrays from back to front (preserving chronological oldest
-/// prefixes of `high_signal_slices` so watermark clamping makes monotonic forward progress).
+/// by trimming lower-priority optional metadata (`view_taxonomy`, `rubric.phases`, secondary lists)
+/// and excess session summaries (preserving at least one session + its earliest signal slices)
+/// BEFORE evicting the surviving session's `high_signal_slices`, preventing zero-progress stalls
+/// under small budgets.
 fn enforce_packet_char_budget(packet: &mut Value, budget_chars: usize) -> bool {
     if json_char_count(packet) <= budget_chars {
         return false;
     }
-    let trim_paths: &[(&str, &str)] = &[
+    let optional_paths: &[(&str, &str)] = &[
         ("gather", "stale_observations_to_archive"),
         ("gather", "stale_memories"),
         ("gather", "missed_traces"),
@@ -112,47 +191,48 @@ fn enforce_packet_char_budget(packet: &mut Value, budget_chars: usize) -> bool {
         ("gather", "inbox_learnings"),
         ("gather", "workstream_correction_candidates"),
         ("gather", "unpersisted_sessions"),
-        ("gather", "high_signal_slices"),
         ("orient", "active_workstreams"),
         ("orient", "init_memories"),
-        ("gather", "undreamed_sessions"),
     ];
-    for &(section, field) in trim_paths {
-        while json_char_count(packet) > budget_chars {
-            let popped = packet
-                .get_mut(section)
-                .and_then(|s| s.get_mut(field))
-                .and_then(|v| v.as_array_mut())
-                .and_then(Vec::pop)
-                .is_some();
-            if !popped {
-                break;
-            }
-        }
-        if json_char_count(packet) <= budget_chars {
-            return true;
-        }
+    if pop_packet_arrays_to_budget(packet, optional_paths, budget_chars) {
+        return true;
     }
     if let Some(gather) = packet.get_mut("gather").and_then(|v| v.as_object_mut()) {
         gather.insert("view_taxonomy".into(), json!({}));
     }
-    if json_char_count(packet) > budget_chars {
-        if let Some(rubric) = packet.get_mut("rubric").and_then(|v| v.as_object_mut()) {
-            rubric.insert("phases".into(), json!(["1. Orient", "2. Gather", "3. Consolidate", "4. Prune"]));
-        }
+    if json_char_count(packet) <= budget_chars {
+        return true;
     }
+    if let Some(rubric) = packet.get_mut("rubric").and_then(|v| v.as_object_mut()) {
+        rubric.insert(
+            "phases".into(),
+            json!(["1. Orient", "2. Gather", "3. Consolidate", "4. Prune"]),
+        );
+    }
+    if json_char_count(packet) <= budget_chars {
+        return true;
+    }
+    if evict_excess_sessions_preserving_one(packet, budget_chars) {
+        return true;
+    }
+    let core_paths: &[(&str, &str)] = &[
+        ("gather", "high_signal_slices"),
+        ("gather", "undreamed_sessions"),
+    ];
+    let _ = pop_packet_arrays_to_budget(packet, core_paths, budget_chars);
     true
 }
 
-/// Clamp prepared `session_watermarks` strictly below the earliest undreamed signaled turn omitted
-/// from the final emitted `high_signal_slices` (`P2-02`) so default completion never silently
-/// skips omitted high-signal turns while still advancing monotonically through covered prefixes.
+/// Clamp prepared `session_watermarks` strictly to surviving packet sessions (`S4_03`) and
+/// strictly below the earliest omitted undreamed signaled `turn_index` across the entire
+/// undreamed turn range (`S4_12`) so evicted sessions and late-timestamped omitted signals are
+/// never silently skipped.
 fn clamp_watermarks_to_emitted_slices(
     state: &AppState,
     sessions: &UndreamedSessionsGather,
     packet: &mut Value,
 ) -> Result<(BTreeMap<String, i64>, Vec<String>, i64, bool)> {
-    let mut max_emitted_turn: BTreeMap<String, i64> = BTreeMap::new();
+    let mut emitted_turns: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     if let Some(slices) = packet
         .get("gather")
         .and_then(|g| g.get("high_signal_slices"))
@@ -162,15 +242,24 @@ fn clamp_watermarks_to_emitted_slices(
             if let Some(anchor) = slice.get("anchor_ref").and_then(|v| v.as_str()) {
                 if let Some((sid, idx_str)) = anchor.rsplit_once('#') {
                     if let Ok(idx) = idx_str.parse::<i64>() {
-                        max_emitted_turn
-                            .entry(sid.to_string())
-                            .and_modify(|cur| *cur = (*cur).max(idx))
-                            .or_insert(idx);
+                        emitted_turns.entry(sid.to_string()).or_default().insert(idx);
                     }
                 }
             }
         }
     }
+    let surviving_sessions: HashSet<String> = packet
+        .get("gather")
+        .and_then(|g| g.get("undreamed_sessions"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("session_id").and_then(|v| v.as_str()))
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut clamped_wm = BTreeMap::new();
     let mut covered = Vec::new();
     let mut turns_scanned = 0i64;
@@ -179,18 +268,23 @@ fn clamp_watermarks_to_emitted_slices(
         let Some(&contig_max) = sessions.session_watermarks.get(&s.session_id) else {
             continue;
         };
-        let after_turn = max_emitted_turn
-            .get(&s.session_id)
-            .copied()
-            .unwrap_or(s.dreamed_up_to_turn);
-        let safe_wm = match state.store.earliest_undreamed_signaled_turn_after(
+        if !surviving_sessions.contains(&s.session_id) {
+            any_omitted = true;
+            continue;
+        }
+        let emitted = emitted_turns.get(&s.session_id);
+        let all_signaled = state.store.list_undreamed_signaled_turn_indices_in_range(
             &s.session_id,
-            after_turn,
+            s.dreamed_up_to_turn,
             contig_max,
-        )? {
-            Some(first_omitted) => {
+        )?;
+        let first_omitted = all_signaled
+            .into_iter()
+            .find(|idx| !emitted.is_some_and(|set| set.contains(idx)));
+        let safe_wm = match first_omitted {
+            Some(first) => {
                 any_omitted = true;
-                (first_omitted - 1).min(contig_max)
+                (first - 1).min(contig_max)
             }
             None => contig_max,
         };
@@ -206,6 +300,29 @@ fn clamp_watermarks_to_emitted_slices(
     Ok((clamped_wm, covered, turns_scanned, any_omitted))
 }
 
+fn fit_packet_and_clamp_watermarks(
+    state: &AppState,
+    sessions: &UndreamedSessionsGather,
+    packet: &mut Value,
+    budget: usize,
+) -> Result<(BTreeMap<String, i64>, Vec<String>, i64, bool)> {
+    let mut truncated = enforce_packet_char_budget(packet, budget);
+    let mut result = clamp_watermarks_to_emitted_slices(state, sessions, packet)?;
+    truncated |= result.3;
+    for _ in 0..8 {
+        if json_char_count(packet) <= budget {
+            break;
+        }
+        let trimmed = enforce_packet_char_budget(packet, budget);
+        result = clamp_watermarks_to_emitted_slices(state, sessions, packet)?;
+        truncated |= trimmed || result.3;
+        if !trimmed {
+            break;
+        }
+    }
+    Ok((result.0, result.1, result.2, truncated))
+}
+
 fn check_or_collect_superseded_leases(
     state: &AppState,
     now: &str,
@@ -214,12 +331,11 @@ fn check_or_collect_superseded_leases(
     let active_runs = state.store.list_active_dream_leases(now)?;
     if let Some(first) = active_runs.first() {
         if !force {
-            return Err(anyhow!(
+            return Err(CoreError::Conflict(format!(
                 "CONFLICT: active dream lease held by '{}' until {} (run_id={}); pass force=true or abort it first",
-                first.executor,
-                first.lease_expires_at,
-                first.run_id
-            ));
+                first.executor, first.lease_expires_at, first.run_id
+            ))
+            .into());
         }
     }
     let expected_ids: Vec<String> = active_runs.iter().map(|r| r.run_id.clone()).collect();
@@ -265,8 +381,15 @@ fn commit_dream_prepare_lease(
             &[lease_check],
         )
         .map_err(|err| {
-            if err.downcast_ref::<kernel_store::RevisionConflictError>().is_some() {
-                anyhow!("CONFLICT: concurrent active dream lease changed during prepare; retry prepare")
+            if err
+                .downcast_ref::<kernel_store::RevisionConflictError>()
+                .is_some()
+            {
+                CoreError::Conflict(
+                    "CONFLICT: concurrent active dream lease changed during prepare; retry prepare"
+                        .into(),
+                )
+                .into()
             } else {
                 err
             }
@@ -307,10 +430,9 @@ pub fn prepare_dream(
         state, &graph, &all_workstreams, &sessions, (budget * 65) / 100, now_dt,
     )?;
     let mut packet = json!({ "orient": orient, "gather": gather, "rubric": build_dream_rubric() });
-    truncated |= enforce_packet_char_budget(&mut packet, budget);
-    let (session_watermarks, sessions_covered, turns_scanned, omitted_signaled) =
-        clamp_watermarks_to_emitted_slices(state, &sessions, &mut packet)?;
-    truncated |= omitted_signaled;
+    let (session_watermarks, sessions_covered, turns_scanned, budget_or_omitted) =
+        fit_packet_and_clamp_watermarks(state, &sessions, &mut packet, budget)?;
+    truncated |= budget_or_omitted;
     let total_used = json_char_count(&packet);
 
     let run_op = OpPayload::DreamRunUpsert {

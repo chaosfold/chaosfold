@@ -1,0 +1,1 @@
+{"t":"workstream_ref","d":{"id":"ref_compat_1","workstream_id":"ws_compat_0","name":"slo-runbook","description":"Latency SLO runbook","kind":"reference","content_md":"# SLO Runbook v1","metadata_json":"{}","hlc_sort":"0001768435302000-00000000-rep_compatv4_02","winner_op_id":"op_ref_1","created_at":"2026-01-15T00:00:00Z","updated_at":"2026-01-15T00:01:00Z"}}

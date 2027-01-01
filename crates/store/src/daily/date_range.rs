@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone, Utc, Weekday};
 
 pub fn default_local_tz_offset_minutes() -> i32 {
     Local::now().offset().local_minus_utc() / 60
@@ -42,7 +42,10 @@ fn resolve_single_date(token: &str, local_today: NaiveDate) -> Result<NaiveDate>
         return Ok(local_today);
     }
     if norm == "yesterday" {
-        return Ok(local_today - Duration::days(1));
+        let Some(d) = kernel_core::models::checked_sub_days_date(local_today, 1) else {
+            return Err(anyhow!("date underflow resolving 'yesterday'"));
+        };
+        return Ok(d);
     }
     if let Some(wd_str) = norm.strip_prefix("last-") {
         if let Some(target_wd) = parse_weekday_name(wd_str) {
@@ -52,7 +55,10 @@ fn resolve_single_date(token: &str, local_today: NaiveDate) -> Result<NaiveDate>
             if delta == 0 {
                 delta = 7;
             }
-            return Ok(local_today - Duration::days(delta));
+            let Some(d) = kernel_core::models::checked_sub_days_date(local_today, delta) else {
+                return Err(anyhow!("date underflow resolving '{}'", norm));
+            };
+            return Ok(d);
         }
     }
     NaiveDate::parse_from_str(token.trim(), "%Y-%m-%d").map_err(|_| {
@@ -93,7 +99,9 @@ pub fn resolve_date_spec(
     if let Some(num_str) = days_token.strip_suffix('d') {
         if let Ok(days) = num_str.parse::<i64>() {
             let clamped = days.clamp(1, 365);
-            let from_d = local_today - Duration::days(clamped - 1);
+            let Some(from_d) = kernel_core::models::checked_sub_days_date(local_today, clamped - 1) else {
+                return Err(anyhow!("date underflow resolving relative window '{}'", trimmed));
+            };
             return Ok((
                 from_d.format("%Y-%m-%d").to_string(),
                 local_today.format("%Y-%m-%d").to_string(),
@@ -123,15 +131,21 @@ pub fn local_date_bounds_utc(
         ));
     }
     let tz = make_tz_offset(tz_offset_minutes);
-    let start_local = tz
+    let Some(start_local) = tz
         .from_local_datetime(&from_d.and_hms_opt(0, 0, 0).expect("midnight"))
         .single()
-        .expect("fixed offset is unambiguous");
-    let end_day = to_d + Duration::days(1);
-    let end_local = tz
+    else {
+        return Err(anyhow!("from_date {} out of representable UTC range", from_date));
+    };
+    let Some(end_day) = kernel_core::models::checked_add_days_date(to_d, 1) else {
+        return Err(anyhow!("to_date {} overflowed", to_date));
+    };
+    let Some(end_local) = tz
         .from_local_datetime(&end_day.and_hms_opt(0, 0, 0).expect("midnight"))
         .single()
-        .expect("fixed offset is unambiguous");
+    else {
+        return Err(anyhow!("to_date {} out of representable UTC range", to_date));
+    };
     Ok((
         start_local
             .with_timezone(&Utc)

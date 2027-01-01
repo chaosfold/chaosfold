@@ -1,6 +1,5 @@
 use crate::agent_cmds;
 use anyhow::{Context, Result};
-use http::StatusCode;
 use kernel_core::branding::DEFAULT_SPACE_ID;
 use kernel_core::config::resolve_home_dir;
 use kernel_core::ops::ActorRef;
@@ -42,6 +41,95 @@ impl CliCtx {
     pub(crate) fn uds_client(&self, space: &str) -> UdsClient {
         agent_cmds::uds_client_for_space(&self.home, space)
     }
+
+    /// Build a UDS client pre-populated with live `cwd`, concrete resolved `scope_id` (never
+    /// mistaking filter keywords `project`/`layered`/`default`/`all` for literal scopes), and
+    /// effective `session_id` (`S6_04`, `S6_05`, `S6_07`).
+    pub(crate) fn context_client(
+        &self,
+        space: &str,
+        requested_scope: Option<&str>,
+    ) -> (UdsClient, Option<String>, String, String) {
+        let cwd = current_cwd_string();
+        let concrete_scope = requested_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s));
+        let active_scope =
+            kernel_core::scope::resolve_project_scope(Path::new(&cwd), concrete_scope).scope_id;
+        let sid = agent_cmds::resolve_cli_session_id(self.sid_ref());
+        let client = self
+            .uds_client(space)
+            .with_cwd(&cwd)
+            .with_scope(&active_scope);
+        (client, sid, active_scope, cwd)
+    }
+}
+
+/// Shared offline `ScopeFilter` resolver matching daemon `resolve_read_scope` semantics (`S6_04`).
+pub(crate) fn resolve_offline_scope_filter(
+    store: &kernel_store::Store,
+    requested: Option<&str>,
+    default_all_when_unscoped: bool,
+) -> kernel_core::scope::ScopeFilter {
+    let cwd = current_cwd_string();
+    let concrete = requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s));
+    let active_scope = store.resolve_canonical_scope(
+        &kernel_core::scope::resolve_project_scope(Path::new(&cwd), concrete).scope_id,
+    );
+    let clean_req = requested.map(str::trim).filter(|s| !s.is_empty());
+    if clean_req.is_none() && default_all_when_unscoped {
+        return kernel_core::scope::ScopeFilter::All;
+    }
+    store.resolve_scope_filter(kernel_core::scope::build_scope_filter(
+        &active_scope,
+        store.config().scope_mode,
+        clean_req,
+    ))
+}
+
+/// Clear Stop-hook dirty session touches on offline CLI persistence mutations (`S6_07`).
+pub(crate) fn mark_offline_session_persisted(
+    store: &kernel_store::Store,
+    sid: Option<&str>,
+    cwd: &str,
+) {
+    let cleared = sid
+        .and_then(|s| store.mark_session_persisted(s).ok())
+        .unwrap_or(0);
+    if cleared == 0 && !cwd.trim().is_empty() {
+        let canonical = std::fs::canonicalize(cwd)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| cwd.trim().to_string());
+        let _ = store.mark_cwd_sessions_persisted(&canonical);
+    }
+}
+
+/// Strict UTF-8 non-empty ViewSpec input reader for `view check --file` / `view put --file` (`S6_11`).
+/// Unlike `read_data_put_input` (which base64-encodes binary payloads), ViewSpec JSON MUST be valid
+/// non-empty UTF-8 and never silently falls back to `None` when stdin is empty or non-UTF-8.
+pub(crate) fn read_strict_utf8_view_input(
+    file: Option<PathBuf>,
+    stdin: &mut dyn Read,
+) -> Result<(Option<String>, Option<String>)> {
+    match file {
+        Some(p) if p != Path::new("-") => {
+            let resolved = resolve_cli_fs_path(p)?;
+            let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            Ok((Some(abs.to_string_lossy().to_string()), None))
+        }
+        _ => {
+            let mut buf = Vec::new();
+            stdin.read_to_end(&mut buf)?;
+            let txt = String::from_utf8(buf)
+                .context("ViewSpec stdin must be valid UTF-8 JSON")?;
+            if txt.trim().is_empty() {
+                anyhow::bail!("ViewSpec stdin is empty; provide valid ViewSpec JSON");
+            }
+            Ok((None, Some(txt)))
+        }
+    }
 }
 
 pub(crate) fn current_cwd_string() -> String {
@@ -74,17 +162,6 @@ pub(crate) fn cli_user_actor(session_id: Option<String>) -> ActorRef {
 
 pub(crate) fn print_pretty_json(val: &serde_json::Value) -> Result<()> {
     crate::agent_cmds::try_print_stdout_line(&serde_json::to_string_pretty(val)?)
-}
-
-pub(crate) fn ensure_http_ok(status: StatusCode, val: &serde_json::Value, fallback: &str) -> Result<()> {
-    if status == StatusCode::CONFLICT {
-        anyhow::bail!("daemon returned HTTP 409: {}", val);
-    }
-    if status.as_u16() >= 400 {
-        let msg = val.get("error").and_then(|e| e.as_str()).unwrap_or(fallback);
-        anyhow::bail!("{}", msg);
-    }
-    Ok(())
 }
 
 pub(crate) fn empty_hook_decision() -> HookDaemonDecision {

@@ -1,0 +1,122 @@
+{
+  "schema_v": 1,
+  "description": "Shared HTTP 409 wire-response contract fixtures verified identically by Rust daemon handlers and Web UI TypeScript conflict classifiers.",
+  "cases": [
+    {
+      "id": "control_plane_revision_conflict",
+      "status": 409,
+      "body": {
+        "error": "revision_conflict",
+        "expected": "rev_stale_0001",
+        "actual": "rev_live_0002",
+        "current": {
+          "id": "ws_demo_01",
+          "revision": "rev_live_0002"
+        }
+      },
+      "expect_is_revision_conflict": true,
+      "expect_extracted_revision": "rev_live_0002"
+    },
+    {
+      "id": "dataset_revision_conflict_code",
+      "status": 409,
+      "body": {
+        "error": "revision mismatch on data://shared/demo/service_metrics",
+        "code": "revision_conflict",
+        "actual": "rev_ds_0009",
+        "actual_revision": "rev_ds_0009"
+      },
+      "expect_is_revision_conflict": true,
+      "expect_extracted_revision": "rev_ds_0009"
+    },
+    {
+      "id": "dataset_conflict_branches",
+      "status": 409,
+      "body": {
+        "error": "dataset has unresolved conflict branches",
+        "code": "dataset_conflict"
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "space_layout_conflict",
+      "status": 409,
+      "body": {
+        "error": "space 'demo' storage layout changed while daemon is running; restart daemon to safely drain WAL and apply new layout"
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "pinned_workstream_close",
+      "status": 409,
+      "body": {
+        "error": "workstream 'demo-pinned' is pinned and cannot be marked done until unpinned"
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "trace_context_unavailable",
+      "status": 409,
+      "body": {
+        "error": "trace_context_unavailable",
+        "code": "trace_context_unavailable",
+        "trace_id": "trc_missing_01",
+        "hint": "Supply explicit `keys` or submit feedback from the originating replica before local telemetry expires."
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "trace_has_no_targets",
+      "status": 409,
+      "body": {
+        "error": "trace_has_no_targets",
+        "code": "trace_has_no_targets",
+        "trace_id": "trc_empty_01",
+        "hint": "This trace recorded no target memories. Supply explicit `keys` to score specific memories."
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "dream_lease_conflict",
+      "status": 409,
+      "body": {
+        "error": "dream run already active under another lease"
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "inactive_view_conflict",
+      "status": 409,
+      "body": {
+        "error": "view 'view://shared/demo/ops' is 'disabled' and cannot be executed while inactive"
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    },
+    {
+      "id": "storage_upgrade_required",
+      "status": 409,
+      "body": {
+        "code": "upgrade_required",
+        "error": "remote space 'team' snapshot uses unsupported format v5 (supported: [4]) (requires Chaosfold >= 0.3.0); local offline reads/writes continue working while remote sync is paused. Run `chaosfold update` to upgrade and resume.",
+        "upgrade_required": {
+          "layer": "snapshot",
+          "source": "remote",
+          "observed_v": 5,
+          "supported_versions": [4],
+          "min_cli_version": "0.3.0",
+          "space_id": "team",
+          "detected_at": "2026-01-15T00:00:00Z"
+        }
+      },
+      "expect_is_revision_conflict": false,
+      "expect_extracted_revision": null
+    }
+  ]
+}

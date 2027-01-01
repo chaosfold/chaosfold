@@ -27,9 +27,9 @@ fn make_fs_sync_cfg(remote_root: &Path) -> SyncConfig {
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-    cfg.key_file = shared_test_key_path(remote_root);
+    cfg.key_file = shared_test_key_path(remote_root).into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = remote_root.to_string_lossy().to_string();
+    cfg.opendal.root = remote_root.to_string_lossy().to_string().into();
     cfg.opendal.single_writer = true;
     cfg
 }

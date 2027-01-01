@@ -435,7 +435,7 @@ async fn scheduled_local_compact_backoff_remote_compact_and_space_extractor() {
     fs::write(&blocked_root, b"not-a-dir").unwrap();
     let mut broken_sp = SpaceConfig::default();
     broken_sp.label = "Broken".into();
-    broken_sp.root_dir = blocked_root.to_string_lossy().to_string();
+    broken_sp.root_dir = blocked_root.to_string_lossy().to_string().into();
     broken_sp.sync.enabled = true;
     broken_sp.sync.backend = "invalid-backend".into();
     bad_cfg.spaces.insert("broken_sp".into(), broken_sp);
@@ -450,7 +450,7 @@ async fn scheduled_local_compact_backoff_remote_compact_and_space_extractor() {
     ok_remote_cfg.sync.enabled = true;
     ok_remote_cfg.sync.backend = "opendal".into();
     ok_remote_cfg.sync.opendal.provider = "fs".into();
-    ok_remote_cfg.sync.opendal.root = remote_root.to_string_lossy().to_string();
+    ok_remote_cfg.sync.opendal.root = remote_root.to_string_lossy().to_string().into();
     ok_remote_cfg.sync.opendal.single_writer = true;
     ok_remote_cfg.save(tmp.path()).unwrap();
     kernel_sync::crypto::write_key_file(

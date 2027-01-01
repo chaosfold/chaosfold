@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Code2, Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useMermaidSvg } from './mermaidRuntime';
 
@@ -17,8 +17,23 @@ function MermaidExpandedModal({
   onResetZoom,
   onClose,
 }: MermaidExpandedModalProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Expanded Mermaid diagram"
       data-testid="mermaid-modal"
       className="fixed inset-0 z-50 flex flex-col bg-black/75 p-4 backdrop-blur-xs"
     >
@@ -113,14 +128,16 @@ export function MermaidDiagram({ code }: { code: string }) {
                 </button>
               </>
             )}
-            <button
-              type="button"
-              onClick={() => setShowSource((s) => !s)}
-              className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
-            >
-              <Code2 className="h-3 w-3" />
-              <span>{showSource ? 'Diagram' : 'Source'}</span>
-            </button>
+            {!errorMsg && (
+              <button
+                type="button"
+                onClick={() => setShowSource((s) => !s)}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-[var(--bg-canvas)] hover:text-[var(--ink-primary)]"
+              >
+                <Code2 className="h-3 w-3" />
+                <span>{showSource ? 'Diagram' : 'Source'}</span>
+              </button>
+            )}
             {!errorMsg && activeSvg && (
               <button
                 type="button"

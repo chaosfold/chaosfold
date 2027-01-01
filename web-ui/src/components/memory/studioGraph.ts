@@ -139,11 +139,13 @@ export function computeVisibleEdges(
   return out;
 }
 
+export type RecentLayerFilter = 'all' | 'abstract' | 'detailed' | 'procedural' | 'summary';
+
 export function filterAndSortRecentNodes(
   overview: GraphOverviewResponse | null,
   recentStatus: 'active' | 'superseded' | 'all',
   recentDomain: string,
-  recentLayer: 'all' | 'abstract' | 'summary' | 'detailed',
+  recentLayer: RecentLayerFilter,
   recentSearch: string,
   recentSort: 'updated' | 'recalled'
 ): GraphOverviewNode[] {

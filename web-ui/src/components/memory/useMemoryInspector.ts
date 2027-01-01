@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { api, ApiError, getActiveSpace } from '../../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { api, getActiveSpace } from '../../lib/api';
+import { useConflictRevisionTracker } from '../../lib/useConflictRevisionTracker';
 import { useDraftSaveGuard } from '../../lib/useDraftSaveGuard';
 import type { MemoryConflictBranch, MemoryRecord } from '../../types';
 import {
@@ -9,6 +10,12 @@ import {
   type InspectorMeta,
   type MemoryDraft,
 } from './inspectorTypes';
+import {
+  createMemorySaveAction,
+  createPromotePersonalAction,
+  useParentActions,
+  type InspectorLoaderRef,
+} from './useInspectorMutations';
 
 function useFlashToast() {
   const [savedToast, setSavedToast] = useState<string | null>(null);
@@ -24,86 +31,121 @@ function useFlashToast() {
   return { savedToast, flash };
 }
 
-function useInspectorEditor() {
-  const [editing, setEditing] = useState(false);
+function formatConflictBranchSnippet(m: MemoryRecord, branch: MemoryConflictBranch): string {
+  const descSection =
+    branch.description && branch.description !== m.description
+      ? `Description: ${branch.description}\n\n`
+      : '';
+  return `\n\n## Conflict Branch (${branch.replica_id})\n${descSection}${branch.body}`;
+}
+
+function useInspectorBusyTokens() {
   const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState<MemoryDraft>(EMPTY_MEMORY_DRAFT);
-  const [saveConflict, setSaveConflict] = useState<string | null>(null);
-  const draftGuard = useDraftSaveGuard();
-
-  const syncDraftsFromMemory = (m: MemoryRecord) => {
-    setDraft(draftFromMemory(m));
-    setSaveConflict(null);
+  const activeSaveTokenRef = useRef<object | null>(null);
+  const promoteTokenRef = useRef<object | null>(null);
+  const promoteRecoveryRef = useRef<object | null>(null);
+  const attachTokenRef = useRef<object | null>(null);
+  const rejectedPromoteRevRef = useRef<string | null>(null);
+  const syncSaving = () => {
+    setSaving(
+      activeSaveTokenRef.current !== null ||
+        promoteTokenRef.current !== null ||
+        attachTokenRef.current !== null
+    );
   };
-
-  const beginEdit = (m: MemoryRecord) => {
-    draftGuard.resetSession();
+  const resetBusyTokens = () => {
+    activeSaveTokenRef.current = null;
+    promoteTokenRef.current = null;
+    promoteRecoveryRef.current = null;
+    attachTokenRef.current = null;
+    rejectedPromoteRevRef.current = null;
     setSaving(false);
-    syncDraftsFromMemory(m);
-    setEditing(true);
   };
-
-  const beginConflictAppend = (m: MemoryRecord, branch: MemoryConflictBranch) => {
-    draftGuard.resetSession();
-    setSaving(false);
-    const base = draftFromMemory(m);
-    setDraft({
-      ...base,
-      body: `${m.body}\n\n## Conflict Branch (${branch.replica_id})\n${branch.body}`,
-    });
-    setSaveConflict(null);
-    setEditing(true);
+  const promoteRefs = {
+    tokenRef: promoteTokenRef,
+    recoveryRef: promoteRecoveryRef,
+    rejectedRevRef: rejectedPromoteRevRef,
   };
-
-  const closeEditor = () => {
-    draftGuard.resetSession();
-    setSaveConflict(null);
-    setSaving(false);
-    setEditing(false);
-  };
-
-  const patchDraft = (patch: Partial<MemoryDraft>) => {
-    draftGuard.markDirty();
-    setDraft((prev) => ({ ...prev, ...patch }));
-  };
-
-  const syncBaseRevision = (baseRevision: string) => {
-    setDraft((prev) => ({ ...prev, baseRevision }));
-  };
-
   return {
-    editing,
-    setEditing,
     saving,
     setSaving,
-    draft,
-    patchDraft,
-    syncBaseRevision,
-    saveConflict,
-    setSaveConflict,
-    draftGuard,
-    syncDraftsFromMemory,
-    beginEdit,
-    beginConflictAppend,
-    closeEditor,
+    syncSaving,
+    resetBusyTokens,
+    promoteRefs,
+    activeSaveTokenRef,
+    promoteTokenRef,
+    promoteRecoveryRef,
+    attachTokenRef,
+    rejectedPromoteRevRef,
   };
 }
 
-interface LoaderState {
-  memory: MemoryRecord | null;
-  setMemory: Dispatch<SetStateAction<MemoryRecord | null>>;
-  loadedKey: string | null;
-  setLoadedKey: Dispatch<SetStateAction<string | null>>;
-  loading: boolean;
-  error: string | null;
-  setError: Dispatch<SetStateAction<string | null>>;
-  meta: InspectorMeta;
-  setMeta: Dispatch<SetStateAction<InspectorMeta>>;
-  attachParentKey: string;
-  setAttachParentKey: Dispatch<SetStateAction<string>>;
-  loadReqSeqRef: MutableRefObject<number>;
-  applyMemoryResponse: (res: Awaited<ReturnType<typeof api.getMemory>>) => void;
-  load: (key: string, preserveDraft?: boolean) => Promise<void>;
+function useInspectorEditor() {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<MemoryDraft>(EMPTY_MEMORY_DRAFT);
+  const [saveConflict, setSaveConflict] = useState<string | null>(null);
+  const [reloadingConflict, setReloadingConflictRaw] = useState(false);
+  const reloadingConflictRef = useRef(false);
+  const latestRevRef = useRef<string | null>(null);
+  const tokens = useInspectorBusyTokens();
+  const draftGuard = useDraftSaveGuard();
+  const tracker = useConflictRevisionTracker<MemoryRecord>();
+
+  const setReloadingConflict = (v: boolean) => {
+    reloadingConflictRef.current = v;
+    setReloadingConflictRaw(v);
+  };
+
+  const clearConflictMeta = () => {
+    tracker.clearActiveConflict();
+    setSaveConflict(null);
+    setReloadingConflict(false);
+  };
+  const syncDraftsFromMemory = (m: MemoryRecord, preserveObsolete = false) => {
+    draftGuard.resetSession();
+    if (preserveObsolete) tracker.rebaseSession(m.revision);
+    else tracker.resetSession(m.revision);
+    setDraft(draftFromMemory(m));
+    setSaveConflict(null);
+    setReloadingConflict(false);
+  };
+  const beginEdit = (m: MemoryRecord) => {
+    tokens.activeSaveTokenRef.current = null;
+    tokens.promoteRecoveryRef.current = null;
+    tokens.syncSaving();
+    syncDraftsFromMemory(m);
+    setEditing(true);
+  };
+  const beginConflictAppend = (m: MemoryRecord, branch: MemoryConflictBranch) => {
+    const snippet = formatConflictBranchSnippet(m, branch);
+    if (editing) {
+      draftGuard.markDirty();
+      setDraft((prev) => ({ ...prev, body: `${prev.body}${snippet}` }));
+      return;
+    }
+    beginEdit(m);
+    setDraft((prev) => ({ ...prev, body: `${m.body}${snippet}` }));
+  };
+  const closeEditor = () => {
+    draftGuard.resetSession();
+    tokens.activeSaveTokenRef.current = null;
+    tracker.resetSession('');
+    clearConflictMeta();
+    tokens.syncSaving();
+    setEditing(false);
+  };
+  const patchDraft = (patch: Partial<MemoryDraft>) => { draftGuard.markDirty(); setDraft((p) => ({ ...p, ...patch })); };
+  const syncBaseRevision = (baseRevision: string) => {
+    tracker.advanceBase(baseRevision);
+    setDraft((p) => ({ ...p, baseRevision }));
+  };
+
+  return {
+    editing, setEditing, ...tokens, draft, patchDraft, syncBaseRevision,
+    saveConflict, setSaveConflict, reloadingConflict, reloadingConflictRef, setReloadingConflict,
+    latestRevRef, tracker, clearConflictMeta, draftGuard, syncDraftsFromMemory, beginEdit,
+    beginConflictAppend, closeEditor,
+  };
 }
 
 function toInspectorMeta(res: Awaited<ReturnType<typeof api.getMemory>>): InspectorMeta {
@@ -119,11 +161,74 @@ function toInspectorMeta(res: Awaited<ReturnType<typeof api.getMemory>>): Inspec
   };
 }
 
+async function executeLoadInspectorMemory(args: {
+  key: string;
+  preserveDraft: boolean;
+  loadReqSeqRef: React.MutableRefObject<number>;
+  snapshotGenRef: React.MutableRefObject<number>;
+  scopeGenRef: React.MutableRefObject<number>;
+  setLoading: (v: boolean) => void;
+  setError: (v: string | null) => void;
+  setSaveConflict: (v: string | null) => void;
+  setLoadedKey: (k: string | null) => void;
+  setEditing: (v: boolean) => void;
+  applyMemoryResponse: (res: Awaited<ReturnType<typeof api.getMemory>>) => void;
+  syncDraftsFromMemory: (m: MemoryRecord) => void;
+}): Promise<MemoryRecord | null> {
+  const reqSeq = ++args.loadReqSeqRef.current;
+  const snapGen = ++args.snapshotGenRef.current;
+  const originSpace = getActiveSpace();
+  const originScopeGen = args.scopeGenRef.current;
+  if (!args.preserveDraft) {
+    args.setLoading(true);
+    args.setError(null);
+    args.setSaveConflict(null);
+  }
+  try {
+    const res = await api.getMemory(args.key);
+    if (
+      reqSeq !== args.loadReqSeqRef.current ||
+      args.snapshotGenRef.current !== snapGen ||
+      getActiveSpace() !== originSpace ||
+      args.scopeGenRef.current !== originScopeGen
+    ) {
+      return null;
+    }
+    args.applyMemoryResponse(res);
+    args.setLoadedKey(args.key);
+    if (!args.preserveDraft) {
+      args.syncDraftsFromMemory(res.memory);
+      args.setEditing(false);
+    }
+    return res.memory;
+  } catch (e) {
+    if (
+      reqSeq !== args.loadReqSeqRef.current ||
+      args.snapshotGenRef.current !== snapGen ||
+      getActiveSpace() !== originSpace ||
+      args.scopeGenRef.current !== originScopeGen
+    ) {
+      return null;
+    }
+    args.setError(e instanceof Error ? e.message : 'Failed to load memory');
+    return null;
+  } finally {
+    if (
+      reqSeq === args.loadReqSeqRef.current &&
+      args.scopeGenRef.current === originScopeGen &&
+      !args.preserveDraft
+    ) {
+      args.setLoading(false);
+    }
+  }
+}
+
 function useInspectorLoader(
+  scopeGen: number,
   syncDraftsFromMemory: (m: MemoryRecord) => void,
   setEditing: (v: boolean) => void,
   setSaveConflict: (v: string | null) => void
-): LoaderState {
+): InspectorLoaderRef {
   const [memory, setMemory] = useState<MemoryRecord | null>(null);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -131,6 +236,10 @@ function useInspectorLoader(
   const [meta, setMeta] = useState<InspectorMeta>(EMPTY_INSPECTOR_META);
   const [attachParentKey, setAttachParentKey] = useState('');
   const loadReqSeqRef = useRef(0);
+  const contextGenRef = useRef(0);
+  const snapshotGenRef = useRef(0);
+  const scopeGenRef = useRef(scopeGen);
+  scopeGenRef.current = scopeGen;
 
   const applyMemoryResponse = (res: Awaited<ReturnType<typeof api.getMemory>>) => {
     const nextMeta = toInspectorMeta(res);
@@ -138,343 +247,113 @@ function useInspectorLoader(
     setMeta(nextMeta);
     setAttachParentKey(nextMeta.suggestedParents[0] ?? '');
   };
-
-  const load = async (key: string, preserveDraft = false) => {
-    const reqSeq = ++loadReqSeqRef.current;
-    if (!preserveDraft) {
-      setLoading(true);
-      setError(null);
-      setSaveConflict(null);
-    }
-    try {
-      const res = await api.getMemory(key);
-      if (reqSeq !== loadReqSeqRef.current) return;
-      applyMemoryResponse(res);
-      setLoadedKey(key);
-      if (!preserveDraft) {
-        syncDraftsFromMemory(res.memory);
-        setEditing(false);
-      }
-    } catch (e) {
-      if (reqSeq !== loadReqSeqRef.current) return;
-      setError(e instanceof Error ? e.message : 'Failed to load memory');
-    } finally {
-      if (reqSeq === loadReqSeqRef.current && !preserveDraft) setLoading(false);
-    }
-  };
+  const load = (key: string, preserveDraft = false) =>
+    executeLoadInspectorMemory({
+      key, preserveDraft, loadReqSeqRef, snapshotGenRef, scopeGenRef,
+      setLoading, setError, setSaveConflict, setLoadedKey, setEditing,
+      applyMemoryResponse, syncDraftsFromMemory,
+    });
 
   return {
     memory, setMemory, loadedKey, setLoadedKey, loading, error, setError, meta, setMeta,
-    attachParentKey, setAttachParentKey, loadReqSeqRef, applyMemoryResponse, load,
+    attachParentKey, setAttachParentKey, loadReqSeqRef, contextGenRef, snapshotGenRef, scopeGenRef,
+    load,
   };
 }
 
-function createSaveAction(
-  loader: LoaderState,
-  editor: ReturnType<typeof useInspectorEditor>,
-  flash: (msg: string) => void,
-  onUpdated?: () => void
+async function reloadLatestMemoryForConflict(
+  fallback: MemoryRecord,
+  loader: InspectorLoaderRef,
+  editor: ReturnType<typeof useInspectorEditor>
 ) {
-  return async (target: MemoryRecord, forceOverwrite = false) => {
-    const ticket = editor.draftGuard.beginSave();
-    editor.setSaving(true);
-    loader.setError(null);
-    editor.setSaveConflict(null);
-    try {
-      const res = await api.upsertMemory(target.key, {
-        title: editor.draft.title,
-        description: editor.draft.description,
-        body: editor.draft.body,
-        layer: editor.draft.layer,
-        status: editor.draft.status,
-        freshness_profile: editor.draft.freshness,
-        is_init: editor.draft.isInit,
-        expected_revision: forceOverwrite ? target.revision : editor.draft.baseRevision,
-      });
-      if (!editor.draftGuard.isSessionCurrent(ticket)) {
-        onUpdated?.();
-        return;
-      }
-      loader.setMemory(res.memory);
-      editor.syncBaseRevision(res.memory.revision);
-      if (editor.draftGuard.hasNewerEdits(ticket)) {
-        flash('Saved earlier draft — unsaved edits preserved');
-      } else {
-        editor.closeEditor();
-        flash('Saved to OpLog');
-      }
-      onUpdated?.();
-    } catch (e) {
-      if (!editor.draftGuard.isSessionCurrent(ticket)) return;
-      if (e instanceof ApiError && e.status === 409) {
-        editor.setSaveConflict(
-          'Updated remotely while you were editing (409 Conflict). Reload latest or overwrite with your draft.'
-        );
-        await loader.load(target.key, true);
-      } else {
-        loader.setError(e instanceof Error ? e.message : 'Save failed');
-      }
-    } finally {
-      if (editor.draftGuard.isSessionCurrent(ticket)) editor.setSaving(false);
+  if (editor.reloadingConflictRef.current || editor.activeSaveTokenRef.current !== null) return;
+  const cached = editor.tracker.conflictRecordRef.current;
+  if (cached && cached.key === fallback.key && editor.tracker.isFreshCandidate(cached.revision)) {
+    editor.syncDraftsFromMemory(cached, true);
+    return;
+  }
+  if (editor.tracker.canUseFallbackRecord(fallback.revision)) {
+    editor.syncDraftsFromMemory(fallback, true);
+    return;
+  }
+  const authGen = editor.tracker.captureAuthorityGen();
+  const ticket = editor.draftGuard.beginSave();
+  editor.setReloadingConflict(true);
+  const refreshed = await loader.load(loader.loadedKey ?? fallback.key, true);
+  if (!editor.draftGuard.isSessionCurrent(ticket)) return;
+  editor.setReloadingConflict(false);
+  if (refreshed) {
+    if (
+      !editor.tracker.isFreshCandidate(refreshed.revision) ||
+      editor.tracker.captureAuthorityGen() !== authGen
+    ) {
+      loader.setError('Latest memory revision is not yet available; click Reload Latest again.');
+      return;
     }
-  };
-}
-
-function createPromotePersonalAction(
-  loader: LoaderState,
-  setSaving: (v: boolean) => void,
-  flash: (msg: string) => void,
-  onUpdated?: () => void
-) {
-  return async (target: MemoryRecord) => {
-    const startSeq = loader.loadReqSeqRef.current;
-    setSaving(true);
-    loader.setError(null);
-    try {
-      const res = await api.upsertMemory(target.key, {
-        scope_id: 'personal',
-        expected_revision: target.revision,
-      });
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setMemory(res.memory);
-        flash('Promoted to personal scope');
-      }
-      onUpdated?.();
-    } catch (e) {
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setError(e instanceof Error ? e.message : 'Failed to promote scope');
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
-}
-
-async function executeAliasMutation(
-  loader: LoaderState,
-  aliasBusyRef: MutableRefObject<boolean>,
-  setAliasBusy: Dispatch<SetStateAction<boolean>>,
-  targetKey: string,
-  payload: { add_aliases?: string[]; remove_aliases?: string[] },
-  onSuccess: () => void,
-  onUpdated: (() => void) | undefined,
-  fallbackError: string
-) {
-  if (aliasBusyRef.current) return;
-  const startSeq = loader.loadReqSeqRef.current;
-  const startSpace = getActiveSpace();
-  const isCurrent = () =>
-    getActiveSpace() === startSpace && loader.loadReqSeqRef.current === startSeq;
-  aliasBusyRef.current = true;
-  setAliasBusy(true);
-  loader.setError(null);
-  try {
-    const res = await api.upsertMemory(targetKey, payload);
-    if (isCurrent()) {
-      loader.setMemory(res.memory);
-      loader.setError(null);
-      onSuccess();
-      onUpdated?.();
-    }
-  } catch (e) {
-    if (isCurrent()) {
-      loader.setError(e instanceof Error ? e.message : fallbackError);
-    }
-  } finally {
-    if (isCurrent()) {
-      aliasBusyRef.current = false;
-      setAliasBusy(false);
+    if (editor.draftGuard.hasNewerEdits(ticket)) {
+      editor.tracker.acceptFetchedCandidate(refreshed.revision, refreshed, authGen);
+    } else {
+      editor.syncDraftsFromMemory(refreshed, true);
     }
   }
 }
 
-function useAliasActions(loader: LoaderState, flash: (msg: string) => void, onUpdated?: () => void) {
-  const [newAlias, setNewAlias] = useState('');
-  const [aliasBusy, setAliasBusy] = useState(false);
-  const aliasBusyRef = useRef(false);
-
-  const resetAliasDraft = () => {
-    setNewAlias('');
-    aliasBusyRef.current = false;
-    setAliasBusy(false);
-  };
-
-  const handleAddAlias = async (target: MemoryRecord) => {
-    const val = newAlias.trim();
-    if (!val) return;
-    await executeAliasMutation(
-      loader,
-      aliasBusyRef,
-      setAliasBusy,
-      target.key,
-      { add_aliases: [val] },
-      () => {
-        setNewAlias((cur) => (cur.trim() === val ? '' : cur));
-        flash(`Alias "${val}" added`);
-      },
-      onUpdated,
-      'Failed to add alias'
-    );
-  };
-
-  const handleRemoveAlias = async (target: MemoryRecord, alias: string) => {
-    await executeAliasMutation(
-      loader,
-      aliasBusyRef,
-      setAliasBusy,
-      target.key,
-      { remove_aliases: [alias] },
-      () => flash(`Removed alias "${alias}"`),
-      onUpdated,
-      'Failed to remove alias'
-    );
-  };
-
-  return { newAlias, setNewAlias, aliasBusy, resetAliasDraft, handleAddAlias, handleRemoveAlias };
-}
-
-function useEdgeActions(loader: LoaderState, flash: (msg: string) => void, onUpdated?: () => void) {
-  const [newEdgeKind, setNewEdgeKind] = useState('load_next');
-  const [newEdgeDst, setNewEdgeDst] = useState('');
-
-  const handleAddEdge = async (target: MemoryRecord) => {
-    if (!newEdgeDst.trim()) return;
-    const startSeq = loader.loadReqSeqRef.current;
-    const dst = newEdgeDst.trim();
-    setNewEdgeDst('');
-    try {
-      if (newEdgeKind === 'parent') {
-        const res = await api.upsertMemory(target.key, { add_parents: [dst] });
-        if (loader.loadReqSeqRef.current === startSeq) {
-          loader.setMemory(res.memory);
-          loader.setMeta((prev) => ({
-            ...prev,
-            parents: res.graph_connectivity?.parents ?? [...prev.parents, dst],
-            reachableFromInit: res.graph_connectivity?.reachable_from_init ?? true,
-          }));
-          flash(`Parent ${dst} attached`);
-        }
-      } else {
-        const res = await api.upsertMemory(target.key, {
-          add_edges: [{ kind: newEdgeKind, dst }],
-        });
-        if (loader.loadReqSeqRef.current === startSeq) {
-          loader.setMemory(res.memory);
-          flash(`Edge ${newEdgeKind} → ${dst} added`);
-        }
-      }
-      onUpdated?.();
-    } catch (e) {
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setError(e instanceof Error ? e.message : 'Failed to add edge');
-      }
-    }
-  };
-
-  return { newEdgeKind, setNewEdgeKind, newEdgeDst, setNewEdgeDst, handleAddEdge };
-}
-
-function createParentActions(
-  loader: LoaderState,
-  setSaving: (v: boolean) => void,
-  flash: (msg: string) => void,
-  onUpdated?: () => void
+export function useMemoryInspector(
+  memoryKey: string | null,
+  onUpdated?: () => void,
+  scopeGen = 0
 ) {
-  const handleDetachParent = async (target: MemoryRecord, parentKey: string) => {
-    const startSeq = loader.loadReqSeqRef.current;
-    loader.setError(null);
-    try {
-      await api.upsertMemory(parentKey, {
-        remove_edges: [{ kind: 'load_next', dst: target.key }],
-      });
-      const refreshed = await api.getMemory(target.key);
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.applyMemoryResponse(refreshed);
-        flash(`Detached parent ${parentKey}`);
-      }
-      onUpdated?.();
-    } catch (e) {
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setError(e instanceof Error ? e.message : 'Failed to detach parent');
-      }
-    }
-  };
-
-  const handleAttachParent = async (target: MemoryRecord) => {
-    const startSeq = loader.loadReqSeqRef.current;
-    const parent = loader.attachParentKey.trim();
-    setSaving(true);
-    loader.setError(null);
-    try {
-      const res = await api.upsertMemory(target.key, { add_parents: [parent] });
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setMemory(res.memory);
-        loader.setMeta((prev) => ({
-          ...prev,
-          parents: res.graph_connectivity?.parents ?? [parent],
-          reachableFromInit: res.graph_connectivity?.reachable_from_init ?? true,
-        }));
-        flash(`Attached to ${parent}`);
-      }
-      onUpdated?.();
-    } catch (e) {
-      if (loader.loadReqSeqRef.current === startSeq) {
-        loader.setError(e instanceof Error ? e.message : 'Failed to attach parent');
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return { handleDetachParent, handleAttachParent };
-}
-
-export function useMemoryInspector(memoryKey: string | null, onUpdated?: () => void) {
   const { savedToast, flash } = useFlashToast();
   const editor = useInspectorEditor();
   const loader = useInspectorLoader(
+    scopeGen,
     editor.syncDraftsFromMemory,
     editor.setEditing,
     editor.setSaveConflict
   );
-  const aliases = useAliasActions(loader, flash, onUpdated);
-  const edges = useEdgeActions(loader, flash, onUpdated);
+  const parents = useParentActions(
+    loader, editor.attachTokenRef, editor.setSaving, editor.syncSaving, flash, onUpdated
+  );
   const activeSpace = getActiveSpace();
 
   useEffect(() => {
     loader.loadReqSeqRef.current += 1;
+    loader.contextGenRef.current += 1;
+    loader.snapshotGenRef.current += 1;
     editor.draftGuard.resetSession();
-    editor.setSaving(false);
+    editor.resetBusyTokens();
+    editor.tracker.resetSession('');
     editor.setEditing(false);
-    editor.setSaveConflict(null);
+    editor.clearConflictMeta();
     loader.setError(null);
-    aliases.resetAliasDraft();
-    edges.setNewEdgeDst('');
+    parents.resetParentActions();
     if (memoryKey) {
       void loader.load(memoryKey);
     } else {
       loader.setMemory(null);
       loader.setLoadedKey(null);
     }
-  }, [memoryKey, activeSpace]);
+  }, [memoryKey, activeSpace, scopeGen]);
 
-  const handleSave = createSaveAction(loader, editor, flash, onUpdated);
-  const handlePromotePersonal = createPromotePersonalAction(loader, editor.setSaving, flash, onUpdated);
-  const parents = createParentActions(loader, editor.setSaving, flash, onUpdated);
+  const handleSave = createMemorySaveAction(loader, editor, flash, onUpdated);
+  const handlePromotePersonal = createPromotePersonalAction(
+    loader, editor.promoteRefs, editor.setSaving, editor.syncSaving, flash, onUpdated
+  );
+  const activeMemory = loader.memory && loader.loadedKey === memoryKey ? loader.memory : null;
+  const observePropRevision = editor.tracker.observePropRevision;
+  const activeMemRev = activeMemory?.revision ?? null;
+  editor.latestRevRef.current = activeMemRev;
+  useEffect(() => {
+    observePropRevision(activeMemRev, Boolean(editor.saveConflict), editor.saving);
+  }, [activeMemRev, editor.saveConflict, editor.saving, observePropRevision]);
+  const canOverwriteConflict = editor.tracker.canOverwriteWith(activeMemory?.revision);
 
   return {
-    activeMemory: loader.memory && loader.loadedKey === memoryKey ? loader.memory : null,
-    loading: loader.loading,
-    error: loader.error,
-    meta: loader.meta,
-    attachParentKey: loader.attachParentKey,
-    setAttachParentKey: loader.setAttachParentKey,
-    savedToast,
-    ...editor,
-    handleSave,
-    handlePromotePersonal,
-    ...aliases,
-    ...edges,
-    ...parents,
+    activeMemory, loading: loader.loading, error: loader.error, meta: loader.meta,
+    attachParentKey: loader.attachParentKey, setAttachParentKey: loader.setAttachParentKey,
+    savedToast, ...editor, canOverwriteConflict,
+    handleReloadLatest: (fallback: MemoryRecord) =>
+      reloadLatestMemoryForConflict(fallback, loader, editor),
+    handleSave, handlePromotePersonal, ...parents,
   };
 }

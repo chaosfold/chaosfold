@@ -1,10 +1,10 @@
-use super::assets_recipes::get_recipe_in_conn;
-use super::evals_reflect::get_eval_case_in_conn;
-use super::memories_todos::{get_memory_in_conn, get_todo_in_conn};
+use super::commit_receipts::{
+    collect_committed_receipts_in_tx, normalize_committed_asset_outcomes_in_tx,
+    validate_checked_local_outcomes,
+};
 use super::open::persist_sealed_fingerprint;
 use super::revision_cas::verify_revision_in_tx;
 use super::row_mappers::*;
-use super::workstreams::get_workstream_in_conn;
 use super::*;
 use kernel_core::models::DailyNote;
 use std::collections::HashMap;
@@ -14,12 +14,17 @@ use std::sync::atomic::Ordering;
 pub struct CommitOutcome {
     pub envelopes: Vec<OpEnvelope>,
     pub assets: Vec<crate::apply::AssetMutationOutcome>,
+    pub asset_records: HashMap<String, AssetRecord>,
     pub recipes: Vec<crate::apply::RecipeMutationOutcome>,
     pub recipe_records: HashMap<String, RecipeRecord>,
+    pub todo_deletes: Vec<crate::apply::TodoDeleteOutcome>,
+    pub workstream_refs: Vec<crate::apply::WorkstreamRefMutationOutcome>,
+    pub learning_outcomes: Vec<crate::apply::LearningMutationOutcome>,
     pub daily_notes: HashMap<String, DailyNote>,
     pub memories: HashMap<String, MemoryRecord>,
     pub todos: HashMap<String, Todo>,
     pub workstreams: HashMap<String, Workstream>,
+    pub learnings: HashMap<String, LearningRecord>,
     pub eval_cases: HashMap<String, EvalCaseRecord>,
     pub maintenance_warnings: Vec<String>,
 }
@@ -27,12 +32,17 @@ pub struct CommitOutcome {
 struct DurableCommitResult {
     envelopes: Vec<OpEnvelope>,
     asset_outcomes: Vec<crate::apply::AssetMutationOutcome>,
+    asset_records: HashMap<String, AssetRecord>,
     recipe_outcomes: Vec<crate::apply::RecipeMutationOutcome>,
     recipe_records: HashMap<String, RecipeRecord>,
+    todo_delete_outcomes: Vec<crate::apply::TodoDeleteOutcome>,
+    workstream_ref_outcomes: Vec<crate::apply::WorkstreamRefMutationOutcome>,
+    learning_outcomes: Vec<crate::apply::LearningMutationOutcome>,
     daily_notes: HashMap<String, DailyNote>,
     memories: HashMap<String, MemoryRecord>,
     todos: HashMap<String, Todo>,
     workstreams: HashMap<String, Workstream>,
+    learnings: HashMap<String, LearningRecord>,
     eval_cases: HashMap<String, EvalCaseRecord>,
     touches_graph: bool,
     touched_activation_keys: BTreeSet<String>,
@@ -40,70 +50,41 @@ struct DurableCommitResult {
     purge_plan: crate::apply::PurgeFilePlan,
 }
 
-#[derive(Default)]
-struct CommittedReceipts {
-    recipe_records: HashMap<String, RecipeRecord>,
-    daily_notes: HashMap<String, DailyNote>,
-    memories: HashMap<String, MemoryRecord>,
-    todos: HashMap<String, Todo>,
-    workstreams: HashMap<String, Workstream>,
-    eval_cases: HashMap<String, EvalCaseRecord>,
-}
-
-fn collect_committed_receipts_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    data_store_dir: &Path,
-    envelopes: &[OpEnvelope],
-) -> Result<CommittedReceipts> {
-    let mut out = CommittedReceipts::default();
-    for env in envelopes {
-        match &env.payload {
-            OpPayload::DailyNoteUpsert { date, .. } => {
-                if let Some(note) = crate::daily::get_daily_note_in_conn(tx, date)? {
-                    out.daily_notes.insert(date.clone(), note);
-                }
-            }
-            OpPayload::MemoryUpsert { key, .. } => {
-                if let Some(mem) = get_memory_in_conn(tx, key)? {
-                    out.memories.insert(key.clone(), mem);
-                }
-            }
-            OpPayload::TodoUpsert { id, .. } => {
-                if let Some(todo) = get_todo_in_conn(tx, id, data_store_dir)? {
-                    out.todos.insert(id.clone(), todo);
-                }
-            }
-            OpPayload::WorkstreamUpsert { id, slug, .. } => {
-                let ws_opt = match get_workstream_in_conn(tx, id)? {
-                    Some(ws) => Some(ws),
-                    None => get_workstream_in_conn(tx, slug)?,
-                };
-                if let Some(ws) = ws_opt {
-                    out.workstreams.insert(id.clone(), ws.clone());
-                    out.workstreams.insert(ws.id.clone(), ws);
-                }
-            }
-            OpPayload::RecipeUpsert { id, uri, .. } => {
-                let rec_opt = match get_recipe_in_conn(tx, id)? {
-                    Some(rec) => Some(rec),
-                    None => get_recipe_in_conn(tx, uri)?,
-                };
-                if let Some(rec) = rec_opt {
-                    out.recipe_records.insert(id.clone(), rec.clone());
-                    out.recipe_records.insert(uri.clone(), rec.clone());
-                    out.recipe_records.insert(rec.id.clone(), rec.clone());
-                    out.recipe_records.insert(rec.uri.clone(), rec);
-                }
-            }
-            OpPayload::EvalCaseUpsert { case_id, .. } => {
-                if let Some(eval_case) = get_eval_case_in_conn(tx, case_id)? {
-                    out.eval_cases.insert(case_id.clone(), eval_case);
-                }
-            }
-            _ => {}
+impl DurableCommitResult {
+    fn from_committed(
+        envelopes: Vec<OpEnvelope>,
+        receipts: commit_receipts::CommittedReceipts,
+        mut purge_plan: crate::apply::PurgeFilePlan,
+        touches_graph: bool,
+    ) -> Self {
+        let touched_activation_keys = std::mem::take(&mut purge_plan.touched_activation_keys);
+        let asset_outcomes = std::mem::take(&mut purge_plan.asset_outcomes);
+        let recipe_outcomes = std::mem::take(&mut purge_plan.recipe_outcomes);
+        let todo_delete_outcomes = std::mem::take(&mut purge_plan.todo_delete_outcomes);
+        let workstream_ref_outcomes = std::mem::take(&mut purge_plan.workstream_ref_outcomes);
+        let learning_outcomes = std::mem::take(&mut purge_plan.learning_outcomes);
+        let scope_redirects_changed = purge_plan.scope_redirects_changed;
+        Self {
+            envelopes,
+            asset_outcomes,
+            asset_records: receipts.asset_records,
+            recipe_outcomes,
+            recipe_records: receipts.recipe_records,
+            todo_delete_outcomes,
+            workstream_ref_outcomes,
+            learning_outcomes,
+            daily_notes: receipts.daily_notes,
+            memories: receipts.memories,
+            todos: receipts.todos,
+            workstreams: receipts.workstreams,
+            learnings: receipts.learnings,
+            eval_cases: receipts.eval_cases,
+            touches_graph,
+            touched_activation_keys,
+            scope_redirects_changed,
+            purge_plan,
         }
     }
-    Ok(out)
 }
 
 impl CommitOutcome {
@@ -118,9 +99,35 @@ impl CommitOutcome {
     pub fn asset_for_op(&self, op_id: &str) -> Option<&crate::apply::AssetMutationOutcome> {
         self.assets.iter().find(|a| a.op_id == op_id)
     }
+
+    pub fn asset_record(&self, id_or_uri: &str) -> Option<&AssetRecord> {
+        self.asset_records.get(id_or_uri)
+    }
 }
 
 impl Store {
+    fn commit_scoped_ops_unchecked_with_outcome(
+        &self,
+        actor: ActorRef,
+        scoped_payloads: Vec<(String, OpPayload)>,
+    ) -> Result<CommitOutcome> {
+        if scoped_payloads.is_empty() {
+            return Ok(CommitOutcome::default());
+        }
+        self.with_writer(
+            (actor, scoped_payloads),
+            |shared, ws, (actor, scoped_payloads)| {
+                shared.commit_scoped_ops_locked_with_durability(
+                    ws,
+                    actor,
+                    scoped_payloads,
+                    &[],
+                    None,
+                )
+            },
+        )
+    }
+
     /// Atomically commit one or more domain operations to OpLog + SQLite + ArcSwap graph.
     pub fn commit_ops(
         &self,
@@ -128,7 +135,9 @@ impl Store {
         scope_id: Option<&str>,
         payloads: Vec<OpPayload>,
     ) -> Result<Vec<OpEnvelope>> {
-        self.commit_ops_checked(actor, scope_id, payloads, None)
+        Ok(self
+            .commit_ops_with_outcome(actor, scope_id, payloads)?
+            .envelopes)
     }
 
     /// Commit compile-time-verified append-only, fresh-ULID, monotonic-ledger, or idempotent ops
@@ -140,7 +149,7 @@ impl Store {
         ops: Vec<MonotonicOp>,
     ) -> Result<Vec<OpEnvelope>> {
         let payloads = ops.into_iter().map(MonotonicOp::into_payload).collect();
-        self.commit_ops_checked(actor, scope_id, payloads, None)
+        self.commit_ops(actor, scope_id, payloads)
     }
 
     /// Commit scoped compile-time-verified [`MonotonicOp`] entries in one atomic transaction.
@@ -153,7 +162,7 @@ impl Store {
             .into_iter()
             .map(|(sc, op)| (sc, op.into_payload()))
             .collect();
-        self.commit_scoped_ops_checked(actor, payloads, None)
+        self.commit_scoped_ops(actor, payloads)
     }
 
     /// Atomically commit operations and return authoritative in-tx mutation receipts.
@@ -163,20 +172,26 @@ impl Store {
         scope_id: Option<&str>,
         payloads: Vec<OpPayload>,
     ) -> Result<CommitOutcome> {
-        self.commit_ops_checked_with_outcome(actor, scope_id, payloads, None)
+        let scope = scope_id.unwrap_or(DEFAULT_SCOPE_ID).to_string();
+        let scoped = payloads.into_iter().map(|p| (scope.clone(), p)).collect();
+        self.commit_scoped_ops_unchecked_with_outcome(actor, scoped)
     }
 
-    /// Atomically validate `expected_revision` (if supplied) and commit ops under the
+    /// Atomically validate `revision_check` and commit ops under the
     /// serialized SQLite `BEGIN IMMEDIATE` writer transaction.
     pub fn commit_ops_checked(
         &self,
         actor: ActorRef,
         scope_id: Option<&str>,
         payloads: Vec<OpPayload>,
-        revision_check: Option<&RevisionCheck>,
+        revision_check: &RevisionCheck,
     ) -> Result<Vec<OpEnvelope>> {
-        let checks = revision_check.map(std::slice::from_ref).unwrap_or(&[]);
-        self.commit_ops_checked_many(actor, scope_id, payloads, checks)
+        self.commit_ops_checked_many(
+            actor,
+            scope_id,
+            payloads,
+            std::slice::from_ref(revision_check),
+        )
     }
 
     /// Atomically validate ALL `revision_checks` and commit ops in one `BEGIN IMMEDIATE` transaction.
@@ -205,13 +220,13 @@ impl Store {
         self.commit_scoped_ops_checked_many_with_outcome(actor, scoped, revision_checks)
     }
 
-    /// Atomically validate `expected_revision` (if supplied), commit ops, and return receipts.
+    /// Atomically validate `revision_check`, commit ops, and return receipts.
     pub fn commit_ops_checked_with_outcome(
         &self,
         actor: ActorRef,
         scope_id: Option<&str>,
         payloads: Vec<OpPayload>,
-        revision_check: Option<&RevisionCheck>,
+        revision_check: &RevisionCheck,
     ) -> Result<CommitOutcome> {
         let scope = scope_id.unwrap_or(DEFAULT_SCOPE_ID).to_string();
         let scoped = payloads.into_iter().map(|p| (scope.clone(), p)).collect();
@@ -225,7 +240,9 @@ impl Store {
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
     ) -> Result<Vec<OpEnvelope>> {
-        self.commit_scoped_ops_checked(actor, scoped_payloads, None)
+        Ok(self
+            .commit_scoped_ops_unchecked_with_outcome(actor, scoped_payloads)?
+            .envelopes)
     }
 
     /// Atomically commit scoped ops and return authoritative in-tx mutation receipts.
@@ -234,19 +251,22 @@ impl Store {
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
     ) -> Result<CommitOutcome> {
-        self.commit_scoped_ops_checked_with_outcome(actor, scoped_payloads, None)
+        self.commit_scoped_ops_unchecked_with_outcome(actor, scoped_payloads)
     }
 
-    /// Atomically validate `expected_revision` (if supplied) and commit scoped ops in one
+    /// Atomically validate `revision_check` and commit scoped ops in one
     /// serialized `BEGIN IMMEDIATE` transaction + OpLog append.
     pub fn commit_scoped_ops_checked(
         &self,
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
-        revision_check: Option<&RevisionCheck>,
+        revision_check: &RevisionCheck,
     ) -> Result<Vec<OpEnvelope>> {
-        let checks = revision_check.map(std::slice::from_ref).unwrap_or(&[]);
-        self.commit_scoped_ops_checked_many(actor, scoped_payloads, checks)
+        self.commit_scoped_ops_checked_many(
+            actor,
+            scoped_payloads,
+            std::slice::from_ref(revision_check),
+        )
     }
 
     /// Atomically validate ALL `revision_checks` and commit scoped ops in one transaction.
@@ -261,18 +281,22 @@ impl Store {
             .envelopes)
     }
 
-    /// Atomically validate `expected_revision` (if supplied), commit scoped ops, and return receipts.
+    /// Atomically validate `revision_check`, commit scoped ops, and return receipts.
     pub fn commit_scoped_ops_checked_with_outcome(
         &self,
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
-        revision_check: Option<&RevisionCheck>,
+        revision_check: &RevisionCheck,
     ) -> Result<CommitOutcome> {
-        let checks = revision_check.map(std::slice::from_ref).unwrap_or(&[]);
-        self.commit_scoped_ops_checked_many_with_outcome(actor, scoped_payloads, checks)
+        self.commit_scoped_ops_checked_many_with_outcome(
+            actor,
+            scoped_payloads,
+            std::slice::from_ref(revision_check),
+        )
     }
 
     /// Atomically validate ALL `revision_checks`, commit scoped ops, and return authoritative receipts.
+    /// Rejects an empty `revision_checks` slice fail-closed when `scoped_payloads` is non-empty.
     pub fn commit_scoped_ops_checked_many_with_outcome(
         &self,
         actor: ActorRef,
@@ -282,18 +306,54 @@ impl Store {
         if scoped_payloads.is_empty() {
             return Ok(CommitOutcome::default());
         }
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        let mut durable_committed = false;
-        self.commit_scoped_ops_locked_with_durability(
-            &mut ws,
-            actor,
-            scoped_payloads,
-            revision_checks,
-            &mut durable_committed,
+        if revision_checks.is_empty() {
+            return Err(kernel_core::error::CoreError::Validation(
+                "checked commit requires at least one RevisionCheck".into(),
+            )
+            .into());
+        }
+        self.with_writer(
+            (actor, scoped_payloads, revision_checks),
+            |shared, ws, (actor, scoped_payloads, revision_checks)| {
+                shared.commit_scoped_ops_locked_with_durability(
+                    ws,
+                    actor,
+                    scoped_payloads,
+                    revision_checks,
+                    None,
+                )
+            },
         )
     }
 
-    fn build_envelopes_for_batch(
+    pub fn persistence_budget(&self) -> kernel_core::limits::PersistenceBudget {
+        self.shared().persistence_budget()
+    }
+
+    pub fn seal_wal(&self) -> Result<Option<PathBuf>> {
+        self.with_writer((), |shared, ws, ()| shared.seal_wal_and_mark_applied_locked(ws))
+    }
+
+    /// Re-home rescued `OpEnvelope`s (e.g. from an unconfirmed same-replica backup fork) into
+    /// a newly sealed segment under the current (rotated) replica ID so snapshot restoration
+    /// replays them safely and never deletes unpushed local history.
+    pub fn seal_rescued_envelopes(&self, ops: &[OpEnvelope]) -> Result<Option<PathBuf>> {
+        self.with_writer(ops, |shared, ws, ops| {
+            ensure_projection_clean(ws)?;
+            let sealed = ws
+                .oplog
+                .seal_envelopes_multi_with_limit(ops, shared.effective_sealed_segment_limit())?;
+            if !sealed.is_empty() {
+                record_applied_segment_paths(&ws.conn, &shared.store_dir, &sealed)?;
+                persist_sealed_fingerprint(&shared.store_dir, &ws.conn)?;
+            }
+            Ok(sealed.into_iter().last())
+        })
+    }
+}
+
+impl StoreShared {
+    pub(super) fn build_envelopes_for_batch(
         &self,
         actor: &ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
@@ -346,7 +406,7 @@ impl Store {
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
         revision_checks: &[RevisionCheck],
-        wal_appended: &mut bool,
+        mut staged_blobs: Option<&mut super::transcript_ingest::StagedBlobGuard>,
     ) -> Result<DurableCommitResult> {
         ensure_projection_clean(ws)?;
         let (envelopes, touches_graph, budget) =
@@ -361,48 +421,48 @@ impl Store {
         }
         let mut purge_plan =
             apply_ops_batch_in_tx_with_store(&tx, &envelopes, Some(&self.data_store_dir))?;
+        normalize_committed_asset_outcomes_in_tx(&tx, &envelopes, &mut purge_plan.asset_outcomes)?;
         crate::snapshot::validate_committed_rows_fit_snapshot_budget(&tx, &envelopes, budget)?;
         let receipts = collect_committed_receipts_in_tx(&tx, &self.data_store_dir, &envelopes)?;
+        if !revision_checks.is_empty() {
+            validate_checked_local_outcomes(&envelopes, revision_checks, &purge_plan, &receipts)?;
+        }
         if let Err(err) = ws.oplog.append_batch(&envelopes) {
+            drop(tx);
             if err
                 .downcast_ref::<crate::oplog::WalUncertainRollbackError>()
                 .is_some()
             {
-                ws.wal_projection_dirty = true;
-                *wal_appended = true;
+                self.mark_projection_dirty(ws);
+                if let Some(blobs) = staged_blobs.as_deref_mut() {
+                    blobs.disarm();
+                }
             }
             return Err(err);
         }
-        *wal_appended = true;
-        if let Err(err) = tx.commit() {
-            ws.wal_projection_dirty = true;
+        // Disarm staged blobs immediately upon durable WAL append so even a panic unwind during
+        // `tx.commit()` or post-commit maintenance never deletes blobs referenced by durable WAL.
+        if let Some(blobs) = staged_blobs.as_deref_mut() {
+            blobs.disarm();
+        }
+        if let Err(err) =
+            self.commit_tx_with_remote_gen(tx, purge_plan.transcript_remote_objects_changed)
+        {
+            self.mark_projection_dirty(ws);
             return Err(err.into());
         }
         if touches_graph {
             self.graph_dirty.store(true, Ordering::Release);
         }
-        let touched_activation_keys = std::mem::take(&mut purge_plan.touched_activation_keys);
-        let asset_outcomes = std::mem::take(&mut purge_plan.asset_outcomes);
-        let recipe_outcomes = std::mem::take(&mut purge_plan.recipe_outcomes);
-        let scope_redirects_changed = purge_plan.scope_redirects_changed;
-        Ok(DurableCommitResult {
+        Ok(DurableCommitResult::from_committed(
             envelopes,
-            asset_outcomes,
-            recipe_outcomes,
-            recipe_records: receipts.recipe_records,
-            daily_notes: receipts.daily_notes,
-            memories: receipts.memories,
-            todos: receipts.todos,
-            workstreams: receipts.workstreams,
-            eval_cases: receipts.eval_cases,
-            touches_graph,
-            touched_activation_keys,
-            scope_redirects_changed,
+            receipts,
             purge_plan,
-        })
+            touches_graph,
+        ))
     }
 
-    pub fn persistence_budget(&self) -> kernel_core::limits::PersistenceBudget {
+    pub(super) fn persistence_budget(&self) -> kernel_core::limits::PersistenceBudget {
         let mb = self.live_security().config.sync.git.max_segment_mb;
         kernel_core::limits::PersistenceBudget::from_max_segment_mb(mb)
     }
@@ -472,12 +532,17 @@ impl Store {
         CommitOutcome {
             envelopes: durable.envelopes,
             assets: durable.asset_outcomes,
+            asset_records: durable.asset_records,
             recipes: durable.recipe_outcomes,
             recipe_records: durable.recipe_records,
+            todo_deletes: durable.todo_delete_outcomes,
+            workstream_refs: durable.workstream_ref_outcomes,
+            learning_outcomes: durable.learning_outcomes,
             daily_notes: durable.daily_notes,
             memories: durable.memories,
             todos: durable.todos,
             workstreams: durable.workstreams,
+            learnings: durable.learnings,
             eval_cases: durable.eval_cases,
             maintenance_warnings,
         }
@@ -489,32 +554,11 @@ impl Store {
         actor: ActorRef,
         scoped_payloads: Vec<(String, OpPayload)>,
         revision_checks: &[RevisionCheck],
-        wal_appended: &mut bool,
+        staged_blobs: Option<&mut super::transcript_ingest::StagedBlobGuard>,
     ) -> Result<CommitOutcome> {
         let durable =
-            self.commit_durable_tx(ws, actor, scoped_payloads, revision_checks, wal_appended)?;
+            self.commit_durable_tx(ws, actor, scoped_payloads, revision_checks, staged_blobs)?;
         Ok(self.run_post_commit_maintenance(ws, durable))
-    }
-
-    pub fn seal_wal(&self) -> Result<Option<PathBuf>> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        self.seal_wal_and_mark_applied_locked(&mut ws)
-    }
-
-    /// Re-home rescued `OpEnvelope`s (e.g. from an unconfirmed same-replica backup fork) into
-    /// a newly sealed segment under the current (rotated) replica ID so snapshot restoration
-    /// replays them safely and never deletes unpushed local history.
-    pub fn seal_rescued_envelopes(&self, ops: &[OpEnvelope]) -> Result<Option<PathBuf>> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        ensure_projection_clean(&ws)?;
-        let sealed = ws
-            .oplog
-            .seal_envelopes_multi_with_limit(ops, self.effective_sealed_segment_limit())?;
-        if !sealed.is_empty() {
-            record_applied_segment_paths(&ws.conn, &self.store_dir, &sealed)?;
-            persist_sealed_fingerprint(&self.store_dir, &ws.conn)?;
-        }
-        Ok(sealed.into_iter().last())
     }
 }
 
@@ -531,23 +575,6 @@ pub struct ForkRescueDecision<'a> {
 }
 
 impl Store {
-    fn rotate_replica_id_locked(&self, ws: &mut WriteState) -> Result<ReplicaIdentity> {
-        let new_id = mint_replica_id();
-        let mut updated = self.replica();
-        updated.replica_id = new_id.clone();
-        updated.created_at = now_utc_rfc3339();
-        // R13-P1-11: Durably publish `replica.json` BEFORE mutating in-memory replica/clock/oplog.
-        atomic_write_json(&self.home.join("replica.json"), &updated)?;
-        if let Err(err) = ws.oplog.set_replica_id(new_id.clone()) {
-            ws.wal_projection_dirty = true;
-            return Err(err);
-        }
-        *self.replica.write().expect("replica lock poisoned") = updated.clone();
-        self.clock.set_replica_id(new_id);
-        let _ = persist_sealed_fingerprint(&self.store_dir, &ws.conn);
-        Ok(updated)
-    }
-
     /// Crash-safe atomic replica rotation for same-replica backup forks (`Wave 1/2`):
     /// acquires `writer`, seals any pending WAL FIRST, checks for any unconfirmed local segments
     /// colliding at or below `fork_cutoff_seq` (or `force_rotate`), and rotates `replica_id` for
@@ -557,9 +584,62 @@ impl Store {
         &self,
         decision: &ForkRescueDecision<'_>,
     ) -> Result<Option<ReplicaIdentity>> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        ensure_projection_clean(&ws)?;
-        let _ = self.seal_wal_and_mark_applied_locked(&mut ws)?;
+        self.with_writer(decision, StoreShared::rescue_and_rotate_replica_locked)
+    }
+
+    /// Rotate local replica_id (used on sync-time clone/fork detection when remote contains
+    /// segments under our current replica_id that this machine never authored).
+    pub fn rotate_replica_id(&self) -> Result<ReplicaIdentity> {
+        self.with_writer((), |shared, ws, ()| {
+            ensure_projection_clean(ws)?;
+            let _ = shared.seal_wal_and_mark_applied_locked(ws)?;
+            shared.rotate_replica_id_locked(ws)
+        })
+    }
+
+    /// Incrementally replay newly downloaded remote sealed segments into live SQLite + FTS5 + ArcSwap graph.
+    pub fn ingest_remote_segments(&self, seg_paths: &[PathBuf]) -> Result<RemoteIngestReport> {
+        self.with_writer(seg_paths, |shared, ws, seg_paths| {
+            shared.apply_segment_paths_locked(ws, seg_paths)
+        })
+    }
+
+    /// Replay any sealed segments present under `store/ops/` that are neither covered by the active
+    /// snapshot frontier nor recorded as applied in live `cache/index.db`.
+    pub fn ingest_unapplied_local_segments(&self) -> Result<RemoteIngestReport> {
+        self.with_writer((), |shared, ws, ()| {
+            let unapplied = list_unapplied_local_segments_in_conn(&ws.conn, &shared.store_dir)?;
+            let paths: Vec<PathBuf> = unapplied.into_iter().map(|s| s.path).collect();
+            shared.apply_segment_paths_locked(ws, &paths)
+        })
+    }
+}
+
+impl StoreShared {
+    fn rotate_replica_id_locked(&self, ws: &mut WriteState) -> Result<ReplicaIdentity> {
+        let new_id = mint_replica_id();
+        let mut updated = self.replica();
+        updated.replica_id = new_id.clone();
+        updated.created_at = now_utc_rfc3339();
+        // R13-P1-11: Durably publish `replica.json` BEFORE mutating in-memory replica/clock/oplog.
+        atomic_write_json(&self.home.join("replica.json"), &updated)?;
+        if let Err(err) = ws.oplog.set_replica_id(new_id.clone()) {
+            self.mark_projection_dirty(ws);
+            return Err(err);
+        }
+        *self.replica.write().expect("replica lock poisoned") = updated.clone();
+        self.clock.set_replica_id(new_id);
+        let _ = persist_sealed_fingerprint(&self.store_dir, &ws.conn);
+        Ok(updated)
+    }
+
+    fn rescue_and_rotate_replica_locked(
+        &self,
+        ws: &mut WriteState,
+        decision: &ForkRescueDecision<'_>,
+    ) -> Result<Option<ReplicaIdentity>> {
+        ensure_projection_clean(ws)?;
+        let _ = self.seal_wal_and_mark_applied_locked(ws)?;
         let old_id = self.replica().replica_id;
         let mut has_fork_at_or_below = false;
         for seg in OpLogManager::list_sealed_segments(&self.store_dir)? {
@@ -577,32 +657,8 @@ impl Store {
         if !decision.force_rotate && !has_fork_at_or_below {
             return Ok(None);
         }
-        let updated = self.rotate_replica_id_locked(&mut ws)?;
+        let updated = self.rotate_replica_id_locked(ws)?;
         Ok(Some(updated))
-    }
-
-    /// Rotate local replica_id (used on sync-time clone/fork detection when remote contains
-    /// segments under our current replica_id that this machine never authored).
-    pub fn rotate_replica_id(&self) -> Result<ReplicaIdentity> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        ensure_projection_clean(&ws)?;
-        let _ = self.seal_wal_and_mark_applied_locked(&mut ws)?;
-        self.rotate_replica_id_locked(&mut ws)
-    }
-
-    /// Incrementally replay newly downloaded remote sealed segments into live SQLite + FTS5 + ArcSwap graph.
-    pub fn ingest_remote_segments(&self, seg_paths: &[PathBuf]) -> Result<RemoteIngestReport> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        self.apply_segment_paths_locked(&mut ws, seg_paths)
-    }
-
-    /// Replay any sealed segments present under `store/ops/` that are neither covered by the active
-    /// snapshot frontier nor recorded as applied in live `cache/index.db`.
-    pub fn ingest_unapplied_local_segments(&self) -> Result<RemoteIngestReport> {
-        let mut ws = self.writer.lock().expect("store writer mutex poisoned");
-        let unapplied = list_unapplied_local_segments_in_conn(&ws.conn, &self.store_dir)?;
-        let paths: Vec<PathBuf> = unapplied.into_iter().map(|s| s.path).collect();
-        self.apply_segment_paths_locked(&mut ws, &paths)
     }
 
     pub(super) fn apply_segment_paths_locked(
@@ -626,7 +682,7 @@ impl Store {
         let mut purge_plan =
             apply_ops_batch_in_tx_with_store(&tx, &ops, Some(&self.data_store_dir))?;
         record_applied_segment_paths(&tx, &self.store_dir, seg_paths)?;
-        tx.commit()?;
+        self.commit_tx_with_remote_gen(tx, purge_plan.transcript_remote_objects_changed)?;
         let touched_activation_keys = std::mem::take(&mut purge_plan.touched_activation_keys);
         let was_previously_dirty = self.graph_dirty.load(Ordering::Acquire);
         // P2-03: Mark graph dirty for BOTH structural graph ops AND activation-only batches via
@@ -661,16 +717,15 @@ impl Store {
             graph_changed,
         })
     }
-
 }
 
-struct GraphDirtyGuard<'a> {
+pub(super) struct GraphDirtyGuard<'a> {
     flag: &'a std::sync::atomic::AtomicBool,
     armed: bool,
 }
 
 impl<'a> GraphDirtyGuard<'a> {
-    fn arm(flag: &'a std::sync::atomic::AtomicBool, needs_refresh: bool) -> Self {
+    pub(super) fn arm(flag: &'a std::sync::atomic::AtomicBool, needs_refresh: bool) -> Self {
         if needs_refresh {
             flag.store(true, Ordering::Release);
         }
@@ -680,7 +735,7 @@ impl<'a> GraphDirtyGuard<'a> {
         }
     }
 
-    fn mark_clean(&mut self) {
+    pub(super) fn mark_clean(&mut self) {
         self.flag.store(false, Ordering::Release);
         self.armed = false;
     }
@@ -765,18 +820,27 @@ pub(super) fn write_applied_segments(conn: &Connection, applied: &BTreeSet<Strin
     Ok(())
 }
 
+pub(super) fn record_applied_segment_keys(conn: &Connection, keys: &[String]) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut applied = read_applied_segments(conn)?.unwrap_or_default();
+    for key in keys {
+        applied.insert(key.clone());
+    }
+    write_applied_segments(conn, &applied)
+}
+
 pub(super) fn record_applied_segment_paths(
     conn: &Connection,
     store_dir: &Path,
     seg_paths: &[PathBuf],
 ) -> Result<()> {
-    let mut applied = read_applied_segments(conn)?.unwrap_or_default();
-    for path in seg_paths {
-        if let Some(key) = segment_rel_key(store_dir, path) {
-            applied.insert(key);
-        }
-    }
-    write_applied_segments(conn, &applied)
+    let keys: Vec<String> = seg_paths
+        .iter()
+        .filter_map(|path| segment_rel_key(store_dir, path))
+        .collect();
+    record_applied_segment_keys(conn, &keys)
 }
 
 pub(super) fn list_unapplied_local_segments_in_conn(
@@ -828,8 +892,7 @@ mod p1_01_commit_failure_tests {
 
         // Install a real SQLite deferred FK violation on `applied_ops` so apply + WAL append
         // both succeed, then `tx.commit()` itself fails deterministically.
-        {
-            let ws = store.writer.lock().unwrap();
+        store.with_writer((), |_, ws, ()| {
             ws.conn
                 .execute_batch(
                     "PRAGMA foreign_keys = ON;
@@ -840,7 +903,7 @@ mod p1_01_commit_failure_tests {
                      END;",
                 )
                 .unwrap();
-        }
+        });
 
         let err = store
             .ingest_transcript_file(crate::TranscriptIngestInput { source_path: &tx_path, host_hint: "generic", session_id_override: Some("ses_p1_01_tx_fail"), workstream_id: None, cwd: "/Users/dev/demo-lab", repo_root: "/Users/dev/demo-lab", actor: ActorRef::default() })
@@ -876,10 +939,22 @@ mod p1_01_commit_failure_tests {
             .count();
         assert_eq!(zst_count_after_retry, 1, "R13-P0-01: retry must preserve pre-existing WAL blob");
 
-        // All subsequent mutating / sealing / ingest / compaction operations MUST fail closed.
+        // All subsequent mutating / sealing / ingest / compaction / hydration operations MUST fail closed.
         assert!(store.seal_wal().unwrap_err().to_string().contains("behind WAL"));
         assert!(store.ingest_remote_segments(&[]).unwrap_err().to_string().contains("behind WAL"));
         assert!(store.compact_local(30, false).unwrap_err().to_string().contains("behind WAL"));
+        assert!(
+            store
+                .hydrate_local_transcript_chunk(
+                    "tchk_dirty",
+                    "blobs/transcripts/ses_wal_dirty_tx_fail/tchk_dirty.jsonl.zst",
+                    "0000",
+                    b"unused",
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("behind WAL")
+        );
         assert!(
             store
                 .commit_ops(
@@ -941,15 +1016,15 @@ mod p1_01_commit_failure_tests {
             )
             .unwrap();
         // Simulate a failed post-commit graph refresh leaving an empty stale ArcSwap + dirty flag.
-        store.graph.store(Arc::new(MemoryGraph::default()));
-        store.graph_dirty.store(true, Ordering::Release);
+        store.shared().graph.store(Arc::new(MemoryGraph::default()));
+        store.shared().graph_dirty.store(true, Ordering::Release);
 
         // R13-P1-13: Calling `doctor_verify()` while `graph_dirty` is true MUST NOT deadlock
         // (self-heals using already-held writer connection instead of re-locking `self.writer`).
         let doc = store.doctor_verify().unwrap();
         assert!(doc.ok, "doctor_verify must pass cleanly: {:?}", doc);
         assert!(store.graph().nodes_by_key.contains_key("demo.graph-heal"));
-        assert!(!store.graph_dirty.load(Ordering::Acquire));
+        assert!(!store.shared().graph_dirty.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1046,8 +1121,7 @@ mod p1_01_commit_failure_tests {
         )
         .unwrap();
         let seg_path = peer.seal_wal().unwrap().expect("peer segment");
-        {
-            let ws = store.writer.lock().unwrap();
+        store.with_writer((), |_, ws, ()| {
             ws.conn
                 .execute_batch(
                     "CREATE TEMP TRIGGER fail_fp_insert BEFORE INSERT ON meta_state
@@ -1055,13 +1129,45 @@ mod p1_01_commit_failure_tests {
                      BEGIN SELECT RAISE(ABORT, 'injected_fp_error'); END;",
                 )
                 .unwrap();
-        }
+        });
         let ingest_err = store
             .ingest_remote_segments(&[seg_path])
             .expect_err("injected fingerprint error must surface");
         assert!(ingest_err.to_string().contains("injected_fp_error"));
-        assert!(store.graph_dirty.load(Ordering::Acquire), "graph_dirty must be set before maintenance");
+        assert!(store.shared().graph_dirty.load(Ordering::Acquire), "graph_dirty must be set before maintenance");
         assert!(store.graph().nodes_by_key.contains_key("demo.p12-dirty"));
+
+        // P1-01: When `wal_projection_dirty` is set (e.g., failed rotation or tx commit), shadow-swap
+        // snapshot activation/restore/merge/absorb MUST fail closed and never clear the dirty flag.
+        let staged_for_dirty = store.stage_local_snapshot(0).unwrap();
+        let live_snap = store.latest_local_snapshot().unwrap().unwrap();
+        store.with_writer((), |_, ws, ()| {
+            ws.wal_projection_dirty = true;
+        });
+        assert!(store
+            .activate_staged_snapshot(&staged_for_dirty)
+            .unwrap_err()
+            .to_string()
+            .contains("behind WAL"));
+        assert!(store
+            .restore_from_remote_snapshot(&live_snap, &[], false)
+            .unwrap_err()
+            .to_string()
+            .contains("behind WAL"));
+        assert!(store
+            .merge_remote_snapshot(&live_snap, &[], &live_snap, false)
+            .unwrap_err()
+            .to_string()
+            .contains("behind WAL"));
+        assert!(store
+            .absorb_uncovered_tails_into_local_snapshot(&live_snap, false)
+            .unwrap_err()
+            .to_string()
+            .contains("behind WAL"));
+        assert!(store.with_writer((), |_, ws, ()| ws.wal_projection_dirty));
+        store.with_writer((), |_, ws, ()| {
+            ws.wal_projection_dirty = false;
+        });
 
         // R13-P3-02: PRAGMA table_xinfo detects unregistered virtual generated columns.
         let mem_conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1074,6 +1180,88 @@ mod p1_01_commit_failure_tests {
         let schema_err = crate::replay_guard::verify_sqlite_schema_classification(&mem_conn)
             .expect_err("generated virtual column must be detected by table_xinfo");
         assert!(schema_err.to_string().contains("v_len"), "unexpected err: {schema_err}");
+    }
+
+    #[test]
+    fn p1_02_panic_after_wal_append_preserves_staged_transcript_blob_and_p2_03_arms_graph_dirty() {
+        // P1-02: StagedBlobGuard is disarmed inside `commit_durable_tx` immediately upon WAL
+        // append so even an unwind during post-WAL maintenance never deletes durable blobs.
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let blob_path = store.data_store_dir().join("blobs").join("unwind-proof.zst");
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(&blob_path, b"durable-blob-bytes").unwrap();
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_writer(&blob_path, |shared, ws, bp| {
+                let mut guard = super::super::transcript_ingest::StagedBlobGuard::new();
+                guard.track(bp.clone());
+                let _ = shared
+                    .commit_durable_tx(
+                        ws,
+                        ActorRef::default(),
+                        vec![(
+                            DEFAULT_SCOPE_ID.to_string(),
+                            OpPayload::DailyNoteUpsert {
+                                date: "2026-02-12".into(),
+                                headline: "Unwind Proof".into(),
+                                summary: "Summary".into(),
+                                user_notes: "Body".into(),
+                                highlights: vec![],
+                                tags: vec![],
+                                timestamp: "2026-02-12T10:00:00Z".into(),
+                            },
+                        )],
+                        &[],
+                        Some(&mut guard),
+                    )
+                    .unwrap();
+                assert!(guard.is_disarmed());
+                panic!("simulated post-WAL maintenance panic");
+            });
+        }));
+        assert!(unwind_res.is_err());
+        assert!(blob_path.exists(), "WAL-durable blob must survive panic unwind");
+
+        // P2-03: If compaction finalization fails after committing expired-row pruning,
+        // `graph_dirty` MUST remain armed so the next `graph()` read self-heals.
+        let dir2 = tempdir().unwrap();
+        let store2 = Store::open(dir2.path()).unwrap();
+        store2
+            .commit_ops(
+                ActorRef::default(),
+                Some("personal"),
+                vec![OpPayload::RecallTraceUpsert {
+                    trace_id: "trc_prune_me".into(),
+                    session_id: None,
+                    question: "expired trace".into(),
+                    step: None,
+                    outcome: Some("resolved".into()),
+                    notes: None,
+                    missing_target: None,
+                    timestamp: "2020-01-01T00:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+        store2.seal_wal().unwrap();
+        store2.with_writer((), |_, ws, ()| {
+            ws.conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_compact_fp BEFORE INSERT ON meta_state
+                     WHEN NEW.key = 'sealed_fingerprint'
+                     BEGIN SELECT RAISE(ABORT, 'injected_compact_fp_error'); END;",
+                )
+                .unwrap();
+        });
+        let comp_err = store2
+            .compact_local(1, false)
+            .expect_err("injected finalize failure must surface");
+        assert!(comp_err.to_string().contains("injected_compact_fp_error"));
+        assert!(
+            store2.shared().graph_dirty.load(Ordering::Acquire),
+            "P2-03: compaction finalize error after pruning commit must leave graph_dirty armed"
+        );
+        let _ = store2.graph();
+        assert!(!store2.shared().graph_dirty.load(Ordering::Acquire));
     }
 }
 

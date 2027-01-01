@@ -270,7 +270,7 @@ async fn todo_image_upload_serve_preserve_and_error_paths() {
     auto_sync_cfg.sync.enabled = true;
     auto_sync_cfg.sync.backend = "opendal".into();
     auto_sync_cfg.sync.opendal.provider = "fs".into();
-    auto_sync_cfg.sync.opendal.root = auto_remote_dir.to_string_lossy().to_string();
+    auto_sync_cfg.sync.opendal.root = auto_remote_dir.to_string_lossy().to_string().into();
     auto_sync_cfg.sync.opendal.single_writer = true;
     auto_sync_cfg.sync.compact_min_segments = 1;
     auto_sync_cfg.sync.compact_min_interval_secs = 0;

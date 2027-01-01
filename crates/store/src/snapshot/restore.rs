@@ -18,6 +18,7 @@ pub(super) struct RestoreAcc {
     pub(super) mem_alias_pairs: Vec<(String, String)>,
     pub(super) asset_alias_pairs: Vec<(String, String)>,
     pub(super) learning_alias_pairs: Vec<(String, String)>,
+    pub(super) observed_tombstone_nks: Vec<(String, String, String)>,
     pub(super) saw_scope_redirect: bool,
     pub(super) saw_tombstone: bool,
     pub(super) saw_mem_content_versions: bool,
@@ -66,7 +67,10 @@ fn finalize_restored_snapshot_in_tx(
     if merge_lww || acc.saw_tombstone {
         crate::apply::enrich_empty_tombstone_natural_keys(tx)?;
         let (nk_ws, nk_refs, nk_lrns) =
-            crate::apply::converge_natural_key_tombstones_after_merge(tx)?;
+            crate::apply::converge_natural_key_tombstones_after_merge(
+                tx,
+                &acc.observed_tombstone_nks,
+            )?;
         acc.ws_fts_ids.extend(nk_ws);
         acc.ref_fts_keys.extend(nk_refs);
         acc.lrn_fts_ids.extend(nk_lrns);
@@ -165,6 +169,20 @@ pub(super) fn restore_snapshot_chunks_in_tx(
 
     let mut total_rows = 0usize;
     let mut acc = RestoreAcc::default();
+    if merge_lww {
+        // Capture pre-merge tombstone natural keys before streaming Asset/Entity records so an
+        // eager natural-key fold during streaming never drops a secondary key needed to link an
+        // incoming EntityTombstone later in the snapshot (`S1 ⊔ S2 == S2 ⊔ S1`).
+        let mut stmt = tx.prepare(
+            "SELECT entity_kind, entity_id, natural_key
+             FROM entity_tombstones
+             WHERE natural_key != ''",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for row in rows {
+            acc.observed_tombstone_nks.push(row?);
+        }
+    }
 
     for ch in &ordered_chunks {
         let c_path = SnapshotManager::chunk_path(store_dir, &ch.blake3_hash);

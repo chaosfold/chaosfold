@@ -2,7 +2,7 @@
   "schema_version": 1,
   "description": "Single machine-checked architecture constitution for Chaosfold. Verified by scripts/arch-guard.mjs using Cargo metadata, Clippy compiler diagnostics, syn AST, and TypeScript TypeChecker. Never weaken or add unjustified exceptions.",
   "toolchain_envelope": {
-    "rustc_min_minor": "1.88",
+    "rustc_min_minor": "1.89",
     "tested_rustc": "1.100.1",
     "tested_clippy": "0.1.100",
     "tested_node": "22+",
@@ -153,6 +153,12 @@
       "dev_allowed": [],
       "reason": "Authenticated payload encryption belongs strictly in kernel-sync::crypto."
     },
+    "argon2": {
+      "owners": ["kernel-sync"],
+      "temporary_owners": [],
+      "dev_allowed": [],
+      "reason": "Memory-hard passphrase KDF belongs strictly in kernel-sync::crypto."
+    },
     "datafusion": {
       "owners": ["kernel-data"],
       "temporary_owners": [],
@@ -193,6 +199,7 @@
         "opendal",
         "rusqlite",
         "chacha20poly1305",
+        "argon2",
         "flate2"
       ],
       "reason": "L1-application crates (kernel-app) must remain strictly HTTP-free, transport-free, SQLite-free, OpenDAL-free, and crypto-free."
@@ -222,13 +229,22 @@
           "purpose": "Single semantic authority for durable atomic file publishing (tmp + sync_all + rename + sync_parent_dir)."
         },
         {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::atomic_write_bytes_create_new_with_mode",
+          "callee": "std::fs::hard_link",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority for race-free no-replace file creation with explicit mode (staged fsynced tmp + POSIX atomic hard_link)."
+        },
+        {
           "package": "kernel-store",
           "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::rebuild_preserving_machine_local_state",
+          "item": "kernel_store::store::open::rename_db_file",
           "callee": "std::fs::rename",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "SQLite projection DB swap followed by atomic_fs::sync_parent_dir."
+          "purpose": "Single SQLite projection DB & quarantine rename site in open.rs, always paired with atomic_fs::sync_parent_dir."
         },
         {
           "package": "kernel-store",
@@ -262,6 +278,15 @@
         {
           "package": "kernel-daemon",
           "file": "crates/daemon/src/analytical/hydrate.rs",
+          "item": "kernel_daemon::analytical::hydrate::stage_prefix_view_dir",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Atomic publish of content-addressed prefix view staging directory."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/analytical/hydrate.rs",
           "item": "kernel_daemon::analytical::hydrate::stage_cached_file_or_bytes",
           "callee": "std::fs::hard_link",
           "expected_sites": 1,
@@ -289,29 +314,47 @@
         {
           "package": "kernel-daemon",
           "file": "crates/daemon/src/hydrated_cache.rs",
-          "item": "kernel_daemon::hydrated_cache::HydratedCacheManager::get_or_fetch_boxed",
+          "item": "kernel_daemon::hydrated_cache::HydratedCachePublisher::publish_bytes",
           "callee": "std::fs::rename",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Machine-local hydrated blob cache atomic publish."
+          "purpose": "Machine-local hydrated blob cache atomic publish confined to hydrated_cache_dir under validated BLAKE3 keys."
         },
         {
           "package": "kernel-cli",
           "file": "crates/cli/src/updater/install_ops.rs",
-          "item": "kernel_cli::updater::install_ops::install_single_binary",
+          "item": "kernel_cli::updater::install_ops::stage_sign_and_verify_binary",
           "callee": "std::fs::copy",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Self-updater binary staging copy before atomic executable swap."
+          "purpose": "Self-updater binary staging copy before signing and --version smoke test."
         },
         {
           "package": "kernel-cli",
           "file": "crates/cli/src/updater/install_ops.rs",
-          "item": "kernel_cli::updater::install_ops::install_single_binary",
+          "item": "kernel_cli::updater::install_ops::StagedBinary::install_with_backup",
+          "callee": "std::fs::copy",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Self-updater prior binary backup copy before atomic swap."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/updater/install_ops.rs",
+          "item": "kernel_cli::updater::install_ops::StagedBinary::install_with_backup",
           "callee": "std::fs::rename",
           "expected_sites": 1,
           "target_cfg": "any",
           "purpose": "Self-updater executable atomic replacement."
+        },
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/updater/install_ops.rs",
+          "item": "kernel_cli::updater::install_ops::InstalledBinaryRollback::rollback_in_place",
+          "callee": "std::fs::rename",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Self-updater atomic executable rollback from backup on daemon verification failure."
         }
       ],
       "legacy_sites": []
@@ -341,6 +384,24 @@
           "expected_sites": 1,
           "target_cfg": "any",
           "purpose": "Atomic publisher temp-file creation with explicit permissions."
+        },
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::atomic_write_bytes_create_new_with_mode",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "No-replace atomic publisher temp-file staging with explicit mode."
+        },
+        {
+          "package": "kernel-core",
+          "file": "crates/core/src/atomic_fs.rs",
+          "item": "kernel_core::atomic_fs::create_new_direct_with_mode",
+          "callee": "std::fs::OpenOptions::new",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Fallback direct O_CREAT|O_EXCL writer when filesystem reports hard links unsupported."
         },
         {
           "package": "kernel-core",
@@ -389,8 +450,8 @@
         },
         {
           "package": "kernel-uds",
-          "file": "crates/uds/src/lib.rs",
-          "item": "kernel_uds::lock_daemon_startup",
+          "file": "crates/uds/src/lifecycle.rs",
+          "item": "kernel_uds::lifecycle::open_daemon_startup_lock_file",
           "callee": "std::fs::OpenOptions::new",
           "expected_sites": 1,
           "target_cfg": "any",
@@ -416,8 +477,8 @@
         },
         {
           "package": "kernel-uds",
-          "file": "crates/uds/src/lib.rs",
-          "item": "kernel_uds::is_instance_lock_held",
+          "file": "crates/uds/src/lifecycle.rs",
+          "item": "kernel_uds::lifecycle::is_instance_lock_held",
           "callee": "std::fs::OpenOptions::new",
           "expected_sites": 1,
           "target_cfg": "any",
@@ -480,15 +541,6 @@
           "purpose": "Git working-tree staging inside locked sync repo before git commit."
         },
         {
-          "package": "kernel-sync",
-          "file": "crates/sync/src/git_remote.rs",
-          "item": "kernel_sync::git_remote::GitControlPlaneRemote::write_compaction_snapshot_files",
-          "callee": "std::fs::write",
-          "expected_sites": 4,
-          "target_cfg": "any",
-          "purpose": "Git working-tree compaction snapshot staging before git commit."
-        },
-        {
           "package": "kernel-data",
           "file": "crates/data/src/ingest.rs",
           "item": "kernel_data::ingest::ingest_tabular_with_decimal_schema",
@@ -501,10 +553,10 @@
           "package": "kernel-daemon",
           "file": "crates/daemon/src/analytical/hydrate.rs",
           "item": "kernel_daemon::analytical::hydrate::stage_cached_file_or_bytes",
-          "callee": "std::fs::write",
+          "callee": "std::fs::OpenOptions::new",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Temp cache file staging before rename in analytical hydrator."
+          "purpose": "Exclusive O_CREAT|O_EXCL temp view file staging before atomic rename in analytical hydrator."
         },
         {
           "package": "kernel-daemon",
@@ -518,11 +570,11 @@
         {
           "package": "kernel-daemon",
           "file": "crates/daemon/src/hydrated_cache.rs",
-          "item": "kernel_daemon::hydrated_cache::HydratedCacheManager::get_or_fetch_boxed",
-          "callee": "tokio::fs::write",
+          "item": "kernel_daemon::hydrated_cache::HydratedCachePublisher::publish_bytes",
+          "callee": "std::fs::OpenOptions::new",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Async temp blob staging inside hydrated cache before rename."
+          "purpose": "Cancellation-safe exclusive O_CREAT|O_EXCL temp blob staging inside hydrated cache before atomic rename."
         },
         {
           "package": "kernel-daemon",
@@ -560,48 +612,30 @@
         },
         {
           "package": "kernel-store",
-          "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::open_readable_previous_index",
+          "file": "crates/store/src/store/open_recovery.rs",
+          "item": "kernel_store::store::open_recovery::inspect_index_owned",
+          "callee": "rusqlite::Connection::open_with_flags",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single-open non-creating inspection of existing cache/index.db (retaining live Connection across startup)."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/store/open_recovery.rs",
+          "item": "kernel_store::store::open_recovery::build_validated_shadow",
           "callee": "rusqlite::Connection::open",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Read previous index.db during schema rebuild machine-local preservation."
+          "purpose": "Construct and validate isolated shadow rebuild cache/index.db before publication."
         },
         {
           "package": "kernel-store",
           "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::build_preserved_shadow_index",
+          "item": "kernel_store::store::open::open_published_index",
           "callee": "rusqlite::Connection::open",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Construct shadow index.db during preserved rebuild."
-        },
-        {
-          "package": "kernel-store",
-          "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::rebuild_preserving_machine_local_state",
-          "callee": "rusqlite::Connection::open",
-          "expected_sites": 2,
-          "target_cfg": "any",
-          "purpose": "Open newly swapped index.db and fallback recovery handle."
-        },
-        {
-          "package": "kernel-store",
-          "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::prepare_index_connection",
-          "callee": "rusqlite::Connection::open",
-          "expected_sites": 1,
-          "target_cfg": "any",
-          "purpose": "Primary Store index.db writable connection opener."
-        },
-        {
-          "package": "kernel-store",
-          "file": "crates/store/src/store/open.rs",
-          "item": "kernel_store::store::open::inspect_existing_index_db",
-          "callee": "rusqlite::Connection::open",
-          "expected_sites": 1,
-          "target_cfg": "any",
-          "purpose": "Inspect existing index.db schema and integrity before startup."
+          "purpose": "Reopen durably published cache/index.db after atomic swap."
         },
         {
           "package": "kernel-store",
@@ -620,6 +654,15 @@
           "expected_sites": 1,
           "target_cfg": "any",
           "purpose": "Temporary in-memory placeholder connection during index.db swap."
+        },
+        {
+          "package": "kernel-store",
+          "file": "crates/store/src/telemetry/db.rs",
+          "item": "kernel_store::telemetry::db::open_telemetry_connection",
+          "callee": "rusqlite::Connection::open",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Per-space bounded local rolling telemetry database (cache/telemetry.db)."
         },
         {
           "package": "kernel-store",
@@ -653,10 +696,10 @@
           "package": "kernel-store",
           "file": "crates/store/src/store/mod.rs",
           "item": "kernel_store::store::Store::open_read_conn",
-          "callee": "rusqlite::Connection::open",
+          "callee": "rusqlite::Connection::open_with_flags",
           "expected_sites": 1,
           "target_cfg": "any",
-          "purpose": "Open read-only query connection for index.db."
+          "purpose": "Open read-only query connection for index.db under SwapDrainGate."
         },
         {
           "package": "kernel-store",
@@ -723,7 +766,8 @@
         "opendal::Operator::from_config",
         "opendal::Operator::from_map",
         "opendal::Operator::via_map",
-        "kernel_remote::data_plane::resolve_data_plane"
+        "kernel_remote::data_plane::resolve_data_plane",
+        "kernel_remote::data_plane::resolve_read_only_data_plane"
       ],
       "owners": [
         {
@@ -752,8 +796,84 @@
           "expected_sites": 1,
           "target_cfg": "any",
           "purpose": "Sole daemon entry point resolving writable DataPlaneObjectStore (confines writes to data_plane::*)."
+        },
+        {
+          "package": "kernel-daemon",
+          "file": "crates/daemon/src/data_plane/config.rs",
+          "item": "kernel_daemon::data_plane::config::resolve_read_data_plane_with_cfg",
+          "callee": "kernel_remote::data_plane::resolve_read_only_data_plane",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Sole daemon entry point resolving read-only Data Plane hydration handle wrapped in capability-restricted ReadDataPlane."
         }
       ],
+      "classified_ephemeral_owners": [],
+      "legacy_sites": []
+    },
+    "ARCH-E016": {
+      "title": "Raw Unchecked UDS HTTP Status Inspection",
+      "sole_owner": "crates/uds/src/lib.rs (UdsClient::request_ok / healthz_json_once)",
+      "replacement": "Use UdsClient::request_ok() so every non-2xx daemon HTTP response fails closed; restrict request_raw() to explicitly allowlisted status-inspecting callers.",
+      "clippy_methods": [
+        "kernel_uds::UdsClient::request_raw"
+      ],
+      "owners": [
+        {
+          "package": "kernel-uds",
+          "file": "crates/uds/src/lib.rs",
+          "item": "kernel_uds::UdsClient::request_ok",
+          "callee": "kernel_uds::UdsClient::request_raw",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority enforcing fail-closed HTTP 2xx checks on UDS responses."
+        }
+      ],
+      "classified_ephemeral_owners": [
+        {
+          "package": "kernel-cli",
+          "file": "crates/cli/src/commands/dispatch_ops.rs",
+          "item": "kernel_cli::commands::dispatch_ops::run_scope_merge",
+          "callee": "kernel_uds::UdsClient::request_raw",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "CLI scope merge intentionally prints structured JSON body on non-2xx responses and maps HTTP success to exit code 0/1."
+        }
+      ],
+      "legacy_sites": []
+    },
+    "ARCH-E041": {
+      "title": "Direct DataFusion SessionContext Construction",
+      "sole_owner": "crates/data/src/query.rs (build_sandboxed_session_context)",
+      "replacement": "Use kernel_data::query::build_sandboxed_session_context so every DataFusion context enforces bounded memory, disabled information_schema, and empty table_functions.",
+      "clippy_methods": [
+        "datafusion::execution::context::SessionContext::new",
+        "datafusion::execution::context::SessionContext::new_with_config",
+        "datafusion::execution::context::SessionContext::new_with_config_rt",
+        "datafusion::execution::context::SessionContext::new_with_state",
+        "datafusion::execution::context::SessionContext::enable_url_table"
+      ],
+      "owners": [
+        {
+          "package": "kernel-data",
+          "file": "crates/data/src/query.rs",
+          "item": "kernel_data::query::build_sandboxed_session_context",
+          "callee": "datafusion::execution::context::SessionContext::new_with_state",
+          "expected_sites": 1,
+          "target_cfg": "any",
+          "purpose": "Single semantic authority constructing hardened DataFusion SessionContext instances."
+        }
+      ],
+      "classified_ephemeral_owners": [],
+      "legacy_sites": []
+    },
+    "ARCH-E042": {
+      "title": "Panicking chrono::TimeDelta::days / Duration::days",
+      "sole_owner": "crates/core/src/models/mod.rs (checked_sub_days_utc / checked_sub_days_date / checked_add_days_date)",
+      "replacement": "Use kernel_core::models::{checked_sub_days_utc, checked_sub_days_date, checked_add_days_date} or chrono::TimeDelta::try_days instead of panicking Duration::days.",
+      "clippy_methods": [
+        "chrono::TimeDelta::days"
+      ],
+      "owners": [],
       "classified_ephemeral_owners": [],
       "legacy_sites": []
     }
@@ -820,13 +940,6 @@
         {
           "package": "kernel-daemon",
           "file": "crates/daemon/src/handlers/asset_refresh.rs",
-          "item": "kernel_daemon::handlers::asset_refresh::build_cached_skill_refresh_op",
-          "expected_sites": 1,
-          "purpose": "Non-dataset cached skill bundle refresh factory."
-        },
-        {
-          "package": "kernel-daemon",
-          "file": "crates/daemon/src/handlers/asset_refresh.rs",
           "item": "kernel_daemon::handlers::asset_refresh::build_probe_refresh_op",
           "expected_sites": 1,
           "purpose": "External/reference asset probe refresh factory."
@@ -840,10 +953,10 @@
         },
         {
           "package": "kernel-daemon",
-          "file": "crates/daemon/src/skill_handlers/actions.rs",
-          "item": "kernel_daemon::skill_handlers::actions::build_push_upsert_op",
+          "file": "crates/daemon/src/skill_push.rs",
+          "item": "kernel_daemon::skill_push::build_push_upsert_op",
           "expected_sites": 1,
-          "purpose": "Non-dataset skill bundle push factory."
+          "purpose": "Sole non-dataset skill bundle push and cached skill refresh factory."
         },
         {
           "package": "kernel-cli",
@@ -1058,6 +1171,76 @@
       ]
     }
   },
+  "op_payload_classification": {
+    "rule": "ARCH-E045",
+    "title": "Exhaustive OpPayload Variant Write Classification",
+    "sole_owner": "crates/core/src/ops.rs <-> architecture/contract.json",
+    "replacement": "Classify every OpPayload variant under closed_variant_factories (mutable write boundary) or op_payload_classification.unrestricted_variants (append-only, tombstone delete, CRDT set, or monotonic fact).",
+    "unrestricted_variants": {
+      "OpPayload::AssetDelete": "Idempotent asset tombstone deletion.",
+      "OpPayload::DreamRunUpsert": "Monotonic dream run & lease state transition.",
+      "OpPayload::EdgeAdd": "Commutative CRDT graph edge set addition.",
+      "OpPayload::EdgeRemove": "Commutative CRDT graph edge set removal.",
+      "OpPayload::EvalRunAppend": "Append-only evaluation run fact (MonotonicOp).",
+      "OpPayload::LearningCapture": "New-ID append-only learning capture fact (MonotonicOp).",
+      "OpPayload::MemorySetAdd": "Commutative CRDT memory metadata set addition.",
+      "OpPayload::MemorySetRemove": "Commutative CRDT memory metadata set removal.",
+      "OpPayload::RecallTraceUpsert": "Monotonic recall trace / feedback fact (MonotonicOp).",
+      "OpPayload::ReflectionProposalResolve": "CAS-guarded reflection proposal resolution transition.",
+      "OpPayload::ReflectionProposalUpsert": "Reflection proposal creation/update from reflection or dream.",
+      "OpPayload::ScopeMerged": "Control-plane scope redirect / merge fact.",
+      "OpPayload::TimelineAppend": "Append-only timeline milestone fact (MonotonicOp).",
+      "OpPayload::TodoDelete": "Idempotent todo tombstone deletion.",
+      "OpPayload::TranscriptChunkRecorded": "Content-addressed append-only transcript chunk fact (MonotonicOp).",
+      "OpPayload::TranscriptRemoteObjectDeleted": "Monotonic remote transcript object deletion fact.",
+      "OpPayload::TranscriptRemoteObjectRecorded": "Monotonic remote transcript object upload fact.",
+      "OpPayload::TranscriptSessionPurged": "Idempotent transcript session purge tombstone.",
+      "OpPayload::WorkstreamAddRef": "Append-only workstream reference attachment (MonotonicOp).",
+      "OpPayload::WorkstreamDelete": "Idempotent workstream tombstone deletion."
+    }
+  },
+  "unchecked_commit_ops": {
+    "rule": "ARCH-E029",
+    "title": "Daemon & App Unchecked Store::commit_* CAS Bypass Guard",
+    "sole_owner": "crates/app/src/common/cas.rs (commit_with_implicit_cas) & kernel_store::RevisionCheck",
+    "replacement": "Use commit_ops_checked / commit_scoped_ops_checked_many with a non-empty RevisionCheck (or append_monotonic_ops for compile-time-verified append-only MonotonicOp writes).",
+    "scan_roots": [
+      "crates/daemon/src",
+      "crates/app/src"
+    ],
+    "allowed_files": {}
+  },
+  "raw_covered_frontier_reads": {
+    "rule": "ARCH-E046",
+    "title": "Raw SnapshotManifest.covered_frontier Read / Destructure Guard",
+    "sole_owner": "crates/store/src/frontier.rs (FrontierState::is_segment_covered_by_manifest / covers_manifest)",
+    "replacement": "Use FrontierState semantic APIs (is_segment_covered_by_manifest, covers_manifest, claimed_seq_for) instead of reading or destructuring .covered_frontier directly.",
+    "scan_roots": [
+      "crates/store/src",
+      "crates/sync/src"
+    ],
+    "allowed_files": {
+      "crates/store/src/frontier.rs": "Single semantic authority computing verified frontier, monotonic retention dominance, and content-addressed is_segment_covered_by_manifest.",
+      "crates/store/src/snapshot/mod.rs": "Snapshot metadata serialization & validation into meta_state.",
+      "crates/store/src/snapshot/write.rs": "SnapshotManifest construction from SnapshotFrontierSpec."
+    }
+  },
+  "raw_fs_rename_source_guard": {
+    "rule": "ARCH-E047",
+    "title": "Source-Level fs::rename Cross-Platform & --skip-clippy Guard",
+    "sole_owner": "crates/core/src/atomic_fs.rs (atomic_write_bytes / atomic_write_bytes_secure)",
+    "replacement": "Use kernel_core::atomic_fs::atomic_write_bytes or atomic_write_bytes_secure instead of direct fs::rename calls (checked across all #[cfg] targets).",
+    "scan_roots": [
+      "crates/core/src",
+      "crates/store/src",
+      "crates/sync/src"
+    ],
+    "allowed_files": {
+      "crates/core/src/atomic_fs.rs": "Single semantic authority for durable atomic file publishing (tmp + sync_all + rename + sync_parent_dir).",
+      "crates/store/src/store/open.rs": "SQLite projection DB swap followed by atomic_fs::sync_parent_dir.",
+      "crates/store/src/store/shadow_db.rs": "Shadow SQLite DB swap (including Windows branch) followed by atomic_fs::sync_parent_dir."
+    }
+  },
   "module_graph_baseline": {
     "max_unresolved_refs": 0,
     "cyclic_edges": {
@@ -1067,47 +1250,26 @@
       ],
       "kernel-daemon": [
         "kernel-daemon::analytical -> data_handlers",
-        "kernel-daemon::analytical -> data_plane",
-        "kernel-daemon::analytical -> state",
         "kernel-daemon::asset_store -> analytical",
         "kernel-daemon::asset_store -> data_handlers",
-        "kernel-daemon::asset_store -> data_plane",
         "kernel-daemon::asset_store -> handlers",
-        "kernel-daemon::asset_store -> state",
         "kernel-daemon::auto_dream -> dream",
-        "kernel-daemon::auto_dream -> state",
         "kernel-daemon::daily_handlers -> handlers",
-        "kernel-daemon::daily_handlers -> state",
         "kernel-daemon::data_handlers -> analytical",
         "kernel-daemon::data_handlers -> asset_store",
-        "kernel-daemon::data_handlers -> data_plane",
         "kernel-daemon::data_handlers -> handlers",
-        "kernel-daemon::data_handlers -> state",
         "kernel-daemon::data_handlers -> view_handlers",
-        "kernel-daemon::data_plane -> handlers",
         "kernel-daemon::dream -> auto_dream",
-        "kernel-daemon::dream -> reflection",
-        "kernel-daemon::dream -> state",
         "kernel-daemon::dream -> view_handlers",
         "kernel-daemon::handlers -> analytical",
         "kernel-daemon::handlers -> asset_store",
         "kernel-daemon::handlers -> auto_dream",
         "kernel-daemon::handlers -> daily_handlers",
         "kernel-daemon::handlers -> data_handlers",
-        "kernel-daemon::handlers -> data_plane",
         "kernel-daemon::handlers -> dream",
-        "kernel-daemon::handlers -> reflection",
-        "kernel-daemon::handlers -> security",
-        "kernel-daemon::handlers -> state",
         "kernel-daemon::handlers -> view_handlers",
-        "kernel-daemon::reflection -> state",
-        "kernel-daemon::security -> state",
-        "kernel-daemon::state -> data_plane",
         "kernel-daemon::view_handlers -> data_handlers",
-        "kernel-daemon::view_handlers -> data_plane",
-        "kernel-daemon::view_handlers -> handlers",
-        "kernel-daemon::view_handlers -> security",
-        "kernel-daemon::view_handlers -> state"
+        "kernel-daemon::view_handlers -> handlers"
       ],
       "kernel-store": [
         "kernel-store::apply -> oplog",
@@ -1146,8 +1308,12 @@
     ],
     "api_barrel": "web-ui/src/lib/api.ts",
     "api_internal_prefix": "web-ui/src/lib/api/",
+    "shared_component_domains": [
+      "markdown"
+    ],
     "raw_api_owners": [
       "web-ui/src/app/useDaemonSession.ts",
+      "web-ui/src/components/assets/useAssetActions.ts",
       "web-ui/src/components/assets/useAssetCatalog.ts",
       "web-ui/src/components/assets/useAssetDataCard.ts",
       "web-ui/src/components/assets/useAssetModals.ts",
@@ -1161,6 +1327,7 @@
       "web-ui/src/components/inbox/useReflectionsState.ts",
       "web-ui/src/components/inbox/useTracesState.ts",
       "web-ui/src/components/inbox/useTranscriptsState.ts",
+      "web-ui/src/components/memory/useInspectorMutations.ts",
       "web-ui/src/components/memory/useMemoryInspector.ts",
       "web-ui/src/components/memory/useMemoryStudio.ts",
       "web-ui/src/components/modals/useSystemStatusActions.ts",
@@ -1179,26 +1346,149 @@
     "guard_owners": {
       "useDraftSaveGuard": ["web-ui/src/lib/useDraftSaveGuard.ts"],
       "useLatestRequest": ["web-ui/src/lib/useLatestRequest.ts"],
-      "getActiveSpace": ["web-ui/src/lib/api/client.ts", "web-ui/src/lib/api.ts"]
+      "useScopeSync": ["web-ui/src/lib/useScopeSync.ts"],
+      "getActiveSpace": ["web-ui/src/lib/api/client.ts", "web-ui/src/lib/api.ts"],
+      "getActiveSpaceSnapshot": ["web-ui/src/lib/api/client.ts", "web-ui/src/lib/api.ts"],
+      "useScopedQuery": ["web-ui/src/lib/api/scopedHooks.ts", "web-ui/src/lib/api.ts"],
+      "useScopedMutation": ["web-ui/src/lib/api/scopedHooks.ts", "web-ui/src/lib/api.ts"],
+      "useScopedKeyedMutation": ["web-ui/src/lib/api/scopedHooks.ts", "web-ui/src/lib/api.ts"]
     },
     "required_hook_guards": {
+      "web-ui/src/lib/api/scopedHooks.ts": ["useLatestRequest", "getActiveSpaceSnapshot"],
       "web-ui/src/components/assets/useAssetModals.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
       "web-ui/src/components/assets/useSqlStudio.ts": ["useDraftSaveGuard", "getActiveSpace"],
       "web-ui/src/components/daily/useDailyNoteEditor.ts": ["useDraftSaveGuard"],
       "web-ui/src/components/inbox/useEvalsState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
-      "web-ui/src/components/inbox/useLearningsState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"],
-      "web-ui/src/components/inbox/useReflectionsState.ts": ["getActiveSpace"],
-      "web-ui/src/components/inbox/useTracesState.ts": ["useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/inbox/useLearningsState.ts": ["useLatestRequest", "getActiveSpace"],
+      "web-ui/src/components/inbox/useReflectionsState.ts": ["useScopedQuery", "useScopedMutation", "useScopedKeyedMutation"],
+      "web-ui/src/components/inbox/useTracesState.ts": ["useScopedQuery"],
       "web-ui/src/components/inbox/useTranscriptsState.ts": ["useLatestRequest"],
+      "web-ui/src/components/assets/useAssetActions.ts": ["useDraftSaveGuard", "getActiveSpace"],
+      "web-ui/src/components/memory/useInspectorMutations.ts": ["getActiveSpace"],
       "web-ui/src/components/memory/useMemoryInspector.ts": ["useDraftSaveGuard"],
       "web-ui/src/components/modals/useTodoDraftEditor.ts": ["useDraftSaveGuard"],
-      "web-ui/src/components/now/TodoComposer.tsx": ["useDraftSaveGuard", "getActiveSpace"],
       "web-ui/src/components/now/useNowDashboardData.ts": ["useLatestRequest", "getActiveSpace"],
       "web-ui/src/components/workstreams/useWorkstreamUiState.ts": ["useDraftSaveGuard", "useLatestRequest", "getActiveSpace"]
     }
   },
+  "behavioral_test_bindings": [
+    {
+      "id": "skill_bundle_runtime",
+      "match_paths": ["crates/core/src/skill_bundle/"],
+      "test_filters": [
+        { "package": "kernel-daemon", "filter": "skill_manage_and_pure_asset_filtering_full_lifecycle" },
+        { "package": "kernel-cli", "filter": "cli_skill_and_data_commands_roundtrip" }
+      ],
+      "reason": "Core portable skill bundle validation/materialization directly governs daemon skill endpoints and CLI skill roundtrips."
+    },
+    {
+      "id": "frontier_snapshot_sync",
+      "match_paths": ["crates/store/src/frontier.rs", "crates/store/src/snapshot/"],
+      "test_filters": [
+        { "package": "kernel-sync", "filter": "frontier" },
+        { "package": "kernel-sync", "filter": "late_same_replica_fork" }
+      ],
+      "reason": "Store frontier and snapshot coverage proofs govern remote sync pull, compaction, late-fork absorption, and remote GC safety."
+    },
+    {
+      "id": "app_daemon_contract_matrix",
+      "match_paths": ["crates/app/src/"],
+      "test_filters": [
+        { "package": "kernel-daemon", "filter": "write_scope_and_cas_matrix" },
+        { "package": "kernel-daemon", "filter": "scope_read_isolation_matrix" }
+      ],
+      "reason": "Application-layer write commands and CAS guards directly govern daemon HTTP scope derivation, 409 conflict codes, and cross-endpoint isolation."
+    },
+    {
+      "id": "uds_cli_parity",
+      "match_paths": ["crates/uds/src/"],
+      "test_filters": [
+        { "package": "kernel-cli", "filter": "w3_cli_" }
+      ],
+      "reason": "UDS client headers, stale-daemon detection, and bootstrap logic govern CLI online/offline dispatch parity."
+    },
+    {
+      "id": "sync_transport_dataplane",
+      "match_paths": ["crates/sync/src/transport.rs", "crates/sync/src/opendal_remote/"],
+      "test_filters": [
+        { "package": "kernel-daemon", "filter": "data_plane" }
+      ],
+      "reason": "Sync transport and OpenDAL remote primitives couple directly with daemon Data Plane sync and rekey orchestration."
+    },
+    {
+      "id": "noncode_config_example",
+      "match_paths": ["docs/config.example.toml"],
+      "test_filters": [
+        { "package": "kernel-core", "filter": "docs_config_and_credentials_templates_match_live_schema" }
+      ],
+      "reason": "Example TOML config template must remain strictly synchronized with live Config and SpaceConfig schema defaults."
+    },
+    {
+      "id": "noncode_compat_v2_fixture",
+      "match_paths": ["fixtures/compat_v2_oplog.jsonl"],
+      "test_filters": [
+        { "package": "kernel-store", "filter": "l1_frozen_v2_oplog_fixture_replays_all_28_ops_26_snap_tables_and_rejects_legacy_versions" }
+      ],
+      "reason": "Frozen v2 OpLog compatibility fixture governs backward replay parity across all OpPayload variants."
+    },
+    {
+      "id": "noncode_install_script",
+      "match_paths": ["scripts/install.sh"],
+      "test_filters": [
+        { "package": "kernel-cli", "filter": "install_sh_" }
+      ],
+      "reason": "Shell installer checksum and token newline guards are verified by CLI integration tests."
+    },
+    {
+      "id": "noncode_v021_golden_baseline",
+      "match_paths": ["fixtures/v021_golden_baseline/"],
+      "test_filters": [
+        { "package": "kernel-store", "filter": "wave_d_golden_v021_baseline_warm_open_cold_rebuild_doctor_fts_and_compact" },
+        { "package": "kernel-store", "filter": "warm_cache_upgrade_" },
+        { "package": "kernel-daemon", "filter": "wave_d_golden_v021_baseline_fts_locate_and_encrypted_sync_roundtrip" }
+      ],
+      "reason": "Frozen synthetic v0.2.1 Golden Baseline CHAOSFOLD_HOME governs forward warm-open, cold Snapshot+Tail rebuild, FTS, compaction, and encrypted sync upgrade parity."
+    },
+    {
+      "id": "noncode_compat_snap_v4_fixture",
+      "match_paths": ["fixtures/compat_snap_v4/"],
+      "test_filters": [
+        { "package": "kernel-store", "filter": "wave_a_compat_snap_fixtures_exist_cover_all_32_variants_and_replay_with_exact_digests" }
+      ],
+      "reason": "Frozen 32-variant Snapshot v4 compatibility corpus governs forward replay parity across every SnapshotRecord variant, retention tombstone pruning, and WalBatchFrame recovery."
+    },
+    {
+      "id": "store_projection_warm_cache_upgrade",
+      "match_paths": [
+        "crates/core/src/branding.rs",
+        "crates/core/src/models/",
+        "crates/store/src/apply/",
+        "crates/store/src/dataset/",
+        "crates/store/src/snapshot/",
+        "crates/store/src/schema.rs",
+        "crates/store/src/replay_specs.rs",
+        "crates/store/src/store/open.rs",
+        "crates/store/src/store/open_recovery.rs",
+        "crates/store/src/store/shadow_db.rs"
+      ],
+      "test_filters": [
+        { "package": "kernel-store", "filter": "warm_cache_upgrade_" },
+        { "package": "kernel-store", "filter": "wave_d_golden_v021_baseline_warm_open_cold_rebuild_doctor_fts_and_compact" }
+      ],
+      "reason": "Any change to schema versioning, serialized domain models, derived SQLite projection columns, canonical JSON serialization, snapshot restore, or merge/winner semantics must preserve warm-cache upgrade parity or bump SQLITE_SCHEMA_VERSION cleanly."
+    },
+    {
+      "id": "noncode_docs_quickstart_smoke",
+      "match_paths": ["README.md", "docs/features.md", "fixtures/service_metrics.jsonl"],
+      "test_filters": [
+        { "package": "kernel-cli", "filter": "docs_quickstart_fresh_home_cli_smoke_and_online_offline_parity" }
+      ],
+      "reason": "Documented CLI Quickstart and User Guide commands must remain executable end-to-end against a fresh CHAOSFOLD_HOME."
+    }
+  ],
   "docs_checked": [
     "docs/architecture.md",
-    "docs/architecture-map.md"
+    "docs/architecture-map.md",
+    "docs/security.md"
   ]
 }

@@ -1,4 +1,5 @@
-use super::{ScannedNote, VaultScanResult};
+use super::{ImportScopePolicy, ScannedNote, VaultScanResult};
+use crate::Store;
 use anyhow::Result;
 use kernel_core::vault::{
     extract_markdown_signals, first_heading_title, is_synthetic_export_tag,
@@ -54,7 +55,9 @@ fn is_excluded_rel(rel: &str, excludes: &[String]) -> bool {
 }
 
 pub(super) fn strip_md_ext(s: &str) -> &str {
-    if s.len() >= 3 && s[s.len() - 3..].eq_ignore_ascii_case(".md") {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
+        // ASCII ".md" starts with single-byte '.', so `s.len() - 3` is guaranteed on a UTF-8 char boundary (`S3_02`).
         &s[..s.len() - 3]
     } else {
         s
@@ -320,11 +323,12 @@ struct NoteClassification {
 }
 
 fn resolve_note_classification(
+    store: &Store,
     fm: &BTreeMap<String, FrontmatterValue>,
     is_vault_export: bool,
     opts: &VaultImportOptions,
-    default_scope: &str,
-) -> NoteClassification {
+    scope_policy: &ImportScopePolicy,
+) -> Result<NoteClassification> {
     let layer = if is_vault_export {
         fm_scalar_trimmed(fm, "layer").unwrap_or_else(|| "detailed".into())
     } else {
@@ -348,28 +352,25 @@ fn resolve_note_classification(
     } else {
         opts.freshness.clone()
     };
-    let scope_id = opts
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| is_vault_export.then(|| fm_scalar_trimmed(fm, "scope_id")).flatten())
-        .unwrap_or_else(|| default_scope.to_string());
-    NoteClassification {
+    let meta_scope = is_vault_export
+        .then(|| fm_scalar_trimmed(fm, "scope_id"))
+        .flatten();
+    let scope_id = scope_policy.resolve_item_scope(store, meta_scope.as_deref())?;
+    Ok(NoteClassification {
         layer,
         status,
         is_init,
         claude_type,
         freshness_profile,
         scope_id,
-    }
+    })
 }
 
 struct NoteParseCtx<'a> {
+    store: &'a Store,
     opts: &'a VaultImportOptions,
     effective_prefix: &'a str,
-    default_scope: &'a str,
+    scope_policy: &'a ImportScopePolicy,
     claude_hints: &'a HashMap<String, String>,
     now: &'a str,
 }
@@ -380,8 +381,8 @@ fn parse_scanned_note(
     ctx: &NoteParseCtx<'_>,
     used_keys: &mut HashSet<String>,
     warnings: &mut Vec<String>,
-) -> ScannedNote {
-    let NoteParseCtx { opts, effective_prefix, default_scope, claude_hints, now } = *ctx;
+) -> Result<ScannedNote> {
+    let NoteParseCtx { store, opts, effective_prefix, scope_policy, claude_hints, now } = *ctx;
     let (fm, body_after_fm) = parse_frontmatter(raw);
     let (clean_body, controlled_edges) = parse_controlled_links_block(body_after_fm);
     let signals = extract_markdown_signals(&clean_body);
@@ -395,7 +396,7 @@ fn parse_scanned_note(
     let is_vault_export = vault_key_opt.is_some();
     let base_key = vault_key_opt.unwrap_or_else(|| slugify_vault_key(effective_prefix, &rel_no_ext));
     let key = disambiguate_key(&base_key, &rel, used_keys, warnings);
-    let cls = resolve_note_classification(&fm, is_vault_export, opts, default_scope);
+    let cls = resolve_note_classification(store, &fm, is_vault_export, opts, scope_policy)?;
 
     let title = fm_scalar_trimmed(&fm, "title")
         .or_else(|| fm_scalar_trimmed(&fm, "name"))
@@ -408,7 +409,7 @@ fn parse_scanned_note(
     let aliases = collect_note_aliases(&fm, is_vault_export, &stem, &title, &key);
     let provenance = build_note_provenance(&fm, is_vault_export, opts.format, &rel, now);
 
-    ScannedNote {
+    Ok(ScannedNote {
         rel_path: rel, rel_no_ext, dir_rel, stem, is_vault_export, key, title, description,
         body: clean_body, layer: cls.layer, status: cls.status, is_init: cls.is_init,
         freshness_profile: cls.freshness_profile, scope_id: cls.scope_id,
@@ -425,7 +426,7 @@ fn parse_scanned_note(
         related_symbols: fm.get("related_symbols").map(FrontmatterValue::as_list).unwrap_or_default(),
         provenance, controlled_edges,
         wikilinks: signals.wikilinks, md_links: signals.md_links, embeds: signals.embeds,
-    }
+    })
 }
 
 fn load_manifest_skills(canon_root: &Path) -> (bool, HashMap<String, VaultExportedSkillEntry>) {
@@ -458,10 +459,11 @@ fn should_skip_scanned_md(
 }
 
 pub(super) fn scan_vault_source(
+    store: &Store,
     canon_root: &Path,
     opts: &VaultImportOptions,
     effective_prefix: &str,
-    default_scope: &str,
+    scope_policy: &ImportScopePolicy,
     now: &str,
 ) -> Result<VaultScanResult> {
     let excludes: Vec<String> = opts
@@ -497,9 +499,10 @@ pub(super) fn scan_vault_source(
     }
 
     let parse_ctx = NoteParseCtx {
+        store,
         opts,
         effective_prefix,
-        default_scope,
+        scope_policy,
         claude_hints: &claude_hints,
         now,
     };
@@ -514,7 +517,7 @@ pub(super) fn scan_vault_source(
             continue;
         }
         let raw = fs::read_to_string(&path)?;
-        notes.push(parse_scanned_note(rel, &raw, &parse_ctx, &mut used_keys, &mut warnings));
+        notes.push(parse_scanned_note(rel, &raw, &parse_ctx, &mut used_keys, &mut warnings)?);
     }
 
     Ok(VaultScanResult {

@@ -738,10 +738,11 @@ fn wave2a_layer_b_lossless_exact_parity_lossy_v23_contract_and_legacy_ack_scopin
         let ch_hash = blake3::hash(&zst).to_hex().to_string();
         let mf = SnapshotManifest {
             format_v: SNAPSHOT_FORMAT_VERSION,
+            min_cli_version: None,
             snapshot_id: snap_id.into(),
             created_at: ms_to_rfc3339(t30),
             max_hlc: None,
-            covered_frontier: BTreeMap::new(),
+            covered_frontier: Default::default(),
             chunks: vec![SnapshotChunkMeta {
                 kind: "assets".into(),
                 bucket: Some(0),
@@ -1674,13 +1675,15 @@ fn wave2e_p0_dataset_crdt_all_permutations_oracle() {
 
     // 1. P0-01: structured_dataset concurrent verifications X/Y + later Describe C (24 perms)
     let uri_p01 = "data://ws/demo-lab/p01_verify_tie";
+    let p01_origin_hlc = Hlc::new(t10, 0, "rep_a").sort_key();
     let base_pub = json!({
         "head_publication_id": "pub_p01",
         "sql_table": "p01_tbl",
         "versions": [{
             "publication_id": "pub_p01", "version": "v1", "kind": "structured_dataset",
             "mime_type": "application/vnd.apache.parquet", "blake3": h1, "local_blob_sha256": h1,
-            "byte_size": 128, "sql_table": "p01_tbl", "created_at": ms_to_rfc3339(t10)
+            "byte_size": 128, "sql_table": "p01_tbl", "created_at": ms_to_rfc3339(t10),
+            "hlc_sort": p01_origin_hlc, "op_id": "op_p01_p", "replica_id": "rep_a"
         }]
     });
     let mut prov_x = base_pub.clone();
@@ -1713,12 +1716,14 @@ fn wave2e_p0_dataset_crdt_all_permutations_oracle() {
 
     // 2a. P0-02: concurrent mixed-format create J1(json) + P2(parquet tbl1) + Q3(parquet tbl2) + M4(describe J1) (24 perms)
     let uri_p02 = "data://ws/demo-lab/p02_mixed_sql_table";
+    let j1_origin_hlc = Hlc::new(t10, 0, "rep_a").sort_key();
     let prov_j1 = json!({
         "head_publication_id": "pub_j1",
         "versions": [{
             "publication_id": "pub_j1", "version": "v1", "kind": "structured_json",
             "mime_type": "application/json", "blake3": h1, "local_blob_sha256": h1,
-            "byte_size": 32, "created_at": ms_to_rfc3339(t10)
+            "byte_size": 32, "created_at": ms_to_rfc3339(t10),
+            "hlc_sort": j1_origin_hlc, "op_id": "op_p02_j1", "replica_id": "rep_a"
         }]
     });
     let prov_p2 = json!({
@@ -1993,4 +1998,153 @@ fn wave2e_p0_dataset_crdt_all_permutations_oracle() {
         .query_row("SELECT revision FROM recipes WHERE id = 'rcp_sm_1'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(restored_rev, expected_rcp_rev);
+
+    // 8. Wave 2 `AssetContentState::prune_through` closure across `Other` and `Empty` (empty tomb,
+    //    unpruned ack, and pruned ack) verifying exact watermark GC and immutability of `Other`.
+    {
+        use kernel_store::dataset::{AssetContentState, PublicationId};
+        let pid_old = PublicationId::new("pub_old").unwrap();
+        let pid_new = PublicationId::new("pub_new").unwrap();
+        let t_old = Hlc::new(t10, 0, "rep_a").sort_key();
+        let t_cut = Hlc::new(t20, 0, "rep_a").sort_key();
+        let t_new = Hlc::new(t30, 0, "rep_a").sort_key();
+        assert_eq!(
+            AssetContentState::Other.prune_through(&t_cut, "op_del"),
+            (AssetContentState::Other, false)
+        );
+        let empty_acks = AssetContentState::Empty {
+            resolved_acks: BTreeSet::from([pid_old.clone(), pid_new.clone()]),
+            ack_watermarks: BTreeMap::from([
+                (pid_old.clone(), (t_old.clone(), "op_a1".to_string())),
+                (pid_new.clone(), (t_new.clone(), "op_a2".to_string())),
+            ]),
+        };
+        assert_eq!(empty_acks.prune_through("", ""), (empty_acks.clone(), false));
+        let t_before = Hlc::new(t10 - 1_000, 0, "rep_a").sort_key();
+        assert_eq!(
+            empty_acks.prune_through(&t_before, "op_early"),
+            (empty_acks.clone(), false)
+        );
+        let (pruned, changed) = empty_acks.prune_through(&t_cut, "op_del");
+        assert!(changed);
+        assert_eq!(
+            pruned,
+            AssetContentState::Empty {
+                resolved_acks: BTreeSet::from([pid_new.clone()]),
+                ack_watermarks: BTreeMap::from([(pid_new, (t_new, "op_a2".to_string()))]),
+            }
+        );
+    }
+
+    // 9. Wave 2 Producer-Consumer Closure: strict `DatasetProvenance` wire codec fail-closed checks
+    //    across malformed watermarks, legacy `remote_key`, invalid IDs/kinds, and missing clocks!
+    {
+        let t_ok = Hlc::new(t10, 0, "rep_a").sort_key();
+        let mk_bad_snap = |snap_id: &str, prov: Value| -> Result<(), anyhow::Error> {
+            let row = AssetSnapRow {
+                id: "ast_bad_codec".into(),
+                scope_id: "personal".into(),
+                raw_scope_id: "personal".into(),
+                uri: "data://ws/demo-lab/bad_codec".into(),
+                title: "bad".into(),
+                description: String::new(),
+                kind: "structured_dataset".into(),
+                storage_mode: "managed".into(),
+                source_url: String::new(),
+                mount_name: "m_dp".into(),
+                remote_prefix: String::new(),
+                local_blob_sha256: h1.clone(),
+                mime_type: "application/vnd.apache.parquet".into(),
+                byte_size: 16,
+                object_count: 1,
+                etag: h1[..16].to_string(),
+                schema_json: "{}".into(),
+                descriptor_json: "{}".into(),
+                current_version: "v1".into(),
+                tags_json: "[]".into(),
+                derived_from_json: "[]".into(),
+                provenance_json: serde_json::to_string(&prov).unwrap(),
+                verification_status: "verified".into(),
+                revision: "rev_bad".into(),
+                version_rank: 1,
+                hlc_sort: t_ok.clone(),
+                winner_op_id: "op_bad".into(),
+                created_at: ms_to_rfc3339(t10),
+                updated_at: ms_to_rfc3339(t10),
+                deleted: 0,
+            };
+            let mut raw = serde_json::to_vec(&SnapshotRecord::Asset(row)).unwrap();
+            raw.push(b'\n');
+            let zst = zstd_encode_bounded(&raw, MAX_RAW_CHUNK_BYTES, 3, snap_id).unwrap();
+            let ch_hash = blake3::hash(&zst).to_hex().to_string();
+            let mf = SnapshotManifest {
+                format_v: SNAPSHOT_FORMAT_VERSION,
+                min_cli_version: None,
+                snapshot_id: snap_id.into(),
+                created_at: ms_to_rfc3339(t10),
+                max_hlc: None,
+                covered_frontier: Default::default(),
+                chunks: vec![SnapshotChunkMeta {
+                    kind: "assets".into(),
+                    bucket: Some(0),
+                    seq: 0,
+                    blake3_hash: ch_hash.clone(),
+                    raw_bytes: raw.len() as u64,
+                    compressed_bytes: zst.len() as u64,
+                    row_count: 1,
+                    remote_epoch: 0,
+                    origin_snapshot_id: String::new(),
+                }],
+                table_counts: BTreeMap::from([("assets".into(), 1)]),
+                retention: kernel_store::RetentionSummary::default(),
+                covered_segment_names: BTreeSet::new(),
+            };
+            let d = tempdir().unwrap();
+            let s = Store::open(d.path()).unwrap();
+            s.restore_from_remote_snapshot(&mf, &[(ch_hash, zst)], false)
+                .map(|_| ())
+        };
+        let valid_v = || {
+            json!({
+                "publication_id": "pub_ok",
+                "version": "v1",
+                "kind": "structured_dataset",
+                "blake3": h1,
+                "hlc_sort": t_ok,
+                "op_id": "op_ok"
+            })
+        };
+        let bad_cases = [
+            json!({"versions": [valid_v()], "resolved_conflict_watermarks": {" ": "1|op"}}),
+            json!({"versions": [valid_v()], "resolved_conflict_watermarks": {"pub_x": "   "}}),
+            json!({"versions": [valid_v()], "resolved_conflict_ids": ["pub_unmarked"]}),
+            json!({"versions": [{"publication_id": "pub_1", "kind": "structured_dataset", "hlc_sort": t_ok, "remote_key": "k"}]}),
+            json!({"versions": [{"publication_id": " ", "kind": "structured_dataset", "hlc_sort": t_ok}]}),
+            json!({"versions": [{"publication_id": "pub_1", "parent_publication_id": "legacy:bad", "kind": "structured_dataset", "hlc_sort": t_ok}]}),
+            json!({"versions": [{"publication_id": "pub_1", "resolved_publication_ids": ["legacy:bad"], "kind": "structured_dataset", "hlc_sort": t_ok}]}),
+            json!({"versions": [{"publication_id": "pub_1", "kind": "unknown_kind", "hlc_sort": t_ok}]}),
+            json!({"versions": [{"publication_id": "pub_1", "kind": "structured_dataset", "hlc_sort": " "}]}),
+            json!({"versions": [{"publication_id": "pub_1", "kind": "structured_dataset", "hlc_sort": t_ok, "object_key": "a/b.parquet"}]}),
+            json!({"versions": [{"publication_id": "pub_1", "kind": "structured_dataset", "hlc_sort": t_ok, "verification_status": "verified"}]}),
+        ];
+        for (idx, prov) in bad_cases.into_iter().enumerate() {
+            assert!(
+                mk_bad_snap(&format!("snap_bad_{idx}"), prov).is_err(),
+                "malformed DatasetProvenance case #{idx} must fail closed"
+            );
+        }
+        // Valid infinity watermark (`*`) alongside normal watermark must decode cleanly!
+        mk_bad_snap(
+            "snap_inf_wm",
+            json!({
+                "versions": [valid_v()],
+                "resolved_conflict_ids": ["pub_inf", "pub_wm"],
+                "resolved_conflict_watermarks": {
+                    "pub_inf": "*",
+                    "pub_wm": format!("{t_ok}|op_wm")
+                }
+            }),
+        )
+        .unwrap();
+    }
 }

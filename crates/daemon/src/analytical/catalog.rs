@@ -56,27 +56,6 @@ pub fn format_extension(fmt: &AnalyticalFormat) -> &'static str {
 #[doc(hidden)]
 pub use kernel_app::dataset::unique_table_name;
 
-#[doc(hidden)]
-pub fn sql_mentions_identifier(sql_lower: &str, ident: &str) -> bool {
-    let needle = ident.to_ascii_lowercase();
-    let bytes = sql_lower.as_bytes();
-    let nlen = needle.len();
-    let mut start = 0usize;
-    while let Some(pos) = sql_lower[start..].find(&needle) {
-        let abs = start + pos;
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let end = abs + nlen;
-        let right_ok =
-            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
-}
-
 fn classify_asset_source_kind(
     store: &Store,
     live_cfg: &Config,
@@ -124,13 +103,19 @@ fn asset_sql_base_label(asset: &AssetRecord) -> &str {
         })
 }
 
-/// Single semantic authority allocating deterministic primary SQL table ownership across all
-/// active analytical assets independent of local blob hydration (`P1-08`, `P1-C`).
-fn allocate_authoritative_primary_sql_tables(
+/// Single semantic authority allocating deterministic primary SQL table ownership across active
+/// analytical assets visible under `scope_filter`, independent of local blob hydration (`P1-08`, `P1-C`).
+fn allocate_authoritative_primary_sql_tables_scoped(
     store: &Store,
+    scope_filter: &kernel_core::scope::ScopeFilter,
 ) -> Result<Vec<(String, AssetRecord, AnalyticalFormat)>> {
+    let resolved_scope = store.resolve_scope_filter(scope_filter.clone());
     let mut used: HashSet<String> = HashSet::new();
-    let mut assets = store.list_all_active_assets()?;
+    let mut assets: Vec<AssetRecord> = store
+        .list_all_active_assets()?
+        .into_iter()
+        .filter(|a| resolved_scope.matches(&a.scope_id))
+        .collect();
     // Deterministic creation-order allocation so updating one dataset never steals another's SQL table name
     assets.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
     let mut allocated = Vec::new();
@@ -144,12 +129,24 @@ fn allocate_authoritative_primary_sql_tables(
     Ok(allocated)
 }
 
-pub(super) fn list_analytical_catalog_with_assets(
+pub(super) struct AnalyticalCatalogSnapshot {
+    pub catalog: Vec<(CatalogTableInfo, AssetRecord)>,
+    pub reserved_names: HashSet<String>,
+}
+
+/// Build both the classified analytical catalog entries and the authoritative reserved primary
+/// SQL table-name set from a single `Store::list_all_active_assets()` snapshot so concurrent
+/// dataset mutations can never skew catalog entries against historical-version collision checks.
+pub(super) fn build_analytical_catalog_snapshot_scoped(
     store: &Store,
-) -> Result<Vec<(CatalogTableInfo, Option<AssetRecord>)>> {
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> Result<AnalyticalCatalogSnapshot> {
     let live_cfg = store.live_config();
-    let mut out = Vec::new();
-    for (table_name, asset, fmt) in allocate_authoritative_primary_sql_tables(store)? {
+    let allocated = allocate_authoritative_primary_sql_tables_scoped(store, scope_filter)?;
+    let mut reserved_names = HashSet::with_capacity(allocated.len());
+    let mut catalog = Vec::with_capacity(allocated.len());
+    for (table_name, asset, fmt) in allocated {
+        reserved_names.insert(table_name.to_ascii_lowercase());
         let Some(source_kind) = classify_asset_source_kind(store, &live_cfg, &asset) else {
             continue;
         };
@@ -163,33 +160,60 @@ pub(super) fn list_analytical_catalog_with_assets(
             asset_uri: Some(asset.uri.clone()),
             source_url: asset.source_url.clone(),
         };
-        out.push((info, Some(asset)));
+        catalog.push((info, asset));
     }
-    Ok(out)
+    Ok(AnalyticalCatalogSnapshot {
+        catalog,
+        reserved_names,
+    })
 }
 
 /// Build the unified analytical SQL catalog across managed Parquet datasets, registered local
 /// files/folders, managed crystallized Parquet blobs, and registered cloud datasets.
 pub fn list_analytical_catalog(store: &Store) -> Result<Vec<CatalogTableInfo>> {
-    Ok(list_analytical_catalog_with_assets(store)?
-        .into_iter()
-        .map(|(info, _)| info)
-        .collect())
+    list_analytical_catalog_scoped(store, &kernel_core::scope::ScopeFilter::All)
 }
 
-pub(crate) fn collect_authoritative_primary_sql_tables(store: &Store) -> Result<HashSet<String>> {
-    Ok(allocate_authoritative_primary_sql_tables(store)?
-        .into_iter()
-        .map(|(table_name, _, _)| table_name)
-        .collect())
+/// Build the analytical SQL catalog strictly scoped to `scope_filter` so table-name collision
+/// allocation and existence visibility never leak across isolated project scopes.
+pub fn list_analytical_catalog_scoped(
+    store: &Store,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> Result<Vec<CatalogTableInfo>> {
+    Ok(
+        build_analytical_catalog_snapshot_scoped(store, scope_filter)?
+            .catalog
+            .into_iter()
+            .map(|(info, _)| info)
+            .collect(),
+    )
 }
 
-pub(crate) fn collect_catalog_sql_tables(store: &Store) -> HashSet<String> {
-    collect_authoritative_primary_sql_tables(store).unwrap_or_default()
+pub(crate) fn collect_authoritative_primary_sql_tables_scoped(
+    store: &Store,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> Result<HashSet<String>> {
+    Ok(
+        allocate_authoritative_primary_sql_tables_scoped(store, scope_filter)?
+            .into_iter()
+            .map(|(table_name, _, _)| table_name)
+            .collect(),
+    )
 }
 
-pub(crate) fn catalog_table_name_for_asset(store: &Store, asset_id: &str) -> Option<String> {
-    allocate_authoritative_primary_sql_tables(store)
+pub(crate) fn collect_catalog_sql_tables_scoped(
+    store: &Store,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> HashSet<String> {
+    collect_authoritative_primary_sql_tables_scoped(store, scope_filter).unwrap_or_default()
+}
+
+pub(crate) fn catalog_table_name_for_asset_scoped(
+    store: &Store,
+    asset_id: &str,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> Option<String> {
+    allocate_authoritative_primary_sql_tables_scoped(store, scope_filter)
         .unwrap_or_default()
         .into_iter()
         .find_map(|(table_name, asset, _)| (asset.id == asset_id).then_some(table_name))

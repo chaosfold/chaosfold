@@ -1,6 +1,7 @@
 use super::build_cloud_operator;
 use super::local::{
     guess_mime, read_bounded_local_file, resolve_confined_local_path, validate_relative_subpath,
+    ConfinedCloudKey,
 };
 use super::{
     CloudOperatorResult, ContentPreviewOutcome, ReadOnlyCloudAsset, MAX_REMOTE_PREVIEW_BYTES,
@@ -238,20 +239,24 @@ fn resolve_cloud_preview_target(
             })
         }
     };
-    let obj_key = if clean_sub.is_empty() {
-        if parsed.is_prefix {
+    if clean_sub.is_empty() && parsed.is_prefix {
+        return Err(ContentPreviewOutcome::Error {
+            status_code: 400,
+            message: "cloud prefix asset requires ?subpath=<relative_key> to preview an object"
+                .into(),
+        });
+    }
+    let obj_key = match ConfinedCloudKey::join(
+        &parsed.path,
+        (!clean_sub.is_empty()).then_some(clean_sub),
+    ) {
+        Ok(k) => k.into_string(),
+        Err(e) => {
             return Err(ContentPreviewOutcome::Error {
                 status_code: 400,
-                message:
-                    "cloud prefix asset requires ?subpath=<relative_key> to preview an object"
-                        .into(),
-            });
+                message: e.to_string(),
+            })
         }
-        parsed.path.clone()
-    } else if parsed.path.is_empty() || parsed.path.ends_with('/') {
-        format!("{}{}", parsed.path, clean_sub)
-    } else {
-        format!("{}/{}", parsed.path, clean_sub)
     };
     Ok((parsed, op, obj_key))
 }

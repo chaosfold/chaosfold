@@ -86,6 +86,7 @@ pub(super) fn get_workstream_in_conn(
     conn: &Connection,
     id_or_slug: &str,
 ) -> Result<Option<Workstream>> {
+    let resolved_id = crate::apply::resolve_workstream_canonical_id(conn, id_or_slug)?;
     let mut ws = conn
         .query_row(
             "SELECT id, scope_id, slug, title, status, goal, current_state,
@@ -93,9 +94,8 @@ pub(super) fn get_workstream_in_conn(
                     touched_files_json, provenance_json, repo_refs_json,
                     canvas_layout_json, revision, created_at, updated_at, cautions_json
              FROM workstreams
-             WHERE deleted = 0
-               AND (id = COALESCE((SELECT canonical_id FROM workstream_id_aliases WHERE alias_id = ?1), ?1) OR slug = ?1)",
-            [id_or_slug],
+             WHERE deleted = 0 AND (id = ?1 OR slug = ?2)",
+            params![resolved_id, id_or_slug],
             map_workstream_row,
         )
         .optional()?;
@@ -157,56 +157,58 @@ impl Store {
     }
 
     pub fn get_workstream_by_id_or_slug(&self, id_or_slug: &str) -> Result<Option<Workstream>> {
-        let conn = self.open_read_conn()?;
-        get_workstream_in_conn(&conn, id_or_slug)
+        self.with_read_snapshot(|conn| get_workstream_in_conn(conn, id_or_slug))
     }
 
     pub fn list_workstreams(&self, status: Option<&str>, scope: &ScopeFilter) -> Result<Vec<Workstream>> {
-        let conn = self.open_read_conn()?;
-        let mut sql = String::from(
-            "SELECT id, scope_id, slug, title, status, goal, current_state,
-                    decisions_json, blockers_json, open_questions_json, next_steps_json,
-                    touched_files_json, provenance_json, repo_refs_json,
-                    canvas_layout_json, revision, created_at, updated_at, cautions_json
-             FROM workstreams WHERE deleted = 0",
-        );
-        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(st) = status {
-            sql.push_str(" AND status = ?");
-            dyn_params.push(st.to_string().into());
-        }
-        push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
-        sql.push_str(
-            " ORDER BY MAX(
-                updated_at,
-                COALESCE((SELECT MAX(t.updated_at) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = workstreams.id), ''),
-                COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = workstreams.id), ''),
-                COALESCE((SELECT MAX(r.updated_at) FROM workstream_refs r WHERE r.workstream_id = workstreams.id), '')
-            ) DESC, slug ASC",
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_workstream_row)?;
-        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        let aliases = load_workstream_id_aliases_in_conn(&conn)?;
-        if !aliases.is_empty() {
-            for w in &mut out {
-                crate::workstream_dag::canonicalize_workstream_dag_refs(w, &aliases);
+        self.with_read_snapshot(|conn| {
+            let mut sql = String::from(
+                "SELECT id, scope_id, slug, title, status, goal, current_state,
+                        decisions_json, blockers_json, open_questions_json, next_steps_json,
+                        touched_files_json, provenance_json, repo_refs_json,
+                        canvas_layout_json, revision, created_at, updated_at, cautions_json
+                 FROM workstreams WHERE deleted = 0",
+            );
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(st) = status {
+                sql.push_str(" AND status = ?");
+                dyn_params.push(st.to_string().into());
             }
-        }
-        out.sort_by(|a, b| b.pinned.cmp(&a.pinned));
-        Ok(out)
+            push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+            sql.push_str(
+                " ORDER BY MAX(
+                    updated_at,
+                    COALESCE((SELECT MAX(t.updated_at) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = workstreams.id), ''),
+                    COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = workstreams.id AND te.kind != 'stage_transition'), ''),
+                    COALESCE((SELECT MAX(r.updated_at) FROM workstream_refs r WHERE r.workstream_id = workstreams.id), '')
+                ) DESC, slug ASC",
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_workstream_row)?;
+            let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let aliases = load_workstream_id_aliases_in_conn(conn)?;
+            if !aliases.is_empty() {
+                for w in &mut out {
+                    crate::workstream_dag::canonicalize_workstream_dag_refs(w, &aliases);
+                }
+            }
+            out.sort_by(|a, b| b.pinned.cmp(&a.pinned));
+            Ok(out)
+        })
     }
 
     pub fn list_workstream_refs(&self, workstream_id: &str) -> Result<Vec<WorkstreamRef>> {
-        let conn = self.open_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT r.id, r.workstream_id, r.name, r.description, r.kind, r.content_md, r.metadata_json, r.created_at, r.updated_at
-             FROM workstream_refs r
-             JOIN workstreams w ON w.id = r.workstream_id AND w.deleted = 0
-             WHERE r.workstream_id = COALESCE((SELECT canonical_id FROM workstream_id_aliases WHERE alias_id = ?1), ?1)
-             ORDER BY r.name ASC")?;
-        let rows = stmt.query_map([workstream_id], map_workstream_ref_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT r.id, r.workstream_id, r.name, r.description, r.kind, r.content_md, r.metadata_json, r.created_at, r.updated_at
+                 FROM workstream_refs r
+                 JOIN workstreams w ON w.id = r.workstream_id AND w.deleted = 0
+                 WHERE r.workstream_id = ?1
+                 ORDER BY r.name ASC")?;
+            let rows = stmt.query_map([&canon_ws], map_workstream_ref_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
     }
 
     pub fn list_workstream_summaries(
@@ -214,49 +216,50 @@ impl Store {
         status: Option<&str>,
         scope: &ScopeFilter,
     ) -> Result<Vec<WorkstreamSummary>> {
-        let conn = self.open_read_conn()?;
-        let mut sql = String::from(
-            "SELECT w.id, w.scope_id, w.slug, w.title, w.status, w.goal, w.repo_refs_json,
-                    w.revision, w.created_at,
-                    MAX(
-                        w.updated_at,
-                        COALESCE((SELECT MAX(t.updated_at) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id), ''),
-                        COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = w.id), ''),
-                        COALESCE((SELECT MAX(r.updated_at) FROM workstream_refs r WHERE r.workstream_id = w.id), '')
-                    ) AS last_activity_at,
-                    (SELECT COUNT(*) FROM workstream_refs r WHERE r.workstream_id = w.id) AS refs_cnt,
-                    (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status NOT IN ('done', 'cancelled')) AS open_todos_cnt,
-                    (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status = 'done') AS done_todos_cnt,
-                    (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status = 'blocked') AS blocked_todos_cnt,
-                    w.blockers_json,
-                    w.next_steps_json,
-                    w.current_state,
-                    (SELECT te.summary FROM timeline_events te WHERE te.workstream_id = w.id ORDER BY te.timestamp DESC LIMIT 1) AS latest_ms,
-                    (SELECT te.timestamp FROM timeline_events te WHERE te.workstream_id = w.id ORDER BY te.timestamp DESC LIMIT 1) AS latest_ms_at,
-                    LENGTH(w.current_state) AS state_bytes,
-                    CASE WHEN w.canvas_layout_json IS NOT NULL AND w.canvas_layout_json != '{}' AND w.canvas_layout_json != '' THEN 1 ELSE 0 END AS has_canvas,
-                    w.cautions_json,
-                    w.provenance_json
-             FROM workstreams w WHERE w.deleted = 0",
-        );
-        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(st) = status.filter(|s| !s.is_empty()) {
-            sql.push_str(" AND w.status = ?");
-            dyn_params.push(st.to_string().into());
-        }
-        push_scope_sql(&mut sql, &mut dyn_params, "w.scope_id", scope);
-        sql.push_str(" ORDER BY last_activity_at DESC, w.slug ASC");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(dyn_params),
-            map_workstream_summary_row)?;
-        let mut out: Vec<WorkstreamSummary> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        enrich_workstream_summary_dag_stats(&conn, &mut out)?;
-        out.sort_by(|a, b| b.pinned.cmp(&a.pinned));
-        Ok(out)
+        self.with_read_snapshot(|conn| {
+            let mut sql = String::from(
+                "SELECT w.id, w.scope_id, w.slug, w.title, w.status, w.goal, w.repo_refs_json,
+                        w.revision, w.created_at,
+                        MAX(
+                            w.updated_at,
+                            COALESCE((SELECT MAX(t.updated_at) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id), ''),
+                            COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = w.id AND te.kind != 'stage_transition'), ''),
+                            COALESCE((SELECT MAX(r.updated_at) FROM workstream_refs r WHERE r.workstream_id = w.id), '')
+                        ) AS last_activity_at,
+                        (SELECT COUNT(*) FROM workstream_refs r WHERE r.workstream_id = w.id) AS refs_cnt,
+                        (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status NOT IN ('done', 'cancelled')) AS open_todos_cnt,
+                        (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status = 'done') AS done_todos_cnt,
+                        (SELECT COUNT(*) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id AND t.status = 'blocked') AS blocked_todos_cnt,
+                        w.blockers_json,
+                        w.next_steps_json,
+                        w.current_state,
+                        (SELECT te.summary FROM timeline_events te WHERE te.workstream_id = w.id AND te.kind != 'stage_transition' ORDER BY te.timestamp DESC LIMIT 1) AS latest_ms,
+                        (SELECT te.timestamp FROM timeline_events te WHERE te.workstream_id = w.id AND te.kind != 'stage_transition' ORDER BY te.timestamp DESC LIMIT 1) AS latest_ms_at,
+                        LENGTH(w.current_state) AS state_bytes,
+                        CASE WHEN w.canvas_layout_json IS NOT NULL AND w.canvas_layout_json != '{}' AND w.canvas_layout_json != '' THEN 1 ELSE 0 END AS has_canvas,
+                        w.cautions_json,
+                        w.provenance_json
+                 FROM workstreams w WHERE w.deleted = 0",
+            );
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(st) = status.filter(|s| !s.is_empty()) {
+                sql.push_str(" AND w.status = ?");
+                dyn_params.push(st.to_string().into());
+            }
+            push_scope_sql(&mut sql, &mut dyn_params, "w.scope_id", scope);
+            sql.push_str(" ORDER BY last_activity_at DESC, w.slug ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(dyn_params),
+                map_workstream_summary_row)?;
+            let mut out: Vec<WorkstreamSummary> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            enrich_workstream_summary_dag_stats(conn, &mut out)?;
+            out.sort_by(|a, b| b.pinned.cmp(&a.pinned));
+            Ok(out)
+        })
     }
 
-    /// Return up to `limit` most recent unreviewed (`status = 'inbox'`) `correction` / `pitfall`
+    /// Return up to `limit` most recent unreviewed (`status IN ('inbox', 'new')`) `correction` / `pitfall`
     /// learnings linked to `ws_id` or `ws_slug` as a zero-latency bridge before `chaosfold dream` runs.
     pub fn list_workstream_pending_corrections(
         &self,
@@ -264,20 +267,25 @@ impl Store {
         ws_slug: &str,
         limit: usize,
     ) -> Result<Vec<LearningRecord>> {
-        let conn = self.open_read_conn()?;
-        let cap = limit.clamp(1, 20) as i64;
-        let mut stmt = conn.prepare(
-            "SELECT id, scope_id, external_dl_id, timestamp, source_workstream_id, source_slug,
-                    source_sections, learning_type, pattern_key, summary, details, why_reusable,
-                    suggested_targets_json, related_files_json, see_also, status, promoted_memory_ids_json
-             FROM learnings
-             WHERE status = 'inbox'
-               AND learning_type IN ('correction', 'pitfall')
-               AND (source_workstream_id = ?1 OR (?2 != '' AND source_slug = ?2))
-             ORDER BY timestamp DESC
-             LIMIT ?3")?;
-        let rows = stmt.query_map(params![ws_id, ws_slug.trim(), cap], map_learning_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, ws_id)?;
+            let cap = limit.clamp(1, 20) as i64;
+            let sql = format!(
+                "SELECT id, scope_id, external_dl_id, timestamp, source_workstream_id, source_slug,
+                        source_sections, learning_type, pattern_key, summary, details, why_reusable,
+                        suggested_targets_json, related_files_json, see_also, status, promoted_memory_ids_json
+                 FROM learnings
+                 WHERE {}
+                   AND learning_type IN ('correction', 'pitfall')
+                   AND (source_workstream_id = ?1 OR (?2 != '' AND source_slug = ?2))
+                 ORDER BY timestamp DESC
+                 LIMIT ?3",
+                crate::schema::UNREVIEWED_LEARNING_STATUS_SQL
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![canon_ws, ws_slug.trim(), cap], map_learning_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })
     }
 
     pub fn search_workstream_refs(
@@ -287,51 +295,55 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<WorkstreamRefMeta>, usize)> {
-        let conn = self.open_read_conn()?;
-        let mut where_sql = String::from(
-            "WHERE workstream_id = ? AND EXISTS (SELECT 1 FROM workstreams w WHERE w.id = workstream_refs.workstream_id AND w.deleted = 0)",
-        );
-        let mut base_params: Vec<rusqlite::types::Value> = vec![workstream_id.to_string().into()];
-        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
-            let pat = format!("%{}%", q.to_lowercase());
-            where_sql.push_str(" AND (lower(name) LIKE ? OR lower(description) LIKE ?)");
-            base_params.push(pat.clone().into());
-            base_params.push(pat.into());
-        }
-        let count_sql = format!("SELECT COUNT(*) FROM workstream_refs {}", where_sql);
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(base_params.clone()),
-            map_i64_col0)?;
-        let mut list_params = base_params;
-        list_params.push((limit.clamp(1, 200) as i64).into());
-        list_params.push((offset as i64).into());
-        let list_sql = format!(
-            "SELECT id, workstream_id, name, description, kind, LENGTH(content_md), created_at, updated_at
-             FROM workstream_refs {} ORDER BY updated_at DESC, name ASC LIMIT ? OFFSET ?",
-            where_sql
-        );
-        let mut stmt = conn.prepare(&list_sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(list_params),
-            map_workstream_ref_meta_row)?;
-        let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok((items, total.max(0) as usize))
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            let mut where_sql = String::from(
+                "WHERE workstream_id = ? AND EXISTS (SELECT 1 FROM workstreams w WHERE w.id = workstream_refs.workstream_id AND w.deleted = 0)",
+            );
+            let mut base_params: Vec<rusqlite::types::Value> = vec![canon_ws.into()];
+            if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+                let pat = format!("%{}%", q.to_lowercase());
+                where_sql.push_str(" AND (lower(name) LIKE ? OR lower(description) LIKE ?)");
+                base_params.push(pat.clone().into());
+                base_params.push(pat.into());
+            }
+            let count_sql = format!("SELECT COUNT(*) FROM workstream_refs {}", where_sql);
+            let total: i64 = conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(base_params.clone()),
+                map_i64_col0)?;
+            let mut list_params = base_params;
+            list_params.push((limit.clamp(1, 200) as i64).into());
+            list_params.push((offset as i64).into());
+            let list_sql = format!(
+                "SELECT id, workstream_id, name, description, kind, LENGTH(content_md), created_at, updated_at
+                 FROM workstream_refs {} ORDER BY updated_at DESC, name ASC LIMIT ? OFFSET ?",
+                where_sql
+            );
+            let mut stmt = conn.prepare(&list_sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(list_params),
+                map_workstream_ref_meta_row)?;
+            let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((items, total.max(0) as usize))
+        })
     }
 
     pub fn get_workstream_ref(&self, workstream_id: &str, ref_id_or_name: &str) -> Result<Option<WorkstreamRef>> {
-        let conn = self.open_read_conn()?;
-        conn.query_row(
-            "SELECT r.id, r.workstream_id, r.name, r.description, r.kind, r.content_md, r.metadata_json, r.created_at, r.updated_at
-             FROM workstream_refs r
-             JOIN workstreams w ON w.id = r.workstream_id AND w.deleted = 0
-             WHERE r.workstream_id = COALESCE((SELECT canonical_id FROM workstream_id_aliases WHERE alias_id = ?1), ?1)
-               AND (r.id = ?2 OR r.name = ?2)",
-            params![workstream_id, ref_id_or_name],
-            map_workstream_ref_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            conn.query_row(
+                "SELECT r.id, r.workstream_id, r.name, r.description, r.kind, r.content_md, r.metadata_json, r.created_at, r.updated_at
+                 FROM workstream_refs r
+                 JOIN workstreams w ON w.id = r.workstream_id AND w.deleted = 0
+                 WHERE r.workstream_id = ?1
+                   AND (r.id = ?2 OR r.name = ?2)",
+                params![canon_ws, ref_id_or_name],
+                map_workstream_ref_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Look up any workstream reference directly by its `ref_*` ID across all workstreams
@@ -488,7 +500,7 @@ fn load_workstream_dag_children(
                 MAX(
                     w.updated_at,
                     COALESCE((SELECT MAX(t.updated_at) FROM todos t WHERE t.deleted = 0 AND t.workstream_id = w.id), ''),
-                    COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = w.id), ''),
+                    COALESCE((SELECT MAX(te.timestamp) FROM timeline_events te WHERE te.workstream_id = w.id AND te.kind != 'stage_transition'), ''),
                     COALESCE((SELECT MAX(r.updated_at) FROM workstream_refs r WHERE r.workstream_id = w.id), '')
                 )
          FROM workstreams w WHERE w.deleted = 0",

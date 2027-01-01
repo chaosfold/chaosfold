@@ -1,8 +1,21 @@
 use crate::fts::extract_kwic_snippet;
 use crate::types::{ts_in_window, CrossEntityHit};
+use anyhow::Result;
 use kernel_core::scope::ScopeFilter;
+use kernel_store::tokenizer::tokenize_text;
 use kernel_store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Count how many query terms (Snowball-stemmed / CJK-bigrammed by `tokenize_query_terms`) match
+/// `haystack_raw` via FTS-parity tokenization (`tokenize_text`) OR raw substring fallback (`S3_09`).
+fn count_catalog_term_matches(haystack_raw: &str, terms: &[String]) -> usize {
+    let haystack_lower = haystack_raw.to_lowercase();
+    let token_set: HashSet<String> = tokenize_text(haystack_raw).into_iter().collect();
+    terms
+        .iter()
+        .filter(|t| token_set.contains(t.as_str()) || haystack_lower.contains(t.as_str()))
+        .count()
+}
 
 pub(crate) fn search_assets_catalog(
     store: &Store,
@@ -10,12 +23,15 @@ pub(crate) fn search_assets_catalog(
     scope: &ScopeFilter,
     time_window: (Option<&str>, Option<&str>),
     limit: usize,
-) -> Vec<CrossEntityHit> {
+) -> Result<Vec<CrossEntityHit>> {
     let (from_ts, to_ts) = time_window;
     let windowed = from_ts.is_some() || to_ts.is_some();
-    let assets = store
-        .list_asset_search_candidates(scope, from_ts, to_ts, (!windowed).then_some(200))
-        .unwrap_or_default();
+    let assets = store.list_asset_search_candidates(
+        scope,
+        from_ts,
+        to_ts,
+        (!windowed).then_some(200),
+    )?;
     let mut scored: Vec<CrossEntityHit> = Vec::new();
     for asset in assets {
         let haystack = format!(
@@ -30,9 +46,8 @@ pub(crate) fn search_assets_catalog(
             asset.descriptor.entities.join(" "),
             asset.descriptor.access_recipe,
             asset.schema_json,
-        )
-        .to_lowercase();
-        let matched = terms.iter().filter(|t| haystack.contains(t.as_str())).count();
+        );
+        let matched = count_catalog_term_matches(&haystack, terms);
         if matched == 0 {
             continue;
         }
@@ -64,7 +79,7 @@ pub(crate) fn search_assets_catalog(
             .then_with(|| a.id.cmp(&b.id))
     });
     scored.truncate(limit);
-    scored
+    Ok(scored)
 }
 
 pub(crate) fn search_views_catalog(
@@ -74,9 +89,9 @@ pub(crate) fn search_views_catalog(
     include_inactive: bool,
     time_window: (Option<&str>, Option<&str>),
     limit: usize,
-) -> Vec<CrossEntityHit> {
+) -> Result<Vec<CrossEntityHit>> {
     let (from_ts, to_ts) = time_window;
-    let views = store.list_views(scope, include_inactive).unwrap_or_default();
+    let views = store.list_views(scope, include_inactive)?;
     let mut scored: Vec<CrossEntityHit> = Vec::new();
     for v in views {
         if !ts_in_window(&v.updated_at, from_ts, to_ts) {
@@ -86,9 +101,8 @@ pub(crate) fn search_views_catalog(
         let haystack = format!(
             "{} {} {} {} {}",
             v.uri, v.title, v.description, inputs_joined, v.body
-        )
-        .to_lowercase();
-        let matched = terms.iter().filter(|t| haystack.contains(t.as_str())).count();
+        );
+        let matched = count_catalog_term_matches(&haystack, terms);
         if matched == 0 {
             continue;
         }
@@ -126,7 +140,7 @@ pub(crate) fn search_views_catalog(
             .then_with(|| a.id.cmp(&b.id))
     });
     scored.truncate(limit);
-    scored
+    Ok(scored)
 }
 
 pub(crate) fn search_eval_cases_catalog(
@@ -135,9 +149,9 @@ pub(crate) fn search_eval_cases_catalog(
     scope: &ScopeFilter,
     time_window: (Option<&str>, Option<&str>),
     limit: usize,
-) -> Vec<CrossEntityHit> {
+) -> Result<Vec<CrossEntityHit>> {
     let (from_ts, to_ts) = time_window;
-    let cases = store.list_all_eval_cases_in_scope(scope).unwrap_or_default();
+    let cases = store.list_all_eval_cases_in_scope(scope)?;
     let mut scored: Vec<CrossEntityHit> = Vec::new();
     for c in cases {
         if !ts_in_window(&c.updated_at, from_ts, to_ts) {
@@ -153,9 +167,8 @@ pub(crate) fn search_eval_cases_catalog(
             answer_str,
             evidence_str,
             c.tags.join(" "),
-        )
-        .to_lowercase();
-        let matched = terms.iter().filter(|t| haystack.contains(t.as_str())).count();
+        );
+        let matched = count_catalog_term_matches(&haystack, terms);
         if matched == 0 {
             continue;
         }
@@ -181,7 +194,7 @@ pub(crate) fn search_eval_cases_catalog(
             .then_with(|| a.id.cmp(&b.id))
     });
     scored.truncate(limit);
-    scored
+    Ok(scored)
 }
 
 pub(crate) fn search_todos_catalog(
@@ -191,12 +204,11 @@ pub(crate) fn search_todos_catalog(
     scope: &ScopeFilter,
     time_window: (Option<&str>, Option<&str>),
     limit: usize,
-) -> Vec<CrossEntityHit> {
+) -> Result<Vec<CrossEntityHit>> {
     let (from_ts, to_ts) = time_window;
-    let todos = store.list_all_todos_in_scope(scope).unwrap_or_default();
+    let todos = store.list_all_todos_in_scope(scope)?;
     let ws_slugs: HashMap<String, String> = store
-        .list_workstreams(None, &ScopeFilter::All)
-        .unwrap_or_default()
+        .list_workstreams(None, &ScopeFilter::All)?
         .into_iter()
         .map(|w| (w.id, w.slug))
         .collect();
@@ -219,9 +231,8 @@ pub(crate) fn search_todos_catalog(
             t.tags.join(" "),
             t.status,
             ws_slug,
-        )
-        .to_lowercase();
-        let matched = terms.iter().filter(|term| haystack.contains(term.as_str())).count();
+        );
+        let matched = count_catalog_term_matches(&haystack, terms);
         if !exact_id && matched == 0 {
             continue;
         }
@@ -261,5 +272,5 @@ pub(crate) fn search_todos_catalog(
             .then_with(|| a.id.cmp(&b.id))
     });
     scored.truncate(limit);
-    scored
+    Ok(scored)
 }

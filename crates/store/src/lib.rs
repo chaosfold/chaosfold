@@ -1,6 +1,7 @@
 pub mod activation;
 mod activation_facts;
 pub mod apply;
+pub mod capabilities;
 pub mod daily;
 pub mod dataset;
 pub mod export;
@@ -11,10 +12,12 @@ pub mod graph;
 pub mod metrics;
 pub mod oplog;
 pub mod replay_guard;
+pub(crate) mod replay_specs;
 pub mod replica;
 pub mod schema;
 pub mod snapshot;
 pub mod store;
+pub mod telemetry;
 pub mod tokenizer;
 pub mod transcript_parser;
 pub mod vault_import;
@@ -26,10 +29,16 @@ pub use apply::{
     extract_head_publication_id_for_asset, next_version_label_from_asset,
     resolve_requested_conflict_ack_tokens,
 };
+pub use capabilities::{
+    check_oplog_schema_version, check_snapshot_format_version, check_wal_batch_version,
+    probe_snapshot_manifest_header, StoreStorageCapabilities, READABLE_OPLOG_SCHEMAS,
+    READABLE_SNAPSHOT_FORMATS, READABLE_WAL_BATCH_VERSIONS, WRITABLE_OPLOG_SCHEMAS,
+    WRITABLE_SNAPSHOT_FORMATS,
+};
 pub use export::{export_vault, render_memory_markdown};
 pub use external_vscdb::visit_cursor_composer_headers;
-pub use frontier::{CompactionDeferredDueToGapsError, FrontierState};
-pub use vault_import::import_vault;
+pub use frontier::{ClaimedFrontier, CompactionDeferredDueToGapsError, FrontierState};
+pub use vault_import::{import_vault, import_vault_with_default_scope};
 pub use graph::{GraphIndexes, GraphNodeSummary, MemoryGraph};
 pub use metrics::{StoreMetrics, StoreMetricsSnapshot};
 pub use oplog::{
@@ -42,18 +51,22 @@ pub use replay_guard::{
 };
 pub use replica::ReplicaIdentity;
 pub use snapshot::{
-    LocalCompactReport, RetentionSummary, SnapshotChunkMeta, SnapshotManager, SnapshotManifest,
-    SnapshotRestoreReport, SnapshotWriteStats, StagedLocalSnapshot, MAX_RAW_CHUNK_BYTES,
-    SNAPSHOT_FORMAT_VERSION,
+    parse_snapshot_manifest_checked, LocalCompactReport, RetentionSummary, SnapshotChunkMeta,
+    SnapshotManager, SnapshotManifest, SnapshotRestoreReport, SnapshotWriteStats,
+    StagedLocalSnapshot, MAX_RAW_CHUNK_BYTES, SNAPSHOT_FORMAT_VERSION,
 };
 pub use store::{
-    compute_active_views_set_token, compute_eval_case_revision, compute_learning_state_token,
-    compute_linked_todos_state_token, inspect_existing_index_db,
+    compute_active_views_set_token, compute_eval_case_revision, compute_folder_assets_state_token,
+    compute_learning_state_token, compute_linked_todos_state_token, inspect_existing_index_db,
     is_repo_file_touch, learning_state_check, merge_promoted_memory_ids, AssetCandidateInput,
     AssetMutationOutcome, CommitOutcome, DoctorReport, EvalSearchFilter, ExistingIndexState,
-    ForkRescueDecision, HydrateChunkOutcome, InstanceLockGuard, LearningFtsRow,
+    FolderRenameScan, ForkRescueDecision, HydrateChunkOutcome, InstanceLockGuard, LearningFtsRow,
     LearningSearchFilter, MemoryFtsFilter, MonotonicOp, RemoteIngestReport,
-    RevisionCheck, RevisionConflictError, RevisionTarget, SearchReadSession, Store, StoreLayout,
-    TranscriptIngestInput, TranscriptIngestReport, TranscriptTurnFtsRow, WorkstreamFtsRow,
-    WorkstreamRefFtsRow,
+    RevisionCheck, RevisionConflictError, RevisionTarget, SearchReadSession, StagedTailBag,
+    StagedTailEntry, Store, StoreLayout,
+    TranscriptIngestInput, TranscriptIngestReport, TranscriptTurnFtsRow,
+    WorkstreamActivityEvidence, WorkstreamFtsRow, WorkstreamRefFtsRow, WorkstreamTimelineStats,
+};
+pub use telemetry::{
+    LocalRecallTraceInput, LocalRecallTraceRecord, TelemetryStats, TraceProvenance,
 };

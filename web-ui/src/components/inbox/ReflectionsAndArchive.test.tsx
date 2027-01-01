@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, fireEvent, waitFor } from '@testing-library/react';
 import { InboxEvalsView } from '../InboxEvalsView';
+import { useTranscriptsState } from './useTranscriptsState';
 import { api, ApiError } from '../../lib/api';
 import type { ReflectionProposal } from '../../types';
 import { makeLearning, makeProposal } from '../../test/appMemory/inboxFixtures';
@@ -403,7 +404,7 @@ describe('InboxEvalsView Reflections & Cold Archive', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /turn:ses_bad_num#abc/ }));
     await waitFor(() => {
-      expect(getTranscriptSpy).toHaveBeenCalledWith('ses_bad_num', 0, 60);
+      expect(getTranscriptSpy).toHaveBeenCalledWith('ses_bad_num#abc', 0, 60);
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Reflections/ }));
@@ -449,7 +450,7 @@ describe('InboxEvalsView Reflections & Cold Archive', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /ses_cold_1#2/ }));
     await waitFor(() => {
-      expect(screen.getByText(/\/repo\/cf · dreamed watermark: #-1/)).toBeInTheDocument();
+      expect(screen.getByText(/\/repo\/cf · dreamed watermark: undreamed/)).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
     expect(screen.queryByText('Cold Search Hits (1)')).not.toBeInTheDocument();
@@ -870,54 +871,98 @@ describe('InboxEvalsView Reflections & Cold Archive', () => {
     expect(screen.queryByText('Pending Race Proposal')).not.toBeInTheDocument();
   });
 
-  it('resets promoting busy state when Promote Learning modal is closed mid-flight and reopened (P2-02)', async () => {
+  it('locks per-learning status buttons while status update is in flight and releases cleanly on settlement', async () => {
     const learning = makeLearning({
       id: 'learn_busy_1',
       external_dl_id: 'DL-20260116-099',
       summary: 'Prefer bounded decoders across all codecs',
-      suggested_targets: ['ops.bounded.codecs'],
+      status: 'inbox',
     });
     vi.spyOn(api, 'listLearnings').mockResolvedValue({
       learnings: [learning],
       total: 1,
       status_counts: { inbox: 1 },
     });
-
-    type UpsertRes = Awaited<ReturnType<typeof api.upsertMemory>>;
-    const okUpsert = {} as UpsertRes;
-    let resolveFirst!: (v: UpsertRes) => void;
-    const upsertSpy = vi
-      .spyOn(api, 'upsertMemory')
-      .mockImplementationOnce(
-        () => new Promise<UpsertRes>((res) => { resolveFirst = res; })
-      )
-      .mockResolvedValueOnce(okUpsert);
+    let rejectFirst!: (err: Error) => void;
+    const statusSpy = vi
+      .spyOn(api, 'updateLearningStatus')
+      .mockImplementationOnce(() => new Promise((_, rej) => { rejectFirst = rej; }))
+      .mockResolvedValueOnce({ ok: true });
 
     render(<InboxEvalsView refreshTick={0} onOpenMemory={vi.fn()} />);
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Promote to Memory/ })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Archive DL-20260116-099' })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Promote to Memory/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ }));
-    expect(screen.getByRole('button', { name: /Promoting…/ })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /Curated/ })).not.toBeInTheDocument();
+    const archiveBtn = screen.getByRole('button', { name: 'Archive DL-20260116-099' });
+    fireEvent.click(archiveBtn);
+    expect(archiveBtn).toBeDisabled();
+    fireEvent.click(archiveBtn);
+    expect(statusSpy).toHaveBeenCalledTimes(1);
 
-    // Cancel while request is still in flight, then reopen -> button MUST be re-enabled!
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    fireEvent.click(screen.getByRole('button', { name: /Promote to Memory/ }));
-    const submitBtn = screen.getByRole('button', { name: /Upsert Memory & Mark Promoted/ });
-    expect(submitBtn).not.toBeDisabled();
-
-    // Settling the first stale promise MUST NOT close or disable the reopened modal.
-    resolveFirst(okUpsert);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(screen.getByText('Promote Learning into Memory Graph')).toBeInTheDocument();
-
-    fireEvent.click(submitBtn);
+    await act(async () => {
+      rejectFirst(new Error('transient status error'));
+    });
     await waitFor(() => {
-      expect(upsertSpy).toHaveBeenCalledTimes(2);
-      expect(screen.queryByText('Promote Learning into Memory Graph')).not.toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent(/transient status error/);
+      expect(archiveBtn).not.toBeDisabled();
     });
+
+    fireEvent.click(archiveBtn);
+    await waitFor(() => {
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('paginates archived conversations past 200 sessions using offset chunks', async () => {
+    const makeSession = (idx: number) => ({
+      session_id: `ses_${String(idx).padStart(3, '0')}`,
+      scope_id: 'project:demo-lab',
+      host: 'claude',
+      cwd: '/work/demo',
+      repo_root: '/work/demo',
+      workstream_id: null,
+      turn_count: 2,
+      user_turn_count: 1,
+      signal_count: 1,
+      dreamed_up_to_turn: -1,
+      first_ts: '2026-01-15T10:00:00Z',
+      last_ts: '2026-01-15T10:05:00Z',
+      purged: false,
+    });
+    const allSessions = Array.from({ length: 230 }, (_, i) => makeSession(i));
+    const listSpy = vi.spyOn(api, 'listTranscripts').mockImplementation(async (params) => {
+      const off = params?.offset ?? 0;
+      const lim = Math.min(params?.limit ?? 50, 200);
+      return {
+        sessions: allSessions.slice(off, off + lim),
+        total: allSessions.length,
+      };
+    });
+    vi.spyOn(api, 'getTranscriptSession').mockResolvedValue({
+      session: allSessions[0],
+      turns: [],
+    });
+
+    const { result } = renderHook(() => useTranscriptsState(true, 0, 0));
+    await waitFor(() => {
+      expect(result.current.transcriptSessions).toHaveLength(50);
+      expect(result.current.transcriptTotal).toBe(230);
+    });
+
+    // Advance 50 -> 100 -> 150 -> 200 -> 250 (must issue offset=200 page 2!)
+    for (const expectedCount of [100, 150, 200, 230]) {
+      act(() => {
+        result.current.loadMoreSessions();
+      });
+      await waitFor(() => {
+        expect(result.current.transcriptSessions).toHaveLength(expectedCount);
+      });
+    }
+    expect(result.current.transcriptSessions[229].session_id).toBe('ses_229');
+    expect(listSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ offset: 200, limit: 50 })
+    );
   });
 });

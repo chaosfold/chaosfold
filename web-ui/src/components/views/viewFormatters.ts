@@ -1,5 +1,9 @@
 import { formatShortDate } from '../../lib/api';
+import { copyTextWithFallback } from '../../lib/clipboard';
 import type { TableFilterSpec, ToneRuleSpec, ViewTone } from '../../types';
+import { compareExactDecimals, formatExactDecimal, parseExactDecimal } from '../../lib/decimalMath';
+
+export { copyTextWithFallback };
 
 export const TONE_BADGE_CLASSES: Record<ViewTone, string> = {
   slate: 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)] border-[var(--border-hairline)]',
@@ -17,44 +21,24 @@ export const TONE_TEXT_CLASSES: Record<ViewTone, string> = {
   rose: 'text-rose-600 dark:text-rose-400 font-semibold',
 };
 
-export function copyTextWithFallback(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    return navigator.clipboard.writeText(text).then(
-      () => true,
-      () => false
-    );
-  }
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  document.body.appendChild(textarea);
-  try {
-    textarea.select();
-    const ok = typeof document.execCommand === 'function' && Boolean(document.execCommand('copy'));
-    return Promise.resolve(ok);
-  } catch {
-    return Promise.resolve(false);
-  } finally {
-    document.body.removeChild(textarea);
-  }
-}
-
 export function computeRowKey(row: Record<string, unknown>, rowKeyCols: string[]): string {
   return JSON.stringify(rowKeyCols.map((c) => row[c] ?? null));
 }
 
 export function formatCellValue(val: unknown, format?: string): string {
   if (val === null || val === undefined) return '—';
-  if (typeof val === 'number') {
-    if (format && format.startsWith('number:')) {
-      const prec = Number(format.slice(7));
-      return val.toFixed(prec);
-    }
-    if (format && format.startsWith('percent:')) {
-      const prec = Number(format.slice(8));
-      return `${(val * 100).toFixed(prec)}%`;
+  if (format && (format.startsWith('number:') || format.startsWith('percent:'))) {
+    const dec = parseExactDecimal(val);
+    if (dec) {
+      if (format.startsWith('number:')) {
+        const prec = Number(format.slice(7));
+        const formatted = formatExactDecimal(dec, prec, 0);
+        if (formatted !== null) return formatted;
+      } else {
+        const prec = Number(format.slice(8));
+        const formatted = formatExactDecimal(dec, prec, 2);
+        if (formatted !== null) return `${formatted}%`;
+      }
     }
   }
   if (format === 'date') {
@@ -67,12 +51,20 @@ export function formatCellValue(val: unknown, format?: string): string {
 }
 
 export function resolveCellTone(val: unknown, rule?: ToneRuleSpec): ViewTone | null {
-  if (!rule || typeof val !== 'number') return null;
-  if (rule.lt !== undefined && val < rule.lt) {
-    return rule.tone ?? 'emerald';
+  if (!rule) return null;
+  const dec = parseExactDecimal(val);
+  if (!dec) return null;
+  if (rule.lt !== undefined) {
+    const ltDec = parseExactDecimal(rule.lt);
+    if (ltDec && compareExactDecimals(dec, ltDec) < 0) {
+      return rule.tone ?? 'emerald';
+    }
   }
-  if (rule.gt !== undefined && val > rule.gt) {
-    return rule.tone_hi ?? 'rose';
+  if (rule.gt !== undefined) {
+    const gtDec = parseExactDecimal(rule.gt);
+    if (gtDec && compareExactDecimals(dec, gtDec) > 0) {
+      return rule.tone_hi ?? 'rose';
+    }
   }
   return null;
 }
@@ -91,9 +83,17 @@ export function compareCells(a: unknown, b: unknown, dir: 'asc' | 'desc'): numbe
   if (aNull) return 1;
   if (bNull) return -1;
   const mult = dir === 'asc' ? 1 : -1;
-  if (typeof a === 'number' && typeof b === 'number') {
-    return (a - b) * mult;
+  if (typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b)) {
+    const diff = a - b;
+    return (Number.isFinite(diff) ? diff : a < b ? -1 : a > b ? 1 : 0) * mult;
   }
+  const da = parseExactDecimal(a);
+  const db = parseExactDecimal(b);
+  if (da && db) {
+    return compareExactDecimals(da, db) * mult;
+  }
+  if (da) return -1 * mult;
+  if (db) return 1 * mult;
   return String(a).localeCompare(String(b)) * mult;
 }
 
@@ -106,10 +106,10 @@ export function filterViewTableRows(
   return rows.filter((row) => {
     for (const flt of filters) {
       const fKey = `${blockId}:${flt.column}:${flt.kind}`;
-      const fVal = (filterValues[fKey] ?? '').trim();
-      if (!fVal) continue;
+      const rawVal = filterValues[fKey] ?? '';
       if (flt.kind === 'search') {
-        const needle = fVal.toLowerCase();
+        const needle = rawVal.trim().toLowerCase();
+        if (!needle) continue;
         const cols = [flt.column, ...(flt.also_columns ?? [])];
         const hit = cols.some((c) =>
           String(row[c] ?? '')
@@ -117,8 +117,11 @@ export function filterViewTableRows(
             .includes(needle)
         );
         if (!hit) return false;
-      } else if (String(row[flt.column] ?? '') !== fVal) {
-        return false;
+      } else {
+        if (!rawVal) continue;
+        if (String(row[flt.column] ?? '') !== rawVal) {
+          return false;
+        }
       }
     }
     return true;

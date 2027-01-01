@@ -412,12 +412,12 @@ async fn handlers_all_routes_actions_edges_and_sse() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // memory_locate with X-Session-Id header AND explicit session_id in JSON body
+    // memory_locate with X-Session-Id header (linking to trace_id) AND explicit session_id in JSON body
     let (st, _) = call_json(
         &app,
         Method::POST,
         "/api/v1/memories/locate",
-        Some(json!({ "query": "Root" })),
+        Some(json!({ "query": "Root", "trace_id": trace_id })),
         &[("X-Session-Id", "ses_1")],
     )
     .await;

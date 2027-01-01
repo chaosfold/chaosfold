@@ -658,6 +658,9 @@ fn unit_provenance_merge_and_version_bounds() {
                 "blake3": "c".repeat(64),
                 "local_blob_sha256": "c".repeat(64),
                 "object_key": "artifacts/ws/demo-lab/unit_cov/v2-lose.parquet",
+                "source_url": "fs:///from_lose",
+                "mount_name": "m_lose",
+                "schema": {"cols":["from_lose"]},
                 "location_hlc_sort": "0000170000009000-00000000-rz",
                 "hlc_sort": "0000170000009000-00000000-rz",
                 "op_id": "op_z",
@@ -911,6 +914,7 @@ fn unit_asset_row_tombstone_filter_and_join_edges() {
             }]
         }),
     );
+    cryst.uri = "dataset://crystallized/unit_cov".into();
     cryst.kind = "parquet_dataset".into();
     cryst.local_blob_sha256 = String::new();
     cryst.remote_prefix = String::new();
@@ -978,20 +982,11 @@ fn unit_asset_row_tombstone_filter_and_join_edges() {
     assert_eq!(s_other, AssetContentState::Other);
     assert_eq!(s_other.prune_through("999", "op"), (AssetContentState::Other, false));
     let meta = RowMetaSlice {
-        kind: "raw_blob",
-        mime_type: "",
-        current_version: "",
-        local_blob_sha256: "",
-        byte_size: 0,
-        etag: "",
-        remote_prefix: "",
-        source_url: "",
-        mount_name: "managed_local",
-        schema_json: "{}",
+        uri: "data://ws/demo-lab/other",
         verification_status: "verified",
         provenance_json: "{}",
     };
-    assert!(project_content_state(&s_other, &meta, &meta).unwrap().is_none());
+    assert!(project_content_state(&s_other, &meta).unwrap().is_none());
 
     // Direct AssetContentState::Empty join & prune_through + PublicationFacts::join extra/verification edges
     let mut r1 = std::collections::BTreeSet::new();
@@ -1064,11 +1059,45 @@ fn unit_asset_row_tombstone_filter_and_join_edges() {
         }),
     );
     let ext_m = merge_asset_rows_canonical(&ext_a, &ext_b).unwrap();
+    let ext_m_rev = merge_asset_rows_canonical(&ext_b, &ext_a).unwrap();
+    assert_eq!(ext_m.provenance_json, ext_m_rev.provenance_json);
+    assert_eq!(ext_m.revision, ext_m_rev.revision);
     let ext_mp: Value = serde_json::from_str(&ext_m.provenance_json).unwrap();
+    // Differing causal epochs (T2 > T1) are epoch-isolated: higher epoch T2 wins atomically
+    // with zero cross-epoch leakage so prune_through stays an exact homomorphism.
+    assert_eq!(ext_mp["versions"][0]["hlc_sort"], json!("0001700000020000-00000000-rb"));
     assert_eq!(ext_mp["versions"][0]["extra_empty"], json!("filled_from_b"));
     assert_eq!(ext_mp["versions"][0]["extra_only_b"], json!(42));
-    assert_eq!(ext_mp["versions"][0]["extra_keep"], json!("from_a"));
+    assert!(ext_mp["versions"][0].get("extra_keep").is_none());
     assert_eq!(ext_mp["versions"][0]["assertions"], json!({"min_rows": 1}));
+
+    // Same creation epoch merges opaque extension fields and verification evidence commutatively.
+    let same_b = sample_owned(
+        "ast_extj",
+        "0001700000020000-00000000-rb",
+        "op_eb",
+        json!({
+            "versions": [{
+                "publication_id": "pub_extj",
+                "version": "v1",
+                "kind": "structured_dataset",
+                "blake3": "a".repeat(64),
+                "hlc_sort": "0001700000010000-00000000-ra",
+                "op_id": "op_ea",
+                "extra_only_b": 42,
+                "assertions": {"min_rows": 1},
+                "verification_hlc_sort": "0001700000020000-00000000-rb"
+            }]
+        }),
+    );
+    let same_m = merge_asset_rows_canonical(&ext_a, &same_b).unwrap();
+    let same_m_rev = merge_asset_rows_canonical(&same_b, &ext_a).unwrap();
+    assert_eq!(same_m.provenance_json, same_m_rev.provenance_json);
+    let same_mp: Value = serde_json::from_str(&same_m.provenance_json).unwrap();
+    assert_eq!(same_mp["versions"][0]["extra_empty"], json!(""));
+    assert_eq!(same_mp["versions"][0]["extra_only_b"], json!(42));
+    assert_eq!(same_mp["versions"][0]["extra_keep"], json!("from_a"));
+    assert_eq!(same_mp["versions"][0]["assertions"], json!({"min_rows": 1}));
 }
 
 #[test]
@@ -1160,22 +1189,25 @@ fn ack_watermarks_codec_merge_preserve_and_projection_contract() {
         ack_watermarks: std::collections::BTreeMap::new(),
     };
     let meta = RowMetaSlice {
-        kind: "structured_dataset",
-        mime_type: "",
-        current_version: "",
-        local_blob_sha256: "",
-        byte_size: 0,
-        etag: "",
-        remote_prefix: "",
-        source_url: "",
-        mount_name: "managed_local",
-        schema_json: "{}",
+        uri: "data://ws/demo-lab/empty_only",
         verification_status: "verified",
         provenance_json: r#"{"resolved_conflict_watermarks":{"stale":"1|o"}}"#,
     };
-    let proj = project_content_state(&empty_only, &meta, &meta).unwrap().unwrap();
+    let proj = project_content_state(&empty_only, &meta).unwrap().unwrap();
     let proj_v: Value = serde_json::from_str(&proj.provenance_json).unwrap();
-    assert!(proj_v.get("resolved_conflict_watermarks").is_none());
+    // Stale watermarks are removed while infinity-ack `pub_only` is explicitly encoded as `"*"`
+    // so `decode(project(state)) == state` holds without re-hydrating finite row HLCs.
+    assert_eq!(
+        proj_v.get("resolved_conflict_watermarks"),
+        Some(&json!({"pub_only": "*"}))
+    );
+    let empty_no_acks = AssetContentState::Empty {
+        resolved_acks: std::collections::BTreeSet::new(),
+        ack_watermarks: std::collections::BTreeMap::new(),
+    };
+    let proj_none = project_content_state(&empty_no_acks, &meta).unwrap().unwrap();
+    let proj_none_v: Value = serde_json::from_str(&proj_none.provenance_json).unwrap();
+    assert!(proj_none_v.get("resolved_conflict_watermarks").is_none());
 }
 
 #[test]
@@ -1290,4 +1322,126 @@ fn p1_02_deletion_epoch_prune_is_exact_homomorphism_across_independent_promotion
         set.ack_watermarks().get(&PublicationId::new("pub_c").unwrap()),
         Some(&("0001700000040000-00000000-rq".to_string(), "op_q".to_string()))
     );
+}
+
+#[test]
+fn s3_01_prune_through_preserves_surviving_standalone_ack_homomorphism() {
+    let h_c = "4".repeat(64);
+    let h_r = "5".repeat(64);
+    let t_hlc = "0001700000020000-00000000-rt";
+    let t_op = "op_del";
+
+    // State A: published `pub_c` at T1 <= T2 (will be pruned by T2)
+    let prov_a = json!({
+        "head_publication_id": "pub_c",
+        "versions": [
+            {
+                "publication_id": "pub_c",
+                "version": "v1",
+                "kind": "structured_dataset",
+                "blake3": h_c,
+                "hlc_sort": "0001700000010000-00000000-ra",
+                "op_id": "op_c"
+            }
+        ]
+    });
+    // State B: standalone conflict acknowledgement for `pub_c` at T3 > T2 (survives T2!)
+    let prov_b = json!({
+        "versions": [],
+        "resolved_conflict_ids": ["pub_c"],
+        "resolved_conflict_watermarks": {
+            "pub_c": "0001700000030000-00000000-rb|op_ack"
+        }
+    });
+    // State C: unrelated post-delete publication `pub_r` at T4 > T2
+    let prov_c = json!({
+        "head_publication_id": "pub_r",
+        "versions": [
+            {
+                "publication_id": "pub_r",
+                "version": "v2",
+                "kind": "structured_dataset",
+                "blake3": h_r,
+                "hlc_sort": "0001700000040000-00000000-rc",
+                "op_id": "op_r"
+            }
+        ]
+    });
+
+    let sa = decode_dataset_content_state(&prov_a, "structured_dataset", "managed").unwrap();
+    let sb = decode_dataset_content_state(&prov_b, "structured_dataset", "managed").unwrap();
+    let sc = decode_dataset_content_state(&prov_c, "structured_dataset", "managed").unwrap();
+
+    // 1. Two-state homomorphism: prune(A join B, T2) == prune(A, T2) join prune(B, T2)
+    let (ab_pruned, _) = sa.join(&sb).prune_through(t_hlc, t_op);
+    let (a_pruned, _) = sa.prune_through(t_hlc, t_op);
+    let (b_pruned, _) = sb.prune_through(t_hlc, t_op);
+    let pruned_ab = a_pruned.join(&b_pruned);
+    assert_eq!(ab_pruned, pruned_ab);
+    let AssetContentState::Empty {
+        resolved_acks,
+        ack_watermarks,
+    } = &ab_pruned
+    else {
+        panic!("expected Empty state retaining post-delete standalone ack");
+    };
+    let pub_c = PublicationId::new("pub_c").unwrap();
+    assert!(resolved_acks.contains(&pub_c));
+    assert_eq!(
+        ack_watermarks.get(&pub_c),
+        Some(&("0001700000030000-00000000-rb".to_string(), "op_ack".to_string()))
+    );
+
+    // 2. All 3! = 6 permutations across A, B, C converge identically whether pruned before or after join
+    let states = [&sa, &sb, &sc];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let (expected, _) = sa.join(&sb).join(&sc).prune_through(t_hlc, t_op);
+    for p in perms {
+        let joined = states[p[0]].join(states[p[1]]).join(states[p[2]]);
+        let (j_then_p, _) = joined.prune_through(t_hlc, t_op);
+        let p_then_j = states[p[0]]
+            .prune_through(t_hlc, t_op)
+            .0
+            .join(&states[p[1]].prune_through(t_hlc, t_op).0)
+            .join(&states[p[2]].prune_through(t_hlc, t_op).0);
+        assert_eq!(j_then_p, expected);
+        assert_eq!(p_then_j, expected);
+    }
+
+    // 3. Unwatermarked legacy standalone ack survives pruning identically whether all entries
+    //    are pruned (Empty) or later post-delete entries survive (Published).
+    let legacy_id = PublicationId::new("pub_legacy").unwrap();
+    let legacy_ack = AssetContentState::Empty {
+        resolved_acks: std::collections::BTreeSet::from([legacy_id.clone()]),
+        ack_watermarks: std::collections::BTreeMap::new(),
+    };
+    let (ab_legacy_jtp, _) = sa.join(&legacy_ack).prune_through(t_hlc, t_op);
+    let ab_legacy_ptj = sa
+        .prune_through(t_hlc, t_op)
+        .0
+        .join(&legacy_ack.prune_through(t_hlc, t_op).0);
+    assert_eq!(ab_legacy_jtp, ab_legacy_ptj);
+    match &ab_legacy_jtp {
+        AssetContentState::Empty { resolved_acks, .. } => assert!(resolved_acks.contains(&legacy_id)),
+        other => panic!("expected Empty preserving unwatermarked legacy ack, got {other:?}"),
+    }
+
+    let (abc_legacy_jtp, _) = sa.join(&legacy_ack).join(&sc).prune_through(t_hlc, t_op);
+    let abc_legacy_ptj = sa
+        .prune_through(t_hlc, t_op)
+        .0
+        .join(&legacy_ack.prune_through(t_hlc, t_op).0)
+        .join(&sc.prune_through(t_hlc, t_op).0);
+    assert_eq!(abc_legacy_jtp, abc_legacy_ptj);
+    match &abc_legacy_jtp {
+        AssetContentState::Published(set) => assert!(set.resolved_acks.contains(&legacy_id)),
+        other => panic!("expected Published preserving unwatermarked legacy ack, got {other:?}"),
+    }
 }

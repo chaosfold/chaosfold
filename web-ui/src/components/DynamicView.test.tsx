@@ -10,7 +10,7 @@ import {
   interpolatePrompt,
   resolveCellTone,
 } from './DynamicView';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { makeRichSnapshot, makeViewSummary } from '../test/dataViews/dynamicViewFixtures';
 
 describe('DynamicView & DynamicViewCanvas', () => {
@@ -248,10 +248,10 @@ describe('DynamicView & DynamicViewCanvas', () => {
     });
     expect(screen.queryByRole('button', { name: 'Copy Deep-Dive Prompt' })).not.toBeInTheDocument();
 
-    // Click SVC-B row -> getWorkstreamRef rejects -> falls back cleanly!
+    // Click SVC-B row -> getWorkstreamRef rejects -> surfaces explicit alert instead of empty state!
     fireEvent.click(screen.getByText('AuthEdge Corp'));
     await waitFor(() => {
-      expect(screen.getByText('No linked reference document for this row.')).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent('ref missing');
     });
 
     // Close drawer
@@ -284,7 +284,7 @@ describe('DynamicView & DynamicViewCanvas', () => {
     fireEvent.click(screen.getByRole('button', { name: 'OK' }));
     fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
     await waitFor(() => {
-      expect(archiveSpy).toHaveBeenCalledWith(v2.uri);
+      expect(archiveSpy).toHaveBeenCalledWith(v2.uri, undefined, 'rev_2');
     });
     expect(runSpy).toHaveBeenCalled();
   });
@@ -392,7 +392,7 @@ describe('DynamicView & DynamicViewCanvas', () => {
     // Switch to another row BEFORE clipboard promise resolves
     fireEvent.click(screen.getByText('AuthEdge Corp'));
     await waitFor(() => {
-      expect(screen.getByText('No linked reference document for this row.')).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent('no ref');
     });
     resolveCopy();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -497,5 +497,294 @@ describe('DynamicView & DynamicViewCanvas', () => {
     await waitFor(() => {
       expect(screen.getByText('Row B Loaded Content')).toBeInTheDocument();
     });
+  });
+
+  it('SEAM_01 & S7_10: exposes Archive Broken View strictly on structured 422 with view_revision, hides it on 5xx/auth/network errors, and enforces drawerSpec.query', async () => {
+    const archiveSpy = vi
+      .spyOn(api, 'archiveBrokenView')
+      .mockRejectedValueOnce(new ApiError(409, 'revision_conflict'))
+      .mockResolvedValueOnce({
+        status: 'ok',
+        id: 'rcp_broken',
+        uri: 'view://shared/ops/broken_sql',
+        verification_status: 'archived',
+      });
+    const onArchived = vi.fn();
+    const runSpy = vi
+      .spyOn(api, 'runView')
+      .mockRejectedValueOnce(
+        new ApiError(422, 'HTTP 422', {
+          ok: false,
+          view_uri: 'view://shared/ops/broken_sql',
+          view_revision: 'rev-422-broken',
+          archivable: true,
+          diagnostics: [
+            {
+              severity: 'error',
+              code: 'INACTIVE_INPUT_DATASET',
+              path: '$.inputs.m',
+              message: 'Input dataset is disabled.',
+              fix_hint: 'Re-enable or replace the dataset.',
+            },
+          ],
+        })
+      )
+      // Re-run triggered automatically after 409 conflict refreshes the view revision
+      .mockRejectedValueOnce(
+        new ApiError(422, 'HTTP 422', {
+          ok: false,
+          view_uri: 'view://shared/ops/broken_sql',
+          view_revision: 'rev-422-broken-v2',
+          archivable: true,
+          diagnostics: [
+            {
+              severity: 'error',
+              code: 'INACTIVE_INPUT_DATASET',
+              path: '$.inputs.m',
+              message: 'Input dataset is still disabled.',
+              fix_hint: 'Re-enable or replace the dataset.',
+            },
+          ],
+        })
+      )
+      .mockRejectedValueOnce(new ApiError(500, 'internal server error'))
+      .mockRejectedValueOnce(new ApiError(401, 'unauthorized'))
+      .mockResolvedValueOnce(
+        makeRichSnapshot({
+          uri: 'view://shared/ops/multi_tbl',
+          spec: {
+            schema_v: 1,
+            mount: 'nav',
+            inputs: { a: 'data://shared/ops/a', b: 'data://shared/ops/b' },
+            detail_drawer: {
+              query: 'primary',
+              title_column: 'service',
+            },
+            blocks: [
+              {
+                id: 'tbl_primary',
+                type: 'data_table',
+                query: 'primary',
+                title: 'Primary Table',
+                row_key: ['service'],
+                columns: [{ key: 'service', label: 'Service' }],
+              },
+              {
+                id: 'tbl_secondary',
+                type: 'data_table',
+                query: 'secondary',
+                title: 'Secondary Table',
+                row_key: ['metric'],
+                columns: [{ key: 'metric', label: 'Metric' }],
+              },
+            ],
+          },
+          queries: {
+            primary: {
+              columns: ['service'],
+              rows: [{ service: 'SVC-PRIMARY' }],
+              total_rows: 1,
+              row_count: 1,
+              truncated: false,
+              assertions: [],
+              passed: true,
+              error_failures: 0,
+              warn_failures: 0,
+            },
+            secondary: {
+              columns: ['metric'],
+              rows: [{ metric: 'OTHER-SCHEMA-ROW' }],
+              total_rows: 1,
+              row_count: 1,
+              truncated: false,
+              assertions: [],
+              passed: true,
+              error_failures: 0,
+              warn_failures: 0,
+            },
+          },
+        })
+      );
+
+    const { rerender } = render(
+      <DynamicViewCanvas
+        targetUri="view://shared/ops/broken_sql"
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+        onArchived={onArchived}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('INACTIVE_INPUT_DATASET')).toBeInTheDocument();
+      expect(screen.getByText('Hint: Re-enable or replace the dataset.')).toBeInTheDocument();
+    });
+    // 1st click hits 409 -> surfaces archive error cleanly, re-runs view for rev-422-broken-v2, does not call onArchived
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('revision_conflict');
+      expect(screen.getAllByText('Input dataset is still disabled.').length).toBeGreaterThan(0);
+    });
+    expect(archiveSpy).toHaveBeenCalledWith(
+      'view://shared/ops/broken_sql',
+      undefined,
+      'rev-422-broken'
+    );
+    expect(onArchived).not.toHaveBeenCalled();
+
+    // 2nd click uses refreshed revision rev-422-broken-v2 and succeeds
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
+    await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
+    expect(archiveSpy).toHaveBeenLastCalledWith(
+      'view://shared/ops/broken_sql',
+      undefined,
+      'rev-422-broken-v2'
+    );
+
+    // 500 error MUST NOT render Archive Broken View
+    rerender(
+      <DynamicViewCanvas
+        targetUri="view://shared/ops/err_500"
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('internal server error')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Archive Broken View' })).not.toBeInTheDocument();
+
+    // 401 error MUST NOT render Archive Broken View
+    rerender(
+      <DynamicViewCanvas
+        targetUri="view://shared/ops/err_401"
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('unauthorized')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Archive Broken View' })).not.toBeInTheDocument();
+
+    // S7_10: clicking a row in Secondary Table (query !== drawerSpec.query) MUST NOT open Detail Drawer
+    rerender(
+      <DynamicViewCanvas
+        targetUri="view://shared/ops/multi_tbl"
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('OTHER-SCHEMA-ROW')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('OTHER-SCHEMA-ROW'));
+    expect(screen.queryByLabelText('Row detail drawer')).not.toBeInTheDocument();
+
+    // Clicking a row in Primary Table opens Detail Drawer cleanly
+    fireEvent.click(screen.getByText('SVC-PRIMARY'));
+    await waitFor(() => expect(screen.getByLabelText('Row detail drawer')).toBeInTheDocument());
+    expect(runSpy).toHaveBeenCalledTimes(5);
+  });
+
+  it('SEAM_01 R1: hides Archive Broken View when archivable=false, guards cross-view archive errors, and avoids SSE runView 409 on archived URI', async () => {
+    // 1. archivable: false (transient INPUT_HYDRATION_FAILED) renders diagnostics WITHOUT Archive button
+    vi.spyOn(api, 'runView').mockRejectedValueOnce(
+      new ApiError(422, 'HTTP 422', {
+        ok: false,
+        view_uri: 'view://shared/ops/transient_err',
+        view_revision: 'rev-transient',
+        archivable: false,
+        diagnostics: [
+          {
+            severity: 'error',
+            code: 'INPUT_HYDRATION_FAILED',
+            path: '$.inputs.m',
+            message: 'Temporary storage timeout.',
+          },
+        ],
+      })
+    );
+    const { unmount } = render(
+      <DynamicViewCanvas
+        targetUri="view://shared/ops/transient_err"
+        refreshTick={0}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('INPUT_HYDRATION_FAILED')).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Archive Broken View' })).not.toBeInTheDocument();
+    unmount();
+
+    // 2. Archiving View A in DynamicView removes it synchronously so SSE refreshTick does NOT re-run A
+    const brokenA = makeViewSummary({
+      id: 'rcp_a',
+      uri: 'view://shared/ops/broken_a',
+      title: 'Broken View A',
+    });
+    const healthyB = makeViewSummary({
+      id: 'rcp_b',
+      uri: 'view://shared/ops/healthy_b',
+      title: 'Healthy View B',
+    });
+    let activeList = [brokenA, healthyB];
+    vi.spyOn(api, 'listViews').mockImplementation(async () => ({
+      status: 'ok',
+      total: activeList.length,
+      items: activeList,
+    }));
+    const runHubSpy = vi.spyOn(api, 'runView').mockImplementation(async (target) => {
+      if (target === brokenA.uri) {
+        throw new ApiError(422, 'HTTP 422', {
+          ok: false,
+          view_uri: brokenA.uri,
+          view_revision: 'rev-a1',
+          archivable: true,
+          diagnostics: [
+            {
+              severity: 'error',
+              code: 'INACTIVE_INPUT_DATASET',
+              path: '$.inputs.m',
+              message: 'Dataset disabled.',
+            },
+          ],
+        });
+      }
+      return makeRichSnapshot({ uri: healthyB.uri, title: 'Healthy View B' });
+    });
+    vi.spyOn(api, 'archiveBrokenView').mockImplementation(async () => {
+      activeList = [healthyB];
+      return { status: 'ok', id: 'rcp_a', uri: brokenA.uri, verification_status: 'archived' };
+    });
+
+    const { rerender } = render(
+      <DynamicView initialViewUri={brokenA.uri} refreshTick={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Archive Broken View' })).toBeInTheDocument()
+    );
+    const callsToBrokenBefore = runHubSpy.mock.calls.filter((c) => c[0] === brokenA.uri).length;
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
+    // Simulate SSE view_updated tick arriving immediately during/after archive
+    rerender(<DynamicView initialViewUri={brokenA.uri} refreshTick={1} onOpenMemory={vi.fn()} />);
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Healthy View B' })).toBeInTheDocument()
+    );
+    const callsToBrokenAfter = runHubSpy.mock.calls.filter((c) => c[0] === brokenA.uri).length;
+    expect(callsToBrokenAfter).toBe(callsToBrokenBefore);
+
+    // Regression: re-publishing brokenA under the SAME URI and
+    // selecting it again MUST runView(brokenA.uri) cleanly (never stuck on Evaluating view snapshot...)
+    const republishedA = makeViewSummary({
+      id: 'rcp_a',
+      uri: 'view://shared/ops/broken_a',
+      title: 'Republished View A',
+    });
+    activeList = [republishedA, healthyB];
+    runHubSpy.mockImplementation(async (target) =>
+      target === brokenA.uri
+        ? makeRichSnapshot({ uri: brokenA.uri, title: 'Republished View A' })
+        : makeRichSnapshot({ uri: healthyB.uri, title: 'Healthy View B' })
+    );
+    rerender(<DynamicView initialViewUri={null} refreshTick={2} onOpenMemory={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('Republished View A')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Republished View A'));
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Republished View A' })).toBeInTheDocument()
+    );
   });
 });

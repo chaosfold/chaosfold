@@ -65,7 +65,7 @@ static SECRET_PATTERNS: Lazy<Vec<SecretPattern>> = Lazy::new(|| {
         },
         SecretPattern {
             name: "config_bundle",
-            regex: Regex::new(r"\bcfge?1_[A-Za-z0-9_-]{32,}\b").unwrap(),
+            regex: Regex::new(r"(?-u:\b)cfge?[12]_[A-Za-z0-9_-]{32,}").unwrap(),
         },
     ]
 });
@@ -322,7 +322,7 @@ mod tests {
         assert!(mc_hits.contains(&"github_pat".to_string()));
         assert!(mc_hits.contains(&"cloud_access_key".to_string()));
 
-        // Detects & masks exported config bundle tokens (cfg1_/cfge1_)
+        // Detects & masks exported config bundle tokens (cfg1_/cfge1_/cfge2_)
         let bundle_cmd = "chaosfold config import cfg1_KLUv_SQBYQAA_fake_bundle_payload_token_1234567890";
         assert!(detect_secrets(bundle_cmd).contains(&"config_bundle".to_string()));
         let masked_bundle = apply_secret_guard(bundle_cmd, &RedactMode::Mask).unwrap();
@@ -330,6 +330,30 @@ mod tests {
         let enc_bundle_cmd =
             "chaosfold config import cfge1_KLUv_SQBYQAA_fake_bundle_payload_token_1234567890";
         assert!(detect_secrets(enc_bundle_cmd).contains(&"config_bundle".to_string()));
+        let enc_v2_bundle_cmd =
+            "chaosfold config import cfge2_Q0ZHQjAyAAABAAgAAQAB_fake_argon2_bundle_payload_1234567890";
+        assert!(detect_secrets(enc_v2_bundle_cmd).contains(&"config_bundle".to_string()));
+
+        // Trailing '-' (exact 32-char body and realistic long body) and adjacent CJK characters
+        let trailing_dash_exact = format!("cfge2_{}-", "A".repeat(31));
+        assert!(detect_secrets(&trailing_dash_exact).contains(&"config_bundle".to_string()));
+        assert_eq!(
+            apply_secret_guard(&trailing_dash_exact, &RedactMode::Mask).unwrap(),
+            "[REDACTED:config_bundle]"
+        );
+        let cjk_wrapped = format!("配置cfge2_{}-{}请保存", "A".repeat(40), "B".repeat(40));
+        assert!(detect_secrets(&cjk_wrapped).contains(&"config_bundle".to_string()));
+        assert_eq!(
+            apply_secret_guard(&cjk_wrapped, &RedactMode::Mask).unwrap(),
+            "配置[REDACTED:config_bundle]请保存"
+        );
+        let trailing_dash_quoted = format!("\"cfge2_{}-\"", "A".repeat(60));
+        assert_eq!(
+            apply_secret_guard(&trailing_dash_quoted, &RedactMode::Mask).unwrap(),
+            "\"[REDACTED:config_bundle]\""
+        );
+        let embedded_ident = format!("mycfge2_{}", "A".repeat(40));
+        assert!(detect_secrets(&embedded_ident).is_empty());
     }
 
     #[test]

@@ -135,6 +135,8 @@ export function IsolatedSpacesSection({
 
 export function ControlPlaneSyncSection({
   sync,
+  syncLoadState = 'loaded',
+  syncLoadErr = null,
   syncing,
   disabled = false,
   syncNotice,
@@ -142,12 +144,23 @@ export function ControlPlaneSyncSection({
   onSyncNow,
 }: {
   sync: SyncStatus | null;
+  syncLoadState?: 'loading' | 'loaded' | 'error';
+  syncLoadErr?: string | null;
   syncing: boolean;
   disabled?: boolean;
   syncNotice: string | null;
   syncErr: string | null;
   onSyncNow: () => void;
 }) {
+  const statusSubtitle =
+    syncLoadState === 'loading'
+      ? 'Checking Control Plane sync status…'
+      : syncLoadState === 'error'
+        ? 'Unable to query Control Plane sync status.'
+        : sync?.enabled
+          ? `${sync.backend} (${sync.branch}) · ${sync.interval_secs}s poll · encryption: ${sync.encryption}`
+          : `Local-Only Mode — run \`${CLI_BIN} sync keygen\` then \`${CLI_BIN} sync init --git <private-repo-url>\``;
+
   return (
     <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
@@ -160,11 +173,7 @@ export function ControlPlaneSyncSection({
             )}
             Multi-Machine Control Plane Sync
           </div>
-          <div className="text-[11px] text-[var(--ink-muted)]">
-            {sync?.enabled
-              ? `${sync.backend} (${sync.branch}) · ${sync.interval_secs}s poll · encryption: ${sync.encryption}`
-              : `Local-Only Mode — run \`${CLI_BIN} sync keygen --passphrase "<passphrase>"\` then \`${CLI_BIN} sync init --git <private-repo-url>\``}
-          </div>
+          <div className="text-[11px] text-[var(--ink-muted)]">{statusSubtitle}</div>
         </div>
         {sync?.enabled && (
           <button
@@ -206,9 +215,12 @@ export function ControlPlaneSyncSection({
         </div>
       )}
 
-      {(syncErr || sync?.last_error) && (
-        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
-          {syncErr || sync?.last_error}
+      {(syncErr || syncLoadErr || sync?.last_error) && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {syncErr || syncLoadErr || sync?.last_error}
         </div>
       )}
     </div>
@@ -222,13 +234,15 @@ export function DataPlaneSection({
   dpNotice,
   dpErr,
   onSyncDataPlane,
+  onRetryLoad,
 }: {
-  dataPlane: DataPlaneStatusReport;
+  dataPlane: DataPlaneStatusReport | null;
   dpSyncing: boolean;
   disabled?: boolean;
   dpNotice: string | null;
   dpErr: string | null;
   onSyncDataPlane: () => void;
+  onRetryLoad?: () => void;
 }) {
   return (
     <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2.5 text-xs">
@@ -237,18 +251,20 @@ export function DataPlaneSection({
           <div className="flex items-center gap-1.5 font-semibold">
             <Database
               className={`h-3.5 w-3.5 ${
-                dataPlane.ready ? 'text-emerald-500' : 'text-[var(--ink-muted)]'
+                dataPlane?.ready ? 'text-emerald-500' : 'text-[var(--ink-muted)]'
               }`}
             />
-            Personal Data Plane ({dataPlane.provider})
+            {dataPlane ? `Personal Data Plane (${dataPlane.provider})` : 'Personal Data Plane'}
           </div>
           <div className="text-[11px] text-[var(--ink-muted)]">
-            {dataPlane.ready
-              ? `${dataPlane.bucket || dataPlane.root || dataPlane.mount_name} · E2E key: ${dataPlane.encryption_key_ready ? 'ready' : 'missing'} · chunks local=${dataPlane.local_transcript_chunks} unhydrated=${dataPlane.remote_unhydrated_chunks}`
-              : dataPlane.detail}
+            {dataPlane
+              ? dataPlane.ready
+                ? `${dataPlane.bucket || dataPlane.root || dataPlane.mount_name} · E2E key: ${dataPlane.encryption_key_ready ? 'ready' : 'missing'} · chunks local=${dataPlane.local_transcript_chunks} unhydrated=${dataPlane.remote_unhydrated_chunks}`
+                : dataPlane.detail
+              : 'Status unavailable'}
           </div>
         </div>
-        {dataPlane.ready && (
+        {dataPlane?.ready ? (
           <button
             disabled={dpSyncing || disabled}
             onClick={onSyncDataPlane}
@@ -257,13 +273,23 @@ export function DataPlaneSection({
             <RefreshCw className={`h-3.5 w-3.5 ${dpSyncing ? 'animate-spin' : ''}`} />
             {dpSyncing ? 'Syncing…' : 'Sync Data Plane'}
           </button>
+        ) : (
+          onRetryLoad && (
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-subtle)]"
+            >
+              Retry
+            </button>
+          )
         )}
       </div>
 
-      {dataPlane.transcript_decision_required && (
+      {dataPlane?.transcript_decision_required && (
         <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
-          Layer 0 transcript upload is paused (`transcript_encryption = &quot;unset&quot;`). Set a
-          passphrase key (`{CLI_BIN} sync keygen --passphrase ...`) + `xchacha20poly1305`, or
+          Layer 0 transcript upload is paused (`transcript_encryption = &quot;unset&quot;`). Create a
+          random sync key (`{CLI_BIN} sync keygen`) + `xchacha20poly1305`, or
           explicitly choose `none` for plaintext private-bucket storage.
         </div>
       )}
@@ -274,7 +300,10 @@ export function DataPlaneSection({
         </div>
       )}
       {dpErr && (
-        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
           {dpErr}
         </div>
       )}
@@ -287,13 +316,17 @@ export function HydrationCacheSection({
   pruning,
   disabled = false,
   cacheNotice,
+  cacheErr = null,
   onPruneCache,
+  onRetryLoad,
 }: {
-  cache: CacheStatusReport;
+  cache: CacheStatusReport | null;
   pruning: boolean;
   disabled?: boolean;
   cacheNotice: string | null;
+  cacheErr?: string | null;
   onPruneCache: () => void;
+  onRetryLoad?: () => void;
 }) {
   return (
     <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 space-y-2 text-xs">
@@ -304,22 +337,43 @@ export function HydrationCacheSection({
             L3 Bounded Hydration Cache
           </div>
           <div className="font-mono-code text-[11px] text-[var(--ink-muted)]">
-            {formatBytes(cache.used_bytes)} / {formatBytes(cache.max_cache_bytes)} ·{' '}
-            {cache.entry_count} cached ({cache.pinned_count} pinned)
+            {cache
+              ? `${formatBytes(cache.used_bytes)} / ${formatBytes(cache.max_cache_bytes)} · ${cache.entry_count} cached (${cache.pinned_count} pinned)`
+              : 'Status unavailable'}
           </div>
         </div>
-        <button
-          disabled={pruning || disabled}
-          onClick={onPruneCache}
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          {pruning ? 'Pruning…' : 'Prune Cache'}
-        </button>
+        {cache ? (
+          <button
+            disabled={pruning || disabled}
+            onClick={onPruneCache}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            {pruning ? 'Pruning…' : 'Prune Cache'}
+          </button>
+        ) : (
+          onRetryLoad && (
+            <button
+              type="button"
+              onClick={onRetryLoad}
+              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-medium hover:bg-[var(--bg-subtle)]"
+            >
+              Retry
+            </button>
+          )
+        )}
       </div>
       {cacheNotice && (
         <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200">
           {cacheNotice}
+        </div>
+      )}
+      {cacheErr && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {cacheErr}
         </div>
       )}
     </div>
@@ -328,11 +382,13 @@ export function HydrationCacheSection({
 
 export function DoctorVerifierSection({
   doctor,
+  doctorErr = null,
   running,
   disabled = false,
   onRunDoctor,
 }: {
   doctor: DoctorReport | null;
+  doctorErr?: string | null;
   running: boolean;
   disabled?: boolean;
   onRunDoctor: () => void;
@@ -354,6 +410,15 @@ export function DoctorVerifierSection({
           <ShieldCheck className="h-3.5 w-3.5" /> {running ? 'Verifying…' : 'Run Doctor'}
         </button>
       </div>
+
+      {doctorErr && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {doctorErr}
+        </div>
+      )}
 
       {doctor && (
         <div

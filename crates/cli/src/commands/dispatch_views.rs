@@ -1,7 +1,8 @@
 use super::args::Commands;
 use super::args_data::{SkillAction, ViewAction};
 use super::context::{
-    build_view_classify_body, print_pretty_json, read_data_put_input, resolve_cli_fs_path, CliCtx,
+    build_view_classify_body, print_pretty_json, read_strict_utf8_view_input, resolve_cli_fs_path,
+    CliCtx,
 };
 use crate::agent_cmds;
 use anyhow::Result;
@@ -81,7 +82,7 @@ fn build_view_put_request(
     fields: ViewPutFields,
     stdin: &mut dyn Read,
 ) -> Result<(serde_json::Value, Option<String>, bool)> {
-    let (path_str, content_str, _) = read_data_put_input(false, fields.file, stdin)?;
+    let (path_str, content_str) = read_strict_utf8_view_input(fields.file, stdin)?;
     Ok((
         json!({
             "action": "put",
@@ -108,10 +109,7 @@ fn build_view_check_request(
     stdin: &mut dyn Read,
 ) -> Result<(serde_json::Value, Option<String>, bool)> {
     let (path_str, content_str) = match file {
-        Some(f) => {
-            let (p, c, _) = read_data_put_input(false, Some(f), stdin)?;
-            (p, c)
-        }
+        Some(f) => read_strict_utf8_view_input(Some(f), stdin)?,
         None => (None, None),
     };
     Ok((

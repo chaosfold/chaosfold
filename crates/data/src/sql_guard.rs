@@ -6,7 +6,10 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use datafusion::sql::sqlparser::ast::{visit_relations, Statement};
+use datafusion::sql::sqlparser::ast::{
+    visit_relations, Expr, Ident, ObjectName, Query, SetExpr, Statement, TableFactor, Visit,
+    Visitor,
+};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use serde::{Deserialize, Serialize};
@@ -73,7 +76,158 @@ pub fn readonly_sql_options() -> datafusion::prelude::SQLOptions {
         .with_allow_statements(false)
 }
 
-/// Strictly allow only a single read-only SELECT / WITH / non-ANALYZE EXPLAIN SELECT statement.
+const FORBIDDEN_READER_FNS: &[&str] = &[
+    "read_parquet",
+    "read_csv",
+    "read_json",
+    "parquet_metadata",
+    "parquet_scan",
+    "csv_scan",
+    "json_scan",
+];
+
+const FORBIDDEN_CATALOG_SCHEMAS: &[&str] = &["information_schema", "pg_catalog"];
+
+const FORBIDDEN_FILE_EXTS: &[&str] = &[".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson"];
+
+fn object_name_part_clean(part: &datafusion::sql::sqlparser::ast::ObjectNamePart) -> String {
+    if let Some(ident) = part.as_ident() {
+        return ident.value.clone();
+    }
+    part.to_string()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '[' | ']'))
+        .to_string()
+}
+
+fn validate_sandbox_object_name(name: &ObjectName) -> Result<(), String> {
+    let full = name.to_string();
+    for part in &name.0 {
+        let clean = object_name_part_clean(part);
+        let lower = clean.to_ascii_lowercase();
+        if clean.contains('/') || clean.contains('\\') || lower.contains("://") {
+            return Err(format!(
+                "Direct file path or URL reference '{}' is forbidden in the read-only SQL sandbox.",
+                full
+            ));
+        }
+        if FORBIDDEN_CATALOG_SCHEMAS.contains(&lower.as_str()) {
+            return Err(format!(
+                "System catalog reference '{}' is forbidden in the read-only SQL sandbox.",
+                full
+            ));
+        }
+        if FORBIDDEN_FILE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            return Err(format!(
+                "Direct file path reference '{}' is forbidden in the read-only SQL sandbox.",
+                full
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_strict_set_expr_shape(expr: &SetExpr) -> Result<(), String> {
+    match expr {
+        SetExpr::Select(_) => Ok(()),
+        SetExpr::Query(sub) => validate_strict_set_expr_shape(&sub.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            validate_strict_set_expr_shape(left)?;
+            validate_strict_set_expr_shape(right)
+        }
+        _ => Err("Unsupported SQL set expression in `chaosfold view`; use standard SELECT.".into()),
+    }
+}
+
+struct SqlSandboxVisitor {
+    strict_select_only: bool,
+}
+
+impl Visitor for SqlSandboxVisitor {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<String> {
+        if self.strict_select_only {
+            if let Err(err) = validate_strict_set_expr_shape(&query.body) {
+                return ControlFlow::Break(err);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<String> {
+        match tf {
+            TableFactor::Table { name, args, .. } => {
+                if args.is_some() {
+                    return ControlFlow::Break(format!(
+                        "Table functions ('{}') are forbidden in the read-only SQL sandbox; query declared datasets only.",
+                        name
+                    ));
+                }
+                if let Err(err) = validate_sandbox_object_name(name) {
+                    return ControlFlow::Break(err);
+                }
+                ControlFlow::Continue(())
+            }
+            TableFactor::Derived { .. } | TableFactor::NestedJoin { .. } => {
+                ControlFlow::Continue(())
+            }
+            _ => ControlFlow::Break(
+                "Unsupported SQL FROM clause factor; reference declared dataset aliases or subqueries."
+                    .into(),
+            ),
+        }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<String> {
+        if let Expr::Function(func) = expr {
+            if let Some(last) = func.name.0.last() {
+                let tail = object_name_part_clean(last).to_ascii_lowercase();
+                if FORBIDDEN_READER_FNS.contains(&tail.as_str()) {
+                    return ControlFlow::Break(format!(
+                        "External file reader function ('{}') is forbidden in the read-only SQL sandbox.",
+                        func.name
+                    ));
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn run_sql_sandbox_visitor(stmt: &Statement, strict_select_only: bool) -> Result<(), String> {
+    let mut visitor = SqlSandboxVisitor { strict_select_only };
+    match stmt.visit(&mut visitor) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(err) => Err(err),
+    }
+}
+
+/// Strictly allow only a single `SELECT` / `WITH` query for `chaosfold view`, recursively
+/// enforcing SELECT-only set expressions, no UDTFs, no direct file paths, and no system catalogs.
+pub fn validate_strict_select_sql(sql: &str) -> Result<(), String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err("SQL query is empty.".into());
+    }
+    let stmts = Parser::parse_sql(&GenericDialect {}, trimmed)
+        .map_err(|e| format!("Invalid SQL syntax: {}", e))?;
+    if stmts.len() != 1 {
+        return Err(format!(
+            "Only a single SELECT query is permitted (got {} statements).",
+            stmts.len()
+        ));
+    }
+    if !matches!(&stmts[0], Statement::Query(_)) {
+        return Err(
+            "Only read-only SELECT / WITH queries are permitted in `chaosfold view` (EXPLAIN and DDL/DML are blocked)."
+                .into(),
+        );
+    }
+    run_sql_sandbox_visitor(&stmts[0], true)
+}
+
+/// Strictly allow only a single read-only SELECT / WITH / non-ANALYZE EXPLAIN SELECT statement,
+/// rejecting UDTFs, direct file paths, system catalogs, and external file reader functions.
 pub fn validate_readonly_sql(sql: &str) -> Result<()> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
@@ -90,7 +244,7 @@ pub fn validate_readonly_sql(sql: &str) -> Result<()> {
         ));
     }
     match &stmts[0] {
-        Statement::Query(_) => Ok(()),
+        Statement::Query(_) => {}
         Statement::Explain {
             analyze, statement, ..
         } => {
@@ -99,58 +253,287 @@ pub fn validate_readonly_sql(sql: &str) -> Result<()> {
                     "read-only SQL sandbox denied EXPLAIN ANALYZE (use EXPLAIN without ANALYZE)"
                 ));
             }
-            if matches!(statement.as_ref(), Statement::Query(_)) {
-                Ok(())
-            } else {
-                Err(anyhow!(
+            if !matches!(statement.as_ref(), Statement::Query(_)) {
+                return Err(anyhow!(
                     "read-only SQL sandbox denied EXPLAIN over non-SELECT statement: {}",
                     statement
-                ))
+                ));
             }
         }
-        other => Err(anyhow!(
-            "read-only SQL sandbox denied statement type: {}",
-            other
-        )),
+        other => {
+            return Err(anyhow!(
+                "read-only SQL sandbox denied statement type: {}",
+                other
+            ));
+        }
+    }
+    run_sql_sandbox_visitor(&stmts[0], false).map_err(|e| anyhow!("{}", e))
+}
+
+fn normalize_sql_ident_for_cte(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
     }
 }
 
-/// Collect all lowercase CTE alias names declared inside a SQL statement so external table
-/// extraction can distinguish real referenced tables from local `WITH` CTE aliases.
-fn collect_cte_names_from_query(
-    q: &datafusion::sql::sqlparser::ast::Query,
+fn relation_tail_ident_pair(rel: &ObjectName) -> Option<(String, String)> {
+    let last = rel.0.last()?;
+    if let Some(ident) = last.as_ident() {
+        if ident.value.is_empty() {
+            return None;
+        }
+        return Some((
+            normalize_sql_ident_for_cte(ident),
+            ident.value.to_ascii_lowercase(),
+        ));
+    }
+    let raw = last.to_string();
+    let unquoted = raw
+        .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+        .to_ascii_lowercase();
+    (!unquoted.is_empty()).then(|| (unquoted.clone(), unquoted))
+}
+
+struct ExternalTableScopeVisitor<'a> {
+    active_ctes: &'a HashSet<String>,
+    out: &'a mut HashSet<String>,
+    referenced_ctes: Option<&'a mut HashSet<String>>,
+    reachable_only: bool,
+    nested_query_depth: usize,
+}
+
+impl Visitor for ExternalTableScopeVisitor<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if self.nested_query_depth == 0 {
+            if self.reachable_only {
+                collect_reachable_tables_in_query(
+                    query,
+                    self.active_ctes,
+                    self.out,
+                    self.referenced_ctes.as_deref_mut(),
+                );
+            } else {
+                collect_external_tables_in_query(query, self.active_ctes, self.out);
+            }
+        }
+        self.nested_query_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.nested_query_depth = self.nested_query_depth.saturating_sub(1);
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> ControlFlow<()> {
+        if self.nested_query_depth == 0 {
+            if let TableFactor::Table {
+                name, args: None, ..
+            } = tf
+            {
+                if let Some((cte_lookup, catalog_ident)) = relation_tail_ident_pair(name) {
+                    // SQL CTEs are always unqualified and match DataFusion's identifier case rules:
+                    // quoted identifiers preserve case (`"Service_Metrics"` != `service_metrics`),
+                    // and schema-qualified references (`public.service_metrics`) resolve to physical
+                    // tables even when a same-named CTE is in scope.
+                    let is_unqualified = name.0.len() == 1;
+                    if is_unqualified && self.active_ctes.contains(&cte_lookup) {
+                        if let Some(ref mut refs) = self.referenced_ctes {
+                            refs.insert(cte_lookup);
+                        }
+                    } else {
+                        self.out.insert(catalog_ident);
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn visit_query_body_clauses(q: &Query, visitor: &mut ExternalTableScopeVisitor<'_>) {
+    let _ = q.body.visit(visitor);
+    let _ = q.order_by.visit(visitor);
+    let _ = q.limit_clause.visit(visitor);
+    let _ = q.fetch.visit(visitor);
+    let _ = q.pipe_operators.visit(visitor);
+}
+
+fn collect_external_tables_in_query(
+    q: &Query,
+    outer_ctes: &HashSet<String>,
     out: &mut HashSet<String>,
 ) {
+    let mut active_ctes = outer_ctes.clone();
     if let Some(with) = &q.with {
         for cte in &with.cte_tables {
-            out.insert(cte.alias.name.value.to_ascii_lowercase());
-            collect_cte_names_from_query(&cte.query, out);
+            let cte_name = normalize_sql_ident_for_cte(&cte.alias.name);
+            if with.recursive {
+                active_ctes.insert(cte_name);
+                collect_external_tables_in_query(&cte.query, &active_ctes, out);
+            } else {
+                collect_external_tables_in_query(&cte.query, &active_ctes, out);
+                active_ctes.insert(cte_name);
+            }
         }
     }
-    if let datafusion::sql::sqlparser::ast::SetExpr::Query(inner) = q.body.as_ref() {
-        collect_cte_names_from_query(inner, out);
+    let mut visitor = ExternalTableScopeVisitor {
+        active_ctes: &active_ctes,
+        out,
+        referenced_ctes: None,
+        reachable_only: false,
+        nested_query_depth: 0,
+    };
+    visit_query_body_clauses(q, &mut visitor);
+}
+
+fn expand_reachable_ctes(
+    with: &datafusion::sql::sqlparser::ast::With,
+    local_names: &[String],
+    name_to_idx: &std::collections::HashMap<String, usize>,
+    outer_ctes: &HashSet<String>,
+    body_cte_refs: HashSet<String>,
+    out: &mut HashSet<String>,
+) -> HashSet<String> {
+    let mut visited = vec![false; with.cte_tables.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut outer_hits = HashSet::new();
+    for r in body_cte_refs {
+        if let Some(&idx) = name_to_idx.get(&r) {
+            if !visited[idx] {
+                visited[idx] = true;
+                queue.push(idx);
+            }
+        } else {
+            outer_hits.insert(r);
+        }
+    }
+    while let Some(idx) = queue.pop() {
+        let mut scope = outer_ctes.clone();
+        let bound = if with.recursive { idx + 1 } else { idx };
+        for n in &local_names[..bound] {
+            scope.insert(n.clone());
+        }
+        let mut nested_refs = HashSet::new();
+        collect_reachable_tables_in_query(
+            &with.cte_tables[idx].query,
+            &scope,
+            out,
+            Some(&mut nested_refs),
+        );
+        for r in nested_refs {
+            if let Some(&dep_idx) = name_to_idx.get(&r) {
+                if dep_idx < bound && !visited[dep_idx] {
+                    visited[dep_idx] = true;
+                    queue.push(dep_idx);
+                } else if dep_idx >= bound {
+                    outer_hits.insert(r);
+                }
+            } else {
+                outer_hits.insert(r);
+            }
+        }
+    }
+    outer_hits
+}
+
+fn collect_reachable_tables_in_query(
+    q: &Query,
+    outer_ctes: &HashSet<String>,
+    out: &mut HashSet<String>,
+    outer_referenced_ctes: Option<&mut HashSet<String>>,
+) {
+    let Some(with) = &q.with else {
+        let mut visitor = ExternalTableScopeVisitor {
+            active_ctes: outer_ctes,
+            out,
+            referenced_ctes: outer_referenced_ctes,
+            reachable_only: true,
+            nested_query_depth: 0,
+        };
+        visit_query_body_clauses(q, &mut visitor);
+        return;
+    };
+    let mut local_names = Vec::with_capacity(with.cte_tables.len());
+    let mut all_ctes = outer_ctes.clone();
+    let mut name_to_idx = std::collections::HashMap::new();
+    for (idx, cte) in with.cte_tables.iter().enumerate() {
+        let name = normalize_sql_ident_for_cte(&cte.alias.name);
+        all_ctes.insert(name.clone());
+        name_to_idx.insert(name.clone(), idx);
+        local_names.push(name);
+    }
+    let mut body_cte_refs = HashSet::new();
+    {
+        let mut visitor = ExternalTableScopeVisitor {
+            active_ctes: &all_ctes,
+            out,
+            referenced_ctes: Some(&mut body_cte_refs),
+            reachable_only: true,
+            nested_query_depth: 0,
+        };
+        visit_query_body_clauses(q, &mut visitor);
+    }
+    let outer_hits = expand_reachable_ctes(
+        with,
+        &local_names,
+        &name_to_idx,
+        outer_ctes,
+        body_cte_refs,
+        out,
+    );
+    if let Some(outer_refs) = outer_referenced_ctes {
+        outer_refs.extend(outer_hits);
     }
 }
 
 /// Extract all lowercase external table identifiers referenced by a validated read-only SQL
-/// statement, excluding locally declared `WITH` CTE aliases (`P1-01`).
+/// statement in a single AST parse with lexical CTE scoping (ignoring table names inside string
+/// literals or comments, and preserving base-table references inside `WITH t AS (SELECT * FROM t)`
+/// while excluding shadowed CTE aliases, `P1-01`, `S5_14`).
 pub fn extract_external_sql_tables(sql: &str) -> Result<HashSet<String>> {
     let stmts = Parser::parse_sql(&GenericDialect {}, sql.trim())
         .map_err(|e| anyhow!("invalid SQL syntax: {}", e))?;
-    let mut ctes = HashSet::new();
+    let mut tables = HashSet::new();
+    let empty_ctes = HashSet::new();
     for stmt in &stmts {
         match stmt {
-            Statement::Query(q) => collect_cte_names_from_query(q, &mut ctes),
+            Statement::Query(q) => collect_external_tables_in_query(q, &empty_ctes, &mut tables),
             Statement::Explain { statement, .. } => {
                 if let Statement::Query(q) = statement.as_ref() {
-                    collect_cte_names_from_query(q, &mut ctes);
+                    collect_external_tables_in_query(q, &empty_ctes, &mut tables);
                 }
             }
             _ => {}
         }
     }
-    let mut tables = extract_referenced_sql_tables(sql)?;
-    tables.retain(|t| !ctes.contains(t));
+    Ok(tables)
+}
+
+/// Extract only external table identifiers **actually reachable** from the main query body
+/// (excluding unused/dead CTE definitions so Red-Flip Ban cannot be bypassed with unused CTEs, `S3_05`).
+pub fn extract_reachable_external_sql_tables(sql: &str) -> Result<HashSet<String>> {
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql.trim())
+        .map_err(|e| anyhow!("invalid SQL syntax: {}", e))?;
+    let mut tables = HashSet::new();
+    let empty_ctes = HashSet::new();
+    for stmt in &stmts {
+        match stmt {
+            Statement::Query(q) => {
+                collect_reachable_tables_in_query(q, &empty_ctes, &mut tables, None);
+            }
+            Statement::Explain { statement, .. } => {
+                if let Statement::Query(q) = statement.as_ref() {
+                    collect_reachable_tables_in_query(q, &empty_ctes, &mut tables, None);
+                }
+            }
+            _ => {}
+        }
+    }
     Ok(tables)
 }
 
@@ -230,7 +613,7 @@ pub enum PreservedDecimalType {
     Decimal256 { precision: u8, scale: i8 },
 }
 
-fn format_decimal_raw(raw_str: &str, scale: i8) -> String {
+pub(crate) fn format_decimal_raw_scaled(raw_str: &str, scale: i32) -> String {
     let (neg, unsigned_raw) = match raw_str.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, raw_str),
@@ -245,7 +628,7 @@ fn format_decimal_raw(raw_str: &str, scale: i8) -> String {
         if digits == "0" {
             return "0".to_string();
         }
-        let zeros = (-i32::from(scale)) as usize;
+        let zeros = scale.unsigned_abs() as usize;
         return format!("{sign}{digits}{}", "0".repeat(zeros));
     }
     let s = scale as usize;
@@ -255,6 +638,10 @@ fn format_decimal_raw(raw_str: &str, scale: i8) -> String {
         let split = digits.len() - s;
         format!("{sign}{}.{}", &digits[..split], &digits[split..])
     }
+}
+
+pub(crate) fn format_decimal_raw(raw_str: &str, scale: i8) -> String {
+    format_decimal_raw_scaled(raw_str, i32::from(scale))
 }
 
 fn split_decimal_mantissa_and_exp(s: &str) -> Option<(bool, &str, &str, i32)> {
@@ -272,7 +659,7 @@ fn split_decimal_mantissa_and_exp(s: &str) -> Option<(bool, &str, &str, i32)> {
     let (mantissa, exp) = match unsigned.find(['e', 'E']) {
         Some(idx) => {
             let exp_val = unsigned[idx + 1..].parse::<i32>().ok()?;
-            if exp_val.abs() > 1000 {
+            if !(-1000..=1000).contains(&exp_val) {
                 return None;
             }
             (&unsigned[..idx], exp_val)
@@ -308,10 +695,14 @@ pub fn canonicalize_decimal_str(raw: &str) -> Option<String> {
     if trimmed_digits.is_empty() {
         return Some("0".to_string());
     }
-    let scale = (frac_part.len() as i32) - exp;
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let scale = frac_len.checked_sub(exp)?;
+    if !(-2000..=2000).contains(&scale) {
+        return None;
+    }
     let sign = if neg { "-" } else { "" };
     if scale <= 0 {
-        let zeros = (-scale) as usize;
+        let zeros = scale.unsigned_abs() as usize;
         return Some(format!("{sign}{trimmed_digits}{}", "0".repeat(zeros)));
     }
     let s = scale as usize;
@@ -528,5 +919,60 @@ pub(crate) async fn run_with_timeout<T>(
     match tokio::time::timeout(Duration::from_millis(timeout_ms), timed).await {
         Ok(res) => res,
         Err(_) => Err(anyhow!("{} timed out after {} ms", label, timeout_ms)),
+    }
+}
+
+#[cfg(test)]
+mod decimal_arrow_vector_tests {
+    use super::*;
+    use datafusion::arrow::array::{Decimal128Array, Decimal256Array};
+    use datafusion::arrow::datatypes::i256;
+    use std::sync::Arc;
+
+    #[test]
+    fn shared_exact_decimal_vectors_verify_arrow_decimal128_256_serialization() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/exact_decimal_vectors.json"
+        ))
+        .expect("valid exact decimal fixture");
+
+        for case in fixture["arrow_decimal128_256"]
+            .as_array()
+            .expect("arrow_decimal128_256")
+        {
+            let id = case["id"].as_str().unwrap();
+            let kind = case["kind"].as_str().unwrap();
+            let precision = case["precision"].as_u64().unwrap() as u8;
+            let scale = case["scale"].as_i64().unwrap() as i8;
+            let raw_int = case["raw_int"].as_str().unwrap();
+            let expect = case["expect"].as_str().unwrap();
+
+            let arr: ArrayRef = match kind {
+                "decimal128" => {
+                    let v: i128 = raw_int.parse().expect("valid i128");
+                    Arc::new(
+                        Decimal128Array::from(vec![Some(v)])
+                            .with_precision_and_scale(precision, scale)
+                            .expect("valid decimal128 precision/scale"),
+                    )
+                }
+                "decimal256" => {
+                    let v = i256::from_string(raw_int).expect("valid i256");
+                    Arc::new(
+                        Decimal256Array::from(vec![Some(v)])
+                            .with_precision_and_scale(precision, scale)
+                            .expect("valid decimal256 precision/scale"),
+                    )
+                }
+                other => panic!("unexpected arrow decimal kind {other}"),
+            };
+
+            let got = arrow_cell_to_json(&arr, 0);
+            assert_eq!(
+                got,
+                Value::String(expect.to_string()),
+                "arrow_cell_to_json mismatch for {id}"
+            );
+        }
     }
 }

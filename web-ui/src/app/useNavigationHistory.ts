@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import { setActiveScopeFilter, setActiveSpace } from '../lib/api';
+import { writeStorageItem } from '../lib/safeStorage';
 import { STORAGE_KEYS } from '../branding';
 import {
   buildRouteUrl,
+  CLEARED_TRANSIENT_NAV,
   INITIAL_NAV,
   parseRouteFromSearch,
   readInitialScope,
@@ -21,6 +23,7 @@ interface NavRefs {
 interface NavSetters {
   setRoute: (r: NavEntry) => void;
   setNavDepth: (d: number) => void;
+  bumpVisitGen: () => void;
   setActiveSpaceState: (sp: string) => void;
   setActiveScope: (sc: string) => void;
 }
@@ -29,12 +32,15 @@ function usePopStateSync(
   refs: NavRefs,
   setters: NavSetters,
   onContextRefresh: () => void,
-  onSpacePopped?: (nextSpace: string) => void
+  onSpacePopped?: (nextSpace: string) => void,
+  onScopeChanged?: () => void
 ) {
   const onRefreshRef = useRef(onContextRefresh);
   onRefreshRef.current = onContextRefresh;
   const onSpacePoppedRef = useRef(onSpacePopped);
   onSpacePoppedRef.current = onSpacePopped;
+  const onScopeChangedRef = useRef(onScopeChanged);
+  onScopeChangedRef.current = onScopeChanged;
 
   useEffect(() => {
     const onPopState = (ev: PopStateEvent) => {
@@ -45,18 +51,21 @@ function usePopStateSync(
       refs.depthRef.current = nextDepth;
       setters.setRoute(nextRoute);
       setters.setNavDepth(nextDepth);
+      setters.bumpVisitGen();
 
       const nextSp = readSpaceFromPopState(search, ev.state);
       const nextSc = readInitialScope(search);
       const spaceChanged = nextSp !== refs.spaceRef.current;
-      if (spaceChanged || nextSc !== refs.scopeRef.current) {
+      const scopeChanged = nextSc !== refs.scopeRef.current;
+      if (spaceChanged || scopeChanged) {
         refs.spaceRef.current = nextSp;
         refs.scopeRef.current = nextSc;
         setActiveSpace(nextSp);
         setters.setActiveSpaceState(nextSp);
-        localStorage.setItem(STORAGE_KEYS.space, nextSp);
+        writeStorageItem(STORAGE_KEYS.space, nextSp);
         setters.setActiveScope(nextSc);
         setActiveScopeFilter(nextSc);
+        onScopeChangedRef.current?.();
         onRefreshRef.current();
         if (spaceChanged) {
           onSpacePoppedRef.current?.(nextSp);
@@ -68,7 +77,12 @@ function usePopStateSync(
   }, [refs, setters]);
 }
 
-function useNavMutators(refs: NavRefs, setRoute: (r: NavEntry) => void, setNavDepth: (d: number) => void) {
+function useNavMutators(
+  refs: NavRefs,
+  setRoute: (r: NavEntry) => void,
+  setNavDepth: (d: number) => void,
+  bumpVisitGen: () => void
+) {
   const pushNav = useCallback(
     (patch: Partial<NavEntry>) => {
       const cur = refs.routeRef.current;
@@ -84,8 +98,9 @@ function useNavMutators(refs: NavRefs, setRoute: (r: NavEntry) => void, setNavDe
       );
       setRoute(next);
       setNavDepth(nextDepth);
+      bumpVisitGen();
     },
-    [refs, setRoute, setNavDepth]
+    [refs, setRoute, setNavDepth, bumpVisitGen]
   );
 
   const replaceNav = useCallback(
@@ -107,6 +122,44 @@ function useNavMutators(refs: NavRefs, setRoute: (r: NavEntry) => void, setNavDe
   return { pushNav, replaceNav };
 }
 
+function clearScopeSelections(cur: NavEntry): NavEntry | null {
+  if (
+    cur.inspectorKey === null &&
+    cur.wsSlug === null &&
+    cur.wsStatus === INITIAL_NAV.wsStatus &&
+    cur.wsRefId === null &&
+    cur.wsTodoId === null &&
+    cur.nowTodoId === null &&
+    cur.assetId === null &&
+    cur.viewUri === null &&
+    cur.skillSlug === null &&
+    cur.skillFile === null &&
+    cur.inboxTab === INITIAL_NAV.inboxTab &&
+    cur.inboxFilter === '' &&
+    cur.inboxTargetId === null &&
+    cur.transcriptRef === null &&
+    cur.memoryQuery === '' &&
+    cur.memoryScope === 'all' &&
+    cur.highlight === ''
+  ) {
+    return null;
+  }
+  return {
+    ...cur,
+    ...CLEARED_TRANSIENT_NAV,
+    inspectorKey: null,
+    wsSlug: null,
+    wsStatus: INITIAL_NAV.wsStatus,
+    assetId: null,
+    viewUri: null,
+    skillSlug: null,
+    skillFile: null,
+    inboxTab: INITIAL_NAV.inboxTab,
+    memoryQuery: '',
+    memoryScope: 'all',
+  };
+}
+
 function createSpaceScopeActions(refs: NavRefs, setters: NavSetters) {
   const syncCurrentHistoryUrl = () => {
     window.history.replaceState(
@@ -117,14 +170,23 @@ function createSpaceScopeActions(refs: NavRefs, setters: NavSetters) {
   };
 
   const resetToDefaultSpace = () => {
+    const nextRoute: NavEntry = { ...INITIAL_NAV, tab: refs.routeRef.current.tab };
     refs.spaceRef.current = 'default';
+    refs.scopeRef.current = 'all';
+    refs.routeRef.current = nextRoute;
+    refs.depthRef.current = 0;
     setActiveSpace('default');
     setters.setActiveSpaceState('default');
-    localStorage.setItem(STORAGE_KEYS.space, 'default');
+    writeStorageItem(STORAGE_KEYS.space, 'default');
+    setters.setActiveScope('all');
+    setActiveScopeFilter('all');
+    setters.setRoute(nextRoute);
+    setters.setNavDepth(0);
+    setters.bumpVisitGen();
     window.history.replaceState(
-      { navDepth: refs.depthRef.current, space: 'default' },
+      { navDepth: 0, space: 'default' },
       '',
-      buildRouteUrl(refs.routeRef.current, 'default', refs.scopeRef.current)
+      buildRouteUrl(nextRoute, 'default', 'all')
     );
   };
 
@@ -136,11 +198,12 @@ function createSpaceScopeActions(refs: NavRefs, setters: NavSetters) {
     refs.depthRef.current = 0;
     setActiveSpace(nextSpace);
     setters.setActiveSpaceState(nextSpace);
-    localStorage.setItem(STORAGE_KEYS.space, nextSpace);
+    writeStorageItem(STORAGE_KEYS.space, nextSpace);
     setters.setActiveScope('all');
     setActiveScopeFilter('all');
     setters.setRoute(nextRoute);
     setters.setNavDepth(0);
+    setters.bumpVisitGen();
     window.history.pushState(
       { navDepth: 0, space: nextSpace },
       '',
@@ -152,6 +215,12 @@ function createSpaceScopeActions(refs: NavRefs, setters: NavSetters) {
     refs.scopeRef.current = nextScope;
     setters.setActiveScope(nextScope);
     setActiveScopeFilter(nextScope);
+    const cleared = clearScopeSelections(refs.routeRef.current);
+    if (cleared) {
+      refs.routeRef.current = cleared;
+      setters.setRoute(cleared);
+    }
+    setters.bumpVisitGen();
     window.history.replaceState(
       { navDepth: refs.depthRef.current, space: refs.spaceRef.current },
       '',
@@ -164,12 +233,15 @@ function createSpaceScopeActions(refs: NavRefs, setters: NavSetters) {
 
 export function useNavigationHistory(
   onContextRefresh: () => void,
-  onSpacePopped?: (nextSpace: string) => void
+  onSpacePopped?: (nextSpace: string) => void,
+  onScopeChanged?: () => void
 ) {
   const [route, setRoute] = useState<NavEntry>(() => parseRouteFromSearch(window.location.search));
   const [navDepth, setNavDepth] = useState<number>(() =>
     typeof window.history.state?.navDepth === 'number' ? window.history.state.navDepth : 0
   );
+  const [navVisitGen, setNavVisitGen] = useState(0);
+  const bumpVisitGen = useCallback(() => setNavVisitGen((g) => g + 1), []);
   const [activeSpace, setActiveSpaceState] = useState<string>(() => {
     const initial = readInitialSpace(window.location.search);
     setActiveSpace(initial);
@@ -194,17 +266,19 @@ export function useNavigationHistory(
   const setters = useRef<NavSetters>({
     setRoute,
     setNavDepth,
+    bumpVisitGen,
     setActiveSpaceState,
     setActiveScope,
   }).current;
 
-  usePopStateSync(refs, setters, onContextRefresh, onSpacePopped);
-  const { pushNav, replaceNav } = useNavMutators(refs, setRoute, setNavDepth);
+  usePopStateSync(refs, setters, onContextRefresh, onSpacePopped, onScopeChanged);
+  const { pushNav, replaceNav } = useNavMutators(refs, setRoute, setNavDepth, bumpVisitGen);
   const actions = createSpaceScopeActions(refs, setters);
 
   return {
     route,
     navDepth,
+    navVisitGen,
     activeSpace,
     activeScope,
     spaceRef,

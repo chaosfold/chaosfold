@@ -203,9 +203,10 @@ fn oplog_error_paths_corrupt_hash_zstd_json_and_wal() {
     let snap_m = kernel_store::SnapshotManifest {
         snapshot_id: "snap-floor-test".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: cov.clone(),
+        covered_frontier: cov.clone().into(),
         covered_segment_names: ["rep_snap/000050-0000000000000000.seg.zst".to_string()]
             .into_iter()
             .collect(),
@@ -236,9 +237,10 @@ fn oplog_error_paths_corrupt_hash_zstd_json_and_wal() {
         let uncovered_snap = kernel_store::SnapshotManifest {
             snapshot_id: "snap-uncovered".into(),
             format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+            min_cli_version: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             max_hlc: None,
-            covered_frontier: cov.clone(),
+            covered_frontier: cov.clone().into(),
             covered_segment_names: ["rep_snap/000050-0000000000000000.seg.zst".to_string()]
                 .into_iter()
                 .collect(),

@@ -1,4 +1,4 @@
-use super::ProjectUninstallOutcome;
+use super::UninstallOutcome;
 use anyhow::Result;
 use kernel_core::branding::{APP_NAME, CLI_INSTRUCTIONS, PLUGIN_NAME};
 use serde_json::{Map, Value};
@@ -386,7 +386,7 @@ pub(super) fn remove_marked_block_from_file(
     path: &Path,
     start_marker: &str,
     end_marker: &str,
-    out: &mut ProjectUninstallOutcome,
+    out: &mut UninstallOutcome,
 ) -> Result<()> {
     if !path.is_file() {
         return Ok(());

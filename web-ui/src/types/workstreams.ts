@@ -271,85 +271,22 @@ export interface Todo {
   updated_at: string;
 }
 
-export interface SwimlaneSpan {
-  id: string;
-  stage: string;
-  status: string;
-  started_at: string;
-  ended_at: string;
-  started_ms: number;
-  ended_ms: number;
-  wall_ms: number;
-  active_ms: number;
-  blocked_ms: number;
-  ongoing: boolean;
-  event_count: number;
-}
+export type WorkstreamActiveSource =
+  | 'transcript_turns'
+  | 'unhydrated_chunks'
+  | 'timeline_pulse'
+  | 'none';
 
-export interface SwimlaneActivitySegment {
-  started_at: string;
-  ended_at: string;
-  started_ms: number;
-  ended_ms: number;
-  duration_ms: number;
-  source: string;
-}
-
-export interface SwimlaneLane {
-  id: string;
-  lane_kind: 'workstream' | 'child_workstream' | 'todo' | string;
-  label: string;
-  slug?: string | null;
-  status: string;
-  wall_ms: number;
-  active_ms: number;
-  blocked_ms: number;
-  spans: SwimlaneSpan[];
-  activity_segments: SwimlaneActivitySegment[];
-}
-
-export interface SwimlaneStageTotal {
-  stage: string;
-  status: string;
-  wall_ms: number;
-  active_ms: number;
-  blocked_ms: number;
-  span_count: number;
-  share_of_wall: number;
-}
-
-export interface SwimlaneMarker {
-  id: string;
-  timestamp: string;
-  timestamp_ms: number;
-  kind: string;
-  stage?: string | null;
-  summary: string;
-  lane_id: string;
-}
-
-export interface SwimlaneSummary {
-  total_wall_ms: number;
-  total_active_ms: number;
-  total_blocked_ms: number;
-  efficiency_ratio: number;
-  stage_count: number;
-  session_count: number;
-  transition_count: number;
-  active_source: string;
-  has_explicit_transitions: boolean;
-  truncated_todo_count: number;
-}
-
-export interface WorkstreamSwimlane {
+export interface WorkstreamActivitySummary {
   workstream_id: string;
   workstream_slug: string;
-  window_start: string;
-  window_end: string;
-  window_start_ms: number;
-  window_end_ms: number;
-  summary: SwimlaneSummary;
-  stage_totals: SwimlaneStageTotal[];
-  lanes: SwimlaneLane[];
-  markers: SwimlaneMarker[];
+  active_ms: number;
+  active_source: WorkstreamActiveSource;
+  session_count: number;
+  unhydrated_chunk_count: number;
+  event_count: number;
+  milestone_count: number;
+  decision_count: number;
+  first_event_at: string | null;
+  last_event_at: string | null;
 }

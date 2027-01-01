@@ -158,7 +158,9 @@ export function DynamicViewEmptyState() {
           Generate and publish assertion-guarded views over{' '}
           <code className="font-mono-code">{CLI_BIN} data</code> tables via{' '}
           <code className="font-mono-code">{CLI_BIN} view scaffold @ws/&lt;name&gt; --mount ws</code> and{' '}
-          <code className="font-mono-code">{CLI_BIN} view put --category &quot;Domain/Topic&quot;</code>.
+          <code className="font-mono-code">
+            {CLI_BIN} view put @ws/&lt;name&gt; --mount ws --category &quot;Domain/Topic&quot; --file ./view.json
+          </code>.
         </p>
       </div>
     </div>

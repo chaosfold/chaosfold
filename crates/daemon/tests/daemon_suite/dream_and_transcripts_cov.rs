@@ -499,7 +499,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
     .await;
     assert_eq!(c_ab1, StatusCode::OK);
     assert_eq!(v_ab1["status"], "aborted");
-    // Aborting again (not running) -> 400
+    // Aborting again (not running) -> 409 CONFLICT (S4_04)
     let (c_ab_dup, _) = req_json(
         &app,
         "POST",
@@ -507,7 +507,7 @@ async fn mode0_transcript_reflection_and_mode1_dream_engine_full_lifecycle() {
         Some(json!({"action": "abort", "run_id": run1, "notes": "again"})),
     )
     .await;
-    assert_eq!(c_ab_dup, StatusCode::BAD_REQUEST);
+    assert_eq!(c_ab_dup, StatusCode::CONFLICT);
 
     // Prepare run_superseded, then force=true atomically supersedes & aborts it!
     let (c_p_pre, v_p_pre) = req_json(

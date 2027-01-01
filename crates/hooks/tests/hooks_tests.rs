@@ -83,6 +83,31 @@ fn parses_all_three_host_payloads() {
         ),
         ""
     );
+    // S6_18: Explicit empty workspace_roots / workspacePaths MUST take precedence over payload cwd
+    assert_eq!(
+        resolve_hook_cwd(
+            HostKind::Cursor,
+            &json!({"workspace_roots": [], "cwd": "/Users/u/workspace/real"}),
+            "/Users/u/workspace/real"
+        ),
+        ""
+    );
+    assert_eq!(
+        resolve_hook_cwd(
+            HostKind::Antigravity,
+            &json!({"workspacePaths": [], "cwd": "/Users/u/workspace/real"}),
+            "/Users/u/workspace/real"
+        ),
+        ""
+    );
+    assert_eq!(
+        resolve_hook_cwd(
+            HostKind::Cursor,
+            &json!({"workspace_roots": ["  "], "working_directory": "/Users/u/workspace/real"}),
+            "/Users/u/workspace/real"
+        ),
+        ""
+    );
     assert_eq!(
         resolve_hook_cwd(
             HostKind::Cursor,

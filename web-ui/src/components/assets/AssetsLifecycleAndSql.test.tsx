@@ -635,9 +635,12 @@ describe('AssetsSqlView (SQL Studio, Folder Ops, Candidates & Object Browser)', 
     fireEvent.click(screen.getByRole('button', { name: /SQL & Recipes/ }));
     const runBtn = await screen.findByRole('button', { name: /Run SELECT/i });
 
-    // Start slow query A, then immediately start fast query B
+    // Start slow query A, then edit SQL & immediately run fast query B
+    const textarea = document.querySelector('textarea') as HTMLTextAreaElement;
     fireEvent.click(runBtn);
-    fireEvent.click(runBtn);
+    expect(screen.getByRole('button', { name: /Running…/i })).toBeDisabled();
+    fireEvent.change(textarea, { target: { value: 'SELECT 2 AS fast_b' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run SELECT/i }));
     await waitFor(() => {
       expect(screen.getByText('fresh-fast-row')).toBeInTheDocument();
     });
@@ -653,9 +656,11 @@ describe('AssetsSqlView (SQL Studio, Folder Ops, Candidates & Object Browser)', 
     expect(screen.getByText('fresh-fast-row')).toBeInTheDocument();
     expect(screen.queryByText('stale-slow-row')).not.toBeInTheDocument();
 
-    // Start slow failing query C, then immediately start fast succeeding query D
-    fireEvent.click(runBtn);
-    fireEvent.click(runBtn);
+    // Start slow failing query C, then edit SQL & immediately run fast succeeding query D
+    fireEvent.change(textarea, { target: { value: 'SELECT 3 AS slow_c' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run SELECT/i }));
+    fireEvent.change(textarea, { target: { value: 'SELECT 4 AS fast_d' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run SELECT/i }));
     await waitFor(() => {
       expect(screen.getByText('fresh-after-err')).toBeInTheDocument();
     });
@@ -931,8 +936,15 @@ describe('AssetsSqlView (SQL Studio, Folder Ops, Candidates & Object Browser)', 
       changed: true,
     });
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /Save Recipe/i })).not.toBeDisabled();
+      expect(screen.getByRole('button', { name: /Save Recipe/i })).toBeInTheDocument();
+      expect(screen.getByPlaceholderText(/Save query as Recipe title/i)).toHaveValue('');
     });
+    // Blank title keeps Save Recipe disabled; typing a new title re-enables it
+    expect(screen.getByRole('button', { name: /Save Recipe/i })).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText(/Save query as Recipe title/i), {
+      target: { value: 'Next Recipe' },
+    });
+    expect(screen.getByRole('button', { name: /Save Recipe/i })).not.toBeDisabled();
   });
 
   it('drops stale in-flight Materialize Parquet result when switching recipes (P2-08)', async () => {
@@ -1040,5 +1052,32 @@ describe('AssetsSqlView (SQL Studio, Folder Ops, Candidates & Object Browser)', 
     ).toBeInTheDocument();
     expect(screen.queryByText(/^Materialize failed$/)).not.toBeInTheDocument();
     expect(catalogSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('AssetTreeRail exposes structured_dataset and structured_json kind filter pills and omits legacy crystallized_parquet', async () => {
+    const listSpy = vi.spyOn(api, 'listAssets').mockResolvedValue({ assets: [] });
+
+    render(<AssetsSqlView refreshTick={0} onOpenMemory={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'structured_dataset' })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: 'structured_json' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'parquet_dataset' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'crystallized_parquet' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'structured_dataset' }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'structured_dataset' })
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'structured_json' }));
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'structured_json' })
+      );
+    });
   });
 });

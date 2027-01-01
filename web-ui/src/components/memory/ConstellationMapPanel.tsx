@@ -1,8 +1,13 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
-import { AlertTriangle, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Maximize2, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
+import { CLI_BIN } from '../../branding';
 import { domainColor } from '../../lib/searchSuggestions';
+import { useGuardedCopy } from '../useGuardedCopy';
 import type { GraphOverviewNode, GraphOverviewResponse } from '../../types';
 import type { ConstellationLayout, VisibleEdgeItem } from './studioGraph';
+
+const AGENT_MEMORY_PROMPT =
+  'Distill the key architecture decisions and conventions from this workspace into the Chaosfold Memory Graph';
 
 interface ConstellationToolbarProps {
   overview: GraphOverviewResponse | null;
@@ -290,8 +295,53 @@ function ConstellationSvg({
   );
 }
 
+function ConstellationEmptyOverlay({ scopeGen }: { scopeGen: number }) {
+  const copy = useGuardedCopy(scopeGen);
+  const copied = copy.copiedId === 'constellation-empty';
+
+  return (
+    <div
+      onPointerDown={(e) => e.stopPropagation()}
+      className="pointer-events-auto absolute inset-0 z-10 flex items-start justify-center overflow-y-auto p-4 sm:p-6"
+    >
+      <div className="my-auto w-full max-w-md rounded-2xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)]/92 px-6 py-7 text-center text-xs text-[var(--ink-secondary)] shadow-sm backdrop-blur-xs">
+        <div className="mx-auto inline-flex items-center gap-1.5 rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+          <Sparkles className="h-3 w-3" /> Agent-First Memory Graph
+        </div>
+        <p className="mt-2.5 text-sm font-medium text-[var(--ink-primary)]">
+          Your Memory Graph grows automatically as agents work
+        </p>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+          Connected coding agents distill architecture decisions, preferences, and pitfalls via{' '}
+          <code className="font-mono-code">{CLI_BIN} memory upsert</code> and{' '}
+          <code className="font-mono-code">/chaosfold-dream</code> into linked graph nodes.
+        </p>
+        <div className="mt-4 flex flex-col items-center gap-2">
+          <button
+            type="button"
+            disabled={copy.copying}
+            onClick={() => void copy.runCopy('constellation-empty', AGENT_MEMORY_PROMPT, 'prompt')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[11px] font-medium text-[var(--ink-primary)] hover:border-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? 'Copied prompt' : 'Copy agent prompt to seed memories'}
+          </button>
+          {copy.copyError && (
+            <span role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">
+              {copy.copyError}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface ConstellationMapPanelProps {
+  scopeGen?: number;
   overview: GraphOverviewResponse | null;
+  overviewError?: string | null;
+  onRetryOverview?: () => void;
   domainFilter: string;
   edgeFilter: 'all' | 'load_next' | 'related' | 'supersedes';
   mapSearch: string;
@@ -320,6 +370,9 @@ export function ConstellationMapPanel(props: ConstellationMapPanelProps) {
       ? props.overview.nodes.find((n) => n.key === props.spotlightKey) ?? null
       : null;
 
+  const isEmptyGraph = !props.overviewError && props.overview !== null && props.overview.nodes.length === 0;
+  const hasVisibleNodes = props.visibleNodes.length > 0;
+
   return (
     <div className="relative flex flex-1 flex-col overflow-hidden">
       <ConstellationToolbar
@@ -336,8 +389,11 @@ export function ConstellationMapPanel(props: ConstellationMapPanelProps) {
       />
 
       <div
-        className="canvas-dot-grid relative flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
+        className={`canvas-dot-grid relative flex-1 overflow-hidden ${
+          hasVisibleNodes ? 'cursor-grab active:cursor-grabbing' : ''
+        }`}
         onPointerDown={(e) => {
+          if (!hasVisibleNodes) return;
           if ((e.target as HTMLElement).closest('[data-node]')) return;
           props.onSpotlightChange(null);
           props.mapDragRef.current = {
@@ -355,18 +411,60 @@ export function ConstellationMapPanel(props: ConstellationMapPanelProps) {
         onPointerUp={() => (props.mapDragRef.current = null)}
         onPointerLeave={() => (props.mapDragRef.current = null)}
       >
-        <ConstellationSvg
-          layout={props.layout}
-          visibleEdges={props.visibleEdges}
-          visibleNodes={props.visibleNodes}
-          spotlightKey={props.spotlightKey}
-          spotlightNeighbors={props.spotlightNeighbors}
-          mapSearch={props.mapSearch}
-          mapPan={props.mapPan}
-          mapZoom={props.mapZoom}
-          onSpotlight={props.onSpotlightChange}
-          onOpenMemory={props.onOpenMemory}
-        />
+        {props.overviewError && (!props.overview || props.overview.nodes.length === 0) ? (
+          <div className="flex h-full items-start justify-center overflow-y-auto p-6">
+            <div
+              role="alert"
+              className="my-auto flex flex-col items-center gap-2 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-5 py-4 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <span>{props.overviewError}</span>
+              {props.onRetryOverview && (
+                <button
+                  type="button"
+                  onClick={props.onRetryOverview}
+                  className="rounded-md border border-rose-500/40 bg-[var(--bg-surface)] px-3 py-1 font-medium hover:bg-rose-500/15"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            {props.overviewError && (
+              <div
+                role="alert"
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute top-3 right-3 left-3 z-30 flex items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-[var(--bg-surface)]/95 px-3.5 py-2 text-xs text-rose-700 shadow-sm backdrop-blur-xs dark:text-rose-300"
+              >
+                <span>{props.overviewError}</span>
+                {props.onRetryOverview && (
+                  <button
+                    type="button"
+                    onClick={props.onRetryOverview}
+                    className="shrink-0 rounded-md border border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium hover:bg-rose-500/15"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+            <ConstellationSvg
+              layout={props.layout}
+              visibleEdges={props.visibleEdges}
+              visibleNodes={props.visibleNodes}
+              spotlightKey={props.spotlightKey}
+              spotlightNeighbors={props.spotlightNeighbors}
+              mapSearch={props.mapSearch}
+              mapPan={props.mapPan}
+              mapZoom={props.mapZoom}
+              onSpotlight={props.onSpotlightChange}
+              onOpenMemory={props.onOpenMemory}
+            />
+          </>
+        )}
+
+        {isEmptyGraph && <ConstellationEmptyOverlay scopeGen={props.scopeGen ?? 0} />}
 
         {spotlightNode && (
           <SpotlightHud
@@ -376,10 +474,12 @@ export function ConstellationMapPanel(props: ConstellationMapPanelProps) {
           />
         )}
 
-        <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]/90 px-2.5 py-1 text-[11px] text-[var(--ink-muted)]">
-          Click a node to spotlight its 1-hop neighborhood · Double-click to inspect memory · Drag
-          background to pan
-        </div>
+        {hasVisibleNodes && (
+          <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]/90 px-2.5 py-1 text-[11px] text-[var(--ink-muted)]">
+            Click a node to spotlight its 1-hop neighborhood · Double-click to inspect memory · Drag
+            background to pan
+          </div>
+        )}
       </div>
     </div>
   );

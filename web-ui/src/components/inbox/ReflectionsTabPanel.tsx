@@ -66,8 +66,8 @@ function DreamStatusBanner({
       </div>
       <div className="text-[11px] text-[var(--ink-muted)]">
         Run <code className="font-mono-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5">{DREAM_CMD}</code>{' '}
-        in Antigravity, Codex, Claude Code, or Cursor to consolidate with your host agent (zero
-        extra LLM API key).
+        in Claude Code, Codex, Cursor, Antigravity, or any connected agent to consolidate with your
+        host agent (zero extra LLM API key).
       </div>
       {dreamStatus.recent_runs.length > 0 && (
         <div className="flex flex-wrap gap-1.5 pt-1">
@@ -87,14 +87,14 @@ function DreamStatusBanner({
 
 function ReflectionProposalCard({
   proposal: p,
-  busyProposalId,
+  isBusy,
   onOpenMemory,
   onOpenTurnRef,
   onApply,
   onReject,
 }: {
   proposal: ReflectionProposal;
-  busyProposalId: string | null;
+  isBusy: boolean;
   onOpenMemory: (key: string) => void;
   onOpenTurnRef: (tref: string) => void;
   onApply: (id: string) => void;
@@ -185,15 +185,15 @@ function ReflectionProposalCard({
         {p.status === 'pending' && (
           <div className="flex items-center gap-2">
             <button
-              disabled={busyProposalId === p.id}
+              disabled={isBusy}
               onClick={() => onReject(p.id, false)}
-              className="rounded-lg border border-[var(--border-hairline)] px-3 py-1 text-[11px] text-[var(--ink-secondary)] hover:border-rose-400 hover:text-rose-600"
+              className="rounded-lg border border-[var(--border-hairline)] px-3 py-1 text-[11px] text-[var(--ink-secondary)] hover:border-rose-400 hover:text-rose-600 disabled:opacity-50"
             >
               Reject
             </button>
             {p.source_learning_ids.length > 0 && (
               <button
-                disabled={busyProposalId === p.id}
+                disabled={isBusy}
                 onClick={() => onReject(p.id, true)}
                 className="rounded-lg border border-amber-500/40 px-3 py-1 text-[11px] text-amber-700 hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-300"
               >
@@ -201,12 +201,12 @@ function ReflectionProposalCard({
               </button>
             )}
             <button
-              disabled={busyProposalId === p.id}
+              disabled={isBusy}
               onClick={() => onApply(p.id)}
               className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               <Check className="h-3 w-3" />
-              {busyProposalId === p.id ? 'Applying…' : 'Approve & Apply'}
+              {isBusy ? 'Applying…' : 'Approve & Apply'}
             </button>
           </div>
         )}
@@ -220,7 +220,10 @@ interface ReflectionsTabPanelProps {
   pStatus: ProposalStatusFilter;
   scanning: boolean;
   scanMsg: string | null;
-  busyProposalId: string | null;
+  error?: string | null;
+  onRetry?: () => void;
+  onDismissError?: () => void;
+  busyProposalIds: Set<string>;
   dreamStatus: DreamStatusResponse | null;
   abortingLease: boolean;
   onStatusChange: (st: ProposalStatusFilter) => void;
@@ -271,6 +274,31 @@ export function ReflectionsTabPanel(props: ReflectionsTabPanelProps) {
           </div>
         </div>
 
+        {props.error && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>{props.error}</span>
+            <div className="flex items-center gap-2">
+              {props.onRetry && (
+                <button
+                  type="button"
+                  onClick={props.onRetry}
+                  className="rounded-md border border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium"
+                >
+                  Retry
+                </button>
+              )}
+              {props.onDismissError && (
+                <button type="button" onClick={props.onDismissError} className="underline">
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {props.scanMsg && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-800 dark:text-emerald-200">
             {props.scanMsg}
@@ -285,7 +313,7 @@ export function ReflectionsTabPanel(props: ReflectionsTabPanelProps) {
           />
         )}
 
-        {props.proposals.length === 0 ? (
+        {!props.error && props.proposals.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[var(--border-hairline)] p-12 text-center text-xs text-[var(--ink-muted)]">
             No {props.pStatus === 'all' ? '' : props.pStatus} reflection proposals yet. Click{' '}
             <strong>Run Reflection Scan</strong> to analyze recall traces, inbox learnings, and
@@ -297,7 +325,7 @@ export function ReflectionsTabPanel(props: ReflectionsTabPanelProps) {
               <ReflectionProposalCard
                 key={p.id}
                 proposal={p}
-                busyProposalId={props.busyProposalId}
+                isBusy={props.busyProposalIds.has(p.id)}
                 onOpenMemory={props.onOpenMemory}
                 onOpenTurnRef={props.onOpenTurnRef}
                 onApply={props.onApply}

@@ -7,13 +7,13 @@ import type {
   Todo,
   ViewSummary,
   Workstream,
+  WorkstreamActivitySummary,
   WorkstreamDownstreamDep,
   WorkstreamLinkedAsset,
   WorkstreamParentRef,
   WorkstreamRefMeta,
   WorkstreamStructuredArtifact,
   WorkstreamSubDag,
-  WorkstreamSwimlane,
   WorkstreamUpstreamDep,
 } from '../../types';
 
@@ -72,7 +72,7 @@ export interface WorkstreamDetailBundle {
   linkedAssets: WorkstreamLinkedAsset[];
   activeViews: ViewSummary[];
   timeline: TimelineEvent[];
-  swimlane: WorkstreamSwimlane | null;
+  activitySummary: WorkstreamActivitySummary | null;
 }
 
 export const EMPTY_DETAIL_BUNDLE: WorkstreamDetailBundle = {
@@ -91,7 +91,7 @@ export const EMPTY_DETAIL_BUNDLE: WorkstreamDetailBundle = {
   linkedAssets: [],
   activeViews: [],
   timeline: [],
-  swimlane: null,
+  activitySummary: null,
 };
 
 const GENERIC_TOKENS = new Set([
@@ -188,10 +188,11 @@ export function buildUnifiedTimeline(
 ): UnifiedTimelineEntry[] {
   const items: UnifiedTimelineEntry[] = [];
   for (const ev of events) {
+    if (ev.kind === 'stage_transition') continue;
     items.push({
       id: `tl:${ev.id}`,
       category: 'milestone',
-      badge: ev.kind === 'stage_transition' ? 'stage' : ev.kind || 'milestone',
+      badge: ev.kind || 'milestone',
       timestamp: ev.timestamp,
       title: ev.summary,
       subtitle: '',
@@ -221,15 +222,49 @@ export function buildUnifiedTimeline(
   return items;
 }
 
+export const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function parseValidDateOnly(raw: string): { year: number; month: number; day: number; key: string } | null {
+  const m = DATE_ONLY_PATTERN.exec(raw.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const d = new Date(year, month - 1, day);
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+    return null;
+  }
+  return { year, month, day, key: `${m[1]}-${m[2]}-${m[3]}` };
+}
+
+export function parseTimelineTimestampMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (DATE_ONLY_PATTERN.test(trimmed)) {
+    const dateOnly = parseValidDateOnly(trimmed);
+    return dateOnly ? new Date(dateOnly.year, dateOnly.month - 1, dateOnly.day).getTime() : null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export function filterAndSortTimeline(
   entries: UnifiedTimelineEntry[],
   tlFilter: TimelineFilter,
   tlSort: 'desc' | 'asc'
 ): UnifiedTimelineEntry[] {
   const items = tlFilter === 'all' ? entries : entries.filter((x) => x.category === tlFilter);
-  return [...items].sort((a, b) =>
-    tlSort === 'desc' ? b.timestamp.localeCompare(a.timestamp) : a.timestamp.localeCompare(b.timestamp)
-  );
+  return [...items].sort((a, b) => {
+    const aMs = parseTimelineTimestampMs(a.timestamp);
+    const bMs = parseTimelineTimestampMs(b.timestamp);
+    if (aMs !== null && bMs !== null) {
+      if (aMs !== bMs) return tlSort === 'desc' ? bMs - aMs : aMs - bMs;
+      return a.id.localeCompare(b.id);
+    }
+    if (aMs !== null) return -1;
+    if (bMs !== null) return 1;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 export function filterWorkstreamTodos(

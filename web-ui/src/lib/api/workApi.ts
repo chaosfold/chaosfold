@@ -11,6 +11,7 @@ import type {
   TodoAttachment,
   ViewSummary,
   Workstream,
+  WorkstreamActivitySummary,
   WorkstreamDownstreamDep,
   WorkstreamLinkedAsset,
   WorkstreamParentRef,
@@ -19,7 +20,6 @@ import type {
   WorkstreamStructuredArtifact,
   WorkstreamSubDag,
   WorkstreamSummary,
-  WorkstreamSwimlane,
   WorkstreamUpstreamDep,
 } from '../../types';
 import { getActiveScopeFilter, getActiveSpace, req } from './client';
@@ -54,12 +54,8 @@ export const workApi = {
         timestamp: string;
       }[];
       timeline?: TimelineEvent[];
-      swimlane?: WorkstreamSwimlane | null;
+      activity_summary?: WorkstreamActivitySummary | null;
     }>(`/api/v1/workstreams/${encodeURIComponent(idOrSlug)}`),
-  getWorkstreamSwimlane: (idOrSlug: string) =>
-    req<{ workstream: Workstream; swimlane: WorkstreamSwimlane }>(
-      `/api/v1/workstreams/${encodeURIComponent(idOrSlug)}/swimlane`
-    ),
   previewDataArtifact: (target: string, version?: string, limit = 10) =>
     req<ArtifactHeadPreview>('/api/v1/data/manage', {
       method: 'POST',
@@ -123,8 +119,8 @@ export const workApi = {
     summary: string;
     details?: string;
     workstream_id?: string;
+    no_workstream?: boolean;
     commit_sha?: string;
-    stage?: string;
   }) =>
     req<{ id: string; ok: boolean }>('/api/v1/timeline', {
       method: 'POST',
@@ -188,6 +184,8 @@ export const workApi = {
       latest_runs?: EvalLatestRun[];
     }>(`/api/v1/evals?${qs.toString()}`);
   },
+  getEvalCase: (caseId: string) =>
+    req<{ eval_case: EvalCaseRecord }>(`/api/v1/evals/${encodeURIComponent(caseId)}`),
   recordEval: (body: {
     case_id: string;
     question: string;
@@ -196,6 +194,7 @@ export const workApi = {
     forbidden_facts: string[];
     source_memory_ids: string[];
     tags: string[];
+    expected_revision?: string;
   }) =>
     req<{ ok: boolean; eval_case: EvalCaseRecord }>('/api/v1/evals/manage', {
       method: 'POST',

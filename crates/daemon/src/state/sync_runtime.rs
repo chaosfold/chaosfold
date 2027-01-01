@@ -1,6 +1,11 @@
+use super::upgrade_status::GlobalStatusBus;
 use anyhow::Result;
+use kernel_core::upgrade::find_upgrade_required_error;
 use kernel_store::Store;
-use kernel_sync::{load_cursor_state, CompactReport, SyncEngine, SyncReport, SyncStatus};
+use kernel_sync::{
+    active_upgrade_pause_for_store, load_cursor_state, CompactReport, SyncEngine, SyncReport,
+    SyncStatus,
+};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
@@ -11,28 +16,56 @@ type SyncBlockingWork = Box<dyn FnOnce() -> Result<SyncStatusUpdate> + Send>;
 
 pub struct SyncRuntime {
     pub(super) gate: Arc<AsyncMutex<()>>,
+    space_id: String,
     status: Arc<RwLock<SyncStatus>>,
+    status_bus: GlobalStatusBus,
 }
 
 impl SyncRuntime {
     pub fn new(store: &Store) -> Self {
-        let cfg = store.live_config().sync;
+        Self::new_with_bus(store, GlobalStatusBus::new())
+    }
+
+    pub fn new_with_bus(store: &Store, status_bus: GlobalStatusBus) -> Self {
+        let (full_cfg, creds) = store.live_config_and_credentials();
         Self {
             gate: Arc::new(AsyncMutex::new(())),
-            status: Arc::new(RwLock::new(SyncStatus::from_config(store.home(), &cfg))),
+            space_id: store.space_id().to_string(),
+            status: Arc::new(RwLock::new(SyncStatus::from_full_config_with_creds(
+                store.home(),
+                &full_cfg,
+                &creds,
+            ))),
+            status_bus,
         }
     }
 
     pub fn snapshot(&self, store: &Store) -> SyncStatus {
-        let cfg = store.live_config().sync;
-        let (remote_url, branch) = cfg.display_target();
+        let full_cfg = store.live_config();
+        let (remote_url, branch) = full_cfg.sync_display_target();
+        let cfg = full_cfg.sync;
         let mut st = self.status.read().expect("sync status lock poisoned").clone();
+        st.key_fingerprint =
+            kernel_sync::crypto::resolved_key_fingerprint_status(store.home(), &cfg);
+        st.env_key_fingerprint = kernel_sync::crypto::env_key_fingerprint_status();
         st.enabled = cfg.enabled;
         st.backend = cfg.backend;
         st.remote_url = remote_url;
         st.branch = branch;
         st.interval_secs = cfg.interval_secs;
         st.encryption = cfg.encryption.as_str().to_string();
+        match active_upgrade_pause_for_store(store) {
+            Some(pause) => {
+                st.upgrade_required = Some(pause.info);
+                st.sync_paused_for_upgrade = true;
+                st.reprobe_pending = pause.reprobe_pending;
+            }
+            None => {
+                st.upgrade_required = None;
+                st.sync_paused_for_upgrade = false;
+                st.reprobe_pending = false;
+            }
+        }
         if st.last_sync_at.is_none() || st.last_snapshot_id.is_none() {
             let cursor = load_cursor_state(store.home());
             if st.last_sync_at.is_none() {
@@ -62,6 +95,8 @@ impl SyncRuntime {
     ) -> Result<()> {
         let guard = Arc::clone(&self.gate).lock_owned().await;
         let status = Arc::clone(&self.status);
+        let status_bus = self.status_bus.clone();
+        let space_id = self.space_id.clone();
         let handle = tokio::spawn(async move {
             let _guard = guard;
             {
@@ -73,19 +108,43 @@ impl SyncRuntime {
                 Ok(res) => res,
                 Err(err) => Err(anyhow::anyhow!("{} worker task failed: {}", label, err)),
             };
-            let mut st = status.write().expect("sync status lock poisoned");
-            st.in_progress = false;
-            match outcome {
-                Ok(apply_status) => {
-                    apply_status(&mut st);
-                    st.last_error = None;
-                    Ok(())
+            let mut notify_global = false;
+            let result = {
+                let mut st = status.write().expect("sync status lock poisoned");
+                st.in_progress = false;
+                match outcome {
+                    Ok(apply_status) => {
+                        let was_paused = st.sync_paused_for_upgrade || st.upgrade_required.is_some();
+                        apply_status(&mut st);
+                        st.last_error = None;
+                        st.upgrade_required = None;
+                        st.sync_paused_for_upgrade = false;
+                        st.reprobe_pending = false;
+                        if was_paused {
+                            notify_global = true;
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        st.last_error = Some(err.to_string());
+                        if let Some(upg) = find_upgrade_required_error(err.as_ref()) {
+                            let changed = st.upgrade_required.as_ref() != Some(&upg.info)
+                                || !st.sync_paused_for_upgrade;
+                            st.upgrade_required = Some(upg.info.clone());
+                            st.sync_paused_for_upgrade = true;
+                            st.reprobe_pending = false;
+                            if changed {
+                                notify_global = true;
+                            }
+                        }
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    st.last_error = Some(err.to_string());
-                    Err(err)
-                }
+            };
+            if notify_global {
+                status_bus.notify(&space_id);
             }
+            result
         });
         handle
             .await
@@ -108,13 +167,28 @@ impl SyncRuntime {
         force: bool,
         shutdown: Option<watch::Receiver<bool>>,
     ) -> Result<SyncReport> {
-        let cfg = store.live_config().sync;
+        self.run_sync_with_options(store, force, None, None, shutdown)
+            .await
+    }
+
+    pub async fn run_sync_with_options(
+        &self,
+        store: Arc<Store>,
+        force: bool,
+        expected_key_fingerprint: Option<String>,
+        expected_sync_target: Option<String>,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<SyncReport> {
         let out = Arc::new(Mutex::new(None::<SyncReport>));
         let out_cl = Arc::clone(&out);
         self.run_blocking_slot(
             "sync",
             Box::new(move || {
-                let mut engine = SyncEngine::new(store, cfg);
+                // Capture `(full_cfg, creds, cipher)` atomically under `config.lock` AFTER
+                // acquiring `self.gate` so queued sync work never mixes config/key generations.
+                let mut engine = SyncEngine::from_live_snapshot(store)?
+                    .with_expected_key_fingerprint(expected_key_fingerprint)
+                    .with_expected_sync_target(expected_sync_target);
                 if let Some(rx) = shutdown {
                     engine = engine.with_shutdown(rx);
                 }
@@ -164,13 +238,25 @@ impl SyncRuntime {
         prune_now: bool,
         shutdown: Option<watch::Receiver<bool>>,
     ) -> Result<CompactReport> {
-        let cfg = store.live_config().sync;
+        self.run_compact_with_options(store, local_only, prune_now, None, shutdown)
+            .await
+    }
+
+    pub async fn run_compact_with_options(
+        &self,
+        store: Arc<Store>,
+        local_only: bool,
+        prune_now: bool,
+        expected_key_fingerprint: Option<String>,
+        shutdown: Option<watch::Receiver<bool>>,
+    ) -> Result<CompactReport> {
         let out = Arc::new(Mutex::new(None::<CompactReport>));
         let out_cl = Arc::clone(&out);
         self.run_blocking_slot(
             "compaction",
             Box::new(move || {
-                let mut engine = SyncEngine::new(store, cfg);
+                let mut engine = SyncEngine::from_live_snapshot(store)?
+                    .with_expected_key_fingerprint(expected_key_fingerprint);
                 if let Some(rx) = shutdown {
                     engine = engine.with_shutdown(rx);
                 }

@@ -18,9 +18,10 @@ fn select_segments_for_remote_gc_covers_cipher_seq_frontier_and_grace_window() {
     let snap = SnapshotManifest {
         snapshot_id: "snap-gc-test".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: frontier,
+        covered_frontier: frontier.into(),
         covered_segment_names: covered_names,
         chunks: Vec::new(),
         table_counts: BTreeMap::new(),
@@ -117,9 +118,10 @@ fn p1_05_and_p3_01_prepare_compaction_chunks_fails_closed_on_corrupt_local_and_v
     let mut snap = SnapshotManifest {
         snapshot_id: "snap-corrupt-local".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: kernel_store::ClaimedFrontier::new(),
         covered_segment_names: std::collections::BTreeSet::new(),
         chunks: vec![kernel_store::SnapshotChunkMeta {
             kind: "refs".into(),
@@ -185,9 +187,10 @@ fn p1_05_and_p3_01_prepare_compaction_chunks_fails_closed_on_corrupt_local_and_v
     let prev_snap = SnapshotManifest {
         snapshot_id: "snap-prev".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: kernel_store::ClaimedFrontier::new(),
         covered_segment_names: std::collections::BTreeSet::new(),
         chunks: vec![
             kernel_store::SnapshotChunkMeta {
@@ -237,6 +240,7 @@ fn p1_05_and_p3_01_prepare_compaction_chunks_fails_closed_on_corrupt_local_and_v
     let remote = PartialChunkRemote { manifest_bytes: m_wire, chunks: chunks_map };
     let cur_manifest = SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().to_string(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: Some("snap-prev".into()),

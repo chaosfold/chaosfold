@@ -98,7 +98,7 @@ async fn handlers_internal_error_500_paths() {
             &app,
             Method::POST,
             "/api/v1/memories/feedback",
-            Some(json!({ "trace_id": "t1", "outcome": "helpful" })),
+            Some(json!({ "trace_id": "t1", "outcome": "helpful", "keys": ["k.err"] })),
             &[],
         )
         .await;

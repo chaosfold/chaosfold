@@ -339,7 +339,7 @@ fn p0_01_backup_fork_same_key_state_machine_fuzz_12_seeds() -> Result<()> {
     Ok(())
 }
 
-/// Round-4 `P0-01`: Exact 3-device cross-snapshot multi-segment delayed backup fork + GC + cold recovery.
+/// Exact 3-device cross-snapshot multi-segment delayed backup fork + GC + cold recovery.
 /// Device A commits `K=X` (`R/2:a`) and compacts S1 (`prune_now=true`). Cloned Device B (same `R`)
 /// writes another key (`R/2:b`) and `K=Y` with `HLC(Y) > HLC(X)` (`R/3:b`), and BOTH delayed segments
 /// arrive on remote AFTER S1. Fresh Device C bootstraps from S1 + absorbs BOTH `R/2:b` and `R/3:b` +
@@ -393,7 +393,7 @@ fn p0_01_cross_snapshot_multi_segment_delayed_backup_fork_preserves_both_bodies_
     let _z_hlc = upsert_memory_hlc(&store_b, "mem_k", "demo.k", "Fork B Late", "Body Z (Fork B Late)", Some(base_vv))?;
     let seg_4b = store_b.seal_wal()?.expect("seal R/4:b");
 
-    // T4: Delayed uploads `R/2:b` and `R/3:b` land on S3 AFTER S1 (exact Codex P0-01 scenario!).
+    // T4: Delayed uploads `R/2:b` and `R/3:b` land on S3 AFTER S1.
     let cipher = test_sync_cipher();
     let inject_seg = |seg_path: &Path| -> Result<()> {
         let fname = seg_path.file_name().unwrap().to_str().unwrap();
@@ -451,7 +451,7 @@ fn p0_01_cross_snapshot_multi_segment_delayed_backup_fork_preserves_both_bodies_
     Ok(())
 }
 
-/// Round-4 `P2-03`: Compaction `NonFastForward` retry MUST propagate `PullStats` into `SyncReport`
+/// Compaction `NonFastForward` retry MUST propagate `PullStats` into `SyncReport`
 /// instead of discarding `pull_or_bootstrap`'s return value (`let _ = ...`).
 #[test]
 fn p2_03_compaction_non_fast_forward_retry_preserves_pull_stats() -> Result<()> {

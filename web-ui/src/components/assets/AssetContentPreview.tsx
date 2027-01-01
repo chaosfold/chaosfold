@@ -1,8 +1,10 @@
+import { useEffect, useState } from 'react';
 import { ArrowUpRight, FileCode, FolderOpen, Sparkles } from 'lucide-react';
 import { MIME_TYPES } from '../../branding';
 import { formatBytes } from '../../lib/api';
 import type { AssetObjectEntry, AssetRecord } from '../../types';
 import { DataTableExplorer } from '../DataTableExplorer';
+import { resolveRelativeDocPath } from '../markdown/markdownPreprocess';
 import { MarkdownView } from '../MarkdownView';
 import {
   isBrowsableCollection,
@@ -15,12 +17,24 @@ import {
 
 export function AssetLinkedMemoriesCard({
   linkedMemories,
+  accessError,
   onOpenMemory,
 }: {
   linkedMemories: LinkedMemorySummary[];
+  accessError?: string | null;
   onOpenMemory: (key: string) => void;
 }) {
-  if (linkedMemories.length === 0) return null;
+  if (linkedMemories.length === 0 && !accessError) return null;
+  if (accessError && linkedMemories.length === 0) {
+    return (
+      <div
+        role="alert"
+        className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+      >
+        Linked memories / asset health unavailable: {accessError}
+      </div>
+    );
+  }
   return (
     <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4">
       <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-200">
@@ -80,7 +94,10 @@ export function AssetObjectBrowser({
       {objectsOpen && (
         <div className="mt-3 space-y-1 text-xs">
           {objectsError ? (
-            <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300">
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300"
+            >
               {objectsError}
             </div>
           ) : objectsList.length === 0 ? (
@@ -113,10 +130,17 @@ export function AssetObjectBrowser({
 function PreviewBody({
   asset,
   contentPreview,
+  onPreviewSubpath,
 }: {
   asset: AssetRecord;
   contentPreview: ContentPreviewState;
+  onPreviewSubpath?: (subpath: string) => void;
 }) {
+  const [linkError, setLinkError] = useState<string | null>(null);
+  useEffect(() => {
+    setLinkError(null);
+  }, [asset.id, contentPreview.subpath]);
+
   const tablePreview = contentPreview.contentType.includes(MIME_TYPES.tablePreview)
     ? parseTablePreview(contentPreview.text)
     : null;
@@ -147,7 +171,41 @@ function PreviewBody({
     contentPreview.contentType.includes('markdown') ||
     (contentPreview.subpath || asset.remote_prefix).endsWith('.md')
   ) {
-    return <MarkdownView content={contentPreview.text} />;
+    return (
+      <>
+        {linkError && (
+          <div
+            role="alert"
+            className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <span>{linkError}</span>
+            <button
+              type="button"
+              onClick={() => setLinkError(null)}
+              className="text-[11px] underline hover:no-underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        <MarkdownView
+          content={contentPreview.text}
+          onNavigateRelative={
+            onPreviewSubpath && isBrowsableCollection(asset)
+              ? (href) => {
+                  const target = resolveRelativeDocPath(contentPreview.subpath || '', href);
+                  if (target) {
+                    setLinkError(null);
+                    onPreviewSubpath(target);
+                  } else {
+                    setLinkError(`Referenced document "${href}" cannot be resolved within this collection.`);
+                  }
+                }
+              : undefined
+          }
+        />
+      </>
+    );
   }
   return (
     <pre className="font-mono-code max-h-[520px] overflow-auto rounded-xl bg-[#14171f] p-4 text-xs text-slate-200">
@@ -160,10 +218,12 @@ export function AssetContentPreview({
   asset,
   contentPreview,
   contentError,
+  onPreviewSubpath,
 }: {
   asset: AssetRecord;
   contentPreview: ContentPreviewState | null;
   contentError: string | null;
+  onPreviewSubpath?: (subpath: string) => void;
 }) {
   return (
     <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
@@ -180,10 +240,25 @@ export function AssetContentPreview({
           {contentPreview?.contentType || asset.mime_type}
         </span>
       </div>
+      {contentError && contentPreview && (
+        <div
+          role="alert"
+          className="mb-3 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          Refresh failed (showing previous preview): {contentError}
+        </div>
+      )}
       {contentPreview ? (
-        <PreviewBody asset={asset} contentPreview={contentPreview} />
+        <PreviewBody
+          asset={asset}
+          contentPreview={contentPreview}
+          onPreviewSubpath={onPreviewSubpath}
+        />
       ) : contentError ? (
-        <div className="rounded-xl bg-[var(--bg-canvas)] p-4 text-xs text-[var(--ink-muted)]">
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300"
+        >
           {contentError}
         </div>
       ) : isDirectoryOrPrefixCollection(asset) ? (

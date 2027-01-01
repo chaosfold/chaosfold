@@ -1,14 +1,11 @@
-use super::cap_chars;
+use crate::telemetry::step_merge::{
+    merge_non_empty_min, merge_opt_non_empty_min, merge_recall_steps_bounded, recall_outcome_wins,
+    MAX_RECALL_TRACE_STEP_BYTES,
+};
+pub use crate::telemetry::step_merge::MAX_RECALL_TRACE_STEPS;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-
-/// Hard upper bound on steps retained in a single `recall_traces.steps_json` row (`P2-10`),
-/// preserving join-semilattice associativity via deterministic `top_K` truncation while
-/// guaranteeing a single row can never exceed the 4 MiB snapshot chunk budget.
-pub const MAX_RECALL_TRACE_STEPS: usize = 64;
-const MAX_RECALL_TRACE_STEP_BYTES: usize = 8 * 1024;
+use serde_json::Value;
 
 pub(crate) struct EvalCaseUpsertRow<'a> {
     pub id: &'a str,
@@ -198,78 +195,8 @@ pub(crate) struct RecallTraceUpsertRow<'a> {
     pub updated_at: &'a str,
 }
 
-fn canonicalize_json_value(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
-            for (k, val) in map {
-                sorted.insert(k.clone(), canonicalize_json_value(val));
-            }
-            let mut out = serde_json::Map::new();
-            for (k, val) in sorted {
-                out.insert(k, val);
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
-        other => other.clone(),
-    }
-}
-
-fn normalize_recall_step(step: Value) -> (String, String, Value) {
-    let canon = canonicalize_json_value(&step);
-    let raw = serde_json::to_string(&canon).unwrap_or_default();
-    let bounded = if raw.len() <= MAX_RECALL_TRACE_STEP_BYTES {
-        canon
-    } else {
-        let kind = canon.get("kind").and_then(Value::as_str).unwrap_or("step");
-        let ts = canon.get("ts").and_then(Value::as_str).unwrap_or("");
-        let preview = cap_chars(&raw, 512).to_string();
-        let hash = blake3::hash(raw.as_bytes()).to_hex()[..16].to_string();
-        json!({
-            "_truncated": true,
-            "blake3_16": hash,
-            "kind": kind,
-            "preview": preview,
-            "ts": ts,
-        })
-    };
-    let ts_key = bounded
-        .get("ts")
-        .or_else(|| bounded.get("timestamp"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let canon_key = serde_json::to_string(&bounded).unwrap_or_default();
-    (ts_key, canon_key, bounded)
-}
-
 fn merge_recall_steps(cur: Vec<Value>, inc: Vec<Value>) -> Vec<Value> {
-    let mut ordered: BTreeMap<(String, String), Value> = BTreeMap::new();
-    for step in cur.into_iter().chain(inc) {
-        let (ts_key, canon_key, val) = normalize_recall_step(step);
-        ordered.insert((ts_key, canon_key), val);
-    }
-    let total = ordered.len();
-    let skip = total.saturating_sub(MAX_RECALL_TRACE_STEPS);
-    ordered.into_values().skip(skip).collect()
-}
-
-fn merge_non_empty_min(a: &str, b: &str) -> String {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_string(),
-        (_, true) => a.to_string(),
-        (false, false) => a.min(b).to_string(),
-    }
-}
-
-fn merge_opt_non_empty_min(a: Option<&str>, b: Option<&str>) -> Option<String> {
-    let na = a.map(str::trim).filter(|s| !s.is_empty());
-    let nb = b.map(str::trim).filter(|s| !s.is_empty());
-    match (na, nb) {
-        (None, x) | (x, None) => x.map(ToString::to_string),
-        (Some(x), Some(y)) => Some(x.min(y).to_string()),
-    }
+    merge_recall_steps_bounded(cur, inc, MAX_RECALL_TRACE_STEPS, MAX_RECALL_TRACE_STEP_BYTES)
 }
 
 pub(crate) struct RecallTraceMergeResult {
@@ -347,8 +274,10 @@ pub(crate) fn upsert_recall_trace_canonical(
                 let sid = merge_opt_non_empty_min(cur.session_id.as_deref(), row.session_id);
                 let q = merge_non_empty_min(&cur.question, row.question);
                 let cre = merge_non_empty_min(&cur.created_at, row.created_at);
-                let inc_wins = (u8::from(row.outcome != "pending"), row.updated_at, row.outcome, row.notes, row.missing_target)
-                    >= (u8::from(cur.outcome != "pending"), cur.updated_at.as_str(), cur.outcome.as_str(), cur.notes.as_str(), cur.missing_target.as_str());
+                let inc_wins = recall_outcome_wins(
+                    (row.outcome, row.updated_at, row.notes, row.missing_target),
+                    (cur.outcome.as_str(), cur.updated_at.as_str(), cur.notes.as_str(), cur.missing_target.as_str()),
+                );
                 let (out, n, m, upd) = if inc_wins {
                     (row.outcome.to_string(), row.notes.to_string(), row.missing_target.to_string(), row.updated_at.to_string())
                 } else {

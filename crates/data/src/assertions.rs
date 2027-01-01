@@ -104,7 +104,7 @@ fn parse_normalized_decimal_str(raw: &str) -> Option<NormalizedDecimal> {
         Some((m, e)) => (m, e.parse::<i32>().ok()?),
         None => (unsigned, 0),
     };
-    if exp.abs() > 1000 {
+    if !(-1000..=1000).contains(&exp) {
         return None;
     }
     let (raw_int, raw_frac) = match mantissa.split_once('.') {
@@ -120,12 +120,21 @@ fn parse_normalized_decimal_str(raw: &str) -> Option<NormalizedDecimal> {
     let mut digits = String::with_capacity(raw_int.len() + raw_frac.len());
     digits.push_str(raw_int);
     digits.push_str(raw_frac);
-    let point = (raw_int.len() as i32) + exp;
+    let int_len = i32::try_from(raw_int.len()).ok()?;
+    let point = int_len.checked_add(exp)?;
     let (int_raw, frac_raw) = if point <= 0 {
-        let zeros = "0".repeat((-point) as usize);
+        let pad = point.unsigned_abs() as usize;
+        if pad > 2000 {
+            return None;
+        }
+        let zeros = "0".repeat(pad);
         (String::new(), format!("{zeros}{digits}"))
     } else if (point as usize) >= digits.len() {
-        let zeros = "0".repeat((point as usize) - digits.len());
+        let pad = (point as usize) - digits.len();
+        if pad > 2000 {
+            return None;
+        }
+        let zeros = "0".repeat(pad);
         (format!("{digits}{zeros}"), String::new())
     } else {
         let p = point as usize;
@@ -648,5 +657,36 @@ mod tests {
         assert_eq!(multi_res.failed_count, 2);
         assert!(multi_res.checks[0].detail.contains("1 non-truncated row"));
         assert!(multi_res.checks[1].detail.contains("1 column"));
+    }
+
+    #[test]
+    fn shared_exact_decimal_vectors_verify_scalar_assertion_comparator() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/exact_decimal_vectors.json"
+        ))
+        .expect("valid exact decimal fixture");
+
+        for case in fixture["rust_assertion_cmp"]
+            .as_array()
+            .expect("rust_assertion_cmp")
+        {
+            let id = case["id"].as_str().unwrap();
+            let op = case["op"].as_str().unwrap();
+            let expect_pass = case["expect_pass"].as_bool().unwrap();
+            let got = compare_scalar_values(&case["observed"], op, &case["expected"])
+                .unwrap_or_else(|e| panic!("assertion cmp {id} errored: {e}"));
+            assert_eq!(got, expect_pass, "assertion cmp mismatch for {id}");
+        }
+
+        for bad in fixture["invalid_or_mixed"]
+            .as_array()
+            .expect("invalid_or_mixed")
+        {
+            let id = bad["id"].as_str().unwrap();
+            assert!(
+                !value_is_valid_numeric(&bad["input"]),
+                "invalid decimal {id} must not validate as numeric"
+            );
+        }
     }
 }

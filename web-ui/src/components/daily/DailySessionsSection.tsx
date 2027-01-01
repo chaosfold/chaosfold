@@ -8,6 +8,8 @@ function SessionTurnList({
   session,
   selectedDate,
   turns,
+  loading,
+  error,
   isMarkdown,
   isAllTurns,
   isOldestFirst,
@@ -15,10 +17,13 @@ function SessionTurnList({
   totalSessionTurns,
   onToggleOldestFirst,
   onToggleAllTurns,
+  onRetry,
 }: {
   session: DailySessionSummary;
   selectedDate: string;
   turns: TranscriptTurn[];
+  loading: boolean;
+  error: string | null;
   isMarkdown: boolean;
   isAllTurns: boolean;
   isOldestFirst: boolean;
@@ -26,14 +31,19 @@ function SessionTurnList({
   totalSessionTurns: number;
   onToggleOldestFirst: () => void;
   onToggleAllTurns: () => void;
+  onRetry: () => void;
 }) {
   return (
     <div className="mt-3 border-t border-[var(--border-hairline)] pt-2.5">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-secondary)]">
         <span className="font-mono-code">
-          {isAllTurns
-            ? `Showing all ${turns.length} session turn(s)`
-            : `Showing ${turns.length} turn(s) on ${selectedDate}`}
+          {loading && turns.length === 0
+            ? 'Loading conversation turns…'
+            : error && turns.length === 0
+              ? 'Failed to load conversation turns'
+              : isAllTurns
+                ? `Showing all ${turns.length} session turn(s)`
+                : `Showing ${turns.length} turn(s) on ${selectedDate}`}
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
           {turns.length > 1 && (
@@ -67,31 +77,52 @@ function SessionTurnList({
           )}
         </div>
       </div>
-      <div className="max-h-[32rem] space-y-2.5 overflow-y-auto">
-        {turns.map((t) => (
-          <div
-            key={t.turn_id}
-            className={`rounded-xl border border-[var(--border-hairline)] p-3 text-xs ${
-              t.role === 'user' ? 'bg-indigo-500/[0.04]' : 'bg-[var(--bg-canvas)]/70'
-            }`}
+      {error && (
+        <div
+          role="alert"
+          className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="shrink-0 rounded border border-rose-500/40 bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium hover:bg-rose-500/10"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-[var(--ink-muted)]">
-              <div className="flex items-center gap-2">
-                <span className="font-semibold uppercase">{t.role}</span>
-                <span>#{t.turn_index}</span>
+            Retry
+          </button>
+        </div>
+      )}
+      {loading && turns.length === 0 ? (
+        <p className="py-3 text-center text-[11px] text-[var(--ink-muted)]">
+          Loading conversation turns…
+        </p>
+      ) : (
+        <div className="max-h-[32rem] space-y-2.5 overflow-y-auto">
+          {turns.map((t) => (
+            <div
+              key={t.turn_id}
+              className={`rounded-xl border border-[var(--border-hairline)] p-3 text-xs ${
+                t.role === 'user' ? 'bg-indigo-500/[0.04]' : 'bg-[var(--bg-canvas)]/70'
+              }`}
+            >
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-[var(--ink-muted)]">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold uppercase">{t.role}</span>
+                  <span>#{t.turn_index}</span>
+                </div>
+                <span className="font-mono-code">{formatTurnStamp(t.timestamp)}</span>
               </div>
-              <span className="font-mono-code">{formatTurnStamp(t.timestamp)}</span>
+              {isMarkdown ? (
+                <MarkdownView content={t.content} parseFrontmatter={false} />
+              ) : (
+                <p className="whitespace-pre-wrap leading-relaxed text-[var(--ink-primary)]">
+                  {t.content}
+                </p>
+              )}
             </div>
-            {isMarkdown ? (
-              <MarkdownView content={t.content} parseFrontmatter={false} />
-            ) : (
-              <p className="whitespace-pre-wrap leading-relaxed text-[var(--ink-primary)]">
-                {t.content}
-              </p>
-            )}
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -111,11 +142,18 @@ function DailySessionCard({
   const isMarkdown = Boolean(sessionsState.markdownSessions[session.session_id]);
   const isAllTurns = Boolean(sessionsState.allTurnsSessions[session.session_id]);
   const isOldestFirst = Boolean(sessionsState.oldestFirstSessions[session.session_id]);
-  const daySlice = sessionsState.daySessionTurns[`${selectedDate}:${session.session_id}`];
+  const dayCacheKey = `${selectedDate}:${session.session_id}`;
+  const daySlice = sessionsState.daySessionTurns[dayCacheKey];
   const fullSlice = sessionsState.fullSessionTurns[session.session_id];
   const totalSessionTurns = computeTotalSessionTurns(session, daySlice, fullSlice);
   const hasExtraSessionTurns = totalSessionTurns > session.turn_count;
   const activeSlice = isAllTurns ? fullSlice : daySlice;
+  const loading = isAllTurns
+    ? Boolean(sessionsState.fullTurnsLoading[session.session_id])
+    : Boolean(sessionsState.dayTurnsLoading[dayCacheKey]);
+  const error = isAllTurns
+    ? (sessionsState.fullTurnsError[session.session_id] ?? null)
+    : (sessionsState.dayTurnsError[dayCacheKey] ?? null);
   const rawTurns = activeSlice?.turns ?? [];
   const turns = isOldestFirst ? rawTurns : [...rawTurns].reverse();
 
@@ -186,6 +224,8 @@ function DailySessionCard({
           session={session}
           selectedDate={selectedDate}
           turns={turns}
+          loading={loading}
+          error={error}
           isMarkdown={isMarkdown}
           isAllTurns={isAllTurns}
           isOldestFirst={isOldestFirst}
@@ -195,6 +235,7 @@ function DailySessionCard({
           onToggleAllTurns={() =>
             void sessionsState.handleToggleAllTurns(session, totalSessionTurns)
           }
+          onRetry={() => void sessionsState.handleRetryTurns(session, isAllTurns, totalSessionTurns)}
         />
       )}
     </div>

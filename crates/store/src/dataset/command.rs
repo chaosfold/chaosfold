@@ -13,122 +13,16 @@ use super::types::{BlobHash, DatasetKind, PublicationId, VersionLabel};
 use anyhow::{anyhow, Result};
 use kernel_core::models::{AssetDescriptor, AssetRecord};
 use kernel_core::ops::OpPayload;
+pub use kernel_core::protocol::{PreconditionMismatch, WritePrecondition};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-/// Unified optimistic-concurrency precondition across single put, batch put, resolve, and
-/// materialization. Preserves explicit empty-string create-only semantics (`expected_revision: ""`)
-/// rather than silently dropping it into `Implicit`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WritePrecondition {
-    Implicit,
-    CreateOnly,
-    MatchRevision(String),
-}
-
-/// Precondition mismatch detail returned when [`WritePrecondition::check`] rejects a stale write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreconditionMismatch {
-    pub expected: String,
-    pub actual: String,
-}
-
-impl WritePrecondition {
-    pub fn from_optional_revision(raw: Option<&str>) -> Self {
-        match raw {
-            None => Self::Implicit,
-            Some(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    Self::CreateOnly
-                } else {
-                    Self::MatchRevision(trimmed.to_string())
-                }
-            }
-        }
-    }
-
-    pub fn parse_strict_if_match(raw_header: Option<&str>) -> Result<Option<String>> {
-        let Some(raw) = raw_header else {
-            return Ok(None);
-        };
-        let trimmed = raw.trim().trim_matches('"').trim();
-        if trimmed.is_empty() || trimmed == "*" || trimmed.contains(',') {
-            return Err(anyhow!(
-                "unsupported If-Match header: supply a single concrete revision token"
-            ));
-        }
-        Ok(Some(trimmed.to_string()))
-    }
-
-    pub fn from_if_match_and_body(
-        raw_if_match: Option<&str>,
-        body_expected_revision: Option<&str>,
-    ) -> Result<Self> {
-        let hdr = Self::parse_strict_if_match(raw_if_match)?;
-        let body = Self::from_optional_revision(body_expected_revision);
-        match (body, hdr) {
-            (Self::Implicit, None) => Ok(Self::Implicit),
-            (Self::Implicit, Some(h)) => Ok(Self::MatchRevision(h)),
-            (Self::CreateOnly, None) => Ok(Self::CreateOnly),
-            (Self::CreateOnly, Some(h)) => Err(anyhow!(
-                "conflicting preconditions: create-only empty expected_revision disagrees with If-Match '{h}'"
-            )),
-            (Self::MatchRevision(b), None) => Ok(Self::MatchRevision(b)),
-            (Self::MatchRevision(b), Some(h)) if b == h => Ok(Self::MatchRevision(b)),
-            (Self::MatchRevision(b), Some(h)) => Err(anyhow!(
-                "conflicting preconditions: expected_revision '{b}' disagrees with If-Match '{h}'"
-            )),
-        }
-    }
-
-    pub fn to_optional_revision(&self) -> Option<String> {
-        match self {
-            Self::Implicit => None,
-            Self::CreateOnly => Some(String::new()),
-            Self::MatchRevision(r) => Some(r.clone()),
-        }
-    }
-
-    pub fn require_match_revision(&self) -> Option<&str> {
-        match self {
-            Self::MatchRevision(r) => Some(r.as_str()),
-            Self::Implicit | Self::CreateOnly => None,
-        }
-    }
-
-    pub fn check(
-        &self,
-        existing: Option<&AssetRecord>,
-    ) -> std::result::Result<(), PreconditionMismatch> {
-        let actual = match existing {
-            Some(a) => a.revision.as_str(),
-            None => "",
-        };
-        match self {
-            Self::Implicit => Ok(()),
-            Self::CreateOnly => {
-                if existing.is_none() {
-                    Ok(())
-                } else {
-                    Err(PreconditionMismatch {
-                        expected: String::new(),
-                        actual: actual.to_string(),
-                    })
-                }
-            }
-            Self::MatchRevision(exp) => {
-                if actual == exp.as_str() {
-                    Ok(())
-                } else {
-                    Err(PreconditionMismatch {
-                        expected: exp.clone(),
-                        actual: actual.to_string(),
-                    })
-                }
-            }
-        }
-    }
+/// Evaluate a [`WritePrecondition`] against an optional persisted [`AssetRecord`].
+pub fn check_asset_precondition(
+    precondition: &WritePrecondition,
+    existing: Option<&AssetRecord>,
+) -> std::result::Result<(), PreconditionMismatch> {
+    precondition.check_revision(existing.map(|a| a.revision.as_str()))
 }
 
 /// Human-authored metadata patch (`Describe`). Cannot alter publications, locations, or evidence.
@@ -582,7 +476,7 @@ pub fn compile_dataset_command(
             now,
         )),
         DatasetCommand::Publish(pub_cmd) => Ok(DatasetCommandOutput {
-            op: Some(compile_publish(existing, *pub_cmd, now)),
+            op: Some(compile_publish(existing, *pub_cmd, now)?),
             skipped: 0,
         }),
         DatasetCommand::Acknowledge(ack) => Ok(DatasetCommandOutput {
@@ -594,7 +488,11 @@ pub fn compile_dataset_command(
             skipped: 0,
         }),
         DatasetCommand::Promote(prom) => Ok(DatasetCommandOutput {
-            op: Some(compile_promote(require_existing(existing, "Promote")?, prom, now)),
+            op: Some(compile_promote(
+                require_existing(existing, "Promote")?,
+                prom,
+                now,
+            )?),
             skipped: 0,
         }),
     }

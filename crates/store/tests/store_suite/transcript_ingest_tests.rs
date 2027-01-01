@@ -157,10 +157,10 @@ fn store_transcript_ingest_incremental_dream_purge_and_golden_rebuild() {
     assert_eq!(turns[0].turn_index, 0);
     assert_eq!(turns[2].turn_index, 2);
 
-    let act_ts = store
-        .list_transcript_activity_timestamps_for_workstream("ws_1", 100)
-        .unwrap();
-    assert_eq!(act_ts.len(), 3);
+    let act_ev = store.workstream_activity_evidence("ws_1").unwrap();
+    let act_ts_total: usize = act_ev.session_turn_timestamps.values().map(Vec::len).sum();
+    assert_eq!(act_ev.session_count, 1);
+    assert_eq!(act_ts_total, 3);
 
     let all_undreamed = store.list_undreamed_turns(false, 50).unwrap();
     assert_eq!(all_undreamed.len(), 3);
@@ -563,5 +563,116 @@ fn r13_p2_02_same_size_file_replacement_resets_cursor_and_ingests_new_turns() {
         .read_transcript_turns("ses_r13_p202_big", 0, 10)
         .unwrap();
     assert!(big_turns.iter().any(|t| t.content.contains("tail_bbbb_0002")));
+}
+
+#[test]
+fn legacy_unlabelled_chunks_and_aliased_session_fallback_attribute_correctly() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let log_path = dir.path().join("ses_legacy_alias.jsonl");
+    fs::write(
+        &log_path,
+        concat!(
+            "{\"role\":\"user\",\"timestamp\":\"2026-03-01T10:00:00Z\",\"content\":\"turn 0\"}\n",
+            "{\"role\":\"assistant\",\"timestamp\":\"2026-03-01T10:05:00Z\",\"content\":\"turn 1\"}\n",
+        ),
+    )
+    .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &log_path,
+            host_hint: "generic",
+            session_id_override: Some("ses_legacy_alias"),
+            workstream_id: None,
+            cwd: "/repo",
+            repo_root: "/repo",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+    fs::write(
+        &log_path,
+        concat!(
+            "{\"role\":\"user\",\"timestamp\":\"2026-03-01T10:00:00Z\",\"content\":\"turn 0\"}\n",
+            "{\"role\":\"assistant\",\"timestamp\":\"2026-03-01T10:05:00Z\",\"content\":\"turn 1\"}\n",
+            "{\"role\":\"user\",\"timestamp\":\"2026-03-01T10:10:00Z\",\"content\":\"turn 2\"}\n",
+            "{\"role\":\"assistant\",\"timestamp\":\"2026-03-01T10:15:00Z\",\"content\":\"turn 3\"}\n",
+        ),
+    )
+    .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &log_path,
+            host_hint: "generic",
+            session_id_override: Some("ses_legacy_alias"),
+            workstream_id: None,
+            cwd: "/repo",
+            repo_root: "/repo",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+    // Simulate legacy pre-raw_workstream_id session row pointing at an aliased workstream ID
+    // across legacy unlabelled chunk enter/expire sweep paths.
+    let conn = rusqlite::Connection::open(dir.path().join("cache/index.db")).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO workstream_id_aliases (alias_id, canonical_id)
+         VALUES ('ws_legacy_old', 'ws_legacy_canon')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transcript_sessions SET workstream_id = 'ws_legacy_old' WHERE session_id = 'ses_legacy_alias'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let ev = store.workstream_activity_evidence("ws_legacy_old").unwrap();
+    assert_eq!(ev.session_count, 1);
+    assert_eq!(ev.unhydrated_chunk_count, 0);
+    let ts_list = ev.session_turn_timestamps.get("ses_legacy_alias").unwrap();
+    assert_eq!(ts_list.len(), 4);
+
+    // Sub-millisecond instant extrema and single-snapshot timeline+activity pulse fallback
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                OpPayload::TimelineAppend {
+                    id: "tml_subms_late".into(),
+                    timestamp: "2026-03-02T00:00:00.0009Z".into(),
+                    workstream_id: Some("ws_pulse_snap".into()),
+                    todo_id: None,
+                    kind: "milestone".into(),
+                    summary: "Later sub-ms".into(),
+                    details: String::new(),
+                    files: vec![],
+                    commit_sha: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                OpPayload::TimelineAppend {
+                    id: "tml_subms_early".into(),
+                    timestamp: "2026-03-02T00:00:00Z".into(),
+                    workstream_id: Some("ws_pulse_snap".into()),
+                    todo_id: None,
+                    kind: "decision".into(),
+                    summary: "Earlier exact second".into(),
+                    details: String::new(),
+                    files: vec![],
+                    commit_sha: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            ],
+        )
+        .unwrap();
+    let (feed, stats, pulse_ev, pulse_ts) = store
+        .workstream_timeline_and_activity("ws_pulse_snap", 10)
+        .unwrap();
+    assert_eq!(feed.len(), 2);
+    assert_eq!(stats.event_count, 2);
+    assert_eq!(stats.first_event_at.as_deref(), Some("2026-03-02T00:00:00Z"));
+    assert_eq!(stats.last_event_at.as_deref(), Some("2026-03-02T00:00:00.0009Z"));
+    assert_eq!(pulse_ev.session_count, 0);
+    assert_eq!(pulse_ts.len(), 2);
 }
 

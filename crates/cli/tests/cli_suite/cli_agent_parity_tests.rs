@@ -230,7 +230,7 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
     .is_err());
 
     let (_, nav_v) = client
-        .request(http::Method::POST, "/api/v1/memories/navigate", Some(json!({})), None, None)
+        .request_raw(http::Method::POST, "/api/v1/memories/navigate", Some(json!({})), None, None)
         .await
         .unwrap();
     let trace_id = nav_v["trace_id"].as_str().unwrap().to_string();
@@ -257,8 +257,8 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
     let cur_dir = std::env::current_dir().unwrap().to_string_lossy().to_string();
     let hook_sid = kernel_cli::agent_cmds::resolve_cli_session_id(None)
         .unwrap_or_else(|| "agy-cli-first-test".into());
-    let _ = client
-        .request(
+    let touch_v = client
+        .request_ok(
             http::Method::POST,
             "/api/v1/hooks",
             Some(json!({
@@ -274,6 +274,7 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
         )
         .await
         .unwrap();
+    assert!(touch_v["touched_count"].as_u64().unwrap_or(0) >= 1);
 
     for ws_act in [
         WsAction::Create(Box::new(kernel_cli::WsCreateArgs {
@@ -283,7 +284,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             state: None,
             state_file: Some(state_file.clone()),
             status: None,
-            stage: Some("Discovery".into()),
             parent: None,
             parent_todo: None,
             depends_on: vec![],
@@ -306,7 +306,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             state: None,
             state_file: None,
             status: None,
-            stage: Some("Implementation".into()),
             pin: false,
             unpin: true,
             parent: None,
@@ -348,10 +347,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             slug: Some("cli-first-ws".into()),
             scope: Some("all".into()),
         },
-        WsAction::Swimlane {
-            slug: Some("cli-first-ws".into()),
-            scope: Some("all".into()),
-        },
         WsAction::List {
             status: Some("active".into()),
             scope: Some("all".into()),
@@ -366,7 +361,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             state: None,
             state_file: None,
             status: Some("done".into()),
-            stage: None,
             pin: false,
             unpin: false,
             parent: None,
@@ -395,7 +389,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             state: None,
             state_file: None,
             status: Some("done".into()),
-            stage: None,
             pin: false,
             unpin: false,
             parent: None,
@@ -427,7 +420,6 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
             state: Some("# Updated\nCleared Stop hook via X-Kernel-Cwd.".into()),
             state_file: None,
             status: Some("active".into()),
-            stage: Some("Verification".into()),
             pin: true,
             unpin: false,
             parent: None,
@@ -482,8 +474,8 @@ async fn cli_first_full_agent_parity_and_cwd_stop_hook_clear() {
     }
 
     // Stop hook for `hook_sid` MUST now have 0 touched_count!
-    let (_, stop_v) = client
-        .request(
+    let stop_v = client
+        .request_ok(
             http::Method::POST,
             "/api/v1/hooks",
             Some(json!({

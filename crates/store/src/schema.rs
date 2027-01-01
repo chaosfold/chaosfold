@@ -1,6 +1,11 @@
 use kernel_core::branding::SQLITE_SCHEMA_VERSION;
 use rusqlite::Connection;
 
+/// Single semantic authority for unreviewed Learning Inbox statuses across Dream, Start Hook,
+/// Workstream pending corrections, filter-based archive, and snapshot compaction retention.
+pub(crate) const UNREVIEWED_LEARNING_STATUS_SQL: &str = "status IN ('inbox', 'new')";
+pub(crate) const REVIEWED_LEARNING_STATUS_SQL: &str = "status NOT IN ('inbox', 'new')";
+
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta_state (
     key   TEXT PRIMARY KEY,
@@ -219,6 +224,8 @@ CREATE TABLE IF NOT EXISTS learnings (
     hlc_sort                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_learnings_status_ts ON learnings(status, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_learnings_source_slug ON learnings(source_slug, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_learnings_source_ws ON learnings(source_workstream_id, timestamp DESC);
 
 CREATE TABLE IF NOT EXISTS learning_id_aliases (
     alias_id     TEXT PRIMARY KEY,
@@ -448,6 +455,9 @@ CREATE TABLE IF NOT EXISTS transcript_sessions (
     purged             INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_sessions_last_ts ON transcript_sessions(purged, last_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_transcript_sessions_ws
+    ON transcript_sessions(workstream_id, purged, last_ts DESC, session_id DESC)
+    WHERE workstream_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS transcript_chunks (
     chunk_id          TEXT PRIMARY KEY,
@@ -485,6 +495,9 @@ CREATE INDEX IF NOT EXISTS idx_transcript_remote_objects_session
     ON transcript_remote_objects(session_id, deleted);
 CREATE INDEX IF NOT EXISTS idx_transcript_remote_objects_state
     ON transcript_remote_objects(session_id, state);
+CREATE INDEX IF NOT EXISTS idx_transcript_remote_objects_dest_chunk
+    ON transcript_remote_objects(destination_id, chunk_id, updated_at DESC, remote_key DESC)
+    WHERE state != 'delete_confirmed';
 
 CREATE TABLE IF NOT EXISTS transcript_turns (
     turn_id          TEXT PRIMARY KEY,

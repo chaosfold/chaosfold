@@ -28,8 +28,8 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "personal_storage".into(),
-            root: dp_root.to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: dp_root.to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: false,
             transcript_encryption: TranscriptEncryptionMode::None,
@@ -42,7 +42,7 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
     };
     mk_cfg(remote_dp_1.path(), false).save(home.path()).unwrap();
     let key_bytes = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key_bytes, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key_bytes, true).unwrap();
 
     let store = Arc::new(Store::open(home.path()).unwrap());
     let state = AppState::new(store.clone(), 0).unwrap();
@@ -217,7 +217,7 @@ async fn data_put_unchanged_encoding_cold_hydrate_encrypted_materialize_and_json
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await

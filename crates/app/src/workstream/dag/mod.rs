@@ -10,5 +10,5 @@ pub use queries::{
     format_session_start_dag_lines, list_ready_planned_children_for_masters,
 };
 pub use readiness::derive_readiness;
-pub use roadmap::{build_roadmap_context, WorkstreamRoadmapContext};
+pub use roadmap::{build_roadmap_context, build_roadmap_context_scoped, WorkstreamRoadmapContext};
 pub use validate::resolve_and_validate_dag_refs;

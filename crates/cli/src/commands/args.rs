@@ -114,8 +114,10 @@ pub enum Commands {
         pattern_key: Option<String>,
         #[arg(long)]
         asset_uri: Option<String>,
+        /// Entity categories to search (repeatable: memory, todo, workstream, ref, learning, asset, view, eval, daily, transcripts, or all; `all` excludes transcripts)
         #[arg(long = "scope")]
         scopes: Vec<String>,
+        /// Optional logical project scope filter (`all`, `personal`, `project`, `layered`, or `project:...`; defaults to all projects when omitted)
         #[arg(long)]
         project_scope: Option<String>,
         /// Optional inclusive local start date filter (YYYY-MM-DD, today, yesterday, last-wednesday)
@@ -281,7 +283,7 @@ pub enum Commands {
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
-    /// Generate/install host plugin bundles globally or project-locally (--project <dir>)
+    /// Generate/install global host plugin bundles for coding agents
     Install {
         #[arg(long)]
         claude: bool,
@@ -294,25 +296,19 @@ pub enum Commands {
         /// Enable or disable SSH git-remote probing for Cursor Remote-SSH Layer 0 sessions (default: off; pass `--cursor-ssh-probe` or `--cursor-ssh-probe=false`)
         #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         cursor_ssh_probe: Option<bool>,
-        /// Install project-locally inside <dir> without touching global user configs
-        #[arg(long)]
-        project: Option<PathBuf>,
-        /// Explicit scope_id to pin into project configs (auto-resolved from Git remote / folder by default)
+        /// Explicit scope_id to pin into generated host hooks (auto-resolved from workspace cwd by default)
         #[arg(long)]
         scope: Option<String>,
-        /// Explicit CLI binary path/name to write into generated host configs (defaults to absolute executable path for global installs, bare `chaosfold` for `--project`)
+        /// Explicit CLI binary path/name to write into generated host configs (defaults to stable absolute executable path)
         #[arg(long)]
         bin: Option<String>,
-        /// Also append/update a Chaosfold section in `<project>/AGENTS.md` / `<project>/CLAUDE.md` (opt-in; off by default)
-        #[arg(long)]
-        write_agents_md: bool,
         #[arg(long)]
         out_dir: Option<PathBuf>,
         /// Output machine-readable JSON instead of the human-readable summary
         #[arg(long)]
         json: bool,
     },
-    /// Cleanly remove only Chaosfold entries from global user configs or a target project (--project <dir>)
+    /// Cleanly remove only Chaosfold entries from global host configs
     Uninstall {
         #[arg(long)]
         claude: bool,
@@ -322,9 +318,6 @@ pub enum Commands {
         antigravity: bool,
         #[arg(long)]
         cursor: bool,
-        /// Target project directory (omit to uninstall from global user configs)
-        #[arg(long)]
-        project: Option<PathBuf>,
     },
     /// Check for updates and atomically update the local CLI/daemon binary from release repository
     Update {

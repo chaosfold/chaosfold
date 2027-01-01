@@ -466,6 +466,85 @@ fn store_all_entity_queries_and_doctor_verify() {
     assert_eq!(lrn_ftot, 1);
     assert_eq!(lrn_filtered[0].id, "lrn1");
 
+    // Direct lookup by canonical learning `id` works when `external_dl_id` is absent, and `_`/`%` are literal
+    store
+        .commit_ops(
+            ActorRef::default(),
+            None,
+            vec![OpPayload::LearningCapture {
+                id: "lrn_noext_1".into(),
+                external_dl_id: None,
+                timestamp: "2026-01-16T00:02:00Z".into(),
+                source_workstream_id: None,
+                source_slug: String::new(),
+                source_sections: String::new(),
+                learning_type: "observation".into(),
+                pattern_key: String::new(),
+                summary: "Canonical ID lookup target".into(),
+                details: "Literal percent 100% check".into(),
+                why_reusable: String::new(),
+                suggested_targets: vec![],
+                related_files: vec![],
+                see_also: String::new(),
+                status: "inbox".into(),
+                promoted_memory_ids: vec![],
+            }],
+        )
+        .unwrap();
+    let (lrn_by_id, lrn_id_tot, _) = store
+        .search_learnings(&kernel_store::LearningSearchFilter { query: Some("  lrn_noext_1  "), status: Some("all"), learning_type: Some("all"), source_slug: Some(""), limit: 10, offset: 0 }, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(lrn_id_tot, 1);
+    assert_eq!(lrn_by_id[0].id, "lrn_noext_1");
+    assert_eq!(lrn_by_id[0].external_dl_id, None);
+    // If `_` were an unescaped LIKE wildcard, `"lrn_"` would also match `lrn1` and `lrn2`.
+    let (underscore_hits, underscore_tot, _) = store
+        .search_learnings(&kernel_store::LearningSearchFilter { query: Some("lrn_"), status: Some("all"), learning_type: Some("all"), source_slug: Some(""), limit: 10, offset: 0 }, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(underscore_tot, 1);
+    assert_eq!(underscore_hits[0].id, "lrn_noext_1");
+    // If `%` were an unescaped LIKE wildcard, `"lrn%1"` would match `lrn1` and `lrn_noext_1`.
+    let (_, pct_wildcard_tot, _) = store
+        .search_learnings(&kernel_store::LearningSearchFilter { query: Some("lrn%1"), status: Some("all"), learning_type: Some("all"), source_slug: Some(""), limit: 10, offset: 0 }, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(pct_wildcard_tot, 0);
+    let (pct_hits, pct_tot, _) = store
+        .search_learnings(&kernel_store::LearningSearchFilter { query: Some("100%"), status: Some("all"), learning_type: Some("all"), source_slug: Some(""), limit: 10, offset: 0 }, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(pct_tot, 1);
+    assert_eq!(pct_hits[0].id, "lrn_noext_1");
+
+    // Exact canonical ID match must rank first even when newer learnings reference that ID in details
+    store
+        .commit_ops(
+            ActorRef::default(),
+            None,
+            vec![OpPayload::LearningCapture {
+                id: "lrn_newer_ref".into(),
+                external_dl_id: None,
+                timestamp: "2026-01-17T00:00:00Z".into(),
+                source_workstream_id: None,
+                source_slug: String::new(),
+                source_sections: String::new(),
+                learning_type: "observation".into(),
+                pattern_key: String::new(),
+                summary: "Follow-up referencing lrn_noext_1".into(),
+                details: "See lrn_noext_1 for background".into(),
+                why_reusable: String::new(),
+                suggested_targets: vec![],
+                related_files: vec![],
+                see_also: String::new(),
+                status: "inbox".into(),
+                promoted_memory_ids: vec![],
+            }],
+        )
+        .unwrap();
+    let (ranked, ranked_tot, _) = store
+        .search_learnings(&kernel_store::LearningSearchFilter { query: Some("lrn_noext_1"), status: Some("all"), learning_type: Some("all"), source_slug: Some(""), limit: 1, offset: 0 }, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(ranked_tot, 2);
+    assert_eq!(ranked[0].id, "lrn_noext_1");
+
     // Timeline
     assert_eq!(store.list_timeline(None, 10, &ScopeFilter::All).unwrap().len(), 1);
     assert_eq!(
@@ -668,5 +747,559 @@ fn store_all_entity_queries_and_doctor_verify() {
 
     // Confirm Value import used for clean compile check
     let _v: Value = json!(bad_doc);
+}
+
+#[test]
+fn wave_c_list_recipes_excludes_views_before_limit_and_folder_rename_scan_is_scoped_and_bounded() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let actor = ActorRef {
+        kind: "test".into(),
+        client: "wave-c".into(),
+        session_id: None,
+    };
+
+    // Seed 2 real recipes (older timestamps) + 3 dynamic views (newer timestamps, both tier=view_v1 and view:// URI)
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("personal"),
+            vec![
+                OpPayload::RecipeUpsert {
+                    id: "rcp_sql_1".into(),
+                    uri: "recipe://demo-lab/p99_ms".into(),
+                    title: "Service Metrics SQL".into(),
+                    description: "p99_ms rollup".into(),
+                    tier: "sql".into(),
+                    version: 1,
+                    body: "SELECT 1".into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: "2026-01-01T00:00:01Z".into(),
+                },
+                OpPayload::RecipeUpsert {
+                    id: "rcp_chart_1".into(),
+                    uri: "recipe://demo-lab/chart_p99".into(),
+                    title: "Service Metrics Chart".into(),
+                    description: "ui_spec chart".into(),
+                    tier: "ui_spec".into(),
+                    version: 1,
+                    body: r#"{"type":"line"}"#.into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: "2026-01-01T00:00:02Z".into(),
+                },
+                OpPayload::RecipeUpsert {
+                    id: "rcp_view_1".into(),
+                    uri: "view://shared/ops/latency_a".into(),
+                    title: "View A".into(),
+                    description: "Dynamic view A".into(),
+                    tier: "view_v1".into(),
+                    version: 1,
+                    body: "{}".into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: "2026-01-02T00:00:01Z".into(),
+                },
+                OpPayload::RecipeUpsert {
+                    id: "rcp_view_2".into(),
+                    uri: "view://shared/ops/latency_b".into(),
+                    title: "View B".into(),
+                    description: "Legacy view URI with non-view tier".into(),
+                    tier: "sql".into(),
+                    version: 1,
+                    body: "{}".into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: "2026-01-02T00:00:02Z".into(),
+                },
+                OpPayload::RecipeUpsert {
+                    id: "rcp_view_3".into(),
+                    uri: "recipe://demo-lab/legacy_view_tier".into(),
+                    title: "View Tier Only".into(),
+                    description: "tier=view_v1".into(),
+                    tier: "view_v1".into(),
+                    version: 1,
+                    body: "{}".into(),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: "2026-01-02T00:00:03Z".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // LIMIT=2 MUST still return both non-view recipes (views excluded BEFORE SQL LIMIT!)
+    let recipes = store.list_recipes(2).unwrap();
+    let uris: Vec<&str> = recipes.iter().map(|r| r.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        vec!["recipe://demo-lab/chart_p99", "recipe://demo-lab/p99_ms"]
+    );
+
+    // Seed assets across two project scopes under `Analytics/Metrics` and verify scoped bounded scan
+    let mk_asset = |id: &str, uri: &str, vp: &str| OpPayload::AssetUpsert {
+        id: id.into(),
+        uri: uri.into(),
+        title: id.into(),
+        description: String::new(),
+        kind: "raw_blob".into(),
+        storage_mode: "external".into(),
+        source_url: format!("file:///tmp/demo-lab/{id}.csv"),
+        mount_name: "local_fs".into(),
+        remote_prefix: format!("/tmp/demo-lab/{id}.csv"),
+        local_blob_sha256: String::new(),
+        mime_type: "text/csv".into(),
+        byte_size: 16,
+        object_count: 1,
+        etag: "e1".into(),
+        schema: json!({}),
+        descriptor: kernel_core::models::AssetDescriptor {
+            virtual_path: vp.into(),
+            ..Default::default()
+        },
+        current_version: "v1".into(),
+        tags: vec![],
+        derived_from: vec![],
+        provenance: json!({}),
+        verification_status: "verified".into(),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+    };
+    store
+        .commit_ops(
+            actor.clone(),
+            Some("project:demo-lab"),
+            vec![
+                mk_asset("ast_demo_1", "data://demo-lab/a", "Analytics/Metrics"),
+                mk_asset("ast_demo_2", "data://demo-lab/b", "Analytics/Metrics/Sub"),
+                mk_asset("ast_demo_3", "data://demo-lab/c", "Other/Folder"),
+            ],
+        )
+        .unwrap();
+    store
+        .commit_ops(
+            actor,
+            Some("project:team-alpha"),
+            vec![mk_asset(
+                "ast_alpha_1",
+                "data://team-alpha/a",
+                "Analytics/Metrics",
+            )],
+        )
+        .unwrap();
+
+    let scoped = store
+        .list_assets_for_folder_rename(
+            &ScopeFilter::Exact {
+                scope_id: "project:demo-lab".into(),
+            },
+            "Analytics/Metrics",
+            10,
+        )
+        .unwrap();
+    assert!(!scoped.truncated);
+    let scoped_ids: Vec<&str> = scoped.matches.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(scoped_ids, vec!["ast_demo_1", "ast_demo_2"]);
+
+    let capped = store
+        .list_assets_for_folder_rename(&ScopeFilter::All, "Analytics/Metrics", 2)
+        .unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.matches.len(), 2);
+
+    let empty_from = store
+        .list_assets_for_folder_rename(&ScopeFilter::All, "   ", 10)
+        .unwrap();
+    assert!(!empty_from.truncated);
+    assert!(empty_from.matches.is_empty());
+
+    // Also verify empty-virtual-path fallback asset inside AssetFolderScope CAS check
+    store
+        .commit_ops(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-c".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![mk_asset("ast_demo_unclass", "data://demo-lab/unclass", "")],
+        )
+        .unwrap();
+    let empty_folder_chk = kernel_store::RevisionCheck {
+        target: kernel_store::RevisionTarget::AssetFolderScope {
+            scope_filter: ScopeFilter::Exact {
+                scope_id: "project:demo-lab".into(),
+            },
+            from_folder: "   ".into(),
+        },
+        expected_revision: kernel_store::compute_folder_assets_state_token(&[]),
+    };
+    store
+        .commit_ops_checked(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-c".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![mk_asset("ast_demo_unclass", "data://demo-lab/unclass", "Ops/Unclass")],
+            &empty_folder_chk,
+        )
+        .unwrap();
+
+    // Folder membership CAS token MUST detect phantom inserts into the same scoped folder
+    let tok_refs: Vec<(&str, &str)> = scoped
+        .matches
+        .iter()
+        .map(|a| (a.id.as_str(), a.revision.as_str()))
+        .collect();
+    let stale_folder_tok = kernel_store::compute_folder_assets_state_token(&tok_refs);
+    store
+        .commit_ops(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-c".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![mk_asset(
+                "ast_demo_phantom",
+                "data://demo-lab/phantom",
+                "Analytics/Metrics/Late",
+            )],
+        )
+        .unwrap();
+    let chk = kernel_store::RevisionCheck {
+        target: kernel_store::RevisionTarget::AssetFolderScope {
+            scope_filter: ScopeFilter::Exact {
+                scope_id: "project:demo-lab".into(),
+            },
+            from_folder: "Analytics/Metrics".into(),
+        },
+        expected_revision: stale_folder_tok,
+    };
+    let conflict = store
+        .commit_ops_checked(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-c".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![mk_asset("ast_demo_1", "data://demo-lab/a", "Ops/Renamed")],
+            &chk,
+        )
+        .unwrap_err();
+    assert!(
+        conflict
+            .downcast_ref::<kernel_store::RevisionConflictError>()
+            .is_some(),
+        "expected RevisionConflictError on stale AssetFolderScope token, got: {conflict:?}"
+    );
+
+    // Deferred Wave C coverage: non-empty fallback_virtual_path matching inside AssetFolderScope
+    // (explicit virtual_path == "" falls back to Tagged/<tag> / Crystallized Tables / Cloud S3/<prefix>)
+    store
+        .commit_ops(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-d".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![OpPayload::AssetUpsert {
+                id: "ast_demo_fallback_tagged".into(),
+                uri: "data://demo-lab/fallback_tagged".into(),
+                title: "Fallback Tagged Asset".into(),
+                description: "No explicit virtual_path; derives Tagged/slo".into(),
+                kind: "raw_blob".into(),
+                storage_mode: "external".into(),
+                source_url: "https://example.com/demo-lab/fallback.csv".into(),
+                mount_name: "remote_http".into(),
+                remote_prefix: "fallback.csv".into(),
+                local_blob_sha256: String::new(),
+                mime_type: "text/csv".into(),
+                byte_size: 16,
+                object_count: 1,
+                etag: "e_fb".into(),
+                schema: json!({}),
+                descriptor: kernel_core::models::AssetDescriptor {
+                    virtual_path: String::new(),
+                    ..Default::default()
+                },
+                current_version: "v1".into(),
+                tags: vec!["slo".into()],
+                derived_from: vec![],
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-01-15T10:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+    let fb_scope = ScopeFilter::Exact {
+        scope_id: "project:demo-lab".into(),
+    };
+    let fb_scan = store
+        .list_assets_for_folder_rename(&fb_scope, "Tagged/slo", 10)
+        .unwrap();
+    assert_eq!(fb_scan.matches.len(), 1);
+    assert_eq!(fb_scan.matches[0].id, "ast_demo_fallback_tagged");
+    let fb_tok = kernel_store::compute_folder_assets_state_token(&[(
+        fb_scan.matches[0].id.as_str(),
+        fb_scan.matches[0].revision.as_str(),
+    )]);
+    let fb_chk = kernel_store::RevisionCheck {
+        target: kernel_store::RevisionTarget::AssetFolderScope {
+            scope_filter: fb_scope,
+            from_folder: "Tagged/slo".into(),
+        },
+        expected_revision: fb_tok,
+    };
+    store
+        .commit_ops_checked(
+            ActorRef {
+                kind: "test".into(),
+                client: "wave-d".into(),
+                session_id: None,
+            },
+            Some("project:demo-lab"),
+            vec![mk_asset(
+                "ast_demo_fallback_tagged",
+                "data://demo-lab/fallback_tagged",
+                "Ops/Classified",
+            )],
+            &fb_chk,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_asset("ast_demo_fallback_tagged")
+            .unwrap()
+            .unwrap()
+            .descriptor
+            .virtual_path,
+        "Ops/Classified"
+    );
+
+    // 4. Scoped list_recipes_scoped must isolate projects BEFORE applying LIMIT
+    store
+        .commit_ops(
+            ActorRef {
+                kind: "test".into(),
+                client: "stage-a".into(),
+                session_id: None,
+            },
+            Some("project:beta-scope"),
+            vec![OpPayload::RecipeUpsert {
+                id: "rcp_beta_old".into(),
+                uri: "recipe://local/beta_old".into(),
+                title: "Beta Old SQL".into(),
+                description: String::new(),
+                tier: "sql_view".into(),
+                version: 1,
+                body: "SELECT 1".into(),
+                input_assets: vec![],
+                output_asset: String::new(),
+                assertions: json!([]),
+                provenance: json!({}),
+                verification_status: "verified".into(),
+                timestamp: "2026-01-10T00:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+    for i in 0..3 {
+        store
+            .commit_ops(
+                ActorRef {
+                    kind: "test".into(),
+                    client: "stage-a".into(),
+                    session_id: None,
+                },
+                Some("project:alpha-scope"),
+                vec![OpPayload::RecipeUpsert {
+                    id: format!("rcp_alpha_new_{i}"),
+                    uri: format!("recipe://local/alpha_new_{i}"),
+                    title: format!("Alpha New SQL {i}"),
+                    description: String::new(),
+                    tier: "sql_view".into(),
+                    version: 1,
+                    body: format!("SELECT {i}"),
+                    input_assets: vec![],
+                    output_asset: String::new(),
+                    assertions: json!([]),
+                    provenance: json!({}),
+                    verification_status: "verified".into(),
+                    timestamp: format!("2026-01-2{i}T00:00:00Z"),
+                }],
+            )
+            .unwrap();
+    }
+    let beta_only = store
+        .list_recipes_scoped(
+            &ScopeFilter::Exact {
+                scope_id: "project:beta-scope".into(),
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!(beta_only.len(), 1);
+    assert_eq!(beta_only[0].uri, "recipe://local/beta_old");
+}
+
+#[test]
+fn test_dream_and_workstream_queries_include_legacy_new_learnings_and_exclude_curated_promoted_archived()
+{
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let actor = ActorRef {
+        kind: "test".into(),
+        client: "dream-compat".into(),
+        session_id: None,
+    };
+    let make_learning = |id: &str, status: &str, ltype: &str, ts: &str| OpPayload::LearningCapture {
+        id: id.into(),
+        external_dl_id: None,
+        timestamp: ts.into(),
+        source_workstream_id: Some("ws_compat".into()),
+        source_slug: "ws-compat".into(),
+        source_sections: String::new(),
+        learning_type: ltype.into(),
+        pattern_key: format!("pat.{id}"),
+        summary: format!("Learning {id}"),
+        details: String::new(),
+        why_reusable: String::new(),
+        suggested_targets: vec![],
+        related_files: vec![],
+        see_also: String::new(),
+        status: status.into(),
+        promoted_memory_ids: vec![],
+    };
+
+    store
+        .commit_ops(
+            actor,
+            Some("project:demo-lab"),
+            vec![
+                OpPayload::WorkstreamUpsert {
+                    id: "ws_compat".into(),
+                    slug: "ws-compat".into(),
+                    title: "Dream Compat".into(),
+                    status: "active".into(),
+                    goal: "Verify inbox + new compatibility".into(),
+                    current_state: String::new(),
+                    cautions: vec![],
+                    decisions: vec![],
+                    blockers: vec![],
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    touched_files: vec![],
+                    provenance: json!({}),
+                    repo_refs: vec![],
+                    canvas_layout: json!({}),
+                    timestamp: "2026-01-20T00:00:00Z".into(),
+                },
+                make_learning("lrn_inbox_corr", "inbox", "correction", "2026-01-20T01:00:00Z"),
+                make_learning("lrn_new_pitfall", "new", "pitfall", "2026-01-20T02:00:00Z"),
+                make_learning("lrn_new_recent_obs", "new", "observation", "2026-01-20T03:00:00Z"),
+                make_learning("lrn_new_stale_obs", "new", "observation", "2026-01-01T00:00:00Z"),
+                make_learning("lrn_curated_corr", "curated", "correction", "2026-01-20T04:00:00Z"),
+                make_learning("lrn_promoted_corr", "promoted", "correction", "2026-01-20T05:00:00Z"),
+                make_learning("lrn_archived_corr", "archived", "correction", "2026-01-20T06:00:00Z"),
+            ],
+        )
+        .unwrap();
+
+    let cutoff = "2026-01-15T00:00:00Z";
+    let summary = store
+        .inbox_learning_summary(cutoff, &ScopeFilter::All)
+        .unwrap();
+    assert_eq!(summary.total, 4);
+    assert_eq!(summary.high_signal, 2);
+    assert_eq!(summary.recent_observations, 1);
+    assert_eq!(summary.stale_observations, 1);
+
+    let (actionable, stale_obs) = store
+        .list_prioritized_inbox_learnings(10, 10, cutoff, 10)
+        .unwrap();
+    let actionable_ids: Vec<&str> = actionable.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(
+        actionable_ids,
+        vec!["lrn_new_pitfall", "lrn_inbox_corr", "lrn_new_recent_obs"]
+    );
+    let stale_ids: Vec<&str> = stale_obs.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(stale_ids, vec!["lrn_new_stale_obs"]);
+
+    let pending_corrs = store
+        .list_workstream_pending_corrections("ws_compat", "ws-compat", 10)
+        .unwrap();
+    let corr_ids: Vec<&str> = pending_corrs.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(corr_ids, vec!["lrn_new_pitfall", "lrn_inbox_corr"]);
+
+    // Default (`None`) and explicit `"inbox"` filter-based archive MUST align with
+    // `inbox_learning_summary` (so `hooks_start_tool.rs`'s recommended archive command clears
+    // aged legacy `'new'` observations), while explicit `"new"` / `"curated"` keep exact matching.
+    let stale_default_archive = store
+        .select_learnings_for_archive(&[], Some("observation"), Some(cutoff), None, None, &ScopeFilter::All)
+        .unwrap();
+    let stale_default_ids: Vec<&str> = stale_default_archive.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(stale_default_ids, vec!["lrn_new_stale_obs"]);
+
+    let inbox_archive = store
+        .select_learnings_for_archive(&[], None, None, None, Some("inbox"), &ScopeFilter::All)
+        .unwrap();
+    let inbox_archive_ids: Vec<&str> = inbox_archive.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(
+        inbox_archive_ids,
+        vec![
+            "lrn_new_stale_obs",
+            "lrn_inbox_corr",
+            "lrn_new_pitfall",
+            "lrn_new_recent_obs",
+        ]
+    );
+
+    let exact_new_archive = store
+        .select_learnings_for_archive(&[], None, None, None, Some("new"), &ScopeFilter::All)
+        .unwrap();
+    let exact_new_ids: Vec<&str> = exact_new_archive.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(
+        exact_new_ids,
+        vec!["lrn_new_stale_obs", "lrn_new_pitfall", "lrn_new_recent_obs"]
+    );
+
+    let exact_curated_archive = store
+        .select_learnings_for_archive(&[], None, None, None, Some("curated"), &ScopeFilter::All)
+        .unwrap();
+    let exact_curated_ids: Vec<&str> = exact_curated_archive.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(exact_curated_ids, vec!["lrn_curated_corr"]);
+
+    // Compaction retention MUST protect aged legacy `'new'` learnings alongside `'inbox'`
+    // while pruning aged `'curated'`, `'promoted'`, and `'archived'` rows.
+    let conn = Connection::open(dir.path().join("cache/index.db")).unwrap();
+    let now_after_90d = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let prune_plan = kernel_store::SnapshotManager::plan_expired_prunes(&conn, 90, now_after_90d).unwrap();
+    let mut pruned_ids: Vec<&str> = prune_plan.learnings.iter().map(|l| l.id.as_str()).collect();
+    pruned_ids.sort();
+    assert_eq!(
+        pruned_ids,
+        vec!["lrn_archived_corr", "lrn_curated_corr", "lrn_promoted_corr"]
+    );
 }
 

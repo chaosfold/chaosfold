@@ -17,7 +17,8 @@ use super::memory_ops::{
 };
 use super::scope_root::{deterministic_root_key_for_scope, ensure_scope_root_ops};
 use crate::common::{
-    commit_with_implicit_cas, resolve_read_scope, ControlPlaneError, RequestFacts,
+    commit_with_implicit_cas, CallerReadCap, CallerScopeCap, ControlPlaneError, RequestFacts,
+    ScopePreset,
 };
 use kernel_core::models::{now_utc_rfc3339, EdgeKind};
 use kernel_core::ops::{ActorRef, OpPayload};
@@ -84,15 +85,34 @@ fn commit_rebalance_batch(
     Ok(total_ops)
 }
 
+fn ensure_rebalance_node_in_cap(
+    store: &Store,
+    eff_cap: &CallerReadCap,
+    key: &str,
+    raw_scope: &str,
+) -> Result<(), ControlPlaneError> {
+    let canon = store.resolve_canonical_scope(raw_scope);
+    if !eff_cap.matches(&canon) {
+        return Err(ControlPlaneError::Forbidden(format!(
+            "memory '{}' owned by scope '{}' is outside caller scope '{}'",
+            key,
+            canon,
+            eff_cap.filter().display_label()
+        )));
+    }
+    Ok(())
+}
+
 fn append_rebalance_group_edges(
     store: &Store,
     g: &MemoryGraph,
+    eff_cap: &CallerReadCap,
     r_key: &str,
     p_canon: &str,
     member_keys: Vec<String>,
     supersede_pairs: Vec<(String, String)>,
     bucket: &mut Vec<OpPayload>,
-) -> (usize, usize) {
+) -> Result<(usize, usize), ControlPlaneError> {
     let mut members_moved = 0usize;
     for raw_m in member_keys {
         let Some(m_canon) = g
@@ -102,6 +122,9 @@ fn append_rebalance_group_edges(
         else {
             continue;
         };
+        if let Some(node) = g.nodes_by_key.get(&m_canon) {
+            ensure_rebalance_node_in_cap(store, eff_cap, &m_canon, &node.scope_id)?;
+        }
         if push_canonical_edge_add(g, store, r_key, EdgeKind::LoadNext, &m_canon, bucket) {
             bucket.push(OpPayload::EdgeRemove {
                 src_id: p_canon.to_string(),
@@ -117,12 +140,17 @@ fn append_rebalance_group_edges(
             g.resolve_key(newer.trim()).map(str::to_string),
             g.resolve_key(older.trim()).map(str::to_string),
         ) {
+            for k in [&nk, &ok] {
+                if let Some(node) = g.nodes_by_key.get(k) {
+                    ensure_rebalance_node_in_cap(store, eff_cap, k, &node.scope_id)?;
+                }
+            }
             if push_canonical_edge_add(g, store, &nk, EdgeKind::Supersedes, &ok, bucket) {
                 supersedes_added += 1;
             }
         }
     }
-    (members_moved, supersedes_added)
+    Ok((members_moved, supersedes_added))
 }
 
 fn build_rebalance_group_router_op(
@@ -179,6 +207,7 @@ fn build_rebalance_group_router_op(
 fn append_rebalance_group_ops(
     store: &Store,
     g: &MemoryGraph,
+    eff_cap: &CallerReadCap,
     grp: RebalanceGroupInput,
     now: &str,
     batch: &mut RebalanceBatch,
@@ -197,13 +226,22 @@ fn append_rebalance_group_ops(
         )));
     };
     let grp_scope = g.nodes_by_key[&p_canon].scope_id.clone();
+    ensure_rebalance_node_in_cap(store, eff_cap, &p_canon, &grp_scope)?;
     let existing = store
         .get_memory(&raw_r_key)
         .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+    if let Some(ex) = existing.as_ref() {
+        ensure_rebalance_node_in_cap(store, eff_cap, &ex.key, &ex.scope_id)?;
+    }
     let r_key = existing
         .as_ref()
         .map(|m| m.key.clone())
         .unwrap_or(raw_r_key);
+    if r_key == p_canon {
+        return Err(ControlPlaneError::BadRequest(
+            "router_key must differ from parent_root_key".into(),
+        ));
+    }
     let expected_rev = existing
         .as_ref()
         .map(|m| m.revision.clone())
@@ -223,12 +261,13 @@ fn append_rebalance_group_ops(
     let (members_moved, supersedes_added) = append_rebalance_group_edges(
         store,
         g,
+        eff_cap,
         &r_key,
         &p_canon,
         grp.member_keys,
         grp.supersede_pairs,
         bucket,
-    );
+    )?;
     Ok((r_key, members_moved, supersedes_added))
 }
 
@@ -236,6 +275,7 @@ fn apply_rebalance_plan(
     store: &Store,
     actor: ActorRef,
     active_scope: String,
+    eff_cap: &CallerReadCap,
     now: &str,
     dry_run: bool,
     groups: Vec<RebalanceGroupInput>,
@@ -248,7 +288,7 @@ fn apply_rebalance_plan(
         let mut members_moved = 0usize;
         let mut supersedes_added = 0usize;
         for grp in groups.clone() {
-            match append_rebalance_group_ops(store, &g, grp, now, &mut batch) {
+            match append_rebalance_group_ops(store, &g, eff_cap, grp, now, &mut batch) {
                 Ok((r_key, moved, sup)) => {
                     routers_upserted.push(r_key);
                     members_moved += moved;
@@ -271,7 +311,7 @@ fn apply_rebalance_plan(
         return Err(err);
     }
     let (routers_upserted, members_moved, supersedes_added, ops_count) =
-        run.map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        run.map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
     Ok(RebalanceMemoriesOutcome::ApplyPlan {
         active_scope,
         dry_run,
@@ -562,19 +602,22 @@ fn plan_flatten_batch(
     })
 }
 
-pub fn rebalance_memories(
+pub fn rebalance_memories_with_cap(
     store: &Store,
     facts: &RequestFacts,
+    cap: &CallerScopeCap,
     req: RebalanceMemoriesInput,
 ) -> Result<RebalanceMemoriesOutcome, ControlPlaneError> {
-    let (active_scope, scope_filter) =
-        resolve_read_scope(store, facts, req.scope.as_deref(), true);
+    let active_scope = cap.active_scope().to_string();
+    let eff_cap = cap.monotonic_mutation_read_cap(store, true)?;
+    let scope_filter = eff_cap.filter().clone();
     let now = now_utc_rfc3339();
     if !req.groups.is_empty() {
         return apply_rebalance_plan(
             store,
             facts.actor.clone(),
             active_scope,
+            &eff_cap,
             &now,
             req.dry_run,
             req.groups,
@@ -606,7 +649,7 @@ pub fn rebalance_memories(
         return Err(err);
     }
     let (promoted_routers, demoted_inits, rehomed_edges, ops_count) =
-        run.map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        run.map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
     Ok(RebalanceMemoriesOutcome::Flatten {
         active_scope,
         dry_run: req.dry_run,
@@ -615,4 +658,13 @@ pub fn rebalance_memories(
         rehomed_edges,
         ops_count,
     })
+}
+
+pub fn rebalance_memories(
+    store: &Store,
+    facts: &RequestFacts,
+    req: RebalanceMemoriesInput,
+) -> Result<RebalanceMemoriesOutcome, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::CollectionRead, req.scope.as_deref())?;
+    rebalance_memories_with_cap(store, facts, &cap, req)
 }

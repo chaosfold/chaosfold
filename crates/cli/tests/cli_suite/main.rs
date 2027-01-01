@@ -18,3 +18,6 @@ mod installer_hardening_tests;
 mod installer_tests;
 mod payload_budget_tests;
 mod hook_space_isolation_tests;
+mod w3_cli_uds_parity_tests;
+mod docs_quickstart_smoke_tests;
+mod wave_a_upgrade_cli_tests;

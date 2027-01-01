@@ -29,9 +29,11 @@ interface DataTableToolbarProps {
   search: string;
   categoricalCols: CategoricalColumn[];
   catFilters: Record<string, string>;
+  hasActiveFilters?: boolean;
   copiedKind: 'csv' | 'sql' | null;
   onSearchChange: (val: string) => void;
   onFilterChange: (col: string, val: string) => void;
+  onResetFilters?: () => void;
   onCopyCsv: () => void;
   onCopySql: () => void;
   onExpand: () => void;
@@ -50,9 +52,11 @@ function DataTableToolbar({
   search,
   categoricalCols,
   catFilters,
+  hasActiveFilters,
   copiedKind,
   onSearchChange,
   onFilterChange,
+  onResetFilters,
   onCopyCsv,
   onCopySql,
   onExpand,
@@ -87,6 +91,15 @@ function DataTableToolbar({
             ))}
           </select>
         ))}
+        {hasActiveFilters && onResetFilters && (
+          <button
+            type="button"
+            onClick={onResetFilters}
+            className="rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300"
+          >
+            Reset filters
+          </button>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5 text-[var(--ink-muted)]">
@@ -287,7 +300,9 @@ export interface DataTableBodyProps {
   sortState: ExplorerSortState | null;
   categoricalCols: CategoricalColumn[];
   catFilters: Record<string, string>;
+  hasActiveFilters?: boolean;
   copiedKind: 'csv' | 'sql' | null;
+  copyError?: string | null;
   sortedCount: number;
   visibleRows: Record<string, unknown>[];
   pageStart: number;
@@ -296,6 +311,7 @@ export interface DataTableBodyProps {
   totalPages: number;
   onSearchChange: (val: string) => void;
   onFilterChange: (col: string, val: string) => void;
+  onResetFilters?: () => void;
   onToggleSort: (col: string) => void;
   onCopyCsv: () => void;
   onCopySql: () => void;
@@ -321,13 +337,23 @@ export function DataTableBody(props: DataTableBodyProps) {
         search={props.search}
         categoricalCols={props.categoricalCols}
         catFilters={props.catFilters}
+        hasActiveFilters={props.hasActiveFilters}
         copiedKind={props.copiedKind}
         onSearchChange={props.onSearchChange}
         onFilterChange={props.onFilterChange}
+        onResetFilters={props.onResetFilters}
         onCopyCsv={props.onCopyCsv}
         onCopySql={props.onCopySql}
         onExpand={props.onExpand}
       />
+      {props.copyError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {props.copyError}
+        </div>
+      )}
       <DataTableGrid
         columns={props.columns}
         visibleRows={props.visibleRows}

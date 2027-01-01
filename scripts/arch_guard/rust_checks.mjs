@@ -5,7 +5,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { loadWorkspaceInventory } from '../workspace-inventory.mjs';
+import { loadWorkspaceInventory, validateBehavioralMatchPath } from '../workspace-inventory.mjs';
+
+const EXPECTED_AST_SCHEMA_VERSION = 3;
+const REQUIRED_AST_ARRAY_FIELDS = [
+  'items',
+  'parse_errors',
+  'lint_escapes',
+  'public_exports',
+  'include_macros',
+  'prod_test_file_refs',
+  'governed_variants',
+  'all_op_payload_variants',
+  'variant_constructions',
+  'unchecked_commit_calls',
+  'raw_covered_frontier_sites',
+  'raw_fs_rename_sites',
+  'files_with_prod_fn',
+  'module_graphs',
+  'exhaustiveness_violations',
+];
 
 const VALID_TARGET_CFGS = new Set(['any', 'unix', 'not(windows)', 'windows', 'macos', 'linux']);
 const CLIPPY_REQUIRED_TARGET_KINDS = new Set([
@@ -327,8 +346,21 @@ export function verifyClippyTomlSync(clippyTomlText, contract, opts = {}) {
 /**
  * Validate architecture/contract.json structural schema before running checks.
  */
-export function validateContractSchema(contract) {
+export function validateContractSchema(contract, opts = {}) {
   const errors = [];
+  if (!contract || typeof contract !== 'object' || Array.isArray(contract)) {
+    return [
+      formatArchDiag({
+        code: 'ARCH-E008',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: 'architecture/contract.json root must be a JSON object',
+        soleOwner: 'architecture/contract.json',
+        replacement: 'Restore architecture/contract.json as a valid JSON object.',
+        inspectTarget: 'architecture/contract.json',
+      }),
+    ];
+  }
   const activePkgs = contract.packages?.active || {};
   const seenKeys = new Set();
 
@@ -478,6 +510,57 @@ export function validateContractSchema(contract) {
     }
   }
 
+  for (const [section, defaultRule] of [
+    ['unchecked_commit_ops', 'ARCH-E029'],
+    ['raw_covered_frontier_reads', 'ARCH-E046'],
+    ['raw_fs_rename_source_guard', 'ARCH-E047'],
+  ]) {
+    if (!contract[section] || typeof contract[section] !== 'object' || Array.isArray(contract[section])) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `Missing mandatory rule section '${section}' in architecture/contract.json`,
+          soleOwner: 'architecture/contract.json',
+          replacement: `Declare mandatory governance section '${section}' with scan_roots and allowed_files.`,
+          inspectTarget: defaultRule,
+        })
+      );
+    } else {
+      validateRootAllowedFilesRule(contract[section], section, defaultRule, errors, opts.rootDir, activePkgs);
+    }
+  }
+  if (!contract.op_payload_classification || typeof contract.op_payload_classification !== 'object' || Array.isArray(contract.op_payload_classification)) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E008',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: "Missing mandatory rule section 'op_payload_classification' in architecture/contract.json",
+        soleOwner: 'architecture/contract.json',
+        replacement: 'Declare op_payload_classification.unrestricted_variants so every OpPayload variant is explicitly classified.',
+        inspectTarget: 'ARCH-E045',
+      })
+    );
+  } else {
+    const spec = contract.op_payload_classification;
+    const rule = spec.rule || 'ARCH-E045';
+    if (!spec.unrestricted_variants || typeof spec.unrestricted_variants !== 'object' || Array.isArray(spec.unrestricted_variants)) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: 'op_payload_classification.unrestricted_variants must be an object map',
+          soleOwner: 'architecture/contract.json',
+          replacement: 'Provide unrestricted_variants as a `{ "OpPayload::Variant": "rationale" }` map.',
+          inspectTarget: rule,
+        })
+      );
+    }
+  }
+
   for (const [layer, spec] of Object.entries(contract.layer_forbidden_deps || {})) {
     if (!Array.isArray(spec?.deps) || spec.deps.length === 0 || typeof spec?.reason !== 'string') {
       errors.push(
@@ -493,7 +576,353 @@ export function validateContractSchema(contract) {
       );
     }
   }
+
+  if (contract.behavioral_test_bindings !== undefined) {
+    if (!Array.isArray(contract.behavioral_test_bindings)) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: 'behavioral_test_bindings must be an array',
+          soleOwner: 'architecture/contract.json',
+          replacement: 'Define behavioral_test_bindings as an array of binding objects.',
+          inspectTarget: 'behavioral_test_bindings',
+        })
+      );
+    } else {
+      const seenBindingIds = new Set();
+      const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:/-]+$/;
+      for (const b of contract.behavioral_test_bindings) {
+        const id = typeof b?.id === 'string' ? b.id : '';
+        if (!id || id.startsWith('-') || !SAFE_TOKEN_RE.test(id) || seenBindingIds.has(id)) {
+          errors.push(
+            formatArchDiag({
+              code: 'ARCH-E008',
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `Invalid or duplicate behavioral_test_bindings id '${b?.id}'`,
+              soleOwner: 'architecture/contract.json',
+              replacement: 'Assign a unique token id (no whitespace/control chars or leading -) to every binding.',
+              inspectTarget: 'behavioral_test_bindings',
+            })
+          );
+          continue;
+        }
+        seenBindingIds.add(id);
+        if (!Array.isArray(b.match_paths) || b.match_paths.length === 0) {
+          errors.push(
+            formatArchDiag({
+              code: 'ARCH-E008',
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `behavioral_test_bindings.${id} must define a non-empty match_paths array`,
+              soleOwner: 'architecture/contract.json',
+              replacement: 'Add at least one existing repo-relative file or directory prefix to match_paths.',
+              inspectTarget: id,
+            })
+          );
+        } else {
+          for (const mp of b.match_paths) {
+            const check = validateBehavioralMatchPath(mp, opts.rootDir || null);
+            if (!check.ok) {
+              errors.push(
+                formatArchDiag({
+                  code: 'ARCH-E008',
+                  file: 'architecture/contract.json',
+                  layer: 'governance',
+                  forbidden: `behavioral_test_bindings.${id}: ${check.error}`,
+                  soleOwner: 'architecture/contract.json',
+                  replacement: 'Use canonical repo-relative file paths or directory prefixes ending with a single /.',
+                  inspectTarget: id,
+                })
+              );
+            }
+          }
+        }
+        if (!Array.isArray(b.test_filters) || b.test_filters.length === 0) {
+          errors.push(
+            formatArchDiag({
+              code: 'ARCH-E008',
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `behavioral_test_bindings.${id} must define a non-empty test_filters array`,
+              soleOwner: 'architecture/contract.json',
+              replacement: 'Specify at least one { package, filter } entry.',
+              inspectTarget: id,
+            })
+          );
+        } else {
+          for (const tf of b.test_filters) {
+            const pkgValid = typeof tf?.package === 'string' && Object.hasOwn(activePkgs, tf.package);
+            const filterValid =
+              typeof tf?.filter === 'string' &&
+              tf.filter.length > 0 &&
+              !tf.filter.startsWith('-') &&
+              SAFE_TOKEN_RE.test(tf.filter);
+            if (!pkgValid || !filterValid) {
+              errors.push(
+                formatArchDiag({
+                  code: 'ARCH-E008',
+                  file: 'architecture/contract.json',
+                  layer: 'governance',
+                  forbidden: `behavioral_test_bindings.${id} has invalid test_filter (${JSON.stringify(tf)})`,
+                  soleOwner: 'architecture/contract.json',
+                  replacement: 'Reference an active package and a safe non-empty test filter token (no whitespace/control chars or leading -).',
+                  inspectTarget: id,
+                })
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!contract.webui_boundaries || typeof contract.webui_boundaries !== 'object' || Array.isArray(contract.webui_boundaries)) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E008',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: 'Missing or invalid webui_boundaries object in contract.json',
+        soleOwner: 'architecture/contract.json (webui_boundaries)',
+        replacement: 'Define webui_boundaries as a JSON object with layer_order, file_classification, and boundary lists.',
+        inspectTarget: 'web-ui',
+      })
+    );
+  } else {
+    const wb = contract.webui_boundaries;
+    const requiredLayers = ['types', 'lib', 'api', 'components', 'app'];
+    const validLayerOrder =
+      Array.isArray(wb.layer_order) &&
+      wb.layer_order.length === requiredLayers.length &&
+      new Set(wb.layer_order).size === requiredLayers.length &&
+      requiredLayers.every((l) => wb.layer_order.includes(l));
+    if (!validLayerOrder) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `webui_boundaries.layer_order must be a complete, unique permutation of [${requiredLayers.join(', ')}]`,
+          soleOwner: 'architecture/contract.json (webui_boundaries.layer_order)',
+          replacement: 'Define layer_order with all 5 recognized layers (e.g. ["types", "lib", "api", "components", "app"]).',
+          inspectTarget: 'web-ui',
+        })
+      );
+    }
+    for (const [field, opts] of [
+      ['raw_api_owners', { forbidTsx: true, requireTs: true }],
+      ['fetch_owners', { forbidTsx: false, requireTs: false }],
+      ['sse_owners', { forbidTsx: false, requireTs: false }],
+    ]) {
+      const val = wb[field];
+      if (val !== undefined && !Array.isArray(val)) {
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E008',
+            file: 'architecture/contract.json',
+            layer: 'governance',
+            forbidden: `webui_boundaries.${field} must be an array of repo-relative file paths`,
+            soleOwner: `architecture/contract.json (webui_boundaries.${field})`,
+            replacement: `Set ${field} to an array of unique non-empty repo-relative file paths.`,
+            inspectTarget: 'web-ui',
+          })
+        );
+      } else if (Array.isArray(val)) {
+        const seen = new Set();
+        for (const entry of val) {
+          const invalidEntry =
+            typeof entry !== 'string' ||
+            entry.trim().length === 0 ||
+            seen.has(entry) ||
+            (opts.forbidTsx && entry.endsWith('.tsx')) ||
+            (opts.requireTs && !entry.endsWith('.ts'));
+          if (invalidEntry) {
+            let renderedEntry;
+            try {
+              renderedEntry = JSON.stringify(entry);
+            } catch {
+              renderedEntry = '[unserializable]';
+            }
+            errors.push(
+              formatArchDiag({
+                code: 'ARCH-E008',
+                file: 'architecture/contract.json',
+                layer: 'governance',
+                forbidden: `Invalid or duplicate webui_boundaries.${field} entry ${renderedEntry}${opts.forbidTsx ? ' (.tsx views are permanently banned from raw api access)' : ''}`,
+                soleOwner: `architecture/contract.json (webui_boundaries.${field})`,
+                replacement: opts.requireTs
+                  ? `Allow only unique repo-relative .ts hook paths in ${field}; never register .tsx views or duplicates.`
+                  : `Allow only unique non-empty repo-relative paths in ${field}.`,
+                inspectTarget: 'web-ui',
+              })
+            );
+          } else {
+            seen.add(entry);
+          }
+        }
+      }
+    }
+    for (const mapField of ['guard_owners', 'required_hook_guards']) {
+      const mapVal = wb[mapField];
+      if (mapVal !== undefined) {
+        if (!mapVal || typeof mapVal !== 'object' || Array.isArray(mapVal)) {
+          errors.push(
+            formatArchDiag({
+              code: 'ARCH-E008',
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `webui_boundaries.${mapField} must be an object mapping keys to string arrays`,
+              soleOwner: `architecture/contract.json (webui_boundaries.${mapField})`,
+              replacement: `Define ${mapField} as a map from key to non-empty array of strings.`,
+              inspectTarget: 'web-ui',
+            })
+          );
+        } else {
+          for (const [k, arr] of Object.entries(mapVal)) {
+            if (!Array.isArray(arr) || arr.length === 0 || !arr.every((s) => typeof s === 'string' && s.trim().length > 0)) {
+              errors.push(
+                formatArchDiag({
+                  code: 'ARCH-E008',
+                  file: 'architecture/contract.json',
+                  layer: 'governance',
+                  forbidden: `webui_boundaries.${mapField}.${k} must be a non-empty array of non-empty strings`,
+                  soleOwner: `architecture/contract.json (webui_boundaries.${mapField})`,
+                  replacement: `Provide at least one non-empty string for ${mapField}.${k}.`,
+                  inspectTarget: 'web-ui',
+                })
+              );
+            }
+          }
+        }
+      }
+    }
+    if (
+      wb.legacy_tsx_api_callers !== undefined &&
+      (!Array.isArray(wb.legacy_tsx_api_callers) || wb.legacy_tsx_api_callers.length > 0)
+    ) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: Array.isArray(wb.legacy_tsx_api_callers)
+            ? `webui_boundaries.legacy_tsx_api_callers must remain empty (found ${wb.legacy_tsx_api_callers.length} entry/entries)`
+            : 'webui_boundaries.legacy_tsx_api_callers must be an empty array []',
+          soleOwner: 'architecture/contract.json (webui_boundaries.legacy_tsx_api_callers)',
+          replacement: 'Keep legacy_tsx_api_callers empty and extract daemon API calls into guarded .ts hooks.',
+          inspectTarget: 'web-ui',
+        })
+      );
+    }
+    if (wb.shared_component_domains !== undefined) {
+      if (!Array.isArray(wb.shared_component_domains)) {
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E008',
+            file: 'architecture/contract.json',
+            layer: 'governance',
+            forbidden: 'webui_boundaries.shared_component_domains must be an array of component subdirectory names',
+            soleOwner: 'architecture/contract.json (webui_boundaries.shared_component_domains)',
+            replacement: 'Set shared_component_domains to an array of directory names (e.g. ["markdown"]).',
+            inspectTarget: 'ARCH-E048',
+          })
+        );
+      } else {
+        const seenDomains = new Set();
+        for (const dom of wb.shared_component_domains) {
+          if (typeof dom !== 'string' || !/^[A-Za-z0-9_-]+$/.test(dom) || seenDomains.has(dom)) {
+            errors.push(
+              formatArchDiag({
+                code: 'ARCH-E008',
+                file: 'architecture/contract.json',
+                layer: 'governance',
+                forbidden: `Invalid or duplicate shared_component_domains entry '${dom}'`,
+                soleOwner: 'architecture/contract.json (webui_boundaries.shared_component_domains)',
+                replacement: 'Use unique plain directory names under web-ui/src/components/.',
+                inspectTarget: 'ARCH-E048',
+              })
+            );
+            continue;
+          }
+          seenDomains.add(dom);
+          if (opts.rootDir) {
+            const absDom = path.join(opts.rootDir, 'web-ui', 'src', 'components', dom);
+            if (!fs.existsSync(absDom) || !fs.statSync(absDom).isDirectory()) {
+              errors.push(
+                formatArchDiag({
+                  code: 'ARCH-E008',
+                  file: 'architecture/contract.json',
+                  layer: 'governance',
+                  forbidden: `shared_component_domains entry '${dom}' does not exist at web-ui/src/components/${dom}`,
+                  soleOwner: 'architecture/contract.json (webui_boundaries.shared_component_domains)',
+                  replacement: 'Remove stale shared_component_domains entries or restore the directory.',
+                  inspectTarget: 'ARCH-E048',
+                })
+              );
+            }
+          }
+        }
+      }
+    }
+  }
   return errors;
+}
+
+function validateRootAllowedFilesRule(spec, sectionName, defaultRule, errors, rootDir, activePkgs) {
+  const rule = spec.rule || defaultRule;
+  const knownSrcRoots = new Set(
+    Object.values(activePkgs || {})
+      .map((p) => (typeof p?.dir_rel === 'string' ? `${p.dir_rel.replace(/\/+$/, '')}/src` : null))
+      .filter(Boolean)
+  );
+  if (!Array.isArray(spec.scan_roots) || spec.scan_roots.length === 0) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E008',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: `${sectionName}.scan_roots must be a non-empty array`,
+        soleOwner: 'architecture/contract.json',
+        replacement: `Declare governed scan_roots for ${sectionName}.`,
+        inspectTarget: rule,
+      })
+    );
+  } else {
+    for (const rawRoot of spec.scan_roots) {
+      const norm = typeof rawRoot === 'string' ? rawRoot.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '') : '';
+      const validKnown = knownSrcRoots.size === 0 || knownSrcRoots.has(norm);
+      const validOnDisk = !rootDir || (norm && fs.existsSync(path.join(rootDir, norm)));
+      if (!norm || !validKnown || !validOnDisk) {
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E008',
+            file: 'architecture/contract.json',
+            layer: 'governance',
+            forbidden: `${sectionName}.scan_roots entry '${rawRoot}' does not match a canonical workspace source root`,
+            soleOwner: 'architecture/contract.json',
+            replacement: 'Use exact `<package.dir_rel>/src` paths matching packages.active in architecture/contract.json.',
+            inspectTarget: rule,
+          })
+        );
+      }
+    }
+  }
+  if (!spec.allowed_files || typeof spec.allowed_files !== 'object' || Array.isArray(spec.allowed_files)) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E008',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: `${sectionName}.allowed_files must be an object map`,
+        soleOwner: 'architecture/contract.json',
+        replacement: `Provide ${sectionName}.allowed_files as a \`{ "path": "justification" }\` map.`,
+        inspectTarget: rule,
+      })
+    );
+  }
 }
 
 export function evaluateCargoTopology(inventory, contract) {
@@ -773,9 +1202,162 @@ export function runArchCheckAst(rootDir, inventory) {
   }
 }
 
-export function evaluateAstReport(ast, contract) {
+function validateAstReportIntegrity(ast, inventory, errors) {
+  if (!ast || typeof ast !== 'object' || Array.isArray(ast)) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E020',
+        file: 'tools/arch-check',
+        layer: 'governance',
+        forbidden: 'WorkspaceAstReport is null or not a JSON object',
+        soleOwner: 'tools/arch-check/src/lib.rs',
+        replacement: 'Ensure chaosfold-arch-check emits a valid WorkspaceAstReport JSON object.',
+        inspectTarget: 'ARCH-E020',
+      })
+    );
+    return false;
+  }
+  let ok = true;
+  if (ast.schema_version !== EXPECTED_AST_SCHEMA_VERSION) {
+    ok = false;
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E020',
+        file: 'tools/arch-check/src/lib.rs',
+        layer: 'governance',
+        forbidden: `Unsupported WorkspaceAstReport schema_version=${JSON.stringify(ast.schema_version)} (expected ${EXPECTED_AST_SCHEMA_VERSION})`,
+        soleOwner: 'tools/arch-check/src/lib.rs <-> scripts/arch_guard/rust_checks.mjs',
+        replacement: `Rebuild chaosfold-arch-check so emitted schema_version matches ${EXPECTED_AST_SCHEMA_VERSION}.`,
+        inspectTarget: 'ARCH-E020',
+      })
+    );
+  }
+  for (const field of REQUIRED_AST_ARRAY_FIELDS) {
+    if (!Array.isArray(ast[field])) {
+      ok = false;
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E020',
+          file: 'tools/arch-check/src/lib.rs',
+          layer: 'governance',
+          forbidden: `WorkspaceAstReport is missing required array field '${field}'`,
+          soleOwner: 'tools/arch-check/src/lib.rs',
+          replacement: `Emit '${field}' as an array from WorkspaceAstReport (never silently default missing AST fields).`,
+          inspectTarget: 'ARCH-E020',
+        })
+      );
+    }
+  }
+  if (Array.isArray(ast.module_graphs)) {
+    for (const mg of ast.module_graphs) {
+      const pkgLabel = typeof mg?.package === 'string' && mg.package ? mg.package : '<unknown>';
+      if (!mg || typeof mg !== 'object' || typeof mg.package !== 'string' || !mg.package || !Array.isArray(mg.unresolved_refs) || !Array.isArray(mg.cyclic_edges)) {
+        ok = false;
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E020',
+            file: pkgLabel,
+            layer: 'governance',
+            forbidden: `WorkspaceAstReport module_graphs entry for '${pkgLabel}' is missing required array fields ('unresolved_refs', 'cyclic_edges')`,
+            soleOwner: 'tools/arch-check/src/lib.rs',
+            replacement: 'Emit complete ModuleGraphReport objects with package, unresolved_refs, and cyclic_edges arrays.',
+            inspectTarget: 'ARCH-E020',
+          })
+        );
+      }
+    }
+  }
+  if (inventory && Array.isArray(inventory.packages) && Array.isArray(ast.module_graphs)) {
+    const graphPkgs = new Set(ast.module_graphs.map((m) => m?.package));
+    for (const pkg of inventory.packages) {
+      if (!graphPkgs.has(pkg.name)) {
+        ok = false;
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E020',
+            file: pkg.dir_rel || pkg.name,
+            layer: 'governance',
+            forbidden: `WorkspaceAstReport module_graphs is missing workspace package '${pkg.name}'`,
+            soleOwner: 'tools/arch-check/src/lib.rs',
+            replacement: 'Ensure analyze_workspace emits a ModuleGraphReport for every package in workspace inventory.',
+            inspectTarget: pkg.name,
+          })
+        );
+      }
+    }
+    const hasCore = inventory.packages.some((p) => p.name === 'kernel-core');
+    if (hasCore && Array.isArray(ast.all_op_payload_variants) && ast.all_op_payload_variants.length === 0) {
+      ok = false;
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E020',
+          file: 'crates/core/src/ops.rs',
+          layer: 'governance',
+          forbidden: 'WorkspaceAstReport all_op_payload_variants is empty while kernel-core is in workspace inventory',
+          soleOwner: 'tools/arch-check/src/source_guards.rs',
+          replacement: 'Verify crates/core/src/ops.rs defines enum OpPayload and arch-check extracts its variants.',
+          inspectTarget: 'ARCH-E045',
+        })
+      );
+    }
+  }
+  return ok;
+}
+
+function evaluateRootScopedSites(sites, spec, defaultRule, formatForbidden, errors) {
+  const rule = spec.rule || defaultRule;
+  const normRoot = (r) =>
+    path.posix
+      .normalize(String(r || '').replace(/\\/g, '/'))
+      .replace(/^\.\//, '')
+      .replace(/\/+$/, '');
+  const scanRoots = (spec.scan_roots || []).map((r) => `${normRoot(r)}/`);
+  const allowedFiles = Object.fromEntries(
+    Object.entries(spec.allowed_files || {}).map(([k, v]) => [normRoot(k), v])
+  );
+  const hitFiles = new Set();
+  for (const site of sites) {
+    const filePosix = normRoot(site.file);
+    if (!scanRoots.some((prefix) => filePosix.startsWith(prefix))) continue;
+    hitFiles.add(filePosix);
+    if (!Object.prototype.hasOwnProperty.call(allowedFiles, filePosix)) {
+      errors.push(
+        formatArchDiag({
+          code: rule,
+          file: filePosix,
+          line: site.line,
+          layer: site.package || 'rust-ast',
+          forbidden: formatForbidden(site),
+          soleOwner: spec.sole_owner,
+          replacement: spec.replacement,
+          inspectTarget: rule,
+        })
+      );
+    }
+  }
+  for (const allowedRel of Object.keys(allowedFiles)) {
+    if (!hitFiles.has(allowedRel)) {
+      errors.push(
+        formatArchDiag({
+          code: rule,
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `Stale ${rule} allowed_files entry (no matching AST sites observed): ${allowedRel}`,
+          soleOwner: `architecture/contract.json (${rule})`,
+          replacement: `Remove '${allowedRel}' from allowed_files to lock in the tightening.`,
+          inspectTarget: rule,
+        })
+      );
+    }
+  }
+}
+
+export function evaluateAstReport(ast, contract, opts = {}) {
   const errors = [];
-  for (const err of ast.parse_errors || []) {
+  if (!validateAstReportIntegrity(ast, opts.inventory || null, errors)) {
+    return errors;
+  }
+  for (const err of ast.parse_errors) {
     errors.push(
       formatArchDiag({
         code: 'ARCH-E020',
@@ -863,12 +1445,19 @@ export function evaluateAstReport(ast, contract) {
 
     for (const edge of [...actualEdges].sort()) {
       if (!allowedEdges.has(edge)) {
+        const sampleSites = (mg.edge_sites && mg.edge_sites[edge]) || [];
+        const firstSite = sampleSites[0] || null;
+        const siteDetail =
+          sampleSites.length > 0
+            ? ` (e.g. ${sampleSites.map((s) => `${s.file}:${s.line} [${s.raw_path}]`).join(', ')})`
+            : '';
         errors.push(
           formatArchDiag({
             code: 'ARCH-E024',
-            file: contract.packages?.active?.[mg.package]?.dir_rel || mg.package,
+            file: firstSite ? firstSite.file : contract.packages?.active?.[mg.package]?.dir_rel || mg.package,
+            line: firstSite ? firstSite.line : undefined,
             layer: contract.packages?.active?.[mg.package]?.layer || mg.package,
-            forbidden: `NEW intra-crate cyclic module edge: ${edge}`,
+            forbidden: `NEW intra-crate cyclic module edge: ${edge}${siteDetail}`,
             soleOwner: 'architecture/contract.json (module_graph_baseline.cyclic_edges)',
             replacement: 'Break the module cycle by extracting shared types downward rather than growing SCC debt.',
             inspectTarget: mg.package,
@@ -958,13 +1547,78 @@ export function evaluateAstReport(ast, contract) {
     }
   }
 
-  // Closed variant construction audit (ARCH-E028): forbid raw governed OpPayload::*Upsert
-  // construction outside designated factory functions (pattern matches & #[cfg(test)] ignored).
+  // Closed variant construction audit (ARCH-E028): enforce bidirectional completeness
+  // between tools/arch-check's declared GOVERNED_VARIANTS inventory (including zero-use variants)
+  // and architecture/contract.json closed_variant_factories, and forbid unauthorized constructions.
   const closedFactories = contract.closed_variant_factories || {};
+  const contractVariantKeys = Object.keys(closedFactories);
+  const hasDeclaredList = Array.isArray(ast.governed_variants);
+  const declaredVariantSet = new Set(hasDeclaredList ? ast.governed_variants : []);
+  const contractVariantSet = new Set(contractVariantKeys);
+
+  if (contractVariantKeys.length > 0 && !hasDeclaredList) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E028',
+        file: 'tools/arch-check/src/variant_guard.rs',
+        layer: 'governance',
+        forbidden: 'AST report is missing declared governed_variants inventory required for bidirectional ARCH-E028 completeness',
+        soleOwner: 'tools/arch-check/src/variant_guard.rs <-> architecture/contract.json',
+        replacement: 'Emit governed_variants from tools/arch-check WorkspaceAstReport and keep it synchronized with closed_variant_factories.',
+        inspectTarget: 'ARCH-E028',
+      })
+    );
+  } else if (hasDeclaredList && (contractVariantKeys.length > 0 || declaredVariantSet.size > 0)) {
+    for (const declared of [...declaredVariantSet].sort()) {
+      if (!contractVariantSet.has(declared)) {
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E028',
+            file: 'architecture/contract.json',
+            layer: 'governance',
+            forbidden: `Governed variant '${declared}' declared in tools/arch-check/src/variant_guard.rs is missing from closed_variant_factories`,
+            soleOwner: 'tools/arch-check/src/variant_guard.rs <-> architecture/contract.json',
+            replacement: `Register '${declared}' under closed_variant_factories in architecture/contract.json or remove it from GOVERNED_VARIANTS.`,
+            inspectTarget: 'ARCH-E028',
+          })
+        );
+      }
+    }
+    for (const configured of [...contractVariantSet].sort()) {
+      if (!declaredVariantSet.has(configured)) {
+        errors.push(
+          formatArchDiag({
+            code: 'ARCH-E028',
+            file: 'tools/arch-check/src/variant_guard.rs',
+            layer: 'governance',
+            forbidden: `Contract closed_variant_factories entry '${configured}' is not declared in tools/arch-check/src/variant_guard.rs GOVERNED_VARIANTS`,
+            soleOwner: 'tools/arch-check/src/variant_guard.rs <-> architecture/contract.json',
+            replacement: `Add '${configured}' to GOVERNED_VARIANTS in tools/arch-check/src/variant_guard.rs so AST detection actually scans it.`,
+            inspectTarget: 'ARCH-E028',
+          })
+        );
+      }
+    }
+  }
+
   const observedByVariant = new Map();
   for (const site of ast.variant_constructions || []) {
     if (!observedByVariant.has(site.variant)) observedByVariant.set(site.variant, []);
     observedByVariant.get(site.variant).push(site);
+    if (!contractVariantSet.has(site.variant)) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E028',
+          file: site.file,
+          line: site.line,
+          layer: contract.packages?.active?.[site.package]?.layer || site.package,
+          forbidden: `Observed construction of unregistered governed variant '${site.variant}' in ${site.item_path}`,
+          soleOwner: 'architecture/contract.json (closed_variant_factories)',
+          replacement: `Register '${site.variant}' in architecture/contract.json closed_variant_factories.`,
+          inspectTarget: 'ARCH-E028',
+        })
+      );
+    }
   }
   for (const [variant, spec] of Object.entries(closedFactories)) {
     const rule = spec.rule || 'ARCH-E028';
@@ -1009,6 +1663,114 @@ export function evaluateAstReport(ast, contract) {
         );
       }
     }
+  }
+
+  // Exhaustive OpPayload all-variant classification audit (ARCH-E045): every variant declared
+  // in crates/core/src/ops.rs MUST be explicitly classified in EITHER closed_variant_factories
+  // OR op_payload_classification.unrestricted_variants (zero unclassified future 29th+ variants).
+  if (contract.op_payload_classification) {
+    const spec = contract.op_payload_classification;
+    const rule = spec.rule || 'ARCH-E045';
+    const unrestrictedMap = spec.unrestricted_variants || {};
+    const unrestrictedSet = new Set(Object.keys(unrestrictedMap));
+    const observedAll = new Set(ast.all_op_payload_variants);
+    for (const v of [...contractVariantSet].sort()) {
+      if (unrestrictedSet.has(v)) {
+        errors.push(
+          formatArchDiag({
+            code: rule,
+            file: 'architecture/contract.json',
+            layer: 'governance',
+            forbidden: `OpPayload variant '${v}' is classified in BOTH closed_variant_factories and op_payload_classification.unrestricted_variants`,
+            soleOwner: spec.sole_owner || 'architecture/contract.json',
+            replacement: `Keep '${v}' exclusively in closed_variant_factories or unrestricted_variants.`,
+            inspectTarget: rule,
+          })
+        );
+      }
+    }
+    if (observedAll.size > 0) {
+      for (const v of [...observedAll].sort()) {
+        if (!contractVariantSet.has(v) && !unrestrictedSet.has(v)) {
+          errors.push(
+            formatArchDiag({
+              code: rule,
+              file: 'crates/core/src/ops.rs',
+              layer: 'L0-foundation',
+              forbidden: `Unclassified OpPayload variant '${v}' added to crates/core/src/ops.rs`,
+              soleOwner: spec.sole_owner || 'crates/core/src/ops.rs <-> architecture/contract.json',
+              replacement:
+                spec.replacement ||
+                `Classify '${v}' under closed_variant_factories (with variant_guard.rs) or op_payload_classification.unrestricted_variants.`,
+              inspectTarget: rule,
+            })
+          );
+        }
+      }
+      for (const v of [...unrestrictedSet].sort()) {
+        if (!observedAll.has(v)) {
+          errors.push(
+            formatArchDiag({
+              code: rule,
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `Stale op_payload_classification.unrestricted_variants entry '${v}' not found in crates/core/src/ops.rs`,
+              soleOwner: spec.sole_owner || 'architecture/contract.json',
+              replacement: `Remove stale variant '${v}' from op_payload_classification.unrestricted_variants.`,
+              inspectTarget: rule,
+            })
+          );
+        }
+      }
+      for (const v of [...contractVariantSet].sort()) {
+        if (!observedAll.has(v)) {
+          errors.push(
+            formatArchDiag({
+              code: rule,
+              file: 'architecture/contract.json',
+              layer: 'governance',
+              forbidden: `Stale closed_variant_factories entry '${v}' not found in crates/core/src/ops.rs`,
+              soleOwner: spec.sole_owner || 'architecture/contract.json',
+              replacement: `Remove stale variant '${v}' from closed_variant_factories.`,
+              inspectTarget: rule,
+            })
+          );
+        }
+      }
+    }
+  }
+
+  // Unchecked Store::commit_* CAS-bypass audit (ARCH-E029): syn-AST verified across governed roots.
+  if (contract.unchecked_commit_ops) {
+    evaluateRootScopedSites(
+      ast.unchecked_commit_calls,
+      contract.unchecked_commit_ops,
+      'ARCH-E029',
+      (site) => `Unchecked ${site.method}(...) call in ${site.item_path}: ${site.reason}`,
+      errors
+    );
+  }
+
+  // Raw SnapshotManifest.covered_frontier reads/destructuring guard (ARCH-E046).
+  if (contract.raw_covered_frontier_reads) {
+    evaluateRootScopedSites(
+      ast.raw_covered_frontier_sites,
+      contract.raw_covered_frontier_reads,
+      'ARCH-E046',
+      (site) => `Raw covered_frontier ${site.kind} in ${site.item_path}`,
+      errors
+    );
+  }
+
+  // Source-level fs::rename guard across uncompiled target_cfgs & --skip-clippy paths (ARCH-E047).
+  if (contract.raw_fs_rename_source_guard) {
+    evaluateRootScopedSites(
+      ast.raw_fs_rename_sites,
+      contract.raw_fs_rename_source_guard,
+      'ARCH-E047',
+      (site) => `Raw ${site.callee} call in ${site.item_path}`,
+      errors
+    );
   }
 
   return errors;

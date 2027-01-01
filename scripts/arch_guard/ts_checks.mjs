@@ -45,6 +45,15 @@ function isWebUiTestFile(rel) {
   return /\.test\.(ts|tsx)$/.test(rel) || rel.startsWith('web-ui/src/test/');
 }
 
+function extractComponentFeatureDomain(rel) {
+  const prefix = 'web-ui/src/components/';
+  if (!rel.startsWith(prefix)) return null;
+  const rest = rel.slice(prefix.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return null;
+  return rest.slice(0, slash);
+}
+
 function tarjanSccs(adj) {
   let idx = 0;
   const index = new Map();
@@ -210,11 +219,15 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
     .sort((a, b) => relFromRoot(a.fileName).localeCompare(relFromRoot(b.fileName)));
 
   const wb = contract.webui_boundaries;
-  const layerRank = Object.fromEntries((wb.layer_order || []).map((l, i) => [l, i]));
-  const fetchOwners = new Set(wb.fetch_owners || []);
-  const sseOwners = new Set(wb.sse_owners || []);
-  const rawApiOwners = new Set(wb.raw_api_owners || []);
-  const legacyTsxApiCallers = new Set(wb.legacy_tsx_api_callers || []);
+  const layerOrder = Array.isArray(wb.layer_order) ? wb.layer_order : [];
+  const layerRank = Object.fromEntries(layerOrder.map((l, i) => [l, i]));
+  const fetchOwners = new Set(Array.isArray(wb.fetch_owners) ? wb.fetch_owners : []);
+  const sseOwners = new Set(Array.isArray(wb.sse_owners) ? wb.sse_owners : []);
+  const rawApiOwners = new Set(Array.isArray(wb.raw_api_owners) ? wb.raw_api_owners : []);
+  const legacyTsxApiCallers = new Set(Array.isArray(wb.legacy_tsx_api_callers) ? wb.legacy_tsx_api_callers : []);
+  const sharedComponentDomains = new Set(
+    Array.isArray(wb.shared_component_domains) ? wb.shared_component_domains : []
+  );
   const apiBarrelRel = wb.api_barrel || 'web-ui/src/lib/api.ts';
   const apiInternalPrefix = wb.api_internal_prefix || 'web-ui/src/lib/api/';
   const guardOwners = wb.guard_owners || {
@@ -247,6 +260,9 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
   const sseSites = [];
   const apiCallerFiles = new Set();
   const apiSites = [];
+  let reverseLayerEdges = 0;
+  let prodToTestImports = 0;
+  let featureCrossImports = 0;
 
   const checkRuntimeModuleRef = (sf, rel, layer, specText, line) => {
     const resolved = ts.resolveModuleName(specText, sf.fileName, parsed.options, ts.sys);
@@ -256,6 +272,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
     if (!targetRel.startsWith('web-ui/src/')) return;
 
     if (isWebUiTestFile(targetRel)) {
+      prodToTestImports += 1;
       errors.push(
         formatArchDiag({
           code: 'ARCH-E033',
@@ -273,7 +290,20 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
 
     adj.get(rel).add(targetRel);
     const dstLayer = classifyWebUiLayer(targetRel, contract);
-    if (dstLayer && layerRank[layer] < layerRank[dstLayer]) {
+    if (dstLayer && (typeof layerRank[layer] !== 'number' || typeof layerRank[dstLayer] !== 'number')) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E008',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `Missing numeric rank in webui_boundaries.layer_order for layer '${layer}' or '${dstLayer}'`,
+          soleOwner: 'architecture/contract.json (webui_boundaries.layer_order)',
+          replacement: 'Declare every classified Web UI layer in webui_boundaries.layer_order.',
+          inspectTarget: 'web-ui',
+        })
+      );
+    } else if (dstLayer && layerRank[layer] < layerRank[dstLayer]) {
+      reverseLayerEdges += 1;
       errors.push(
         formatArchDiag({
           code: 'ARCH-E032',
@@ -297,6 +327,24 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
           forbidden: `Direct import of internal API module '${targetRel}' from outside api layer`,
           soleOwner: apiBarrelRel,
           replacement: `Import public API helpers from '${apiBarrelRel}' instead of '${apiInternalPrefix}*'.`,
+          inspectTarget: rel,
+        })
+      );
+    }
+    const srcDomain = extractComponentFeatureDomain(rel);
+    const dstDomain = extractComponentFeatureDomain(targetRel);
+    if (srcDomain && dstDomain && srcDomain !== dstDomain && !sharedComponentDomains.has(dstDomain)) {
+      featureCrossImports += 1;
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E048',
+          file: rel,
+          line,
+          layer: `web-ui:components:${srcDomain}`,
+          forbidden: `Cross-feature runtime import '${rel}' (feature '${srcDomain}') -> '${targetRel}' (feature '${dstDomain}')`,
+          soleOwner: `Feature slice isolation (shared_component_domains: [${[...sharedComponentDomains].sort().join(', ') || 'none'}])`,
+          replacement:
+            "Move shared pure logic into web-ui/src/lib/ or types into web-ui/src/types/ (or use 'import type'), instead of importing across sibling feature slices.",
           inspectTarget: rel,
         })
       );
@@ -342,7 +390,14 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
           );
       } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
         spec = stmt.moduleSpecifier.text;
-        isTypeOnly = Boolean(stmt.isTypeOnly);
+        isTypeOnly =
+          Boolean(stmt.isTypeOnly) ||
+          Boolean(
+            stmt.exportClause &&
+              ts.isNamedExports(stmt.exportClause) &&
+              stmt.exportClause.elements.length > 0 &&
+              stmt.exportClause.elements.every((el) => el.isTypeOnly)
+          );
       }
       if (!spec || isTypeOnly) continue;
       const line = sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1;
@@ -393,7 +448,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
             const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
             if (isGlobal && propName === 'fetch') localFetchHits.push({ line, expr: node.getText(sf) });
             if (isGlobal && propName === 'EventSource') localSseHits.push({ line, expr: node.getText(sf) });
-            if (isApiNs && propName === 'api' && layer !== 'api') {
+            if (isApiNs && propName === 'api' && (layer !== 'api' || rel.endsWith('.tsx'))) {
               apiCallerFiles.add(rel);
               apiSites.push({ file: rel, line });
             }
@@ -411,7 +466,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
         } else if (domKind === 'EventSource') {
           localSseHits.push({ line, expr: node.getText(sf) });
         } else if (symbolIsCanonicalApi(sym, apiSymbols, apiBarrelRel, relFromRoot)) {
-          if (layer !== 'api') {
+          if (layer !== 'api' || rel.endsWith('.tsx')) {
             apiCallerFiles.add(rel);
             apiSites.push({ file: rel, line });
           }
@@ -423,12 +478,12 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
         const key = getConstStringValue(ts, node.argumentExpression);
         const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
         const isGlobal = isDomGlobalReceiver(ts, checker, node.expression);
-        const isApiNs = isApiModuleNamespace(ts, checker, node.expression, apiBarrelRel, relFromRoot);
+        const isApiNs = isApiModuleNamespace(ts, checker, node.expression, apiBarrelRel, relFromRoot, parsed.options);
         if (isGlobal && key === 'fetch') {
           localFetchHits.push({ line, expr: node.getText(sf) });
         } else if (isGlobal && key === 'EventSource') {
           localSseHits.push({ line, expr: node.getText(sf) });
-        } else if (isApiNs && key === 'api' && layer !== 'api') {
+        } else if (isApiNs && key === 'api' && (layer !== 'api' || rel.endsWith('.tsx'))) {
           apiCallerFiles.add(rel);
           apiSites.push({ file: rel, line });
         } else if (isGlobal && key === null && !fetchOwners.has(rel) && !sseOwners.has(rel)) {
@@ -455,7 +510,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
           localFetchHits.push({ line, expr: node.getText(sf) });
         } else if (isGlobal && keyVal === 'EventSource') {
           localSseHits.push({ line, expr: node.getText(sf) });
-        } else if (isApiNs && (keyVal === 'api' || keyVal === null) && layer !== 'api') {
+        } else if (isApiNs && (keyVal === 'api' || keyVal === null) && (layer !== 'api' || rel.endsWith('.tsx'))) {
           apiCallerFiles.add(rel);
           apiSites.push({ file: rel, line });
         }
@@ -475,7 +530,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
         } else if (domKind === 'EventSource') {
           localSseHits.push({ line, expr: node.getText(sf) });
         } else if (symbolIsCanonicalApi(sym, apiSymbols, apiBarrelRel, relFromRoot)) {
-          if (layer !== 'api') {
+          if (layer !== 'api' || rel.endsWith('.tsx')) {
             apiCallerFiles.add(rel);
             apiSites.push({ file: rel, line });
           }
@@ -508,7 +563,7 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
           } else if (domKind === 'EventSource') {
             localSseHits.push({ line, expr: node.text });
           } else if (symbolIsCanonicalApi(sym, apiSymbols, apiBarrelRel, relFromRoot)) {
-            if (layer !== 'api') {
+            if (layer !== 'api' || rel.endsWith('.tsx')) {
               apiCallerFiles.add(rel);
               apiSites.push({ file: rel, line });
             }
@@ -572,40 +627,65 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
     );
   }
 
-  // 4. Raw `api` singleton caller boundary
+  // 4. Raw `api` singleton caller boundary (independent hard ban on .tsx views)
+  for (const owner of [...rawApiOwners].sort()) {
+    if (owner.endsWith('.tsx')) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E037',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `React view component '${owner}' (.tsx) is permanently banned from webui_boundaries.raw_api_owners`,
+          soleOwner: 'Non-TSX hooks/state owners in webui_boundaries.raw_api_owners',
+          replacement: `Remove '${owner}' from raw_api_owners and extract daemon API calls into a guarded .ts hook.`,
+          inspectTarget: owner,
+        })
+      );
+    } else if (!apiCallerFiles.has(owner)) {
+      errors.push(
+        formatArchDiag({
+          code: 'ARCH-E038',
+          file: 'architecture/contract.json',
+          layer: 'governance',
+          forbidden: `Stale raw_api_owners entry '${owner}' no longer calls raw api`,
+          soleOwner: 'architecture/contract.json (webui_boundaries.raw_api_owners)',
+          replacement: `Remove '${owner}' from raw_api_owners to ratchet down direct api singleton callers.`,
+          inspectTarget: owner,
+        })
+      );
+    }
+  }
+  for (const legacy of [...legacyTsxApiCallers].sort()) {
+    errors.push(
+      formatArchDiag({
+        code: 'ARCH-E038',
+        file: 'architecture/contract.json',
+        layer: 'governance',
+        forbidden: `Legacy TSX API caller allowlist is permanently closed at 0 (found '${legacy}')`,
+        soleOwner: 'architecture/contract.json (webui_boundaries.legacy_tsx_api_callers)',
+        replacement: `Keep legacy_tsx_api_callers empty and extract daemon API calls from '${legacy}' into a guarded .ts hook.`,
+        inspectTarget: legacy,
+      })
+    );
+  }
   for (const caller of [...apiCallerFiles].sort()) {
-    if (rawApiOwners.has(caller) || legacyTsxApiCallers.has(caller)) continue;
     const isTsx = caller.endsWith('.tsx');
+    if (!isTsx && rawApiOwners.has(caller)) continue;
     errors.push(
       formatArchDiag({
         code: 'ARCH-E037',
         file: caller,
         layer: `web-ui:${fileLayerMap[caller] || 'unknown'}`,
         forbidden: isTsx
-          ? `Direct 'api' transport call in React view component '${caller}'`
+          ? `Direct 'api' transport call in React view component '${caller}' (.tsx views are unconditionally banned from raw api)`
           : `Unregistered 'api' transport caller '${caller}'`,
-        soleOwner: 'Hooks/state owners in architecture/contract.json (webui_boundaries.raw_api_owners)',
+        soleOwner: 'Guarded .ts hooks in architecture/contract.json (webui_boundaries.raw_api_owners)',
         replacement: isTsx
-          ? 'Extract daemon API calls into a dedicated guarded hook (useLatestRequest / useDraftSaveGuard) instead of calling api inside .tsx views.'
-          : 'Register the new state hook in webui_boundaries.raw_api_owners after adding space/race guards.',
+          ? 'Extract daemon API calls into a dedicated guarded .ts hook (useLatestRequest / useDraftSaveGuard) instead of calling api inside .tsx views.'
+          : 'Register the new .ts state hook in webui_boundaries.raw_api_owners after adding space/race guards.',
         inspectTarget: caller,
       })
     );
-  }
-  for (const legacy of [...legacyTsxApiCallers].sort()) {
-    if (!apiCallerFiles.has(legacy)) {
-      errors.push(
-        formatArchDiag({
-          code: 'ARCH-E038',
-          file: 'architecture/contract.json',
-          layer: 'governance',
-          forbidden: `Stale legacy_tsx_api_callers entry '${legacy}' no longer calls raw api`,
-          soleOwner: 'architecture/contract.json (webui_boundaries.legacy_tsx_api_callers)',
-          replacement: `Remove '${legacy}' from legacy_tsx_api_callers to lock in the UI separation.`,
-          inspectTarget: legacy,
-        })
-      );
-    }
   }
 
   // 5. Canonical declaration-provenance verification for required_hook_guards!
@@ -677,6 +757,9 @@ export function evaluateWebUiBoundaries(rootDir, contract, opts = {}) {
       apiCallers: [...apiCallerFiles].sort(),
       legacyTsxApiCallers: [...legacyTsxApiCallers].sort(),
       valueCycles: sccs.length,
+      reverseLayerEdges,
+      prodToTestImports,
+      featureCrossImports,
     },
   };
 }

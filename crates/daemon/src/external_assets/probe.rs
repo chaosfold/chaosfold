@@ -229,7 +229,7 @@ pub async fn probe_prefix_bounded(
 ) -> Result<ProbeOutcome> {
     let cap = max_objects.max(1);
     let (entries, truncated) = op
-        .list_recursive_files_bounded(&parsed.path, cap.min(1000), cap, None)
+        .list_recursive_files_bounded(&parsed.path, cap.min(1000), cap, &[])
         .await?;
     let mut total_bytes: i64 = 0;
     let mut count: i64 = 0;

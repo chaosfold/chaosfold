@@ -166,8 +166,8 @@ async fn p1_07_parquet_sync_preserves_newer_remote_pointer_when_local_blob_missi
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_fs".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_tables: true,
         encrypt_tables: false,
@@ -234,7 +234,7 @@ async fn p1_07_parquet_sync_preserves_newer_remote_pointer_when_local_blob_missi
                 sync_tables: Some(true),
                 sync_transcripts: Some(false),
                 sync_todo_images: Some(false),
-                rekey: false, verify_remote_budget: None
+                rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
             },
         )
         .await

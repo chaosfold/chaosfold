@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CalendarDays, Edit3, X } from 'lucide-react';
 import type { DailyDetailResponse, DailyEventItem } from '../types';
 import {
@@ -17,6 +17,7 @@ interface Props {
   demoMode?: boolean;
   statusPending?: boolean;
   refreshTick: number;
+  scopeGen?: number;
   onDateChange?: (date: string) => void;
   onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
   onOpenMemory: (key: string) => void;
@@ -25,12 +26,14 @@ interface Props {
 function DailyDossierHeader({
   selectedDate,
   activeDetail,
+  detailError,
   editing,
   onShowMobileDays,
   onToggleEdit,
 }: {
   selectedDate: string;
   activeDetail: DailyDetailResponse | null;
+  detailError: string | null;
   editing: boolean;
   onShowMobileDays: () => void;
   onToggleEdit: (current: DailyDetailResponse) => void;
@@ -57,7 +60,9 @@ function DailyDossierHeader({
         <p className="mt-1 text-xs text-[var(--ink-secondary)]">
           {activeDetail
             ? `${activeDetail.total_events} recorded event(s) · ${activeDetail.sessions.length} conversation(s)`
-            : 'Loading daily dossier…'}
+            : detailError
+              ? 'Unable to load daily dossier.'
+              : 'Loading daily dossier…'}
           {activeDetail && activeDetail.imported_events_hidden > 0 && (
             <span className="ml-2 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--ink-muted)]">
               {activeDetail.imported_events_hidden} historical import(s) hidden
@@ -84,17 +89,19 @@ export function DailyView({
   demoMode,
   statusPending,
   refreshTick,
+  scopeGen = 0,
   onDateChange,
   onOpenWorkstream,
   onOpenMemory,
 }: Props) {
   const [mobileShowDays, setMobileShowDays] = useState(false);
-  const noteEditor = useDailyNoteEditor();
+  const noteEditor = useDailyNoteEditor(scopeGen);
   const resetOnDateChangeRef = useRef<() => void>(() => {});
 
   const daily = useDailyData({
     initialDate,
     refreshTick,
+    scopeGen,
     onDateChange,
     editingRef: noteEditor.editingRef,
     syncDraftsFromNote: noteEditor.syncDraftsFromNote,
@@ -105,6 +112,7 @@ export function DailyView({
     selectedDate: daily.selectedDate,
     activeDetail: daily.activeDetail,
     reloadAll: daily.reloadAll,
+    scopeGen,
   });
 
   resetOnDateChangeRef.current = () => {
@@ -124,6 +132,11 @@ export function DailyView({
   };
 
   const { activeDetail } = daily;
+  const activeNoteRev = activeDetail?.note?.revision ?? null;
+  const observeNoteRevision = noteEditor.observeNoteRevision;
+  useEffect(() => {
+    observeNoteRevision(activeNoteRev);
+  }, [activeNoteRev, observeNoteRevision]);
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -131,6 +144,8 @@ export function DailyView({
         mobileShowDays={mobileShowDays}
         rangeDays={daily.rangeDays}
         days={daily.days}
+        rollupError={daily.rollupError}
+        onRetryRollup={() => void daily.retryRollup()}
         selectedDate={daily.selectedDate}
         todayStr={daily.todayStr}
         yesterdayStr={daily.yesterdayStr}
@@ -155,6 +170,7 @@ export function DailyView({
           <DailyDossierHeader
             selectedDate={daily.selectedDate}
             activeDetail={activeDetail}
+            detailError={daily.detailError}
             editing={noteEditor.editing}
             onShowMobileDays={() => setMobileShowDays(true)}
             onToggleEdit={(current) =>
@@ -167,6 +183,11 @@ export function DailyView({
           <DailyNoteCard
             selectedDate={daily.selectedDate}
             activeDetail={activeDetail}
+            detailError={daily.detailError}
+            onRetryDetail={() => void daily.loadDetail()}
+            onReloadLatestNote={() =>
+              void noteEditor.reloadFromLatest(activeDetail?.note ?? null, daily.loadDetail)
+            }
             editor={noteEditor}
             onSave={(current, forceOverwrite) =>
               void noteEditor.handleSaveNote({
@@ -199,6 +220,8 @@ export function DailyView({
             selectedDate={daily.selectedDate}
             sourceFilter={daily.sourceFilter}
             filteredItems={daily.filteredItems}
+            detailLoading={daily.detailLoading}
+            detailError={daily.detailError}
             onSelectSourceFilter={daily.setSourceFilter}
             onOpenItem={handleOpenItem}
           />

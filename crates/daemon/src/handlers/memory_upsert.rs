@@ -1,14 +1,11 @@
-use super::request_ctx::{
-    control_plane_err_resp, cwd_from_headers, extract_request_facts, mark_persisted_from_headers,
-    session_id_from_headers,
-};
+use super::request_ctx::{control_plane_err_resp, DaemonRequestContext};
 use crate::state::SpaceState;
 use axum::extract::Path;
-use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::ScopePreset;
 pub use kernel_app::knowledge::EdgeInput;
-use kernel_app::knowledge::{upsert_memory, UpsertMemoryInput};
+use kernel_app::knowledge::{upsert_memory_with_cap, UpsertMemoryInput};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -51,6 +48,8 @@ pub struct MemoryUpsertBody {
     pub source_learning_ids: Vec<String>,
     #[serde(default)]
     pub promote_learning_ids: Vec<String>,
+    #[serde(default)]
+    pub promote_append: bool,
     pub scope_id: Option<String>,
     pub expected_revision: Option<String>,
     #[serde(default)]
@@ -83,6 +82,7 @@ impl From<MemoryUpsertBody> for UpsertMemoryInput {
             add_related_symbols: b.add_related_symbols,
             source_learning_ids: b.source_learning_ids,
             promote_learning_ids: b.promote_learning_ids,
+            promote_append: b.promote_append,
             scope_id: b.scope_id,
             expected_revision: b.expected_revision,
             resolve_conflicts: b.resolve_conflicts,
@@ -92,21 +92,28 @@ impl From<MemoryUpsertBody> for UpsertMemoryInput {
 
 pub async fn memory_upsert(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Path(path_key): Path<String>,
     Json(req): Json<MemoryUpsertBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "api");
-    let outcome = match upsert_memory(&state.store, &facts, &path_key, req.into()) {
+    let facts = req_ctx.request_facts("api");
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::ScopedAction, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let outcome = match upsert_memory_with_cap(&state.store, &facts, &cap, &path_key, req.into()) {
         Ok(out) => out,
         Err(err) => return control_plane_err_resp(err),
     };
-    mark_persisted_from_headers(&state, &headers);
-    let upsert_sid = session_id_from_headers(&headers);
-    let upsert_cwd = cwd_from_headers(&headers);
+    req_ctx.mark_persisted(&state);
+    let upsert_sid = req_ctx.session_id();
+    let upsert_cwd = req_ctx.cwd();
     let _ = state.store.record_session_graph_self_write(
-        upsert_sid.as_deref(),
-        upsert_cwd.as_deref(),
+        upsert_sid,
+        upsert_cwd,
         &outcome.key,
     );
     let anchor_keys: &[String] = if outcome.is_active_status {
@@ -115,8 +122,8 @@ pub async fn memory_upsert(
         &[]
     };
     let _ = state.store.record_session_recalled_conceptual(
-        upsert_sid.as_deref(),
-        upsert_cwd.as_deref(),
+        upsert_sid,
+        upsert_cwd,
         anchor_keys,
     );
     state.emit("memory_upserted", &outcome.key, None, outcome.revision.clone());

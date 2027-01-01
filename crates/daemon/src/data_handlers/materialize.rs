@@ -1,15 +1,68 @@
-use crate::data_plane::{resolve_read_data_plane, ReadDataPlane};
+use crate::data_plane::{resolve_read_data_plane_with_cfg, ReadDataPlane};
 use crate::hydrated_cache::HydrateFetchMeta;
 use crate::state::AppState;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use kernel_app::dataset::DatasetError;
+use kernel_core::config::{lock_config_mutation, Config, CredentialsFile};
 use kernel_core::models::{new_ulid, AssetRecord};
-use kernel_store::dataset::{DatasetView, ResolveError};
+use kernel_store::dataset::{DatasetView, PublicationId};
 use kernel_store::Store;
 use kernel_sync::crypto::{decrypt_segment, load_key};
-use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Atomic `(config, credentials, sync_key)` read snapshot captured once under
+/// `lock_config_mutation` BEFORE remote Data Plane download so a mid-flight key rotation or
+/// mount config update cannot break decryption of an already-downloaded blob.
+pub(crate) struct DatasetReadSnapshot {
+    pub(crate) cfg: Config,
+    pub(crate) creds: CredentialsFile,
+    pub(crate) sync_key: std::result::Result<[u8; 32], String>,
+}
+
+impl DatasetReadSnapshot {
+    pub(crate) fn capture(store: &Store) -> Result<Self> {
+        let _cfg_lock = lock_config_mutation(store.global_home())
+            .context("failed to acquire config/key lock for dataset snapshot")?;
+        let (cfg, creds) = store.live_config_and_credentials();
+        let sync_key = load_key(store.home(), &cfg.sync).map_err(|e| e.to_string());
+        Ok(Self {
+            cfg,
+            creds,
+            sync_key,
+        })
+    }
+}
+
+/// Single semantic authority identifying managed versioned datasets (`data://...` and
+/// `dataset://crystallized/*`) whose reads MUST pass strict v2 [`DatasetView::try_from_asset`]
+/// decoding and unconditional 64-hex BLAKE3 verification (`S5_02`, `S5_05`).
+pub(crate) fn is_managed_versioned_dataset(asset: &AssetRecord) -> bool {
+    kernel_core::models::is_structured_data_uri(&asset.uri)
+        || (asset.storage_mode == "managed"
+            && (asset.uri.starts_with("dataset://crystallized/")
+                || matches!(
+                    asset.kind.as_str(),
+                    "structured_dataset" | "structured_json" | "parquet_dataset"
+                )))
+}
+
+fn is_valid_blake3_hex(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 fn stage_readonly_view_file(src: &Path, staged: &Path) -> Result<()> {
     let parent = staged.parent().expect("staged view parent");
@@ -23,15 +76,32 @@ fn stage_readonly_view_file(src: &Path, staged: &Path) -> Result<()> {
         new_ulid()
     );
     let tmp_path = parent.join(tmp_name);
+    let mut guard = TempFileGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
     fs::copy(src, &tmp_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444))?;
     }
-    let _ = fs::remove_file(staged);
+    // POSIX `rename(2)` atomically replaces read-only files in a writable directory without a
+    // pre-unlink ENOENT race (`S5_04`); only non-Unix platforms clear an existing read-only target.
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_file(staged);
+    }
     fs::rename(&tmp_path, staged)?;
+    guard.armed = false;
     Ok(())
+}
+
+pub(crate) struct MaterializedArtifact {
+    pub path: PathBuf,
+    pub mime_type: String,
+    /// True strictly when the caller selected an exact immutable `PublicationId` (`S5_05`).
+    pub immutable_selector: bool,
 }
 
 struct ArtifactVersionMeta<'a> {
@@ -41,6 +111,7 @@ struct ArtifactVersionMeta<'a> {
     blake3_hash: String,
     encrypted: bool,
     mime_type: String,
+    immutable_selector: bool,
     staged: PathBuf,
 }
 
@@ -53,18 +124,19 @@ pub(crate) fn resolve_artifact_publication_identity(
 ) -> (String, String, String) {
     let explicit = version.map(str::trim).filter(|s| !s.is_empty());
     let eff_ver = explicit.unwrap_or(&asset.current_version);
-    let view = DatasetView::from_asset(asset);
-    if let Ok(resolved) = view.resolve_tag(explicit) {
-        let blake3_hash = resolved
-            .content_hash()
-            .map(|h| h.as_str().to_string())
-            .or_else(|| resolved.effective_blob_sha256().map(ToString::to_string))
-            .unwrap_or_else(|| asset.etag.clone());
-        return (
-            eff_ver.to_string(),
-            blake3_hash,
-            resolved.kind().as_str().to_string(),
-        );
+    if let Ok(view) = DatasetView::try_from_asset(asset) {
+        if let Ok(resolved) = view.resolve_tag(explicit) {
+            let blake3_hash = resolved
+                .content_hash()
+                .map(|h| h.as_str().to_string())
+                .or_else(|| resolved.effective_blob_sha256().map(ToString::to_string))
+                .unwrap_or_else(|| asset.etag.clone());
+            return (
+                eff_ver.to_string(),
+                blake3_hash,
+                resolved.kind().as_str().to_string(),
+            );
+        }
     }
     let fallback_hash = if !asset.local_blob_sha256.is_empty() {
         asset.local_blob_sha256.as_str()
@@ -92,36 +164,6 @@ fn build_staged_view_path(store: &Store, want_ver: &str, blake3_hash: &str, is_j
         .join(format!("v_{}_{}.{}", safe_sel, tag_hash, ext))
 }
 
-fn fallback_non_versioned_meta(asset: &AssetRecord) -> (String, String, String, bool, bool) {
-    let local = if !asset.local_blob_sha256.is_empty() {
-        asset.local_blob_sha256.clone()
-    } else {
-        asset
-            .provenance
-            .get("blake3_hash")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-    let hash = if !local.is_empty() {
-        local.clone()
-    } else {
-        asset.etag.clone()
-    };
-    let enc = asset
-        .provenance
-        .get("encrypted")
-        .and_then(Value::as_bool)
-        .unwrap_or(asset.remote_prefix.ends_with(".enc"));
-    (
-        local,
-        asset.remote_prefix.clone(),
-        hash,
-        enc,
-        asset.kind == "structured_json",
-    )
-}
-
 fn resolve_artifact_version_meta<'a>(
     store: &Store,
     asset: &'a AssetRecord,
@@ -129,61 +171,56 @@ fn resolve_artifact_version_meta<'a>(
 ) -> Result<ArtifactVersionMeta<'a>> {
     let explicit_ver = version.map(str::trim).filter(|s| !s.is_empty());
     let want_ver = explicit_ver.unwrap_or(&asset.current_version);
-    let view = DatasetView::from_asset(asset);
-    let (local_blob, object_key, blake3_hash, encrypted, is_json, mime_type) =
-        match view.resolve_tag(explicit_ver) {
-            Ok(resolved) => {
-                let local = resolved.effective_blob_sha256().unwrap_or("").to_string();
-                let obj_key = resolved.object_key().unwrap_or("").to_string();
-                let hash = resolved
-                    .content_hash()
-                    .map(|h| h.as_str().to_string())
-                    .unwrap_or_else(|| {
-                        if !local.is_empty() {
-                            local.clone()
-                        } else {
-                            asset.etag.clone()
-                        }
-                    });
-                let is_json = resolved.as_json().is_some();
-                let mime = if !resolved.mime_type().is_empty() {
-                    resolved.mime_type().to_string()
-                } else if is_json {
-                    "application/json".to_string()
-                } else {
-                    "application/vnd.apache.parquet".to_string()
-                };
-                (local, obj_key, hash, resolved.encrypted(), is_json, mime)
-            }
-            Err(ResolveError::NotVersionedDataset { .. })
-                if explicit_ver.is_none() || want_ver == asset.current_version =>
-            {
-                let (local, obj_key, hash, enc, is_json) = fallback_non_versioned_meta(asset);
-                let mime = if !asset.mime_type.is_empty() {
-                    asset.mime_type.clone()
-                } else if is_json {
-                    "application/json".to_string()
-                } else {
-                    "application/vnd.apache.parquet".to_string()
-                };
-                (local, obj_key, hash, enc, is_json, mime)
-            }
-            Err(_) => {
-                return Err(anyhow!(
-                    "version or publication '{}' not found on artifact '{}'",
-                    want_ver,
-                    asset.uri
-                ));
-            }
-        };
+    let view = DatasetView::try_from_asset(asset)
+        .map_err(|e| anyhow!("invalid v2 dataset provenance on '{}': {}", asset.uri, e))?;
+    let resolved = view.resolve_tag(explicit_ver).map_err(|_| {
+        anyhow!(
+            "version or publication '{}' not found on artifact '{}'",
+            want_ver,
+            asset.uri
+        )
+    })?;
+    let local_blob = resolved.effective_blob_sha256().unwrap_or("").to_string();
+    let object_key = resolved.object_key().unwrap_or("").to_string();
+    let blake3_hash = resolved
+        .content_hash()
+        .map(|h| h.as_str().to_string())
+        .or_else(|| is_valid_blake3_hex(&local_blob).then(|| local_blob.clone()))
+        .ok_or_else(|| {
+            anyhow!(
+                "artifact '{}@{}' is missing a valid 64-hex BLAKE3 integrity digest",
+                asset.uri,
+                want_ver
+            )
+        })?;
+    if !is_valid_blake3_hex(&blake3_hash) {
+        return Err(anyhow!(
+            "artifact '{}@{}' has invalid BLAKE3 integrity digest '{}'",
+            asset.uri,
+            want_ver,
+            blake3_hash
+        ));
+    }
+    let is_json = resolved.as_json().is_some();
+    let mime_type = if !resolved.mime_type().is_empty() {
+        resolved.mime_type().to_string()
+    } else if is_json {
+        "application/json".to_string()
+    } else {
+        "application/vnd.apache.parquet".to_string()
+    };
+    let immutable_selector = explicit_ver
+        .and_then(PublicationId::new)
+        .is_some_and(|pid| resolved.publication_id() == &pid);
     let staged = build_staged_view_path(store, want_ver, &blake3_hash, is_json);
     Ok(ArtifactVersionMeta {
         want_ver,
         local_blob,
         object_key,
         blake3_hash,
-        encrypted,
+        encrypted: resolved.encrypted(),
         mime_type,
+        immutable_selector,
         staged,
     })
 }
@@ -195,12 +232,25 @@ pub(crate) fn existing_local_artifact_path(
 ) -> Result<Option<PathBuf>> {
     let meta = resolve_artifact_version_meta(store, asset, version)?;
     if meta.staged.is_file() {
-        return Ok(Some(meta.staged));
+        let bytes = fs::read(&meta.staged)?;
+        if blake3::hash(&bytes).to_hex().as_str() == meta.blake3_hash {
+            return Ok(Some(meta.staged));
+        }
+        // Never unlink a staged path during a non-materializing check or read — another
+        // concurrent request may have just installed a verified replacement at this exact path.
     }
     if !meta.local_blob.is_empty() {
         let blob_path = store.managed_blob_path(&meta.local_blob);
         if blob_path.is_file() {
-            return Ok(Some(blob_path));
+            let bytes = fs::read(&blob_path)?;
+            if blake3::hash(&bytes).to_hex().as_str() == meta.blake3_hash {
+                return Ok(Some(blob_path));
+            }
+            return Err(anyhow!(
+                "artifact '{}@{}' local managed blob failed BLAKE3 verification",
+                asset.uri,
+                meta.want_ver
+            ));
         }
     }
     Ok(None)
@@ -223,13 +273,13 @@ fn try_materialize_from_local(
 ) -> Result<std::result::Result<PathBuf, bool>> {
     if meta.staged.is_file() {
         let staged_bytes = fs::read(&meta.staged)?;
-        let hash_ok = meta.blake3_hash.len() != 64
-            || blake3::hash(&staged_bytes).to_hex().as_str() == meta.blake3_hash;
-        if hash_ok {
+        if blake3::hash(&staged_bytes).to_hex().as_str() == meta.blake3_hash {
             store.write_managed_blob(&staged_bytes)?;
             return Ok(Ok(meta.staged.clone()));
         }
-        let _ = fs::remove_file(&meta.staged);
+        // Treat stale/corrupt staged bytes as a cache miss and atomically overwrite via
+        // `stage_readonly_view_file` (temp file + rename) instead of unlinking a path a concurrent
+        // request may have just repaired.
     }
 
     let mut local_corrupt = false;
@@ -237,9 +287,7 @@ fn try_materialize_from_local(
         let blob_path = store.managed_blob_path(&meta.local_blob);
         if blob_path.is_file() {
             let blob_bytes = fs::read(&blob_path)?;
-            let hash_ok = meta.blake3_hash.len() != 64
-                || blake3::hash(&blob_bytes).to_hex().as_str() == meta.blake3_hash;
-            if hash_ok {
+            if blake3::hash(&blob_bytes).to_hex().as_str() == meta.blake3_hash {
                 stage_readonly_view_file(&blob_path, &meta.staged)?;
                 return Ok(Ok(meta.staged.clone()));
             }
@@ -257,17 +305,13 @@ async fn fetch_and_decrypt_artifact_remote(
     asset: &AssetRecord,
     meta: &ArtifactVersionMeta<'_>,
     dp: &ReadDataPlane,
+    snap: &DatasetReadSnapshot,
 ) -> Result<Vec<u8>> {
-    let cfg = state.store.live_config();
-    let max_cache_bytes = cfg.effective_max_cache_bytes();
+    let max_cache_bytes = snap.cfg.effective_max_cache_bytes();
     let expected_full_hash = meta.blake3_hash.to_string();
     let obj_key_owned = meta.object_key.to_string();
     let encrypted = meta.encrypted;
-    let _cache_key = crate::hydrated_cache::HydratedCacheManager::compute_cache_key(
-        dp.bucket(),
-        &obj_key_owned,
-        &expected_full_hash,
-    );
+    let pinned_key = &snap.sync_key;
     let fetch_res = state
         .hydrated_cache
         .get_or_fetch(
@@ -283,20 +327,18 @@ async fn fetch_and_decrypt_artifact_remote(
             || async {
                 let wire = dp.read(&obj_key_owned).await?;
                 let plain = if encrypted {
-                    let key = load_key(state.store.home(), &cfg.sync).map_err(|_| {
+                    let key = pinned_key.as_ref().map_err(|_| {
                         anyhow!(
                             "encrypted artifact '{}' requires sync.key / {}",
                             obj_key_owned,
                             kernel_core::branding::ENV_SYNC_KEY
                         )
                     })?;
-                    decrypt_segment(&key, &obj_key_owned, &wire)?
+                    decrypt_segment(key, &obj_key_owned, &wire)?
                 } else {
                     wire
                 };
-                if expected_full_hash.len() == 64
-                    && blake3::hash(&plain).to_hex().as_str() != expected_full_hash
-                {
+                if blake3::hash(&plain).to_hex().as_str() != expected_full_hash {
                     return Err(anyhow!(
                         "artifact '{}' BLAKE3 mismatch against expected {}",
                         obj_key_owned,
@@ -308,20 +350,31 @@ async fn fetch_and_decrypt_artifact_remote(
         )
         .await;
     let (plain_bytes, _) = fetch_res?;
+    if blake3::hash(&plain_bytes).to_hex().as_str() != expected_full_hash {
+        return Err(anyhow!(
+            "cached hydrated bytes for '{}' failed BLAKE3 verification against {}",
+            obj_key_owned,
+            expected_full_hash
+        ));
+    }
     Ok(plain_bytes)
 }
 
-/// Materialize a specific version (or `current_version` when `None`) of a `data://` managed artifact
-/// to a real-extension `.parquet` / `.json` path under `<cache_dir>/hydrated/views/`, returning both
-/// the materialized path and the selected publication's resolved MIME type (`P2-07`).
-pub async fn materialize_data_artifact_version_with_mime(
+async fn materialize_data_artifact_version_with_snapshot(
     state: &AppState,
     asset: &AssetRecord,
     version: Option<&str>,
-) -> Result<(PathBuf, String)> {
+    snap_override: Option<&DatasetReadSnapshot>,
+) -> Result<MaterializedArtifact> {
     let meta = resolve_artifact_version_meta(&state.store, asset, version)?;
     let local_corrupt = match try_materialize_from_local(&state.store, &meta)? {
-        Ok(staged) => return Ok((staged, meta.mime_type)),
+        Ok(staged) => {
+            return Ok(MaterializedArtifact {
+                path: staged,
+                mime_type: meta.mime_type,
+                immutable_selector: meta.immutable_selector,
+            });
+        }
         Err(corrupt) => corrupt,
     };
 
@@ -338,7 +391,12 @@ pub async fn materialize_data_artifact_version_with_mime(
             reason
         ));
     }
-    let Some(dp) = resolve_read_data_plane(&state.store) else {
+    let owned_snap = match snap_override {
+        Some(_) => None,
+        None => Some(DatasetReadSnapshot::capture(&state.store)?),
+    };
+    let snap = snap_override.unwrap_or_else(|| owned_snap.as_ref().expect("captured snapshot"));
+    let Some(dp) = resolve_read_data_plane_with_cfg(&snap.cfg, &snap.creds) else {
         return Err(anyhow!(
             "artifact '{}@{}' is not cached locally and Personal Data Plane is not configured",
             asset.uri,
@@ -346,22 +404,38 @@ pub async fn materialize_data_artifact_version_with_mime(
         ));
     };
 
-    let plain_bytes = fetch_and_decrypt_artifact_remote(state, asset, &meta, &dp).await?;
+    let plain_bytes = fetch_and_decrypt_artifact_remote(state, asset, &meta, &dp, snap).await?;
     let blob_sha = state.store.write_managed_blob(&plain_bytes)?;
     let blob_path = state.store.managed_blob_path(&blob_sha);
     stage_readonly_view_file(&blob_path, &meta.staged)?;
-    Ok((meta.staged, meta.mime_type))
+    Ok(MaterializedArtifact {
+        path: meta.staged,
+        mime_type: meta.mime_type,
+        immutable_selector: meta.immutable_selector,
+    })
 }
 
-/// Materialize a specific version (or `current_version` when `None`) of a `data://` managed artifact
-/// to a real-extension `.parquet` / `.json` path under `<cache_dir>/hydrated/views/`.
+/// Materialize a specific version (or `current_version` when `None`) of a managed dataset artifact
+/// (`data://...` or `dataset://crystallized/*`) to a read-only `.parquet` / `.json` path under
+/// `<cache_dir>/hydrated/views/`, verifying 64-hex BLAKE3 integrity unconditionally and reporting
+/// whether the selector pinned an immutable `PublicationId` (`S5_02`, `S5_05`).
+pub(crate) async fn materialize_data_artifact_version_resolved(
+    state: &AppState,
+    asset: &AssetRecord,
+    version: Option<&str>,
+) -> Result<MaterializedArtifact> {
+    materialize_data_artifact_version_with_snapshot(state, asset, version, None).await
+}
+
+/// Materialize a specific version (or `current_version` when `None`) of a `data://` or crystallized
+/// managed artifact to a real-extension `.parquet` / `.json` path under `<cache_dir>/hydrated/views/`.
 pub async fn materialize_data_artifact_version(
     state: &AppState,
     asset: &AssetRecord,
     version: Option<&str>,
 ) -> Result<PathBuf> {
-    let (path, _) = materialize_data_artifact_version_with_mime(state, asset, version).await?;
-    Ok(path)
+    let mat = materialize_data_artifact_version_resolved(state, asset, version).await?;
+    Ok(mat.path)
 }
 
 pub(crate) async fn read_materialized_artifact_bytes(
@@ -373,4 +447,16 @@ pub(crate) async fn read_materialized_artifact_bytes(
         .await
         .map_err(|e| DatasetError::BadRequest(e.to_string()))?;
     fs::read(&local_path).map_err(|e| DatasetError::Internal(e.to_string()))
+}
+
+pub(crate) async fn read_materialized_artifact_bytes_with_snapshot(
+    state: &AppState,
+    asset: &AssetRecord,
+    version: Option<&str>,
+    snap: &DatasetReadSnapshot,
+) -> std::result::Result<Vec<u8>, DatasetError> {
+    let mat = materialize_data_artifact_version_with_snapshot(state, asset, version, Some(snap))
+        .await
+        .map_err(|e| DatasetError::BadRequest(e.to_string()))?;
+    fs::read(&mat.path).map_err(|e| DatasetError::Internal(e.to_string()))
 }

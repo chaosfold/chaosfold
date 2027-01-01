@@ -44,7 +44,7 @@ pub(super) fn build_orient_section(
         .filter_map(|k| graph.nodes_by_key.get(k))
         .take(20)
         .map(|n| {
-            let f = assess_freshness(&n.freshness_profile, &n.last_updated_at, now_dt);
+            let f = assess_freshness(&n.freshness_profile, n.effective_freshness_ts(), now_dt);
             json!({
                 "key": n.key,
                 "title": n.title,
@@ -372,7 +372,7 @@ pub(super) fn collect_stale_memories(
         if node.status != "active" || stale_memories.len() >= 15 {
             continue;
         }
-        let f = assess_freshness(&node.freshness_profile, &node.last_updated_at, now_dt);
+        let f = assess_freshness(&node.freshness_profile, node.effective_freshness_ts(), now_dt);
         if f.freshness == "stale" && seen_stale_keys.insert(node.key.clone()) {
             stale_memories.push(json!({
                 "key": node.key,

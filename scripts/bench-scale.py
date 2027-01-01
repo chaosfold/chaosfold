@@ -115,6 +115,7 @@ def bench_idle_and_dormant_spaces(bin_path: str, dormant_count: int = 5, idle_se
         os.makedirs(home, exist_ok=True)
         cfg_lines = ["[sync]", "enabled = false", ""]
         dormant_db_paths = []
+        dormant_telemetry_paths = []
         for idx in range(1, dormant_count + 1):
             sp_dir = os.path.join(home, "spaces", f"dormant_{idx}")
             cfg_lines.extend(
@@ -126,6 +127,7 @@ def bench_idle_and_dormant_spaces(bin_path: str, dormant_count: int = 5, idle_se
                 ]
             )
             dormant_db_paths.append(os.path.join(sp_dir, "cache", "index.db"))
+            dormant_telemetry_paths.append(os.path.join(sp_dir, "cache", "telemetry.db"))
         with open(os.path.join(home, "config.toml"), "w", encoding="utf-8") as fp:
             fp.write("\n".join(cfg_lines))
 
@@ -139,10 +141,19 @@ def bench_idle_and_dormant_spaces(bin_path: str, dormant_count: int = 5, idle_se
 
         st, _, _ = uds_request(sock_path, "GET", "/api/v1/status")
         assert st == 200
+        default_telemetry_db = os.path.join(home, "cache", "telemetry.db")
+        assert not os.path.exists(
+            default_telemetry_db
+        ), f"telemetry.db should open lazily, but existed after /status: {default_telemetry_db}"
+        store_dir = os.path.join(home, "store")
+        bytes_pre_nav = total_dir_bytes(store_dir)
         st, _, _ = uds_request(sock_path, "POST", "/api/v1/memories/navigate", {"scope": "all"})
         assert st == 200
+        bytes_post_nav = total_dir_bytes(store_dir)
+        assert (
+            bytes_post_nav == bytes_pre_nav
+        ), f"navigate must not write Control Plane store/oplog: {bytes_pre_nav} -> {bytes_post_nav} bytes"
 
-        store_dir = os.path.join(home, "store")
         rss_before = sample_pid_rss_mb(daemon.pid)
         cpu_before = sample_pid_cpu_secs(daemon.pid)
         bytes_before = total_dir_bytes(store_dir)
@@ -153,8 +164,12 @@ def bench_idle_and_dormant_spaces(bin_path: str, dormant_count: int = 5, idle_se
         cpu_after = sample_pid_cpu_secs(daemon.pid)
         bytes_after = total_dir_bytes(store_dir)
         opened_dormant = sum(1 for p in dormant_db_paths if os.path.exists(p))
+        opened_dormant_telemetry = sum(1 for p in dormant_telemetry_paths if os.path.exists(p))
 
         assert opened_dormant == 0, f"expected 0 dormant spaces opened, got {opened_dormant}"
+        assert (
+            opened_dormant_telemetry == 0
+        ), f"expected 0 dormant telemetry DBs opened, got {opened_dormant_telemetry}"
         assert (
             bytes_after == bytes_before
         ), f"unexpected idle store writes: {bytes_before} -> {bytes_after} bytes"
@@ -164,6 +179,7 @@ def bench_idle_and_dormant_spaces(bin_path: str, dormant_count: int = 5, idle_se
         return {
             "dormant_spaces_configured": dormant_count,
             "dormant_spaces_opened": opened_dormant,
+            "dormant_telemetry_opened": opened_dormant_telemetry,
             "idle_window_secs": idle_secs,
             "idle_store_bytes_delta": bytes_after - bytes_before,
             "idle_cpu_delta_s": cpu_delta,
@@ -465,6 +481,16 @@ def bench_scale(bin_path: str, note_count: int):
                 patch_ms.append(dt)
 
         rss_after_queries = sample_pid_rss_mb(daemon.pid)
+        telemetry_bytes = sum(
+            os.path.getsize(os.path.join(home, "cache", f"telemetry.db{sfx}"))
+            for sfx in ("", "-wal", "-shm")
+            if os.path.exists(os.path.join(home, "cache", f"telemetry.db{sfx}"))
+        )
+        assert telemetry_bytes > 0, "expected local telemetry.db after retrieval benchmark"
+        assert (
+            telemetry_bytes <= 16 * 1024 * 1024
+        ), f"telemetry.db exceeded 16 MiB cap: {telemetry_bytes} bytes"
+        telemetry_db_kb = round(telemetry_bytes / 1024.0, 1)
 
         # 3. Lazy multi-table DataFusion SQL + Streaming Snapshot + Transcript ingest
         sql_ms = seed_tables_and_bench_sql(sock_path, note_count)
@@ -525,6 +551,7 @@ def bench_scale(bin_path: str, note_count: int):
             "rss_after_compact_mb": rss_after_compact,
             "rss_after_snap_rebuild_mb": rss_after_snap_rebuild,
             "max_sampled_rss_mb": max(rss_samples),
+            "telemetry_db_kb": telemetry_db_kb,
         }
     finally:
         stop_proc(daemon)

@@ -1,10 +1,11 @@
 use kernel_core::models::{AssetDescriptor, AssetRecord};
 use kernel_core::ops::ActorRef;
 use kernel_store::dataset::{
-    build_dataset_upsert_op, compile_dataset_command, BlobHash, CheckedVerification,
-    DatasetCommand, DatasetDescribePatch, DatasetKind, DatasetLifecycleChange, DatasetView,
-    NewDatasetPublication, ObservedBranchPromotion, ObservedConflictAck, PublicationId,
-    PublicationLocationTransition, VersionLabel, WritePrecondition,
+    build_dataset_upsert_op, check_asset_precondition, compile_dataset_command, BlobHash,
+    CheckedVerification, DatasetCommand, DatasetDescribePatch, DatasetKind,
+    DatasetLifecycleChange, DatasetView, NewDatasetPublication, ObservedBranchPromotion,
+    ObservedConflictAck, PublicationId, PublicationLocationTransition, VersionLabel,
+    WritePrecondition,
 };
 use kernel_store::Store;
 use serde_json::{json, Value};
@@ -47,7 +48,7 @@ fn wave2c_public_dataset_command_and_precondition_integration_contract() {
     let store = Store::open(tmp.path()).unwrap();
 
     // 1. WritePrecondition end-to-end checks on missing & existing Store asset
-    assert!(WritePrecondition::CreateOnly.check(None).is_ok());
+    assert!(check_asset_precondition(&WritePrecondition::CreateOnly, None).is_ok());
     assert!(WritePrecondition::from_if_match_and_body(Some("rev_1"), Some("")).is_err());
     assert_eq!(
         WritePrecondition::from_if_match_and_body(Some("\"rev_1\""), Some("rev_1")).unwrap(),
@@ -99,10 +100,12 @@ fn wave2c_public_dataset_command_and_precondition_integration_contract() {
         .get_asset_by_uri("data://shared/demo-lab/w2c_live")
         .unwrap()
         .unwrap();
-    assert!(WritePrecondition::CreateOnly.check(Some(&live)).is_err());
-    assert!(WritePrecondition::MatchRevision(live.revision.clone())
-        .check(Some(&live))
-        .is_ok());
+    assert!(check_asset_precondition(&WritePrecondition::CreateOnly, Some(&live)).is_err());
+    assert!(check_asset_precondition(
+        &WritePrecondition::MatchRevision(live.revision.clone()),
+        Some(&live),
+    )
+    .is_ok());
 
     // Unchanged publish when remote_prefix & prev_key are both empty
     let idemp_op = build_dataset_upsert_op(

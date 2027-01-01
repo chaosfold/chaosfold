@@ -552,10 +552,11 @@ describe('LiveChartView, chartTransforms & parseUiSpec', () => {
     expect(screen.getByText('Y Density')).toBeInTheDocument();
     expect(screen.getByText('Distribution Summary')).toBeInTheDocument();
 
-    // Hover triggers synchronized crosshair summary in header and mouseLeave clears it
+    // Hover triggers synchronized crosshair summary in header (and hit rect carries SVG <title>) and mouseLeave clears header summary
     const hit0 = screen.getByTestId('chart-hit-0');
+    expect(hit0.querySelector('title')?.textContent).toContain('01-15 · O:100 H:112 L:96 C:108');
     fireEvent.mouseEnter(hit0);
-    expect(screen.getByText(/01-15 · O:100 H:112 L:96 C:108/)).toBeInTheDocument();
+    expect(screen.getAllByText(/01-15 · O:100 H:112 L:96 C:108/)).toHaveLength(2);
     fireEvent.mouseLeave(hit0);
     expect(screen.getByText(/3 layers · 3 pts/)).toBeInTheDocument();
 
@@ -614,7 +615,7 @@ describe('LiveChartView, chartTransforms & parseUiSpec', () => {
       />
     );
     fireEvent.mouseEnter(screen.getByTestId('chart-hit-0'));
-    expect(screen.getByText(/d1 · v:10/)).toBeInTheDocument();
+    expect(screen.getAllByText(/d1 · v:10/)).toHaveLength(2);
 
     // Empty composed fallback when OHLC has no valid numeric rows
     rerender(
@@ -626,5 +627,24 @@ describe('LiveChartView, chartTransforms & parseUiSpec', () => {
       />
     );
     expect(screen.getByText(/No numeric values found/)).toBeInTheDocument();
+  });
+
+  it('preserves exact Decimal precision in KPI chart summary without Number rounding', () => {
+    render(
+      <LiveChartView
+        chartType="kpi"
+        title="Exact Decimal KPI"
+        xField="dt"
+        yField="amt"
+        rows={[
+          { dt: 't1', amt: '-9007199254740992.00' },
+          { dt: 't2', amt: '9007199254740993.00' },
+        ]}
+      />
+    );
+    expect(screen.getByText('Latest (t2)')).toBeInTheDocument();
+    expect(screen.getByText('9,007,199,254,740,993')).toBeInTheDocument();
+    expect(screen.getByText('0.5')).toBeInTheDocument();
+    expect(screen.getByText('-9,007,199,254,740,992 / 9,007,199,254,740,993')).toBeInTheDocument();
   });
 });

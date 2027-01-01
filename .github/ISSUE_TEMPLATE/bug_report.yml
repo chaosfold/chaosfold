@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Privacy Reminder:** Never paste `cfg1_`/`cfge1_` config bundles, `auth.token`, remote pairing URLs, raw private transcripts, or screenshots containing real secrets or work paths.
+        **Privacy Reminder:** Never paste `cfg1_`/`cfge1_`/`cfge2_` config bundles, `auth.token`, remote pairing URLs, raw private transcripts, or screenshots containing real secrets or work paths.
   - type: textarea
     id: summary
     attributes:
@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Environment
-      placeholder: "macOS 15 arm64, chaosfold 0.2.0 (abc1234)"
+      placeholder: "macOS 15 arm64, chaosfold 0.2.1 (abc1234)"
     validations:
       required: true
   - type: checkboxes

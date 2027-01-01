@@ -3,6 +3,7 @@
 //! application use cases (`put_dataset`, `put_dataset_batch`, `resolve_dataset`,
 //! `materialize_query`, `verify_publication`).
 
+pub mod catalog;
 pub mod error;
 pub mod guard;
 pub mod ledger;
@@ -15,6 +16,11 @@ pub mod summary;
 pub mod uri;
 pub mod verify;
 
+pub use catalog::{
+    build_asset_tree_core, dismiss_asset_candidate, dismiss_asset_candidate_with_cap,
+    list_asset_candidates_with_folders, list_existing_virtual_folders, AssetCandidatesResult,
+    AssetTreeCore,
+};
 pub use error::{DatasetConflict, DatasetConflictCode, DatasetError, DatasetRecoveryOptions};
 pub use guard::{
     guard_fields_mut, guard_json_value, guard_mut, guard_opt_mut, guard_text, guard_vec_mut,
@@ -22,10 +28,12 @@ pub use guard::{
 pub use ledger::{
     merge_rows_by_pk, parse_rows_for_ledger, DEFAULT_INGEST_MAX_ROWS, DEFAULT_INGEST_TIMEOUT_MS,
 };
-pub use materialize::{materialize_query, MaterializeQueryInput, MaterializeQueryOutcome};
+pub use materialize::{
+    materialize_query, materialize_query_with_cap, MaterializeQueryInput, MaterializeQueryOutcome,
+};
 pub use ports::{
     AppFuture, CrystallizedUploadOutcome, DatasetRuntimePort, LocalViewRunStatusUpdate,
-    StructuredUploadPlan, UploadedLocation, ViewGateCandidate, ViewGateOutcome,
+    StagedTempFile, StructuredUploadPlan, UploadedLocation, ViewGateCandidate, ViewGateOutcome,
 };
 pub use put::{
     put_dataset, put_dataset_batch, PutBatchOutcome, PutBatchRequest, PutDatasetOutcome,

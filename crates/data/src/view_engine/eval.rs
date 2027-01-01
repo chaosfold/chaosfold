@@ -1,17 +1,55 @@
 use super::sql_security::validate_strict_view_query_sql;
-use super::EvaluatedAssertion;
+use super::{EvaluatedAssertion, MAX_VIEW_EVAL_ROWS};
 use crate::arrow_cell_to_json;
 use chrono::{DateTime, Utc};
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::prelude::SessionContext;
+use futures_util::StreamExt;
 use kernel_core::view::{
-    AssertionSeverity, BaseCoverageSpec, QuerySpec, ViewAssertionRule, ViewAssertionSpec,
-    ViewDiagnostic,
+    AssertionSeverity, BaseCoverageSpec, ViewAssertionRule, ViewAssertionSpec,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn df_err(e: datafusion::error::DataFusionError) -> String {
     e.to_string()
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+async fn open_projected_target_stream(
+    ctx: &SessionContext,
+    target: &str,
+    cols: &[&str],
+    missing_col_err: impl Fn(&str) -> String,
+) -> Result<(BTreeMap<String, usize>, SendableRecordBatchStream), String> {
+    let table_df = ctx.table(target).await.map_err(df_err)?;
+    let sch = table_df.schema().as_arrow().clone();
+    let mut unique_cols = Vec::new();
+    let mut col_idx = BTreeMap::new();
+    for &c in cols {
+        if sch.field_with_name(c).is_err() {
+            return Err(missing_col_err(c));
+        }
+        if !col_idx.contains_key(c) {
+            col_idx.insert(c.to_string(), unique_cols.len());
+            unique_cols.push(c);
+        }
+    }
+    let proj = unique_cols
+        .iter()
+        .map(|c| quote_sql_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {} FROM {}", proj, quote_sql_ident(target));
+    let df = ctx
+        .sql_with_options(&sql, crate::readonly_sql_options())
+        .await
+        .map_err(df_err)?;
+    let stream = df.execute_stream().await.map_err(df_err)?;
+    Ok((col_idx, stream))
 }
 
 fn format_key_tuple(row: &Map<String, Value>, cols: &[String]) -> Option<String> {
@@ -25,11 +63,56 @@ fn format_key_tuple(row: &Map<String, Value>, cols: &[String]) -> Option<String>
     Some(serde_json::to_string(&parts).expect("serialize key tuple"))
 }
 
+fn require_result_column(
+    result_cols: Option<&BTreeSet<String>>,
+    result_rows: &[Map<String, Value>],
+    column: &str,
+    err_msg: String,
+) -> Result<(), String> {
+    if let Some(cols) = result_cols {
+        if !cols.contains(column) {
+            return Err(err_msg);
+        }
+    } else if let Some(first) = result_rows.first() {
+        if !first.contains_key(column) {
+            return Err(err_msg);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn eval_row_key_uniqueness(
     block_id: &str,
     row_key: &[String],
+    result_cols: Option<&BTreeSet<String>>,
     rows: &[Map<String, Value>],
 ) -> EvaluatedAssertion {
+    let missing_cols: Vec<String> = result_cols
+        .map(|cols| {
+            row_key
+                .iter()
+                .filter(|c| !cols.contains(c.as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !missing_cols.is_empty() {
+        return EvaluatedAssertion {
+            id: format!("auto_row_key_{}", block_id),
+            label: None,
+            description: None,
+            severity: AssertionSeverity::Error,
+            target: "__result".into(),
+            rule_type: "row_key_unique".into(),
+            passed: false,
+            detail: format!(
+                "row_key ({}) missing column(s) from query schema: {:?}",
+                row_key.join(", "),
+                missing_cols
+            ),
+            observed: json!({ "missing_columns": missing_cols }),
+        };
+    }
     let mut seen = BTreeSet::new();
     let mut dup_examples = Vec::new();
     let mut null_count = 0usize;
@@ -67,49 +150,61 @@ pub(super) fn eval_row_key_uniqueness(
     }
 }
 
+fn format_key_tuple_from_batch(
+    batch: &datafusion::arrow::record_batch::RecordBatch,
+    row_idx: usize,
+    key_col_indices: &[usize],
+) -> Option<String> {
+    let mut parts = Vec::with_capacity(key_col_indices.len());
+    for &ci in key_col_indices {
+        match arrow_cell_to_json(batch.column(ci), row_idx) {
+            Value::Null => return None,
+            v => parts.push(v),
+        }
+    }
+    Some(serde_json::to_string(&parts).expect("serialize key tuple"))
+}
+
 async fn collect_base_coverage_keys(
     ctx: &SessionContext,
     bc: &BaseCoverageSpec,
     row_key: &[String],
+    max_eval_rows: usize,
 ) -> Result<BTreeSet<String>, String> {
-    let sql = format!("SELECT * FROM \"{}\"", bc.input);
-    let df = ctx
-        .sql_with_options(&sql, crate::readonly_sql_options())
-        .await
-        .map_err(df_err)?;
-    let sch = df.schema().as_arrow().clone();
-    for rk in row_key {
-        if sch.field_with_name(rk).is_err() {
-            return Err(format!(
-                "`base_coverage.input` '{}' does not contain row_key column '{}'.",
-                bc.input, rk
-            ));
+    let rk_set: BTreeSet<&str> = row_key.iter().map(String::as_str).collect();
+    let mut req_cols: Vec<&str> = row_key.iter().map(String::as_str).collect();
+    req_cols.extend(bc.where_eq.keys().map(String::as_str));
+    let (col_idx, mut stream) = open_projected_target_stream(ctx, &bc.input, &req_cols, |c| {
+        if rk_set.contains(c) {
+            format!("`base_coverage.input` '{}' does not contain row_key column '{}'.", bc.input, c)
+        } else {
+            format!("`base_coverage.where_eq` column '{}' does not exist on input '{}'.", c, bc.input)
         }
-    }
-    for fcol in bc.where_eq.keys() {
-        if sch.field_with_name(fcol).is_err() {
-            return Err(format!(
-                "`base_coverage.where_eq` column '{}' does not exist on input '{}'.",
-                fcol, bc.input
-            ));
-        }
-    }
-    let cols: Vec<String> = sch.fields().iter().map(|f| f.name().clone()).collect();
-    let batches = df.collect().await.map_err(df_err)?;
+    })
+    .await?;
+    let rk_indices: Vec<usize> = row_key.iter().map(|c| col_idx[c]).collect();
+    let filter_checks: Vec<(usize, &Value)> = bc
+        .where_eq
+        .iter()
+        .map(|(k, expected)| (col_idx[k], expected))
+        .collect();
+
     let mut base_keys = BTreeSet::new();
-    for batch in &batches {
+    while let Some(batch_res) = stream.next().await {
+        let batch = batch_res.map_err(df_err)?;
         for r in 0..batch.num_rows() {
-            let mut obj = Map::with_capacity(cols.len());
-            for (c, cname) in cols.iter().enumerate() {
-                obj.insert(cname.clone(), arrow_cell_to_json(batch.column(c), r));
-            }
-            let matches_filter = bc
-                .where_eq
+            let matches_filter = filter_checks
                 .iter()
-                .all(|(k, expected)| obj.get(k).unwrap_or(&Value::Null) == expected);
+                .all(|&(ci, expected)| arrow_cell_to_json(batch.column(ci), r) == *expected);
             if matches_filter {
-                if let Some(kt) = format_key_tuple(&obj, row_key) {
+                if let Some(kt) = format_key_tuple_from_batch(&batch, r, &rk_indices) {
                     base_keys.insert(kt);
+                    if base_keys.len() > max_eval_rows {
+                        return Err(format!(
+                            "`base_coverage` input '{}' exceeded MAX_VIEW_EVAL_ROWS ({}) matched keys.",
+                            bc.input, max_eval_rows
+                        ));
+                    }
                 }
             }
         }
@@ -121,9 +216,19 @@ pub(super) async fn eval_base_coverage(
     ctx: &SessionContext,
     bc: &BaseCoverageSpec,
     row_key: &[String],
+    result_cols: Option<&BTreeSet<String>>,
     result_rows: &[Map<String, Value>],
+    max_eval_rows: usize,
 ) -> Result<EvaluatedAssertion, String> {
-    let base_keys = collect_base_coverage_keys(ctx, bc, row_key).await?;
+    for c in row_key {
+        require_result_column(
+            result_cols,
+            result_rows,
+            c,
+            format!("`row_key` column '{}' does not exist on query result schema.", c),
+        )?;
+    }
+    let base_keys = collect_base_coverage_keys(ctx, bc, row_key, max_eval_rows).await?;
     let mut res_keys = BTreeSet::new();
     for r in result_rows {
         if let Some(kt) = format_key_tuple(r, row_key) {
@@ -159,38 +264,39 @@ pub(super) fn value_as_f64(v: &Value) -> Option<f64> {
     }
 }
 
-async fn load_target_rows(
+async fn eval_view_min_rows(
     ctx: &SessionContext,
-    target: &str,
+    aspec: &ViewAssertionSpec,
+    value: usize,
     result_rows: &[Map<String, Value>],
-) -> Result<Vec<Map<String, Value>>, String> {
-    if target == "__result" {
-        return Ok(result_rows.to_vec());
-    }
-    let q = format!("SELECT * FROM \"{}\"", target);
-    let df = ctx
-        .sql_with_options(&q, crate::readonly_sql_options())
-        .await
-        .map_err(df_err)?;
-    let cols: Vec<String> = df
-        .schema()
-        .as_arrow()
-        .fields()
-        .iter()
-        .map(|f| f.name().clone())
-        .collect();
-    let batches = df.collect().await.map_err(df_err)?;
-    let mut rows = Vec::new();
-    for b in &batches {
-        for r in 0..b.num_rows() {
-            let mut obj = Map::with_capacity(cols.len());
-            for (c, cname) in cols.iter().enumerate() {
-                obj.insert(cname.clone(), arrow_cell_to_json(b.column(c), r));
+) -> Result<EvaluatedAssertion, String> {
+    let cnt = if aspec.target == "__result" {
+        result_rows.len()
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM {}", quote_sql_ident(&aspec.target));
+        let df = ctx
+            .sql_with_options(&sql, crate::readonly_sql_options())
+            .await
+            .map_err(df_err)?;
+        let mut stream = df.execute_stream().await.map_err(df_err)?;
+        let mut count = 0usize;
+        while let Some(batch_res) = stream.next().await {
+            let batch = batch_res.map_err(df_err)?;
+            if batch.num_rows() > 0 {
+                count = arrow_cell_to_json(batch.column(0), 0)
+                    .as_u64()
+                    .unwrap_or(0) as usize;
             }
-            rows.push(obj);
         }
-    }
-    Ok(rows)
+        count
+    };
+    Ok(build_eval_result(
+        aspec,
+        "min_rows",
+        cnt >= value,
+        format!("row_count={} (required >= {})", cnt, value),
+        json!(cnt),
+    ))
 }
 
 fn build_eval_result(
@@ -218,19 +324,42 @@ async fn eval_view_max_null_ratio(
     aspec: &ViewAssertionSpec,
     column: &str,
     max_ratio: f64,
+    result_cols: Option<&BTreeSet<String>>,
     result_rows: &[Map<String, Value>],
 ) -> Result<EvaluatedAssertion, String> {
-    let rows = load_target_rows(ctx, &aspec.target, result_rows).await?;
-    if let Some(first) = rows.first() {
-        if !first.contains_key(column) {
-            return Err(format!("Assertion column '{}' does not exist on target '{}'.", column, aspec.target));
+    let (total, nulls) = if aspec.target == "__result" {
+        require_result_column(
+            result_cols,
+            result_rows,
+            column,
+            format!(
+                "Assertion column '{}' does not exist on target '{}'.",
+                column, aspec.target
+            ),
+        )?;
+        let n = result_rows
+            .iter()
+            .filter(|r| matches!(r.get(column), None | Some(Value::Null)))
+            .count();
+        (result_rows.len(), n)
+    } else {
+        let (_, mut stream) = open_projected_target_stream(ctx, &aspec.target, &[column], |c| {
+            format!("Assertion column '{}' does not exist on target '{}'.", c, aspec.target)
+        })
+        .await?;
+        let mut total = 0usize;
+        let mut nulls = 0usize;
+        while let Some(batch_res) = stream.next().await {
+            let batch = batch_res.map_err(df_err)?;
+            total += batch.num_rows();
+            for r in 0..batch.num_rows() {
+                if matches!(arrow_cell_to_json(batch.column(0), r), Value::Null) {
+                    nulls += 1;
+                }
+            }
         }
-    }
-    let total = rows.len();
-    let nulls = rows
-        .iter()
-        .filter(|r| matches!(r.get(column), None | Some(Value::Null)))
-        .count();
+        (total, nulls)
+    };
     let ratio = if total == 0 { 0.0 } else { nulls as f64 / total as f64 };
     Ok(build_eval_result(
         aspec,
@@ -245,24 +374,57 @@ async fn eval_view_unique_keys(
     ctx: &SessionContext,
     aspec: &ViewAssertionSpec,
     columns: &[String],
+    result_cols: Option<&BTreeSet<String>>,
     result_rows: &[Map<String, Value>],
+    max_eval_rows: usize,
 ) -> Result<EvaluatedAssertion, String> {
-    let rows = load_target_rows(ctx, &aspec.target, result_rows).await?;
-    if let Some(first) = rows.first() {
-        for c in columns {
-            if !first.contains_key(c) {
-                return Err(format!("Unique key column '{}' does not exist on target '{}'.", c, aspec.target));
-            }
-        }
-    }
     let mut seen = BTreeSet::new();
     let mut dups = 0usize;
-    for r in &rows {
-        match format_key_tuple(r, columns) {
-            None => dups += 1,
-            Some(k) => {
-                if !seen.insert(k) {
-                    dups += 1;
+    if aspec.target == "__result" {
+        for c in columns {
+            require_result_column(
+                result_cols,
+                result_rows,
+                c,
+                format!(
+                    "Unique key column '{}' does not exist on target '{}'.",
+                    c, aspec.target
+                ),
+            )?;
+        }
+        for r in result_rows {
+            match format_key_tuple(r, columns) {
+                None => dups += 1,
+                Some(k) => {
+                    if !seen.insert(k) {
+                        dups += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        let req_cols: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let (col_idx, mut stream) =
+            open_projected_target_stream(ctx, &aspec.target, &req_cols, |c| {
+                format!("Unique key column '{}' does not exist on target '{}'.", c, aspec.target)
+            })
+            .await?;
+        let key_indices: Vec<usize> = columns.iter().map(|c| col_idx[c]).collect();
+        while let Some(batch_res) = stream.next().await {
+            let batch = batch_res.map_err(df_err)?;
+            for r in 0..batch.num_rows() {
+                match format_key_tuple_from_batch(&batch, r, &key_indices) {
+                    None => dups += 1,
+                    Some(k) => {
+                        if !seen.insert(k) {
+                            dups += 1;
+                        } else if seen.len() > max_eval_rows {
+                            return Err(format!(
+                                "Assertion '{}' on target '{}' exceeded MAX_VIEW_EVAL_ROWS ({}) unique keys.",
+                                aspec.id, aspec.target, max_eval_rows
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -289,25 +451,43 @@ async fn eval_view_sql_scalar(
         .await
         .map_err(df_err)?;
     let num_cols = df.schema().fields().len();
-    let batches = df.collect().await.map_err(df_err)?;
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let mut stream = df
+        .limit(0, Some(2))
+        .map_err(df_err)?
+        .execute_stream()
+        .await
+        .map_err(df_err)?;
+    let mut total_rows = 0usize;
+    let mut first_cell: Option<Value> = None;
+    while let Some(batch_res) = stream.next().await {
+        let batch = batch_res.map_err(df_err)?;
+        if first_cell.is_none() && batch.num_rows() > 0 && num_cols > 0 {
+            first_cell = Some(arrow_cell_to_json(batch.column(0), 0));
+        }
+        total_rows += batch.num_rows();
+        if total_rows > 1 {
+            break;
+        }
+    }
     if total_rows != 1 || num_cols != 1 {
+        let truncated = total_rows > 1;
+        let row_desc = if truncated {
+            format!("at least {} row(s)", total_rows)
+        } else {
+            format!("{} row(s)", total_rows)
+        };
         return Ok(build_eval_result(
             aspec,
             "sql_scalar_assert",
             false,
             format!(
-                "scalar query must return exactly 1 row and 1 column (got {} row(s), {} column(s))",
-                total_rows, num_cols
+                "scalar query must return exactly 1 row and 1 column (got {}, {} column(s))",
+                row_desc, num_cols
             ),
-            json!({ "rows": total_rows, "columns": num_cols }),
+            json!({ "rows": total_rows, "rows_truncated": truncated, "columns": num_cols }),
         ));
     }
-    let obs_opt = batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .map(|b| arrow_cell_to_json(b.column(0), 0))
-        .filter(|v| crate::assertions::value_is_valid_numeric(v));
+    let obs_opt = first_cell.filter(crate::assertions::value_is_valid_numeric);
     Ok(match obs_opt {
         Some(obs) => {
             let passed = crate::assertions::compare_scalar_values(&obs, op, expected)
@@ -332,36 +512,63 @@ async fn eval_view_sql_scalar(
     })
 }
 
+fn observe_rfc3339_timestamp(
+    column: &str,
+    val: Option<&Value>,
+    latest_ts: &mut Option<(DateTime<Utc>, String)>,
+) -> Result<(), String> {
+    if let Some(Value::String(s)) = val {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let parsed = DateTime::parse_from_rfc3339(trimmed)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| {
+                format!(
+                    "Column '{}' value '{}' must be timezone-explicit RFC3339 (e.g. '2026-01-23T15:00:00Z').",
+                    column, trimmed
+                )
+            })?;
+        if latest_ts.as_ref().map(|(prev, _)| parsed > *prev).unwrap_or(true) {
+            *latest_ts = Some((parsed, trimmed.to_string()));
+        }
+    }
+    Ok(())
+}
+
 async fn eval_view_freshness(
     ctx: &SessionContext,
     aspec: &ViewAssertionSpec,
     column: &str,
     max_hours: f64,
+    result_cols: Option<&BTreeSet<String>>,
     result_rows: &[Map<String, Value>],
 ) -> Result<EvaluatedAssertion, String> {
-    let rows = load_target_rows(ctx, &aspec.target, result_rows).await?;
-    if let Some(first) = rows.first() {
-        if !first.contains_key(column) {
-            return Err(format!("Freshness column '{}' does not exist on target '{}'.", column, aspec.target));
-        }
-    }
     let mut latest_ts: Option<(DateTime<Utc>, String)> = None;
-    for r in &rows {
-        if let Some(Value::String(s)) = r.get(column) {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let parsed = DateTime::parse_from_rfc3339(trimmed)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|_| {
-                    format!(
-                        "Column '{}' value '{}' must be timezone-explicit RFC3339 (e.g. '2026-01-23T15:00:00Z').",
-                        column, trimmed
-                    )
-                })?;
-            if latest_ts.as_ref().map(|(prev, _)| parsed > *prev).unwrap_or(true) {
-                latest_ts = Some((parsed, trimmed.to_string()));
+    if aspec.target == "__result" {
+        require_result_column(
+            result_cols,
+            result_rows,
+            column,
+            format!(
+                "Freshness column '{}' does not exist on target '{}'.",
+                column, aspec.target
+            ),
+        )?;
+        for r in result_rows {
+            observe_rfc3339_timestamp(column, r.get(column), &mut latest_ts)?;
+        }
+    } else {
+        let (_, mut stream) = open_projected_target_stream(ctx, &aspec.target, &[column], |c| {
+            format!("Freshness column '{}' does not exist on target '{}'.", c, aspec.target)
+        })
+        .await?;
+        while let Some(batch_res) = stream.next().await {
+            let batch = batch_res.map_err(df_err)?;
+            for r in 0..batch.num_rows() {
+                let cell = arrow_cell_to_json(batch.column(0), r);
+                observe_rfc3339_timestamp(column, Some(&cell), &mut latest_ts)?;
             }
         }
     }
@@ -391,132 +598,32 @@ pub async fn eval_single_assertion(
     aspec: &ViewAssertionSpec,
     result_rows: &[Map<String, Value>],
 ) -> Result<EvaluatedAssertion, String> {
+    eval_single_assertion_with_schema(ctx, aspec, None, result_rows, MAX_VIEW_EVAL_ROWS).await
+}
+
+pub(super) async fn eval_single_assertion_with_schema(
+    ctx: &SessionContext,
+    aspec: &ViewAssertionSpec,
+    result_cols: Option<&BTreeSet<String>>,
+    result_rows: &[Map<String, Value>],
+    max_eval_rows: usize,
+) -> Result<EvaluatedAssertion, String> {
     match &aspec.rule {
         ViewAssertionRule::MinRows { value } => {
-            let rows = load_target_rows(ctx, &aspec.target, result_rows).await?;
-            let cnt = rows.len();
-            Ok(build_eval_result(
-                aspec,
-                "min_rows",
-                cnt >= *value,
-                format!("row_count={} (required >= {})", cnt, value),
-                json!(cnt),
-            ))
+            eval_view_min_rows(ctx, aspec, *value, result_rows).await
         }
         ViewAssertionRule::MaxNullRatio { column, max_ratio } => {
-            eval_view_max_null_ratio(ctx, aspec, column, *max_ratio, result_rows).await
+            eval_view_max_null_ratio(ctx, aspec, column, *max_ratio, result_cols, result_rows).await
         }
         ViewAssertionRule::UniqueKeys { columns } => {
-            eval_view_unique_keys(ctx, aspec, columns, result_rows).await
+            eval_view_unique_keys(ctx, aspec, columns, result_cols, result_rows, max_eval_rows)
+                .await
         }
         ViewAssertionRule::SqlScalarAssert { sql, op, value } => {
             eval_view_sql_scalar(ctx, aspec, sql, op, value).await
         }
         ViewAssertionRule::FreshnessMaxHours { column, max_hours } => {
-            eval_view_freshness(ctx, aspec, column, *max_hours, result_rows).await
-        }
-    }
-}
-
-fn is_non_weakening_rebind(
-    old: &ViewAssertionSpec,
-    next: &ViewAssertionSpec,
-    new_rows: &[Map<String, Value>],
-) -> bool {
-    if next.severity != AssertionSeverity::Error || old.target != next.target {
-        return false;
-    }
-    let has_col = |c: &str| new_rows.first().is_some_and(|r| r.contains_key(c));
-    match (&old.rule, &next.rule) {
-        (ViewAssertionRule::MinRows { value: o }, ViewAssertionRule::MinRows { value: n }) => n >= o,
-        (
-            ViewAssertionRule::MaxNullRatio { column: oc, max_ratio: o },
-            ViewAssertionRule::MaxNullRatio { column: nc, max_ratio: n },
-        ) => (oc == nc || !has_col(oc)) && n <= o,
-        (
-            ViewAssertionRule::FreshnessMaxHours { column: oc, max_hours: o },
-            ViewAssertionRule::FreshnessMaxHours { column: nc, max_hours: n },
-        ) => (oc == nc || !has_col(oc)) && n <= o,
-        (
-            ViewAssertionRule::UniqueKeys { columns: o },
-            ViewAssertionRule::UniqueKeys { columns: n },
-        ) => {
-            !n.is_empty()
-                && n.len() <= o.len()
-                && (n.iter().all(|c| o.contains(c)) || o.iter().any(|c| !has_col(c)))
-        }
-        _ => false,
-    }
-}
-
-pub(super) async fn check_red_flip_ban(
-    qname: &str,
-    old_q: &QuerySpec,
-    new_q: &QuerySpec,
-    new_ctx: &SessionContext,
-    new_rows: &[Map<String, Value>],
-    issues: &mut Vec<ViewDiagnostic>,
-) {
-    if old_q.base_coverage.is_some() && new_q.base_coverage.is_none() {
-        issues.push(ViewDiagnostic {
-            severity: "error".into(),
-            code: "ASSERTION_RATCHET_BLOCKED".into(),
-            path: format!("$.queries.{}.base_coverage", qname),
-            message: "Cannot remove existing `base_coverage` guard (Red-Flip Ban).".into(),
-            allowed: Vec::new(),
-            available_columns: Vec::new(),
-            did_you_mean: None,
-            fix_hint: Some("Keep `base_coverage` enabled so SQL filters cannot silently hide failing rows.".into()),
-            example: None,
-        });
-    }
-
-    let new_by_id: BTreeMap<&str, &ViewAssertionSpec> =
-        new_q.assertions.iter().map(|a| (a.id.as_str(), a)).collect();
-
-    for old_a in &old_q.assertions {
-        if old_a.severity != AssertionSeverity::Error {
-            continue;
-        }
-        let unchanged_or_stricter = match new_by_id.get(old_a.id.as_str()) {
-            Some(&na)
-                if (na.severity, &na.target, &na.rule)
-                    == (old_a.severity, &old_a.target, &old_a.rule) =>
-            {
-                true
-            }
-            Some(&na) if is_non_weakening_rebind(old_a, na, new_rows) => {
-                eval_single_assertion(new_ctx, na, new_rows)
-                    .await
-                    .map(|r| r.passed)
-                    .unwrap_or(false)
-            }
-            _ => false,
-        };
-        if unchanged_or_stricter {
-            continue;
-        }
-        let old_passes_on_new = eval_single_assertion(new_ctx, old_a, new_rows)
-            .await
-            .map(|r| r.passed)
-            .unwrap_or(false);
-        if !old_passes_on_new {
-            issues.push(ViewDiagnostic {
-                severity: "error".into(),
-                code: "ASSERTION_RATCHET_BLOCKED".into(),
-                path: format!("$.queries.{}.assertions", qname),
-                message: format!(
-                    "Red-Flip Ban blocked removing or relaxing failing error assertion '{}' on query '{}'.",
-                    old_a.id, qname
-                ),
-                allowed: Vec::new(),
-                available_columns: Vec::new(),
-                did_you_mean: None,
-                fix_hint: Some(
-                    "Fix the underlying data or SQL calculation so the assertion passes; never delete or weaken a red assertion.".into(),
-                ),
-                example: None,
-            });
+            eval_view_freshness(ctx, aspec, column, *max_hours, result_cols, result_rows).await
         }
     }
 }

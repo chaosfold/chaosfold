@@ -90,10 +90,10 @@ fn write_precondition_covers_implicit_create_only_match_and_if_match_merges() {
     );
 
     let ast = sample_asset("structured_dataset", json!({}));
-    assert!(WritePrecondition::Implicit.check(None).is_ok());
-    assert!(WritePrecondition::Implicit.check(Some(&ast)).is_ok());
-    assert!(WritePrecondition::CreateOnly.check(None).is_ok());
-    let mm_create = WritePrecondition::CreateOnly.check(Some(&ast)).unwrap_err();
+    assert!(check_asset_precondition(&WritePrecondition::Implicit, None).is_ok());
+    assert!(check_asset_precondition(&WritePrecondition::Implicit, Some(&ast)).is_ok());
+    assert!(check_asset_precondition(&WritePrecondition::CreateOnly, None).is_ok());
+    let mm_create = check_asset_precondition(&WritePrecondition::CreateOnly, Some(&ast)).unwrap_err();
     assert_eq!(
         mm_create.clone(),
         PreconditionMismatch {
@@ -102,11 +102,11 @@ fn write_precondition_covers_implicit_create_only_match_and_if_match_merges() {
         }
     );
     assert!(format!("{mm_create:?}").contains("rev_1"));
-    assert!(WritePrecondition::MatchRevision("rev_1".into()).check(Some(&ast)).is_ok());
-    let mm_rev = WritePrecondition::MatchRevision("rev_2".into()).check(Some(&ast)).unwrap_err();
+    assert!(check_asset_precondition(&WritePrecondition::MatchRevision("rev_1".into()), Some(&ast)).is_ok());
+    let mm_rev = check_asset_precondition(&WritePrecondition::MatchRevision("rev_2".into()), Some(&ast)).unwrap_err();
     assert_eq!(mm_rev.expected, "rev_2");
     assert_eq!(mm_rev.actual, "rev_1");
-    assert!(WritePrecondition::MatchRevision("rev_1".into()).check(None).is_err());
+    assert!(check_asset_precondition(&WritePrecondition::MatchRevision("rev_1".into()), None).is_err());
     let cloned = WritePrecondition::CreateOnly.clone();
     assert!(format!("{cloned:?}").contains("CreateOnly"));
 }

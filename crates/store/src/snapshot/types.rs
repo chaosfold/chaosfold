@@ -73,15 +73,68 @@ impl RetentionSummary {
     }
 }
 
+/// Opaque wrapper around `SnapshotManifest.covered_frontier` separating a manifest's
+/// *claimed* per-replica sequence ceiling from proven content-addressed segment coverage.
+///
+/// Serializes identically to `BTreeMap<String, u64>` on the wire (`#[serde(transparent)]`),
+/// preserving frozen `SNAPSHOT_FORMAT_VERSION = 4` compatibility while preventing external
+/// crates from reading raw map entries as GC or pull-skip proofs (use
+/// `FrontierState::is_segment_covered_by_manifest` / `FrontierState::covers_manifest`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ClaimedFrontier(BTreeMap<String, u64>);
+
+impl ClaimedFrontier {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn from_claimed_map(map: BTreeMap<String, u64>) -> Self {
+        Self(map)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn replica_count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Return the claimed frontier sequence number for `replica_id` (`0` if absent).
+    /// ONLY for replica-collision / WAL-floor / merge-base calculations — NEVER for
+    /// irreversible GC or pull-skip (use `FrontierState::is_segment_covered_by_manifest`).
+    pub fn claimed_seq_for(&self, replica_id: &str) -> u64 {
+        self.0.get(replica_id).copied().unwrap_or(0)
+    }
+
+    /// True iff this claimed frontier mentions any replica other than `replica_id`.
+    pub fn has_other_replica(&self, replica_id: &str) -> bool {
+        self.0.keys().any(|rep| rep != replica_id)
+    }
+
+    pub(crate) fn as_map(&self) -> &BTreeMap<String, u64> {
+        &self.0
+    }
+}
+
+impl From<BTreeMap<String, u64>> for ClaimedFrontier {
+    fn from(map: BTreeMap<String, u64>) -> Self {
+        Self(map)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub snapshot_id: String,
     pub format_v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cli_version: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hlc: Option<Hlc>,
     #[serde(default)]
-    pub covered_frontier: BTreeMap<String, u64>,
+    pub covered_frontier: ClaimedFrontier,
     #[serde(default)]
     pub chunks: Vec<SnapshotChunkMeta>,
     #[serde(default)]

@@ -102,8 +102,6 @@ pub enum TimelineAction {
         todo_id: Option<String>,
         #[arg(long, help = "Explicit scope_id (e.g. personal for cross-topic/ops logs)")]
         scope_id: Option<String>,
-        #[arg(long, help = "Optional stage label for the Workstream Timeline Swimlane")]
-        stage: Option<String>,
         #[arg(long, help = "Log without attaching to the active bound workstream")]
         no_workstream: bool,
         #[arg(long = "file")]
@@ -246,7 +244,6 @@ pub async fn run_timeline_action(
         workstream,
         todo_id,
         scope_id,
-        stage,
         no_workstream,
         files,
     } = action;
@@ -262,7 +259,6 @@ pub async fn run_timeline_action(
     insert_opt_str(&mut m, "workstream_id", workstream);
     insert_opt_str(&mut m, "todo_id", todo_id);
     insert_opt_str(&mut m, "scope_id", scope_id);
-    insert_opt_str(&mut m, "stage", stage);
     insert_opt_json(&mut m, "no_workstream", no_workstream.then_some(Value::Bool(true)));
     insert_non_empty_vec(&mut m, "files", files);
     ctx.call(

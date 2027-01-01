@@ -2,7 +2,9 @@ use anyhow::{anyhow, Result};
 use http::Method;
 use kernel_core::config::Config;
 use kernel_core::scope::resolve_project_scope;
-use kernel_core::space::{resolve_space, ResolvedSpace, SpacePaths};
+use kernel_core::space::{
+    resolve_space, resolve_space_paths, validate_space_layouts, ResolvedSpace,
+};
 use kernel_store::{Store, StoreLayout};
 use kernel_uds::UdsClient;
 use serde_json::{Map, Value};
@@ -23,13 +25,18 @@ pub fn resolve_cli_space(
 /// `<global_home>/run/daemon.instance.lock` guard for the entire lifetime of the returned `Store`.
 pub fn open_cli_store(global_home: &Path, resolved: &ResolvedSpace) -> Result<Store> {
     let instance_lock = kernel_uds::try_acquire_instance_lock(global_home)?;
-    let paths = SpacePaths {
-        id: resolved.space.clone(),
-        label: resolved.label.clone(),
-        memory_dir: resolved.memory_dir.clone(),
-        data_dir: resolved.data_dir.clone(),
-        credentials_file: resolved.credentials_file.clone(),
-    };
+    let cfg = Config::load_strict(global_home)?;
+    validate_space_layouts(global_home, &cfg).map_err(|e| anyhow!(e))?;
+    let paths = resolve_space_paths(global_home, &cfg, &resolved.space).map_err(|e| anyhow!(e))?;
+    if paths.memory_dir != resolved.memory_dir
+        || paths.data_dir != resolved.data_dir
+        || paths.credentials_file != resolved.credentials_file
+    {
+        return Err(anyhow!(
+            "space '{}' layout changed concurrently before opening offline store; retry command",
+            resolved.space
+        ));
+    }
     let store = Store::open_with_layout(StoreLayout::for_space(global_home, &paths))?;
     Ok(store.with_instance_lock(instance_lock))
 }
@@ -65,10 +72,6 @@ pub fn write_line_safe(writer: &mut dyn Write, text: &str) -> Result<()> {
 pub(crate) fn try_print_stdout_line(text: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
     write_line_safe(&mut out, text)
-}
-
-pub(crate) fn print_stdout_line(text: &str) {
-    let _ = try_print_stdout_line(text);
 }
 
 pub(crate) fn print_stderr_line(text: &str) {
@@ -209,20 +212,20 @@ pub async fn call_daemon_json(
                 .unwrap_or_default()
         });
     let resolved_sp = resolve_cli_space(home, headers.space, Path::new(&cwd))?;
-    let resolved_scope = resolve_project_scope(Path::new(&cwd), headers.scope).scope_id;
+    let concrete_scope = headers
+        .scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s));
+    let resolved_scope = resolve_project_scope(Path::new(&cwd), concrete_scope).scope_id;
     let client = UdsClient::new(home)
         .with_space(&resolved_sp.space)
         .with_scope(&resolved_scope)
         .with_cwd(&cwd);
     client.ensure_daemon_running().await?;
     let sid = resolve_cli_session_id(headers.session_id);
-    let (status, val) = client
-        .request(method, path, body, sid.as_deref(), None)
-        .await?;
-    if !status.is_success() {
-        return Err(anyhow!("daemon returned HTTP {}: {}", status.as_u16(), val));
-    }
-    Ok(val)
+    client
+        .request_ok(method, path, body, sid.as_deref(), None)
+        .await
 }
 
 #[derive(Clone, Copy)]

@@ -162,7 +162,7 @@ fn remote_restore_stages_before_activating_and_unapplied_segments_recover_before
     let dst_seg2 = dst_peer_dir.join(seg2_path.file_name().unwrap());
     fs::copy(&seg2_path, &dst_seg2).unwrap();
     let (comp_manifest, _) = reopened.compact_local(30, false).unwrap();
-    assert_eq!(comp_manifest.covered_frontier.get(&peer_rep), Some(&2));
+    assert_eq!(comp_manifest.covered_frontier.claimed_seq_for(&peer_rep), 2);
     assert!(reopened.get_memory("peer.unapplied.2").unwrap().is_some());
     assert_eq!(
         reopened.ingest_unapplied_local_segments().unwrap().segments_ingested,
@@ -177,7 +177,7 @@ fn remote_restore_stages_before_activating_and_unapplied_segments_recover_before
     let dst_seg3 = dst_peer_dir.join(seg3_path.file_name().unwrap());
     fs::copy(&seg3_path, &dst_seg3).unwrap();
     let staged = reopened.stage_local_snapshot(30).unwrap();
-    assert_eq!(staged.manifest.covered_frontier.get(&peer_rep), Some(&3));
+    assert_eq!(staged.manifest.covered_frontier.claimed_seq_for(&peer_rep), 3);
     assert!(reopened.get_memory("peer.unapplied.3").unwrap().is_some());
     reopened.abort_staged_snapshot(&staged.manifest.snapshot_id);
 
@@ -259,7 +259,7 @@ fn legacy_upgrade_backfill_replays_missing_uncovered_segments_before_marking_app
 
     // Compaction preserves BOTH memories cleanly
     let (manifest, _) = upgraded.compact_local(30, true).unwrap();
-    assert_eq!(manifest.covered_frontier.get(&peer_rep), Some(&2));
+    assert_eq!(manifest.covered_frontier.claimed_seq_for(&peer_rep), 2);
     assert!(upgraded.get_memory("legacy.missing.1").unwrap().is_some());
     assert!(upgraded.get_memory("legacy.present.2").unwrap().is_some());
     assert!(upgraded.doctor_verify().unwrap().ok);
@@ -632,8 +632,8 @@ fn merge_remote_snapshot_preserves_disjoint_rows_and_lww_hlc_across_all_types() 
     assert!(merged_rep.rows_loaded >= 14);
     assert!(merged_rep.tail_segments_replayed >= 1);
     let merged_manifest = local_store.latest_local_snapshot().unwrap().unwrap();
-    assert!(merged_manifest.covered_frontier.get("rep_l").copied().unwrap_or(0) >= 1);
-    assert!(merged_manifest.covered_frontier.get("rep_r").copied().unwrap_or(0) >= 1);
+    assert!(merged_manifest.covered_frontier.claimed_seq_for("rep_l") >= 1);
+    assert!(merged_manifest.covered_frontier.claimed_seq_for("rep_r") >= 1);
 
     assert!(local_store.get_memory("merge.local.only").unwrap().is_some());
     assert!(local_store.get_memory("merge.remote.only").unwrap().is_some());
@@ -678,5 +678,344 @@ fn merge_remote_snapshot_preserves_disjoint_rows_and_lww_hlc_across_all_types() 
         doc.count_mismatches,
         doc.content_mismatches
     );
+}
+
+#[test]
+fn h1_s2_01_concurrent_abort_vs_activate_staged_snapshot_never_dangles_latest() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    upsert_mem(&store, "m_s201_base", "s201.base", "Base", "Initial row");
+    let (base_snap, _) = store.compact_local(30, false).unwrap();
+
+    for round in 0..8 {
+        upsert_mem(
+            &store,
+            &format!("m_s201_r{round}"),
+            &format!("s201.r{round}"),
+            "Round",
+            "Body",
+        );
+        let staged = store.stage_local_snapshot(30).unwrap();
+        let snap_id = staged.manifest.snapshot_id.clone();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let s_abort = Arc::clone(&store);
+        let b_abort = Arc::clone(&barrier);
+        let id_abort = snap_id.clone();
+        let t_abort = std::thread::spawn(move || {
+            b_abort.wait();
+            s_abort.abort_staged_snapshot(&id_abort);
+        });
+
+        let s_act = Arc::clone(&store);
+        let b_act = Arc::clone(&barrier);
+        let t_act = std::thread::spawn(move || {
+            b_act.wait();
+            let _ = s_act.activate_staged_snapshot(&staged);
+        });
+
+        t_abort.join().unwrap();
+        t_act.join().unwrap();
+
+        let latest = store
+            .latest_local_snapshot()
+            .expect("latest.json must always resolve to an existing manifest")
+            .expect("active snapshot must exist");
+        assert!(
+            SnapshotManager::manifest_path(store.store_dir(), &latest.snapshot_id).is_file(),
+            "S2_01: active manifest {} must exist on disk (base={})",
+            latest.snapshot_id,
+            base_snap.snapshot_id
+        );
+        assert!(store.doctor_verify().unwrap().ok);
+    }
+}
+
+#[test]
+fn h1_s2_08_plan_expired_prunes_huge_retention_days_errors_without_panic() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let err = store.compact_local(u32::MAX, false).unwrap_err();
+    assert!(
+        err.to_string().contains("out of supported date range"),
+        "expected checked overflow error, got: {err}"
+    );
+    // Store::writer MUST remain healthy and unpoisoned after overflow error!
+    upsert_mem(&store, "m_s208_ok", "s208.ok", "Healthy", "Still writable");
+    assert!(store.get_memory("s208.ok").unwrap().is_some());
+    assert!(store.doctor_verify().unwrap().ok);
+}
+
+#[test]
+fn h1_seam_01_staged_tail_bag_spill_and_prepare_or_publish_crash_boundaries() {
+    let peer_dir = tempdir().unwrap();
+    let peer = Store::open(peer_dir.path()).unwrap();
+    upsert_mem(&peer, "m_s01_base", "seam01.base", "Base", "Snap base");
+    let (remote_snap, _) = peer.compact_local(30, true).unwrap();
+    let remote_chunks: Vec<(String, Vec<u8>)> = remote_snap
+        .chunks
+        .iter()
+        .map(|c| {
+            (
+                c.blake3_hash.clone(),
+                fs::read(SnapshotManager::chunk_path(peer.store_dir(), &c.blake3_hash)).unwrap(),
+            )
+        })
+        .collect();
+    upsert_mem(&peer, "m_s01_tail", "seam01.tail", "Tail", "Post-snap tail");
+    let tail_path = peer.seal_wal().unwrap().unwrap();
+    let tail_rep = peer.replica().replica_id;
+    let tail_fname = tail_path.file_name().unwrap().to_string_lossy().to_string();
+    let tail_bytes = fs::read(&tail_path).unwrap();
+
+    // 1. StagedTailBag spills cleanly to store/tmp/bootstrap-* and cleans up on Drop
+    let spill_home = tempdir().unwrap();
+    let spill_store_dir = spill_home.path().join("store");
+    fs::create_dir_all(&spill_store_dir).unwrap();
+    {
+        let mut bag = kernel_store::StagedTailBag::with_spill_threshold(spill_store_dir.clone(), 4);
+        bag.push(tail_rep.clone(), tail_fname.clone(), tail_bytes.clone())
+            .unwrap();
+        assert_eq!(bag.len(), 1);
+        assert!(spill_store_dir.join("tmp").is_dir());
+        assert!(!spill_store_dir.join("ops").exists());
+    }
+    let remaining_tmp: usize = fs::read_dir(spill_store_dir.join("tmp"))
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    assert_eq!(remaining_tmp, 0, "StagedTailBag drop must clean spill dir");
+
+    // 2. Failure in Prepare with staged tails MUST leave latest.json unchanged and ZERO files in store/ops/
+    let target_dir = tempdir().unwrap();
+    let target = Store::open(target_dir.path()).unwrap();
+    upsert_mem(&target, "m_loc", "seam01.local", "Local", "Stay intact");
+    let (local_snap, _) = target.compact_local(30, true).unwrap();
+    let ops_before = OpLogManager::list_sealed_segments(target.store_dir()).unwrap().len();
+
+    let mut bad_bag = kernel_store::StagedTailBag::new(target.store_dir().to_path_buf());
+    bad_bag
+        .push(tail_rep.clone(), tail_fname.clone(), b"corrupt-zst".to_vec())
+        .unwrap();
+    assert!(target
+        .restore_or_merge_remote_snapshot_with_staged_tails(
+            &remote_snap,
+            &remote_chunks,
+            bad_bag.entries(),
+            Some(&local_snap.snapshot_id),
+            true,
+        )
+        .is_err());
+    assert_eq!(
+        target.latest_local_snapshot().unwrap().unwrap().snapshot_id,
+        local_snap.snapshot_id
+    );
+    assert_eq!(
+        OpLogManager::list_sealed_segments(target.store_dir()).unwrap().len(),
+        ops_before,
+        "failed prepare must publish ZERO staged tails into store/ops/"
+    );
+    assert!(!target.is_projection_dirty());
+
+    // 3. Forward-only Point-of-No-Return during Stage 3 partial tail publication:
+    //    Tail 1 publishes cleanly to store/ops/<tail_rep>/, then Tail 2 hits a cross-platform
+    //    regular-file blocker at store/ops/rep_blocked -> fails partway AFTER latest.json activates ->
+    //    latest.json MUST stay on remote_snap, published prefix stays on disk, projection_dirty_for_reads
+    //    fences all reads, and Store::open recovers forward cleanly!
+    {
+        let blocker_file = target.store_dir().join("ops").join("rep_blocked");
+        fs::create_dir_all(target.store_dir().join("ops")).unwrap();
+        fs::write(&blocker_file, b"regular-file-blocks-mkdir").unwrap();
+
+        let mut good_bag = kernel_store::StagedTailBag::new(target.store_dir().to_path_buf());
+        good_bag
+            .push(tail_rep.clone(), tail_fname.clone(), tail_bytes.clone())
+            .unwrap();
+        good_bag
+            .push("rep_blocked".into(), "00000001.seg.zst".into(), tail_bytes.clone())
+            .unwrap();
+        let pub_err = target
+            .restore_or_merge_remote_snapshot_with_staged_tails(
+                &remote_snap,
+                &remote_chunks,
+                good_bag.entries(),
+                Some(&local_snap.snapshot_id),
+                false,
+            )
+            .unwrap_err();
+        let _ = fs::remove_file(&blocker_file);
+        assert!(!pub_err.to_string().is_empty());
+
+        assert_eq!(
+            target.latest_local_snapshot().unwrap().unwrap().snapshot_id,
+            remote_snap.snapshot_id,
+            "SEAM_01: partial tail publication failure after latest.json activation must NEVER revert latest.json"
+        );
+        assert!(
+            target.store_dir().join("ops").join(&tail_rep).join(&tail_fname).exists(),
+            "first tail in partial publication prefix must remain preserved on disk"
+        );
+        assert!(target.is_projection_dirty());
+        assert!(target.try_graph().is_err(), "dirty projection must fence try_graph");
+        assert!(
+            target.try_resolve_scope_filter(kernel_core::scope::ScopeFilter::All).is_err(),
+            "dirty projection must fence try_resolve_scope_filter"
+        );
+        assert!(
+            target.get_memory("seam01.base").is_err(),
+            "dirty projection must fence open_read_conn reads"
+        );
+        drop(target);
+
+        let recovered = Store::open(target_dir.path()).unwrap();
+        assert!(!recovered.is_projection_dirty());
+        assert!(recovered.get_memory("seam01.base").unwrap().is_some());
+        assert!(recovered.get_memory("seam01.tail").unwrap().is_some());
+        assert!(recovered.doctor_verify().unwrap().ok);
+    }
+}
+
+#[test]
+fn wave_a_inconsistent_manifest_rejected_by_restore_and_shadow_merge() {
+    let dir_a = tempdir().unwrap();
+    let store_a = Store::open(dir_a.path()).unwrap();
+    upsert_mem(&store_a, "m_wa_a", "wa.a", "A", "Body A");
+    let (local_snap, _) = store_a.compact_local(30, false).unwrap();
+
+    let dir_b = tempdir().unwrap();
+    let store_b = Store::open(dir_b.path()).unwrap();
+    upsert_mem(&store_b, "m_wa_b", "wa.b", "B", "Body B");
+    let (remote_snap, _) = store_b.compact_local(30, false).unwrap();
+    let remote_chunks: Vec<(String, Vec<u8>)> = remote_snap
+        .chunks
+        .iter()
+        .map(|c| {
+            (
+                c.blake3_hash.clone(),
+                fs::read(SnapshotManager::chunk_path(store_b.store_dir(), &c.blake3_hash)).unwrap(),
+            )
+        })
+        .collect();
+
+    // 1. Remote manifest claiming frontier ahead of covered_segment_names fails closed on restore & merge.
+    let mut bad_remote = remote_snap.clone();
+    bad_remote.snapshot_id = "snap-bad-remote-claim".into();
+    let rep_b = store_b.replica().replica_id;
+    bad_remote.covered_frontier = kernel_store::ClaimedFrontier::from(
+        std::collections::BTreeMap::from([(rep_b.clone(), 5)]),
+    );
+
+    let restore_err = store_a
+        .restore_from_remote_snapshot(&bad_remote, &remote_chunks, false)
+        .unwrap_err();
+    assert!(
+        restore_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent manifest error on restore, got: {restore_err}"
+    );
+    let merge_err = store_a
+        .merge_remote_snapshot(&bad_remote, &remote_chunks, &local_snap, false)
+        .unwrap_err();
+    assert!(
+        merge_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent manifest error on remote merge, got: {merge_err}"
+    );
+
+    // 2. Remote manifest with unclaimed extra segment (seq > claimed) also fails closed.
+    let mut extra_remote = remote_snap.clone();
+    extra_remote.snapshot_id = "snap-bad-remote-extra".into();
+    extra_remote
+        .covered_segment_names
+        .insert(format!("{rep_b}/000009-abcdef0123456789.seg.zst"));
+    assert!(store_a
+        .merge_remote_snapshot(&extra_remote, &remote_chunks, &local_snap, false)
+        .is_err());
+
+    // 3. Corrupted local manifest on disk (non-empty covered_segment_names at seq 1, but claimed
+    //    frontier jumped to seq 5) passes parser non-empty check yet MUST fail continuity validation
+    //    in shadow merge & absorb_uncovered_tails!
+    let mut bad_local = local_snap.clone();
+    let rep_a = store_a.replica().replica_id;
+    bad_local.covered_frontier = kernel_store::ClaimedFrontier::from(
+        std::collections::BTreeMap::from([(rep_a, 5)]),
+    );
+    let local_manifest_path = SnapshotManager::manifest_path(store_a.store_dir(), &local_snap.snapshot_id);
+    fs::write(&local_manifest_path, serde_json::to_vec_pretty(&bad_local).unwrap()).unwrap();
+    let local_merge_err = store_a
+        .merge_remote_snapshot(&remote_snap, &remote_chunks, &bad_local, false)
+        .unwrap_err();
+    assert!(
+        local_merge_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent local manifest error on shadow merge, got: {local_merge_err}"
+    );
+    let absorb_err = store_a
+        .absorb_uncovered_tails_into_local_snapshot(&bad_local, false)
+        .unwrap_err();
+    assert!(
+        absorb_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent local manifest error on absorb_uncovered_tails, got: {absorb_err}"
+    );
+    // Restore original valid manifest on disk so doctor remains clean.
+    fs::write(&local_manifest_path, serde_json::to_vec_pretty(&local_snap).unwrap()).unwrap();
+    assert!(store_a.doctor_verify().unwrap().ok);
+}
+
+#[test]
+fn same_snapshot_id_shadow_merge_preserves_active_local_manifest_before_activation() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    upsert_mem(&store, "m_same_snap_1", "same.snap.1", "Seed", "Body");
+    let (local_snap, _) = store.compact_local(30, false).unwrap();
+    let local_manifest_path =
+        SnapshotManager::manifest_path(store.store_dir(), &local_snap.snapshot_id);
+    assert!(local_manifest_path.exists());
+
+    let local_chunks: Vec<(String, Vec<u8>)> = local_snap
+        .chunks
+        .iter()
+        .map(|c| {
+            (
+                c.blake3_hash.clone(),
+                fs::read(SnapshotManager::chunk_path(store.store_dir(), &c.blake3_hash)).unwrap(),
+            )
+        })
+        .collect();
+
+    // 1. Prepare failure during same-snapshot_id gap-heal must preserve the active local manifest.
+    let mut bad_bag = kernel_store::StagedTailBag::new(store.store_dir().to_path_buf());
+    bad_bag
+        .push("rep_bad".into(), "000001-0000000000000000.seg.zst".into(), b"corrupt".to_vec())
+        .unwrap();
+    assert!(store
+        .merge_remote_snapshot_with_staged_tails(
+            &local_snap,
+            &local_chunks,
+            &local_snap,
+            bad_bag.entries(),
+            false,
+        )
+        .is_err());
+    assert!(
+        local_manifest_path.exists(),
+        "failed same-snapshot_id prepare must never unlink the active local manifest"
+    );
+
+    // 2. Successful same-snapshot_id shadow merge with prune_covered_local=false must not eagerly
+    //    unlink the previous active manifest before shadow DB activation completes.
+    let report = store
+        .merge_remote_snapshot_with_staged_tails(
+            &local_snap,
+            &local_chunks,
+            &local_snap,
+            &[],
+            false,
+        )
+        .unwrap();
+    assert!(!report.snapshot_id.is_empty());
+    assert_ne!(report.snapshot_id, local_snap.snapshot_id);
+    assert!(
+        local_manifest_path.exists(),
+        "same-snapshot_id merge must keep prior active manifest intact until post-activation pruning"
+    );
+    assert!(store.doctor_verify().unwrap().ok);
 }
 

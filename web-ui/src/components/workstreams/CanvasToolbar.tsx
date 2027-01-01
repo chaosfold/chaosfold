@@ -11,6 +11,9 @@ import {
 
 interface CanvasToolbarProps {
   saveError: string | null;
+  saveConflict?: string | null;
+  reloadingConflict?: boolean;
+  canOverwriteConflict?: boolean;
   connectMode: boolean;
   connectFrom: string | null;
   zoom: number;
@@ -24,10 +27,15 @@ interface CanvasToolbarProps {
   onZoomIn: () => void;
   onResetView: () => void;
   onSave: () => void;
+  onReloadLatest?: () => void;
+  onOverwriteConflict?: () => void;
 }
 
 export function CanvasToolbar({
   saveError,
+  saveConflict = null,
+  reloadingConflict = false,
+  canOverwriteConflict = true,
   connectMode,
   connectFrom,
   zoom,
@@ -41,9 +49,41 @@ export function CanvasToolbar({
   onZoomIn,
   onResetView,
   onSave,
+  onReloadLatest,
+  onOverwriteConflict,
 }: CanvasToolbarProps) {
   return (
     <div className="z-20 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2 text-xs">
+      {saveConflict && (
+        <div
+          role="alert"
+          className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 text-amber-900 dark:text-amber-200"
+        >
+          <span>{saveConflict}</span>
+          <div className="flex items-center gap-1.5">
+            {onReloadLatest && (
+              <button
+                type="button"
+                disabled={saving || reloadingConflict}
+                onClick={onReloadLatest}
+                className="rounded-md border border-amber-500/40 bg-[var(--bg-surface)] px-2.5 py-0.5 font-medium hover:border-amber-500 disabled:opacity-50"
+              >
+                {reloadingConflict ? 'Reloading…' : 'Reload Latest'}
+              </button>
+            )}
+            {onOverwriteConflict && (
+              <button
+                type="button"
+                disabled={saving || reloadingConflict || !canOverwriteConflict}
+                onClick={onOverwriteConflict}
+                className="rounded-md bg-rose-600 px-2.5 py-0.5 font-medium text-white hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Overwrite
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {saveError && (
         <div
           role="alert"
@@ -111,7 +151,7 @@ export function CanvasToolbar({
         </div>
 
         <button
-          disabled={saving}
+          disabled={saving || reloadingConflict || Boolean(saveConflict)}
           onClick={onSave}
           className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium text-white transition ${
             dirty ? 'bg-indigo-600 hover:bg-indigo-500' : 'bg-emerald-600/90 hover:bg-emerald-600'

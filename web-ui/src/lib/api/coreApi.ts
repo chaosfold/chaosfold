@@ -27,7 +27,7 @@ import type {
   TranscriptSessionSummary,
   TranscriptTurn,
 } from '../../types';
-import { getActiveScopeFilter, req } from './client';
+import { getActiveScopeFilter, req, type ReqInit } from './client';
 
 export const coreApi = {
   status: () => req<StatusResponse>('/api/v1/status'),
@@ -169,8 +169,9 @@ export const coreApi = {
       method: 'POST',
       body: JSON.stringify({ ...body, scope: getActiveScopeFilter() ?? 'all' }),
     }),
-  getMemory: (idOrKey: string) =>
+  getMemory: (idOrKey: string, init?: ReqInit) =>
     req<{
+      entity_type?: string;
       memory: MemoryRecord;
       revision: string;
       activation_score?: number;
@@ -183,7 +184,7 @@ export const coreApi = {
       linked_skills: string[];
       reachable_from_init?: boolean;
       suggested_init_roots?: string[];
-    }>(`/api/v1/memories/${encodeURIComponent(idOrKey)}`),
+    }>(`/api/v1/memories/${encodeURIComponent(idOrKey)}`, init),
   upsertMemory: (
     key: string,
     body: {
@@ -206,6 +207,7 @@ export const coreApi = {
       add_related?: string[];
       source_learning_ids?: string[];
       promote_learning_ids?: string[];
+      promote_append?: boolean;
       scope_id?: string;
       expected_revision?: string;
       resolve_conflicts?: boolean;
@@ -280,11 +282,18 @@ export const coreApi = {
     req<{ session: TranscriptSessionSummary; turns: TranscriptTurn[] }>(
       `/api/v1/transcripts/${encodeURIComponent(sessionId)}?from_turn=${fromTurn}&limit=${limit}`
     ),
-  searchTranscripts: (query: string, sessionId?: string, limit = 20) =>
-    req<{ hits: CrossEntityHit[] }>('/api/v1/transcripts/search', {
+  searchTranscripts: (query: string, sessionId?: string, limit = 20) => {
+    const activeScope = getActiveScopeFilter();
+    return req<{ hits: CrossEntityHit[] }>('/api/v1/transcripts/search', {
       method: 'POST',
-      body: JSON.stringify({ query, session_id: sessionId, limit }),
-    }),
+      body: JSON.stringify({
+        query,
+        session_id: sessionId,
+        limit,
+        ...(activeScope ? { scope: activeScope } : {}),
+      }),
+    });
+  },
   purgeTranscript: (sessionId: string) =>
     req<TranscriptPurgeResult>(
       `/api/v1/transcripts/${encodeURIComponent(sessionId)}`,

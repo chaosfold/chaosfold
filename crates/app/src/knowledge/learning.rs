@@ -6,11 +6,11 @@ use super::dto::{
 };
 use crate::common::{
     commit_with_implicit_cas, guard_fields_mut, resolve_effective_session_id,
-    resolve_optional_workstream_id, resolve_read_scope, session_bound_workstream_id,
-    ControlPlaneError, RequestFacts,
+    resolve_optional_workstream_id, session_bound_workstream_id, CallerReadCap, CallerScopeCap,
+    ControlPlaneError, RequestFacts, ScopePreset, WriteScopeTarget,
 };
 use kernel_core::branding::DEFAULT_SCOPE_ID;
-use kernel_core::models::{new_ulid, now_utc_rfc3339};
+use kernel_core::models::{new_ulid, now_utc_rfc3339, LearningRecord};
 use kernel_core::ops::OpPayload;
 use kernel_store::{
     compute_learning_state_token, learning_state_check, merge_promoted_memory_ids, MonotonicOp,
@@ -30,6 +30,22 @@ fn make_learning_status_op(
     }
 }
 
+/// Build `OpPayload::LearningUpdateStatus` and its `RevisionTarget::LearningState` check
+/// directly from an already-validated `LearningRecord` snapshot so no second store read
+/// can introduce a TOCTOU gap between eligibility checks and CAS commit (`S7_01`).
+pub fn build_learning_status_op_from_record(
+    rec: &LearningRecord,
+    target_status: &str,
+    add_promoted: &[String],
+) -> (OpPayload, RevisionCheck) {
+    let chk = learning_state_check(rec);
+    let merged = merge_promoted_memory_ids(&rec.promoted_memory_ids, add_promoted);
+    (
+        make_learning_status_op(rec.id.clone(), target_status.into(), merged),
+        chk,
+    )
+}
+
 /// Sole semantic authority constructing `OpPayload::LearningUpdateStatus` paired with its
 /// conditional `RevisionTarget::LearningState` check (shared by `learning`, `upsert`, and `reflection`).
 pub fn build_conditional_learning_status_op(
@@ -40,16 +56,13 @@ pub fn build_conditional_learning_status_op(
 ) -> Result<(OpPayload, RevisionCheck), ControlPlaneError> {
     let existing = store
         .get_learning(id)
-        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
     match existing {
-        Some(rec) => {
-            let chk = learning_state_check(&rec);
-            let merged = merge_promoted_memory_ids(&rec.promoted_memory_ids, add_promoted);
-            Ok((
-                make_learning_status_op(rec.id, target_status.into(), merged),
-                chk,
-            ))
-        }
+        Some(rec) => Ok(build_learning_status_op_from_record(
+            &rec,
+            target_status,
+            add_promoted,
+        )),
         None => Ok((
             make_learning_status_op(id.to_string(), target_status.into(), add_promoted.to_vec()),
             RevisionCheck {
@@ -63,45 +76,76 @@ pub fn build_conditional_learning_status_op(
 fn resolve_learning_workstream(
     store: &Store,
     facts: &RequestFacts,
+    cap: &CallerScopeCap,
     workstream_id: Option<&str>,
     scope_id: Option<&str>,
 ) -> Result<(Option<String>, String, String), ControlPlaneError> {
     let explicit_ws = resolve_optional_workstream_id(store, workstream_id)?;
-    let explicit_scope = scope_id.map(str::trim).filter(|s| !s.is_empty());
-    let (active_scope, _) = resolve_read_scope(store, facts, None, false);
+    let explicit_scope = WriteScopeTarget::try_from_optional(store, scope_id)?
+        .map(WriteScopeTarget::into_string);
+    let active_scope = cap.active_scope();
     let (sid, explicit_sid) = resolve_effective_session_id(
         store,
         facts.header_session_id.as_deref(),
         facts.header_cwd.as_deref(),
-        &active_scope,
+        active_scope,
     );
     let ws_id = if explicit_ws.is_some() {
         explicit_ws
-    } else if explicit_scope == Some(DEFAULT_SCOPE_ID) {
+    } else if explicit_scope.as_deref() == Some(DEFAULT_SCOPE_ID) {
         None
     } else {
-        session_bound_workstream_id(store, &sid, explicit_sid, facts.header_cwd.as_deref())
+        session_bound_workstream_id(
+            store,
+            &sid,
+            explicit_sid,
+            facts.header_cwd.as_deref(),
+            cap.read_cap(),
+        )
     };
-    let source_slug = ws_id
-        .as_deref()
-        .and_then(|id| store.get_workstream_by_id_or_slug(id).ok().flatten())
-        .map(|ws| ws.slug)
+    let ambient_cap = cap.ambient_read_cap(store, true)?;
+    let linked_ws = match ws_id.as_deref() {
+        Some(id) => store
+            .get_workstream_by_id_or_slug(id)
+            .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?,
+        None => None,
+    };
+    if let Some(ws) = linked_ws.as_ref() {
+        ambient_cap.ensure_entity_in_scope(store, "workstream", &ws.slug, &ws.scope_id)?;
+    }
+    let source_slug = linked_ws
+        .as_ref()
+        .map(|ws| ws.slug.clone())
         .unwrap_or_default();
-    let target_scope = explicit_scope
-        .map(|s| store.resolve_canonical_scope(s))
-        .unwrap_or(active_scope);
+    let ws_scope = match linked_ws.as_ref() {
+        Some(ws) => WriteScopeTarget::try_from_optional(store, Some(&ws.scope_id))?
+            .map(WriteScopeTarget::into_string),
+        None => None,
+    };
+    let target_scope = match explicit_scope.or(ws_scope) {
+        Some(s) => s,
+        None => cap.write_target(store, None)?.into_string(),
+    };
+    ambient_cap.ensure_entity_in_scope(
+        store,
+        "learning",
+        if source_slug.is_empty() { "learning" } else { &source_slug },
+        &target_scope,
+    )?;
     Ok((ws_id, source_slug, target_scope))
 }
 
-pub fn capture_learning(
+pub fn capture_learning_with_cap(
     store: &Store,
     facts: &RequestFacts,
+    cap: &CallerScopeCap,
     mut req: CaptureLearningInput,
 ) -> Result<CaptureLearningOutcome, ControlPlaneError> {
     guard_fields_mut(store, &mut [&mut req.summary, &mut req.details, &mut req.why_reusable])?;
     let (ws_id, source_slug, target_scope) = resolve_learning_workstream(
         store,
         facts,
+        cap,
         req.workstream_id.as_deref(),
         req.scope_id.as_deref(),
     )?;
@@ -131,7 +175,7 @@ pub fn capture_learning(
     };
     store
         .append_monotonic_ops(facts.actor.clone(), Some(&target_scope), vec![op])
-        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
     Ok(CaptureLearningOutcome {
         id,
         status: "inbox".into(),
@@ -139,18 +183,56 @@ pub fn capture_learning(
     })
 }
 
-pub fn update_learning_status(
+pub fn capture_learning(
     store: &Store,
     facts: &RequestFacts,
+    req: CaptureLearningInput,
+) -> Result<CaptureLearningOutcome, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, None)?;
+    capture_learning_with_cap(store, facts, &cap, req)
+}
+
+fn authorize_learning_status_targets(
+    store: &Store,
+    auth_cap: &CallerReadCap,
+    existing: Option<&LearningRecord>,
+    promoted_memory_ids: &[String],
+) -> anyhow::Result<Result<(), ControlPlaneError>> {
+    if let Some(rec) = existing {
+        if let Err(err) = auth_cap.ensure_entity_in_scope(store, "learning", &rec.id, &rec.scope_id) {
+            return Ok(Err(err));
+        }
+    }
+    for mem_ref in promoted_memory_ids {
+        if let Some(mem) = store.get_memory(mem_ref)? {
+            if let Err(err) = auth_cap.ensure_entity_in_scope(store, "memory", &mem.key, &mem.scope_id) {
+                return Ok(Err(err));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+pub fn update_learning_status_with_cap(
+    store: &Store,
+    facts: &RequestFacts,
+    auth_cap: &CallerReadCap,
     id: &str,
     req: UpdateLearningStatusInput,
 ) -> Result<UpdateLearningStatusOutcome, ControlPlaneError> {
     let explicit_rev = facts
-        .if_match_revision
-        .as_deref()
-        .or(req.expected_revision.as_deref());
-    let canonical_id = commit_with_implicit_cas(explicit_rev, |exp| {
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
+    let committed = commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
         let existing = store.get_learning(id)?;
+        if let Err(err) = authorize_learning_status_targets(
+            store,
+            auth_cap,
+            existing.as_ref(),
+            &req.promoted_memory_ids,
+        )? {
+            return Ok(Err(err));
+        }
         let canon = existing
             .as_ref()
             .map(|r| r.id.clone())
@@ -162,7 +244,9 @@ pub fn update_learning_status(
                 .unwrap_or_default()
         });
         let next_promoted = match existing.as_ref() {
-            Some(rec) => merge_promoted_memory_ids(&rec.promoted_memory_ids, &req.promoted_memory_ids),
+            Some(rec) => {
+                merge_promoted_memory_ids(&rec.promoted_memory_ids, &req.promoted_memory_ids)
+            }
             None => req.promoted_memory_ids.clone(),
         };
         let op = make_learning_status_op(canon.clone(), req.status.clone(), next_promoted);
@@ -170,19 +254,48 @@ pub fn update_learning_status(
             target: RevisionTarget::LearningState(canon.clone()),
             expected_revision: expected_state,
         };
-        store.commit_ops_checked(facts.actor.clone(), None, vec![op], Some(&chk))?;
-        Ok(canon)
-    })
-    .map_err(|e| {
-        ControlPlaneError::from_revision_or_internal(
-            e,
-            json!(store.get_learning(id).ok().flatten()),
-        )
-    })?;
+        let outcome = store.commit_ops_checked_with_outcome(
+            facts.actor.clone(),
+            None,
+            vec![op],
+            &chk,
+        )?;
+        let lrn_out = outcome.learning_outcomes.last();
+        let committed_id = lrn_out.map(|o| o.canonical_id.clone()).unwrap_or(canon);
+        let committed_status = lrn_out
+            .map(|o| o.status.clone())
+            .unwrap_or_else(|| req.status.clone());
+        let changed = lrn_out.is_some_and(|o| o.changed);
+        Ok(Ok((committed_id, committed_status, changed)))
+    });
+    let (canonical_id, effective_status, changed) = match committed {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => return Err(err),
+        Err(e) => {
+            let current = store
+                .get_learning(id)
+                .ok()
+                .flatten()
+                .filter(|l| auth_cap.matches(&store.resolve_canonical_scope(&l.scope_id)));
+            return Err(ControlPlaneError::from_revision_or_internal(e, json!(current)));
+        }
+    };
     Ok(UpdateLearningStatusOutcome {
         id: canonical_id,
-        status: req.status,
+        status: effective_status,
+        changed,
     })
+}
+
+pub fn update_learning_status(
+    store: &Store,
+    facts: &RequestFacts,
+    id: &str,
+    req: UpdateLearningStatusInput,
+) -> Result<UpdateLearningStatusOutcome, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, None)?;
+    let auth_cap = cap.effective_authority_cap(store)?;
+    update_learning_status_with_cap(store, facts, &auth_cap, id, req)
 }
 
 pub fn parse_archive_before_cutoff(
@@ -195,8 +308,13 @@ pub fn parse_archive_before_cutoff(
         .and_then(|d| d.parse::<i64>().ok())
         .filter(|&d| d > 0)
     {
-        return Ok((now - chrono::Duration::days(days))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let cutoff = kernel_core::models::checked_sub_days_utc(now, days).ok_or_else(|| {
+            format!(
+                "invalid --before value '{}': relative day offset {} is out of range",
+                s, days
+            )
+        })?;
+        return Ok(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(format!("{}T00:00:00.000Z", date.format("%Y-%m-%d")));
@@ -238,13 +356,15 @@ fn validate_archive_batch_cutoff(
     }
 }
 
-pub fn archive_learnings_batch(
+pub fn archive_learnings_batch_with_cap(
     store: &Store,
     facts: &RequestFacts,
+    cap: &CallerScopeCap,
     req: ArchiveLearningsBatchInput,
 ) -> Result<ArchiveLearningsBatchOutcome, ControlPlaneError> {
     let before_ts = validate_archive_batch_cutoff(&req)?;
-    let (_, scope_filter) = resolve_read_scope(store, facts, req.scope.as_deref(), true);
+    let eff_cap = cap.monotonic_mutation_read_cap(store, true)?;
+    let scope_filter = eff_cap.filter();
     if req.dry_run {
         let matched = store
             .select_learnings_for_archive(
@@ -255,13 +375,13 @@ pub fn archive_learnings_batch(
                 req.status.as_deref(),
                 &scope_filter,
             )
-            .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+            .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
         return Ok(ArchiveLearningsBatchOutcome::DryRun {
             matched,
             before_cutoff: before_ts,
         });
     }
-    let archived_ids = commit_with_implicit_cas(None, |_| {
+    let (matched_count, archived_ids) = commit_with_implicit_cas(None, |_| {
         let matched = store.select_learnings_for_archive(
             &req.ids,
             req.learning_type.as_deref(),
@@ -270,26 +390,47 @@ pub fn archive_learnings_batch(
             req.status.as_deref(),
             &scope_filter,
         )?;
-        let mut ops = Vec::with_capacity(matched.len());
-        let mut rev_checks = Vec::with_capacity(matched.len());
-        let mut ids = Vec::with_capacity(matched.len());
+        let selected_count = matched.len();
+        let mut ops = Vec::with_capacity(selected_count);
+        let mut rev_checks = Vec::with_capacity(selected_count);
         for rec in matched {
             rev_checks.push(learning_state_check(&rec));
-            ids.push(rec.id.clone());
             ops.push(make_learning_status_op(
                 rec.id,
                 "archived".into(),
                 rec.promoted_memory_ids,
             ));
         }
-        if !ops.is_empty() {
-            store.commit_ops_checked_many(facts.actor.clone(), None, ops, &rev_checks)?;
+        if ops.is_empty() {
+            return Ok((0, Vec::new()));
         }
-        Ok(ids)
+        let outcome = store.commit_ops_checked_many_with_outcome(
+            facts.actor.clone(),
+            None,
+            ops,
+            &rev_checks,
+        )?;
+        let committed_ids: Vec<String> = outcome
+            .learning_outcomes
+            .into_iter()
+            .filter(|o| o.row_updated && o.status == "archived")
+            .map(|o| o.canonical_id)
+            .collect();
+        Ok((selected_count, committed_ids))
     })
-    .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+    .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))?;
     Ok(ArchiveLearningsBatchOutcome::Archived {
+        matched_count,
         archived_ids,
         before_cutoff: before_ts,
     })
+}
+
+pub fn archive_learnings_batch(
+    store: &Store,
+    facts: &RequestFacts,
+    req: ArchiveLearningsBatchInput,
+) -> Result<ArchiveLearningsBatchOutcome, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::CollectionRead, req.scope.as_deref())?;
+    archive_learnings_batch_with_cap(store, facts, &cap, req)
 }

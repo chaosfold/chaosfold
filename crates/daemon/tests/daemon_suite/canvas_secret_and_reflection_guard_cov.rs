@@ -372,7 +372,7 @@ async fn guardrail_2_data_plane_table_upload_blocked_when_sync_tables_disabled()
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "local_dp".into(),
-        root: dp_root.to_string_lossy().to_string(),
+        root: dp_root.to_string_lossy().to_string().into(),
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::None,
         sync_tables: false,

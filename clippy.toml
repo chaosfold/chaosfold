@@ -56,4 +56,18 @@ disallowed-methods = [
   { path = "opendal::Operator::from_map", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
   { path = "opendal::Operator::via_map", reason = "ARCH-E015|Construct remote storage strictly through authorized remote capability builders", allow-invalid = true },
   { path = "kernel_remote::data_plane::resolve_data_plane", reason = "ARCH-E015|Use ReadDataPlane / TableUploadDataPlane outside data_plane::config", allow-invalid = true },
+  { path = "kernel_remote::data_plane::resolve_read_only_data_plane", reason = "ARCH-E015|Use ReadDataPlane via data_plane::config::resolve_read_data_plane", allow-invalid = true },
+
+  # ARCH-E016: Raw unchecked UDS HTTP status inspection
+  { path = "kernel_uds::UdsClient::request_raw", reason = "ARCH-E016|Use UdsClient::request_ok() so non-2xx daemon responses fail closed (request_raw is restricted to allowlisted status-inspecting callers)", allow-invalid = true },
+
+  # ARCH-E041: Direct DataFusion SessionContext construction & URL-table bypass
+  { path = "datafusion::execution::context::SessionContext::new", reason = "ARCH-E041|Use kernel_data::query::build_sandboxed_session_context (disables information_schema and default table functions)", allow-invalid = true },
+  { path = "datafusion::execution::context::SessionContext::new_with_config", reason = "ARCH-E041|Use kernel_data::query::build_sandboxed_session_context (disables information_schema and default table functions)", allow-invalid = true },
+  { path = "datafusion::execution::context::SessionContext::new_with_config_rt", reason = "ARCH-E041|Use kernel_data::query::build_sandboxed_session_context (disables information_schema and default table functions)", allow-invalid = true },
+  { path = "datafusion::execution::context::SessionContext::new_with_state", reason = "ARCH-E041|Use kernel_data::query::build_sandboxed_session_context (disables information_schema and default table functions)", allow-invalid = true },
+  { path = "datafusion::execution::context::SessionContext::enable_url_table", reason = "ARCH-E041|URL-table dynamic local filesystem resolution is forbidden in Chaosfold", allow-invalid = true },
+
+  # ARCH-E042: Panicking chrono::TimeDelta::days / chrono::Duration::days
+  { path = "chrono::TimeDelta::days", reason = "ARCH-E042|Use kernel_core::models::{checked_sub_days_utc, checked_sub_days_date, checked_add_days_date} or chrono::TimeDelta::try_days instead of panicking Duration::days", allow-invalid = true },
 ]

@@ -1,6 +1,8 @@
 mod compile;
 mod eval;
+mod exact_decimal;
 mod kpi;
+mod ratchet;
 mod scaffold;
 mod schema_validate;
 mod sql_security;

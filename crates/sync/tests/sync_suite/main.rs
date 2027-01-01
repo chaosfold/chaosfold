@@ -14,3 +14,5 @@ mod sync_absorption_receipt_oracles_tests;
 mod sync_backup_fork_matrix_tests;
 mod late_same_replica_fork_sync_tests;
 mod sync_frontier_and_retention_tests;
+mod w1_sync_hardening_tests;
+mod wave_a_upgrade_pause_tests;

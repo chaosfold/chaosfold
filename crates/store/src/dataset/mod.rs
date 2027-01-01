@@ -13,16 +13,18 @@ mod resolve;
 mod types;
 
 #[cfg(test)]
+mod algebra_oracle_tests;
+#[cfg(test)]
 mod command_tests;
 #[cfg(test)]
 mod tests;
 
 pub use codec::{DatasetProvenance, PublicationWireEntry};
 pub use command::{
-    build_dataset_upsert_op, compile_dataset_command, CheckedVerification, CrystallizedPublishMeta,
-    DatasetCommand, DatasetCommandOutput, DatasetDescribePatch, DatasetLifecycleChange,
-    NewDatasetPublication, ObservedBranchPromotion, ObservedConflictAck, PreconditionMismatch,
-    PublicationLocationTransition, WritePrecondition,
+    build_dataset_upsert_op, check_asset_precondition, compile_dataset_command,
+    CheckedVerification, CrystallizedPublishMeta, DatasetCommand, DatasetCommandOutput,
+    DatasetDescribePatch, DatasetLifecycleChange, NewDatasetPublication, ObservedBranchPromotion,
+    ObservedConflictAck, PreconditionMismatch, PublicationLocationTransition, WritePrecondition,
 };
 pub use resolve::{
     conflict_branch_ack_token, extract_asset_conflict_branches, extract_head_publication_id,

@@ -20,6 +20,7 @@ interface AssetListPaneProps {
   pickerQuery: string;
   onPickerQueryChange: (value: string) => void;
   pickerBusy: boolean;
+  pickerError?: string | null;
   pickerCandidates: AssetRecord[];
   actionBusy: boolean;
   actionError: string | null;
@@ -41,6 +42,7 @@ export function AssetListPane({
   pickerQuery,
   onPickerQueryChange,
   pickerBusy,
+  pickerError = null,
   pickerCandidates,
   actionBusy,
   actionError,
@@ -101,6 +103,7 @@ export function AssetListPane({
             query={pickerQuery}
             onQueryChange={onPickerQueryChange}
             busy={pickerBusy}
+            error={pickerError}
             actionBusy={actionBusy}
             candidates={pickerCandidates}
             onBind={onBindAsset}

@@ -197,8 +197,11 @@ pub(super) fn summarize_prefix_entries(rel_paths: &[String], parquet_count: i64)
     })
 }
 
-/// Sanitize a relative `subpath`/`sub_prefix`, rejecting absolute paths or `..` traversal.
+/// Sanitize a relative `subpath`/`sub_prefix`, rejecting NUL bytes, absolute paths, or `..` traversal.
 pub fn validate_relative_subpath(raw: &str) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(anyhow!("invalid relative subpath containing NUL byte"));
+    }
     let trimmed = raw.trim().trim_start_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -214,6 +217,55 @@ pub fn validate_relative_subpath(raw: &str) -> Result<String> {
         clean.push(seg);
     }
     Ok(clean.join("/"))
+}
+
+/// Validated cloud object-storage key confined strictly within a registered asset prefix (`S5_01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinedCloudKey(String);
+
+impl ConfinedCloudKey {
+    /// Join an optional caller-supplied relative subpath onto `base_prefix`, rejecting traversal
+    /// (`..`, NUL bytes, prefix escape) fail-closed before any cloud `stat`/`read`/`list` call.
+    pub fn join(base_prefix: &str, raw_subpath: Option<&str>) -> Result<Self> {
+        let base_trimmed = base_prefix.trim().trim_start_matches('/');
+        if base_trimmed.contains('\0') || base_trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(anyhow!("invalid cloud base prefix containing traversal"));
+        }
+        let clean_sub = match raw_subpath {
+            Some(raw) => validate_relative_subpath(raw)?,
+            None => String::new(),
+        };
+        let joined = if clean_sub.is_empty() {
+            base_trimmed.to_string()
+        } else if base_trimmed.is_empty() || base_trimmed.ends_with('/') {
+            format!("{}{}", base_trimmed, clean_sub)
+        } else {
+            format!("{}/{}", base_trimmed, clean_sub)
+        };
+        if !base_trimmed.is_empty() {
+            let confined = joined == base_trimmed
+                || (base_trimmed.ends_with('/') && joined.starts_with(base_trimmed))
+                || joined
+                    .strip_prefix(base_trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !confined {
+                return Err(anyhow!(
+                    "cloud subpath '{}' escapes registered prefix '{}'",
+                    clean_sub,
+                    base_trimmed
+                ));
+            }
+        }
+        Ok(Self(joined))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
 }
 
 /// Canonicalize `base` and `base.join(clean_sub)` and reject any symlink escape outside `base`.

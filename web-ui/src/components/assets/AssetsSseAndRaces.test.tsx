@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { AssetsSqlView } from '../AssetsSqlView';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { makeAsset } from '../../test/dataViews/assetsFixtures';
 
 describe('AssetsSqlView (Lifecycle, Deep-Links, SSE Reconciliation & Async Races)', () => {
@@ -227,9 +227,29 @@ describe('AssetsSqlView (Lifecycle, Deep-Links, SSE Reconciliation & Async Races
     ).toBeInTheDocument();
     unmountRace();
 
-    // Truly missing initialAssetId falls back cleanly to first asset
+    // Transient 503 during deep-link MUST surface an error instead of silently selecting ast_first
     vi.spyOn(api, 'accessAsset').mockImplementation(async (id) => {
-      if (id === 'ast_missing') throw new Error('404 asset not found');
+      if (id === 'ast_503') throw new ApiError(503, 'service unavailable');
+      return { asset: a1, local_path: null, linked_memories: [] };
+    });
+    const onSelect503 = vi.fn();
+    const { unmount: unmount503 } = render(
+      <AssetsSqlView
+        initialAssetId="ast_503"
+        refreshTick={0}
+        onSelectAsset={onSelect503}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/service unavailable/i)).toBeInTheDocument();
+    });
+    expect(onSelect503).not.toHaveBeenCalled();
+    unmount503();
+
+    // Truly missing initialAssetId (404) falls back cleanly to first asset
+    vi.spyOn(api, 'accessAsset').mockImplementation(async (id) => {
+      if (id === 'ast_missing') throw new ApiError(404, 'asset not found');
       return { asset: a1, local_path: null, linked_memories: [] };
     });
     const onSelectFallback = vi.fn();

@@ -28,3 +28,4 @@ mod dynamic_view_errors_hydration_contracts;
 mod support;
 mod topology_hygiene_contracts;
 mod topology_rebalance_autodream_contracts;
+mod w4_cas_and_redflip_contracts;

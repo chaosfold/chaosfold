@@ -178,9 +178,10 @@ fn write_synthetic_snapshot(
     let manifest = SnapshotManifest {
         snapshot_id: snap_id.into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-15T10:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: Default::default(),
         chunks: vec![kernel_store::SnapshotChunkMeta {
             kind: "core".into(),
             bucket: None,
@@ -657,10 +658,10 @@ fn p1_04_daily_note_space_global_read_parity_and_scope_cas_revision() {
                 tags: vec!["t1".into()],
                 timestamp: "2026-02-15T09:05:00Z".into(),
             }],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::DailyNote("2026-02-15".into()),
                 expected_revision: rev_alpha.clone(),
-            }),
+            },
         )
         .unwrap();
     let rev_beta = store.get_daily_note("2026-02-15").unwrap().unwrap().revision;
@@ -679,10 +680,10 @@ fn p1_04_daily_note_space_global_read_parity_and_scope_cas_revision() {
                 tags: vec![],
                 timestamp: "2026-02-15T09:06:00Z".into(),
             }],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::DailyNote("2026-02-15".into()),
                 expected_revision: rev_alpha,
-            }),
+            },
         )
         .unwrap_err();
     assert!(stale.downcast_ref::<RevisionConflictError>().is_some());
@@ -773,4 +774,424 @@ fn p1_05_and_p2_01_transcript_equal_length_rotation_and_partial_tail_stop_cleanl
     assert!(turns.iter().any(|t| t.content.contains("Turn A1")));
     assert!(turns.iter().any(|t| t.content.contains("Turn B1")));
     assert!(store.doctor_verify().unwrap().ok);
+}
+
+#[test]
+fn workstream_activity_evidence_and_cas_target_coverage_invariants() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    // 1. Multi-workstream session with inverted chunk, shadowed & unshadowed unhydrated chunks,
+    //    and hydrated A -> B -> A interruption + unhydrated-only session for ws_c.
+    let turn_line = |idx: i64, ws: &str, ts: &str| {
+        json!({
+            "turn_id": format!("trn_cov_{idx}"),
+            "session_id": "ses_cov",
+            "workstream_id": ws,
+            "host": "generic",
+            "turn_index": idx,
+            "source_seq": idx,
+            "role": "user",
+            "phase": "",
+            "timestamp": ts,
+            "content": format!("t{idx}"),
+            "char_len": 2
+        })
+        .to_string()
+    };
+    let blob_a1_raw = format!(
+        "{}\n{}\n",
+        turn_line(0, "ws_b", "2026-01-15T10:00:00Z"),
+        turn_line(1, "ws_b", "2026-01-15T10:01:00Z"),
+    );
+    let blob_b_raw = format!("{}\n", turn_line(2, "ws_c", "2026-01-15T10:02:00Z"));
+    let blob_a2_raw = format!(
+        "{}\n{}\n",
+        turn_line(3, "ws_b", "2026-01-15T10:03:00Z"),
+        turn_line(5, "ws_b", "2026-01-15T10:05:00Z"),
+    );
+    let blob_a1 = kernel_core::limits::zstd_encode_bounded(
+        blob_a1_raw.as_bytes(),
+        kernel_core::limits::MAX_DECOMPRESSED_TRANSCRIPT_CHUNK_BYTES,
+        3,
+        "transcript chunk",
+    )
+    .unwrap();
+    let blob_b = kernel_core::limits::zstd_encode_bounded(
+        blob_b_raw.as_bytes(),
+        kernel_core::limits::MAX_DECOMPRESSED_TRANSCRIPT_CHUNK_BYTES,
+        3,
+        "transcript chunk",
+    )
+    .unwrap();
+    let blob_a2 = kernel_core::limits::zstd_encode_bounded(
+        blob_a2_raw.as_bytes(),
+        kernel_core::limits::MAX_DECOMPRESSED_TRANSCRIPT_CHUNK_BYTES,
+        3,
+        "transcript chunk",
+    )
+    .unwrap();
+    let h_a1 = blake3::hash(&blob_a1).to_hex().to_string();
+    let h_b = blake3::hash(&blob_b).to_hex().to_string();
+    let h_a2 = blake3::hash(&blob_a2).to_hex().to_string();
+
+    let chunk_op = |chunk_id: &str,
+                    session_id: &str,
+                    start: i64,
+                    end: i64,
+                    ws: Option<&str>,
+                    hash: &str| OpPayload::TranscriptChunkRecorded {
+        chunk_id: chunk_id.into(),
+        session_id: session_id.into(),
+        host: "generic".into(),
+        cwd: "/workspace/demo-lab".into(),
+        repo_root: "/workspace/demo-lab".into(),
+        workstream_id: ws.map(str::to_string),
+        blob_rel_path: format!("blobs/transcripts/{session_id}/{chunk_id}.jsonl.zst"),
+        blake3_hash: hash.into(),
+        start_turn_index: start,
+        end_turn_index: end,
+        turn_count: (end - start + 1).max(0),
+        user_turn_count: 1,
+        signal_count: 0,
+        user_turn_bitmap: String::new(),
+        signal_turn_bitmap: String::new(),
+        first_ts: "2026-01-15T10:00:00Z".into(),
+        last_ts: "2026-01-15T10:05:00Z".into(),
+        timestamp: "2026-01-15T10:05:00Z".into(),
+    };
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                chunk_op("chk_a1", "ses_cov", 0, 1, Some("ws_b"), &h_a1),
+                chunk_op("chk_b", "ses_cov", 2, 2, Some("ws_c"), &h_b),
+                chunk_op("chk_a2", "ses_cov", 3, 5, Some("ws_b"), &h_a2),
+                // Unhydrated ws_a (< ws_b) shadows turn 4 and splits [3] vs [5]
+                chunk_op("chk_shadow", "ses_cov", 4, 4, Some("ws_a"), &"0".repeat(64)),
+                // Unhydrated ws_b fully shadowed by ws_a [4,4]
+                chunk_op("chk_b_shadowed", "ses_cov", 4, 4, Some("ws_b"), &"1".repeat(64)),
+                // Unhydrated ws_b NOT shadowed [10,11]
+                chunk_op("chk_b_unhyd", "ses_cov", 10, 11, Some("ws_b"), &"2".repeat(64)),
+                // Malformed inverted chunk (start > end) must be ignored safely
+                chunk_op("chk_inv", "ses_cov", 9, 7, Some("ws_b"), &"3".repeat(64)),
+                // Unhydrated-only session for ws_only_unhyd
+                chunk_op("chk_u_only", "ses_u_only", 0, 2, Some("ws_only_unhyd"), &"4".repeat(64)),
+            ],
+        )
+        .unwrap();
+    store
+        .hydrate_local_transcript_chunk(
+            "chk_a1",
+            "blobs/transcripts/ses_cov/chk_a1.jsonl.zst",
+            &h_a1,
+            &blob_a1,
+        )
+        .unwrap();
+    store
+        .hydrate_local_transcript_chunk(
+            "chk_b",
+            "blobs/transcripts/ses_cov/chk_b.jsonl.zst",
+            &h_b,
+            &blob_b,
+        )
+        .unwrap();
+    store
+        .hydrate_local_transcript_chunk(
+            "chk_a2",
+            "blobs/transcripts/ses_cov/chk_a2.jsonl.zst",
+            &h_a2,
+            &blob_a2,
+        )
+        .unwrap();
+
+    let ev_b = store.workstream_activity_evidence("ws_b").unwrap();
+    assert_eq!(ev_b.session_count, 1);
+    assert_eq!(ev_b.unhydrated_chunk_count, 1);
+    assert_eq!(ev_b.session_turn_runs.get("ses_cov").map(Vec::len), Some(3));
+
+    let ev_u = store.workstream_activity_evidence("ws_only_unhyd").unwrap();
+    assert_eq!(ev_u.session_count, 1);
+    assert_eq!(ev_u.unhydrated_chunk_count, 1);
+    assert!(ev_u.session_turn_runs.is_empty());
+
+    // 2. Natural-key alias collisions across workstream, asset, and learning trigger tombstone checks.
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                mk_ws_upsert("ws_nat_a", "same-slug", "Alpha", "2026-01-15T00:00:00Z"),
+                mk_ws_upsert("ws_nat_b", "same-slug", "Beta", "2026-01-15T00:00:01Z"),
+                OpPayload::AssetUpsert {
+                    id: "ast_nat_a".into(),
+                    uri: "data://shared/same_uri".into(),
+                    title: "A".into(),
+                    description: String::new(),
+                    kind: "parquet_dataset".into(),
+                    storage_mode: "reference".into(),
+                    source_url: String::new(),
+                    mount_name: String::new(),
+                    remote_prefix: String::new(),
+                    local_blob_sha256: String::new(),
+                    mime_type: String::new(),
+                    byte_size: 0,
+                    object_count: 0,
+                    etag: String::new(),
+                    schema: json!({}),
+                    descriptor: Default::default(),
+                    current_version: "v1".into(),
+                    tags: vec![],
+                    derived_from: vec![],
+                    provenance: json!({}),
+                    verification_status: "unverified".into(),
+                    timestamp: "2026-01-15T00:00:00Z".into(),
+                },
+                OpPayload::AssetUpsert {
+                    id: "ast_nat_b".into(),
+                    uri: "data://shared/same_uri".into(),
+                    title: "B".into(),
+                    description: String::new(),
+                    kind: "parquet_dataset".into(),
+                    storage_mode: "reference".into(),
+                    source_url: String::new(),
+                    mount_name: String::new(),
+                    remote_prefix: String::new(),
+                    local_blob_sha256: String::new(),
+                    mime_type: String::new(),
+                    byte_size: 0,
+                    object_count: 0,
+                    etag: String::new(),
+                    schema: json!({}),
+                    descriptor: Default::default(),
+                    current_version: "v2".into(),
+                    tags: vec![],
+                    derived_from: vec![],
+                    provenance: json!({}),
+                    verification_status: "unverified".into(),
+                    timestamp: "2026-01-15T00:00:01Z".into(),
+                },
+                OpPayload::LearningCapture {
+                    id: "lrn_nat_a".into(),
+                    external_dl_id: Some("DL-nat-same".into()),
+                    timestamp: "2026-01-15T00:00:00Z".into(),
+                    source_workstream_id: None,
+                    source_slug: String::new(),
+                    source_sections: String::new(),
+                    learning_type: "correction".into(),
+                    pattern_key: "nat_key".into(),
+                    summary: "A".into(),
+                    details: String::new(),
+                    why_reusable: String::new(),
+                    suggested_targets: vec![],
+                    related_files: vec![],
+                    see_also: String::new(),
+                    status: "inbox".into(),
+                    promoted_memory_ids: vec![],
+                },
+                OpPayload::LearningCapture {
+                    id: "lrn_nat_b".into(),
+                    external_dl_id: Some("DL-nat-same".into()),
+                    timestamp: "2026-01-15T00:00:01Z".into(),
+                    source_workstream_id: None,
+                    source_slug: String::new(),
+                    source_sections: String::new(),
+                    learning_type: "correction".into(),
+                    pattern_key: "nat_key".into(),
+                    summary: "B".into(),
+                    details: String::new(),
+                    why_reusable: String::new(),
+                    suggested_targets: vec![],
+                    related_files: vec![],
+                    see_also: String::new(),
+                    status: "inbox".into(),
+                    promoted_memory_ids: vec![],
+                },
+            ],
+        )
+        .unwrap();
+
+    // 3. RevisionTarget conflict formatting + deterministic state token helpers.
+    assert_eq!(
+        kernel_store::compute_linked_todos_state_token(&[("t2", "next", "r2"), ("t1", "open", "r1")]),
+        kernel_store::compute_linked_todos_state_token(&[("t1", "open", "r1"), ("t2", "next", "r2")])
+    );
+    assert_eq!(
+        kernel_store::compute_folder_assets_state_token(&[("a2", "r2"), ("a1", "r1")]),
+        kernel_store::compute_folder_assets_state_token(&[("a1", "r1"), ("a2", "r2")])
+    );
+    for (target, expected_label) in [
+        (RevisionTarget::ReflectionProposalStatus { id: "prop_x".into() }, "prop_x"),
+        (RevisionTarget::DreamRunStatus { run_id: "drm_x".into(), require_active_lease: true }, "drm_x"),
+        (
+            RevisionTarget::AssetFolderScope {
+                scope_filter: ScopeFilter::All,
+                from_folder: "Ops".into(),
+            },
+            "asset_folder:Ops",
+        ),
+    ] {
+        let err = store
+            .commit_ops_checked(
+                ActorRef::default(),
+                Some("personal"),
+                vec![OpPayload::DailyNoteUpsert {
+                    date: "2026-01-15".into(),
+                    headline: "cas-probe".into(),
+                    summary: String::new(),
+                    user_notes: String::new(),
+                    highlights: vec![],
+                    tags: vec![],
+                    timestamp: "2026-01-15T00:00:00Z".into(),
+                }],
+                &RevisionCheck {
+                    target,
+                    expected_revision: "nonexistent-rev".into(),
+                },
+            )
+            .unwrap_err();
+        let conflict = err.downcast_ref::<RevisionConflictError>().expect("revision conflict");
+        assert_eq!(conflict.target, expected_label);
+    }
+
+    // 4. Scope filter resolution for layered personal + PurgeFilePlan non-NotFound warn path.
+    assert_eq!(
+        store.resolve_scope_filter(ScopeFilter::Layered {
+            project: "personal".into(),
+        }),
+        ScopeFilter::Exact {
+            scope_id: "personal".into(),
+        }
+    );
+    let non_empty_dir = dir.path().join("purge_dir_target");
+    std::fs::create_dir_all(&non_empty_dir).unwrap();
+    let mut plan = kernel_store::apply::PurgeFilePlan::default();
+    plan.files.push(non_empty_dir.clone());
+    plan.dirs.push(non_empty_dir.clone());
+    plan.execute();
+
+    // 5. Daily date_range parser & local_date_bounds_utc error and weekday branches.
+    let now_mon = chrono::DateTime::parse_from_rfc3339("2026-01-19T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        kernel_store::daily::resolve_date_spec("last-monday", 0, now_mon).unwrap(),
+        ("2026-01-12".into(), "2026-01-12".into())
+    );
+    for wd in ["tue", "wed", "thu", "fri", "sat", "sun"] {
+        assert!(kernel_store::daily::resolve_date_spec(&format!("last-{wd}"), 0, now_mon).is_ok());
+    }
+    assert!(kernel_store::daily::resolve_date_spec("last-notaday", 0, now_mon).is_err());
+    assert!(kernel_store::daily::resolve_date_spec("2026-01-20..2026-01-10", 0, now_mon).is_err());
+    assert!(kernel_store::daily::local_date_bounds_utc("bad", "2026-01-10", 0).is_err());
+    assert!(kernel_store::daily::local_date_bounds_utc("2026-01-10", "bad", 0).is_err());
+    assert!(kernel_store::daily::local_date_bounds_utc("2026-01-20", "2026-01-10", 0).is_err());
+    assert_eq!(
+        kernel_store::daily::weekday_short(chrono::NaiveDate::from_ymd_opt(2026, 1, 19).unwrap()),
+        "Mon"
+    );
+    for day in 20..=25 {
+        let _ = kernel_store::daily::weekday_short(
+            chrono::NaiveDate::from_ymd_opt(2026, 1, day).unwrap(),
+        );
+    }
+
+    // 6. Snapshot restore with blank raw_scope_id exercises normalize_raw_scope fallbacks
+    //    and learning LWW merge where existing newer row beats older incoming snapshot row.
+    let snap_dir = tempdir().unwrap();
+    let rec_ws_blank = SnapshotRecord::Workstream(WorkstreamSnapRow {
+        id: "ws_blank_scope".into(),
+        scope_id: String::new(),
+        raw_scope_id: String::new(),
+        slug: "blank-scope-ws".into(),
+        title: "Blank Scope".into(),
+        status: "active".into(),
+        goal: "test".into(),
+        current_state: "test".into(),
+        decisions_json: "[]".into(),
+        blockers_json: "[]".into(),
+        open_questions_json: "[]".into(),
+        next_steps_json: "[]".into(),
+        touched_files_json: "[]".into(),
+        provenance_json: "{}".into(),
+        repo_refs_json: "[]".into(),
+        canvas_layout_json: "{}".into(),
+        revision: "rev_1".into(),
+        hlc_sort: Hlc::new(1_768_435_200_000, 0, "rep_a").sort_key(),
+        created_at: "2026-01-15T00:00:00Z".into(),
+        updated_at: "2026-01-15T00:00:00Z".into(),
+        deleted: 0,
+        cautions_json: "[]".into(),
+        winner_op_id: "op_blank_1".into(),
+    });
+    let rec_ws_proj = SnapshotRecord::Workstream(WorkstreamSnapRow {
+        id: "ws_blank_scope".into(),
+        scope_id: "project:demo-lab".into(),
+        raw_scope_id: String::new(),
+        slug: "blank-scope-ws".into(),
+        title: "Blank Scope Updated".into(),
+        status: "active".into(),
+        goal: "test".into(),
+        current_state: "test2".into(),
+        decisions_json: "[]".into(),
+        blockers_json: "[]".into(),
+        open_questions_json: "[]".into(),
+        next_steps_json: "[]".into(),
+        touched_files_json: "[]".into(),
+        provenance_json: "{}".into(),
+        repo_refs_json: "[]".into(),
+        canvas_layout_json: "{}".into(),
+        revision: "rev_2".into(),
+        hlc_sort: Hlc::new(1_768_435_200_001, 0, "rep_a").sort_key(),
+        created_at: "2026-01-15T00:00:00Z".into(),
+        updated_at: "2026-01-15T00:00:01Z".into(),
+        deleted: 0,
+        cautions_json: "[]".into(),
+        winner_op_id: "op_blank_2".into(),
+    });
+    let jsonl = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&rec_ws_blank).unwrap(),
+        serde_json::to_string(&rec_ws_proj).unwrap()
+    );
+    let compressed = zstd::encode_all(jsonl.as_bytes(), 3).unwrap();
+    let hash = blake3::hash(&compressed).to_hex().to_string();
+    std::fs::create_dir_all(SnapshotManager::chunks_dir(snap_dir.path())).unwrap();
+    std::fs::write(SnapshotManager::chunk_path(snap_dir.path(), &hash), &compressed).unwrap();
+    let manifest = SnapshotManifest {
+        snapshot_id: "snap_blank_scope".into(),
+        format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
+        created_at: "2026-01-15T00:00:02Z".into(),
+        max_hlc: None,
+        covered_frontier: Default::default(),
+        chunks: vec![kernel_store::SnapshotChunkMeta {
+            kind: "core".into(),
+            bucket: None,
+            seq: 0,
+            blake3_hash: hash,
+            raw_bytes: jsonl.len() as u64,
+            compressed_bytes: compressed.len() as u64,
+            row_count: 2,
+            remote_epoch: 0,
+            origin_snapshot_id: String::new(),
+        }],
+        table_counts: BTreeMap::new(),
+        covered_segment_names: BTreeSet::new(),
+        retention: Default::default(),
+    };
+    let mut mem_conn = Connection::open_in_memory().unwrap();
+    configure_and_init(&mem_conn).unwrap();
+    let tx = mem_conn.transaction().unwrap();
+    SnapshotManager::restore_snapshot_in_tx(&tx, snap_dir.path(), None, &manifest).unwrap();
+    tx.commit().unwrap();
+    let scope_after: String = mem_conn
+        .query_row(
+            "SELECT scope_id FROM workstreams WHERE id = 'ws_blank_scope'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(scope_after, "project:demo-lab");
 }

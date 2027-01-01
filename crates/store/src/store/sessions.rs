@@ -13,42 +13,46 @@ impl Store {
         scope_id: &str,
     ) -> Result<SessionRecord> {
         let now = now_utc_rfc3339();
-        let resolved_scope = self.resolve_canonical_scope(scope_id);
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn
-            .query_row(
-                "INSERT INTO sessions(session_id, client_name, scope_id, cwd, repo_root, started_at, last_seen_at, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'active')
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE sessions.client_name END,
-                    scope_id = CASE WHEN excluded.scope_id != '' THEN excluded.scope_id ELSE sessions.scope_id END,
-                    cwd = CASE
-                        WHEN excluded.cwd != '' THEN excluded.cwd
-                        WHEN sessions.cwd LIKE '%/.gemini/config/plugins/%'
-                          OR sessions.cwd LIKE '%/.claude/plugins/%'
-                          OR sessions.cwd LIKE '%/.codex/plugins/%'
-                          OR sessions.cwd LIKE '%/.cursor/plugins/%' THEN ''
-                        ELSE sessions.cwd
-                    END,
-                    repo_root = CASE
-                        WHEN excluded.repo_root != '' THEN excluded.repo_root
-                        WHEN sessions.repo_root LIKE '%/.gemini/config/plugins/%'
-                          OR sessions.repo_root LIKE '%/.claude/plugins/%'
-                          OR sessions.repo_root LIKE '%/.codex/plugins/%'
-                          OR sessions.repo_root LIKE '%/.cursor/plugins/%' THEN ''
-                        ELSE sessions.repo_root
-                    END,
-                    last_seen_at = excluded.last_seen_at,
-                    status = 'active'
-                 RETURNING session_id, client_name, scope_id, cwd, repo_root, bound_workstream_id, transcript_path,
-                           touched_files_json, exploration_count, chat_turns_since_persist, chat_chars_since_persist,
-                           chat_total_turns, chat_nudge_cooldown_until, chat_transcript_byte_off,
-                           unbound_nudge_sent, last_reminded_touch_count, recalled_conceptual_keys_json,
-                           last_persisted_at, started_at, last_seen_at, status",
-                params![session_id, client_name, resolved_scope, cwd, repo_root, now],
-                map_session_row,
-            )
-            .map_err(Into::into)
+        self.with_writer(
+            (session_id, client_name, scope_id, cwd, repo_root, now),
+            |_, ws, (session_id, client_name, scope_id, cwd, repo_root, now)| {
+                let resolved_scope = crate::apply::resolve_scope_in_tx(&ws.conn, scope_id)?;
+                ws.conn
+                    .query_row(
+                        "INSERT INTO sessions(session_id, client_name, scope_id, cwd, repo_root, started_at, last_seen_at, status)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'active')
+                         ON CONFLICT(session_id) DO UPDATE SET
+                            client_name = CASE WHEN excluded.client_name != '' THEN excluded.client_name ELSE sessions.client_name END,
+                            scope_id = CASE WHEN excluded.scope_id != '' THEN excluded.scope_id ELSE sessions.scope_id END,
+                            cwd = CASE
+                                WHEN excluded.cwd != '' THEN excluded.cwd
+                                WHEN sessions.cwd LIKE '%/.gemini/config/plugins/%'
+                                  OR sessions.cwd LIKE '%/.claude/plugins/%'
+                                  OR sessions.cwd LIKE '%/.codex/plugins/%'
+                                  OR sessions.cwd LIKE '%/.cursor/plugins/%' THEN ''
+                                ELSE sessions.cwd
+                            END,
+                            repo_root = CASE
+                                WHEN excluded.repo_root != '' THEN excluded.repo_root
+                                WHEN sessions.repo_root LIKE '%/.gemini/config/plugins/%'
+                                  OR sessions.repo_root LIKE '%/.claude/plugins/%'
+                                  OR sessions.repo_root LIKE '%/.codex/plugins/%'
+                                  OR sessions.repo_root LIKE '%/.cursor/plugins/%' THEN ''
+                                ELSE sessions.repo_root
+                            END,
+                            last_seen_at = excluded.last_seen_at,
+                            status = 'active'
+                         RETURNING session_id, client_name, scope_id, cwd, repo_root, bound_workstream_id, transcript_path,
+                                   touched_files_json, exploration_count, chat_turns_since_persist, chat_chars_since_persist,
+                                   chat_total_turns, chat_nudge_cooldown_until, chat_transcript_byte_off,
+                                   unbound_nudge_sent, last_reminded_touch_count, recalled_conceptual_keys_json,
+                                   last_persisted_at, started_at, last_seen_at, status",
+                        params![session_id, client_name, resolved_scope, cwd, repo_root, now],
+                        map_session_row,
+                    )
+                    .map_err(Into::into)
+            },
+        )
     }
 
     pub fn set_session_transcript_path(
@@ -67,28 +71,30 @@ impl Store {
         } else {
             0
         };
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn.execute(
-            "INSERT INTO sessions(session_id, transcript_path, chat_transcript_byte_off, started_at, last_seen_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?4, 'active')
-             ON CONFLICT(session_id) DO UPDATE SET
-                transcript_path = excluded.transcript_path,
-                chat_transcript_byte_off = CASE
-                    WHEN sessions.transcript_path = '' THEN excluded.chat_transcript_byte_off
-                    ELSE sessions.chat_transcript_byte_off
-                END,
-                last_seen_at = excluded.last_seen_at",
-            params![session_id, trimmed, initial_len, now])?;
-        Ok(())
+        self.with_writer((session_id, trimmed, initial_len, now), |_, ws, (session_id, trimmed, initial_len, now)| {
+            ws.conn.execute(
+                "INSERT INTO sessions(session_id, transcript_path, chat_transcript_byte_off, started_at, last_seen_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'active')
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    transcript_path = excluded.transcript_path,
+                    chat_transcript_byte_off = CASE
+                        WHEN sessions.transcript_path = '' THEN excluded.chat_transcript_byte_off
+                        ELSE sessions.chat_transcript_byte_off
+                    END,
+                    last_seen_at = excluded.last_seen_at",
+                params![session_id, trimmed, initial_len, now])?;
+            Ok(())
+        })
     }
 
     pub fn end_session(&self, session_id: &str) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn.execute(
-            "UPDATE sessions SET status = 'ended', last_seen_at = ?2 WHERE session_id = ?1",
-            params![session_id, now])?;
-        Ok(())
+        self.with_writer((session_id, now), |_, ws, (session_id, now)| {
+            ws.conn.execute(
+                "UPDATE sessions SET status = 'ended', last_seen_at = ?2 WHERE session_id = ?1",
+                params![session_id, now])?;
+            Ok(())
+        })
     }
 
     pub fn bind_session_workstream(
@@ -98,126 +104,137 @@ impl Store {
         cwd_or_repo: Option<&str>,
     ) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let ws_scope_raw: String = ws
-            .conn
-            .query_row(
-                "SELECT scope_id FROM workstreams WHERE id = ?1",
-                [workstream_id],
-                map_string_col0,
-            )
-            .optional()?
-            .unwrap_or_default();
-        let ws_scope = self.resolve_canonical_scope(&ws_scope_raw);
-        ws.conn.execute(
-            "INSERT INTO sessions(session_id, client_name, scope_id, cwd, repo_root, bound_workstream_id, started_at, last_seen_at, status)
-             VALUES (?1, 'unknown', ?5, COALESCE(?3, ''), COALESCE(?3, ''), ?2, ?4, ?4, 'active')
-             ON CONFLICT(session_id) DO UPDATE SET
-                bound_workstream_id = excluded.bound_workstream_id,
-                scope_id = CASE
-                    WHEN sessions.scope_id = 'personal' AND excluded.scope_id != 'personal' THEN excluded.scope_id
-                    ELSE sessions.scope_id
-                END,
-                last_seen_at = excluded.last_seen_at,
-                status = 'active'",
-            params![session_id, workstream_id, cwd_or_repo, now, ws_scope])?;
-        if let Some(dir) = cwd_or_repo.filter(|s| !s.trim().is_empty()) {
-            ws.conn.execute(
-                "INSERT INTO cwd_workstream_hints(repo_or_cwd, last_workstream_id, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(repo_or_cwd) DO UPDATE SET
-                    last_workstream_id = excluded.last_workstream_id,
-                    updated_at = excluded.updated_at",
-                params![dir, workstream_id, now])?;
-        }
-        for (hook_sid, hook_cwd) in find_correlated_hook_sessions(&ws.conn, session_id, false)? {
-            ws.conn.execute(
-                "UPDATE sessions SET bound_workstream_id = ?2, last_seen_at = ?3 WHERE session_id = ?1",
-                params![hook_sid, workstream_id, now])?;
-            if !hook_cwd.trim().is_empty() {
+        self.with_writer(
+            (session_id, workstream_id, cwd_or_repo, now),
+            |_, ws, (session_id, workstream_id, cwd_or_repo, now)| {
+                let canon_ws = crate::apply::resolve_workstream_canonical_id(&ws.conn, workstream_id)?;
+                let ws_scope_raw: String = ws
+                    .conn
+                    .query_row(
+                        "SELECT scope_id FROM workstreams WHERE id = ?1",
+                        [&canon_ws],
+                        map_string_col0,
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+                let ws_scope = crate::apply::resolve_scope_in_tx(&ws.conn, &ws_scope_raw)?;
                 ws.conn.execute(
-                    "INSERT INTO cwd_workstream_hints(repo_or_cwd, last_workstream_id, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(repo_or_cwd) DO UPDATE SET
-                        last_workstream_id = excluded.last_workstream_id,
-                        updated_at = excluded.updated_at",
-                    params![hook_cwd, workstream_id, now])?;
-            }
-        }
-        Ok(())
+                    "INSERT INTO sessions(session_id, client_name, scope_id, cwd, repo_root, bound_workstream_id, started_at, last_seen_at, status)
+                     VALUES (?1, 'unknown', ?5, COALESCE(?3, ''), COALESCE(?3, ''), ?2, ?4, ?4, 'active')
+                     ON CONFLICT(session_id) DO UPDATE SET
+                        bound_workstream_id = excluded.bound_workstream_id,
+                        scope_id = CASE
+                            WHEN sessions.scope_id = 'personal' AND excluded.scope_id != 'personal' THEN excluded.scope_id
+                            ELSE sessions.scope_id
+                        END,
+                        last_seen_at = excluded.last_seen_at,
+                        status = 'active'",
+                    params![session_id, &canon_ws, cwd_or_repo, now, ws_scope])?;
+                if let Some(dir) = cwd_or_repo.filter(|s| !s.trim().is_empty()) {
+                    ws.conn.execute(
+                        "INSERT INTO cwd_workstream_hints(repo_or_cwd, last_workstream_id, updated_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(repo_or_cwd) DO UPDATE SET
+                            last_workstream_id = excluded.last_workstream_id,
+                            updated_at = excluded.updated_at",
+                        params![dir, &canon_ws, now])?;
+                }
+                for (hook_sid, hook_cwd) in find_correlated_hook_sessions(&ws.conn, session_id, false)? {
+                    ws.conn.execute(
+                        "UPDATE sessions SET bound_workstream_id = ?2, last_seen_at = ?3 WHERE session_id = ?1",
+                        params![hook_sid, &canon_ws, now])?;
+                    if !hook_cwd.trim().is_empty() {
+                        ws.conn.execute(
+                            "INSERT INTO cwd_workstream_hints(repo_or_cwd, last_workstream_id, updated_at)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(repo_or_cwd) DO UPDATE SET
+                                last_workstream_id = excluded.last_workstream_id,
+                                updated_at = excluded.updated_at",
+                            params![hook_cwd, &canon_ws, now])?;
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn unbind_sessions_from_workstream(&self, workstream_id: &str) -> Result<usize> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let n = ws.conn.execute(
-            "UPDATE sessions SET bound_workstream_id = NULL, last_seen_at = ?2 WHERE bound_workstream_id = ?1",
-            params![workstream_id, now])?;
-        ws.conn.execute(
-            "DELETE FROM cwd_workstream_hints WHERE last_workstream_id = ?1",
-            params![workstream_id])?;
-        Ok(n)
+        self.with_writer((workstream_id, now), |_, ws, (workstream_id, now)| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(&ws.conn, workstream_id)?;
+            let n = ws.conn.execute(
+                "UPDATE sessions SET bound_workstream_id = NULL, last_seen_at = ?2 WHERE bound_workstream_id = ?1 OR bound_workstream_id = ?3",
+                params![&canon_ws, now, workstream_id])?;
+            ws.conn.execute(
+                "DELETE FROM cwd_workstream_hints WHERE last_workstream_id = ?1 OR last_workstream_id = ?2",
+                params![&canon_ws, workstream_id])?;
+            Ok(n)
+        })
     }
 
     pub fn record_session_touch(&self, session_id: &str, touched_item: &str) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let existing_res = ws.conn.query_row(
-            "SELECT touched_files_json FROM sessions WHERE session_id = ?1",
-            [session_id],
-            map_string_col0,
-        );
-        let existing: Option<String> = existing_res.optional()?;
-        let mut files: Vec<String> = existing
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if !touched_item.is_empty() && !files.contains(&touched_item.to_string()) {
-            files.push(touched_item.to_string());
-            if files.len() > 100 {
-                files.drain(0..(files.len() - 100));
+        self.with_writer((session_id, touched_item, now), |_, ws, (session_id, touched_item, now)| {
+            let existing_res = ws.conn.query_row(
+                "SELECT touched_files_json FROM sessions WHERE session_id = ?1",
+                [session_id],
+                map_string_col0,
+            );
+            let existing: Option<String> = existing_res.optional()?;
+            let mut files: Vec<String> = existing
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            if !touched_item.is_empty() && !files.contains(&touched_item.to_string()) {
+                files.push(touched_item.to_string());
+                if files.len() > 100 {
+                    files.drain(0..(files.len() - 100));
+                }
             }
-        }
-        let files_json = serde_json::to_string(&files)?;
-        ws.conn.execute(
-            "INSERT INTO sessions(session_id, touched_files_json, started_at, last_seen_at, status)
-             VALUES (?1, ?2, ?3, ?3, 'active')
-             ON CONFLICT(session_id) DO UPDATE SET
-                touched_files_json = excluded.touched_files_json,
-                last_seen_at = excluded.last_seen_at",
-            params![session_id, files_json, now])?;
-        Ok(())
+            let files_json = serde_json::to_string(&files)?;
+            ws.conn.execute(
+                "INSERT INTO sessions(session_id, touched_files_json, started_at, last_seen_at, status)
+                 VALUES (?1, ?2, ?3, ?3, 'active')
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    touched_files_json = excluded.touched_files_json,
+                    last_seen_at = excluded.last_seen_at",
+                params![session_id, files_json, now])?;
+            Ok(())
+        })
     }
 
     pub fn clear_session_touches(&self, session_id: &str) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn.execute(
-            "UPDATE sessions
-             SET touched_files_json = '[]',
-                 exploration_count = 0,
-                 last_reminded_touch_count = 0,
-                 last_seen_at = ?2
-             WHERE session_id = ?1",
-            params![session_id, now])?;
-        Ok(())
+        self.with_writer((session_id, now), |_, ws, (session_id, now)| {
+            ws.conn.execute(
+                "UPDATE sessions
+                 SET touched_files_json = '[]',
+                     exploration_count = 0,
+                     last_reminded_touch_count = 0,
+                     last_seen_at = ?2
+                 WHERE session_id = ?1",
+                params![session_id, now])?;
+            Ok(())
+        })
     }
 
     pub fn mark_session_unbound_nudge_sent(&self, session_id: &str) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn.execute(
-            "UPDATE sessions SET unbound_nudge_sent = 1, last_seen_at = ?2 WHERE session_id = ?1",
-            params![session_id, now])?;
-        Ok(())
+        self.with_writer((session_id, now), |_, ws, (session_id, now)| {
+            ws.conn.execute(
+                "UPDATE sessions SET unbound_nudge_sent = 1, last_seen_at = ?2 WHERE session_id = ?1",
+                params![session_id, now])?;
+            Ok(())
+        })
     }
 
     pub fn set_session_last_reminded_touch_count(&self, session_id: &str, count: i64) -> Result<()> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        ws.conn.execute(
-            "UPDATE sessions SET last_reminded_touch_count = ?2, last_seen_at = ?3 WHERE session_id = ?1",
-            params![session_id, count, now])?;
-        Ok(())
+        self.with_writer((session_id, count, now), |_, ws, (session_id, count, now)| {
+            ws.conn.execute(
+                "UPDATE sessions SET last_reminded_touch_count = ?2, last_seen_at = ?3 WHERE session_id = ?1",
+                params![session_id, count, now])?;
+            Ok(())
+        })
     }
 
     /// Record up to 3 most-recently recalled conceptual memory keys on the active session
@@ -232,65 +249,65 @@ impl Store {
             return Ok(());
         }
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
-        for sid in sids {
-            let existing: Option<String> = ws
-                .conn
-                .query_row(
-                    "SELECT recalled_conceptual_keys_json FROM sessions WHERE session_id = ?1",
-                    [&sid],
-                    map_string_col0,
-                )
-                .optional()?;
-            let mut list: Vec<String> = existing
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            for clean in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
-                list.retain(|x| x != clean);
-                list.push(clean.to_string());
+        self.with_writer((session_id, cwd, keys, now), |_, ws, (session_id, cwd, keys, now)| {
+            let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
+            for sid in sids {
+                let existing: Option<String> = ws
+                    .conn
+                    .query_row(
+                        "SELECT recalled_conceptual_keys_json FROM sessions WHERE session_id = ?1",
+                        [&sid],
+                        map_string_col0,
+                    )
+                    .optional()?;
+                let mut list: Vec<String> = existing
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                for clean in keys.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+                    list.retain(|x| x != clean);
+                    list.push(clean.to_string());
+                }
+                if list.len() > 5 {
+                    let drop_n = list.len() - 5;
+                    list.drain(0..drop_n);
+                }
+                let json_str = serde_json::to_string(&list)?;
+                ws.conn.execute(
+                    "UPDATE sessions SET recalled_conceptual_keys_json = ?2, last_seen_at = ?3 WHERE session_id = ?1",
+                    params![sid, json_str, now])?;
             }
-            if list.len() > 5 {
-                let drop_n = list.len() - 5;
-                list.drain(0..drop_n);
-            }
-            let json_str = serde_json::to_string(&list)?;
-            ws.conn.execute(
-                "UPDATE sessions SET recalled_conceptual_keys_json = ?2, last_seen_at = ?3 WHERE session_id = ?1",
-                params![sid, json_str, now])?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
-
-
 
     pub fn mark_session_persisted(&self, session_id: &str) -> Result<usize> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let mut sids = vec![session_id.to_string()];
-        for (hook_sid, _) in find_correlated_hook_sessions(&ws.conn, session_id, true)? {
-            sids.push(hook_sid);
-        }
-        let mut updated = 0usize;
-        for sid in &sids {
-            let byte_off = current_session_transcript_len(&ws.conn, sid);
-            let n = ws.conn.execute(
-                "UPDATE sessions
-                 SET last_persisted_at = ?2,
-                     touched_files_json = '[]',
-                     exploration_count = 0,
-                     last_reminded_touch_count = 0,
-                     unbound_nudge_sent = 0,
-                     chat_turns_since_persist = 0,
-                     chat_chars_since_persist = 0,
-                     chat_nudge_cooldown_until = 0,
-                     chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
-                     last_seen_at = ?2
-                 WHERE session_id = ?1",
-                params![sid, now, byte_off])?;
-            updated += n;
-        }
-        Ok(updated)
+        self.with_writer((session_id, now), |_, ws, (session_id, now)| {
+            let mut sids = vec![session_id.to_string()];
+            for (hook_sid, _) in find_correlated_hook_sessions(&ws.conn, session_id, true)? {
+                sids.push(hook_sid);
+            }
+            let mut updated = 0usize;
+            for sid in &sids {
+                let byte_off = current_session_transcript_len(&ws.conn, sid);
+                let n = ws.conn.execute(
+                    "UPDATE sessions
+                     SET last_persisted_at = ?2,
+                         touched_files_json = '[]',
+                         exploration_count = 0,
+                         last_reminded_touch_count = 0,
+                         unbound_nudge_sent = 0,
+                         chat_turns_since_persist = 0,
+                         chat_chars_since_persist = 0,
+                         chat_nudge_cooldown_until = 0,
+                         chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
+                         last_seen_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, now, byte_off])?;
+                updated += n;
+            }
+            Ok(updated)
+        })
     }
 
     /// Clear dirty Stop-hook counters for active sessions whose `cwd` or `repo_root` matches
@@ -299,55 +316,57 @@ impl Store {
     pub fn mark_cwd_sessions_persisted(&self, cwd: &str) -> Result<()> {
         let dir = cwd.trim();
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let matching = find_active_session_ids_for_cwd(&ws.conn, dir)?;
-        for sid in &matching {
-            let byte_off = current_session_transcript_len(&ws.conn, sid);
-            ws.conn.execute(
-                "UPDATE sessions
-                 SET last_persisted_at = ?2,
-                     touched_files_json = '[]',
-                     exploration_count = 0,
-                     last_reminded_touch_count = 0,
-                     unbound_nudge_sent = 0,
-                     chat_turns_since_persist = 0,
-                     chat_chars_since_persist = 0,
-                     chat_nudge_cooldown_until = 0,
-                     chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
-                     last_seen_at = ?2
-                 WHERE session_id = ?1",
-                params![sid, now, byte_off])?;
-        }
-        Ok(())
+        self.with_writer((dir, now), |_, ws, (dir, now)| {
+            let matching = find_active_session_ids_for_cwd(&ws.conn, dir)?;
+            for sid in &matching {
+                let byte_off = current_session_transcript_len(&ws.conn, sid);
+                ws.conn.execute(
+                    "UPDATE sessions
+                     SET last_persisted_at = ?2,
+                         touched_files_json = '[]',
+                         exploration_count = 0,
+                         last_reminded_touch_count = 0,
+                         unbound_nudge_sent = 0,
+                         chat_turns_since_persist = 0,
+                         chat_chars_since_persist = 0,
+                         chat_nudge_cooldown_until = 0,
+                         chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
+                         last_seen_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, now, byte_off])?;
+            }
+            Ok(())
+        })
     }
 
     /// Explicitly acknowledge a casual/off-topic turn without creating fake workstream entries:
     /// clears mutation, exploration, and chat-density counters and advances cooldown by 5 turns.
     pub fn ack_sessions(&self, session_id: Option<&str>, cwd: Option<&str>) -> Result<usize> {
         let now = now_utc_rfc3339();
-        let ws = self.writer.lock().expect("writer mutex");
-        let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
-        let mut updated = 0usize;
-        for sid in &sids {
-            let byte_off = current_session_transcript_len(&ws.conn, sid);
-            let n = ws.conn.execute(
-                "UPDATE sessions
-                 SET last_persisted_at = ?2,
-                     touched_files_json = '[]',
-                     pending_unlinked_datasets_json = '[]',
-                     exploration_count = 0,
-                     last_reminded_touch_count = 0,
-                     unbound_nudge_sent = 0,
-                     chat_turns_since_persist = 0,
-                     chat_chars_since_persist = 0,
-                     chat_nudge_cooldown_until = chat_total_turns + 5,
-                     chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
-                     last_seen_at = ?2
-                 WHERE session_id = ?1",
-                params![sid, now, byte_off])?;
-            updated += n;
-        }
-        Ok(updated)
+        self.with_writer((session_id, cwd, now), |_, ws, (session_id, cwd, now)| {
+            let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
+            let mut updated = 0usize;
+            for sid in &sids {
+                let byte_off = current_session_transcript_len(&ws.conn, sid);
+                let n = ws.conn.execute(
+                    "UPDATE sessions
+                     SET last_persisted_at = ?2,
+                         touched_files_json = '[]',
+                         pending_unlinked_datasets_json = '[]',
+                         exploration_count = 0,
+                         last_reminded_touch_count = 0,
+                         unbound_nudge_sent = 0,
+                         chat_turns_since_persist = 0,
+                         chat_chars_since_persist = 0,
+                         chat_nudge_cooldown_until = chat_total_turns + 5,
+                         chat_transcript_byte_off = CASE WHEN ?3 > 0 THEN ?3 ELSE chat_transcript_byte_off END,
+                         last_seen_at = ?2
+                     WHERE session_id = ?1",
+                    params![sid, now, byte_off])?;
+                updated += n;
+            }
+            Ok(updated)
+        })
     }
 
     pub fn find_latest_active_session_for_cwd(&self, cwd: &str) -> Result<Option<SessionRecord>> {
@@ -411,18 +430,19 @@ impl Store {
         if dir.trim().is_empty() {
             return Ok(None);
         }
-        let conn = self.open_read_conn()?;
-        let ws_res = conn.query_row(
-            "SELECT last_workstream_id FROM cwd_workstream_hints WHERE repo_or_cwd = ?1",
-            [dir],
-            map_string_col0,
-        );
-        let ws_id: Option<String> = ws_res.optional()?;
-        if let Some(id) = ws_id {
-            let ws = self.get_workstream_by_id_or_slug(&id)?;
-            return Ok(ws.filter(|w| w.status != "done" && w.status != "completed"));
-        }
-        Ok(None)
+        self.with_read_snapshot(|conn| {
+            let ws_res = conn.query_row(
+                "SELECT last_workstream_id FROM cwd_workstream_hints WHERE repo_or_cwd = ?1",
+                [dir],
+                map_string_col0,
+            );
+            let ws_id: Option<String> = ws_res.optional()?;
+            if let Some(id) = ws_id {
+                let ws = super::workstreams::get_workstream_in_conn(conn, &id)?;
+                return Ok(ws.filter(|w| w.status != "done" && w.status != "completed"));
+            }
+            Ok(None)
+        })
     }
 
 }

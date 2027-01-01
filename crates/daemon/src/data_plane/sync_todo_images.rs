@@ -1,8 +1,10 @@
-use super::config::{resolve_data_plane, ResolveOutcome, ResolvedDataPlane};
-use super::crypto::{read_verified_local_blob, resolve_todo_image_key};
+use super::config::{
+    resolve_data_plane, resolve_read_data_plane_with_cfg, ReadDataPlane, ResolveOutcome,
+    ResolvedDataPlane,
+};
+use super::crypto::{read_verified_local_blob, DataPlaneRunSnapshot};
 use super::{DataPlaneSyncReport, PendingUploadRecord};
 use anyhow::{anyhow, Result};
-use kernel_core::config::Config;
 use kernel_core::scope::ScopeFilter;
 use kernel_store::Store;
 use kernel_sync::crypto::{decrypt_segment, encrypt_segment, key_fingerprint};
@@ -63,22 +65,20 @@ async fn push_single_todo_image_staged(
     }))
 }
 
-async fn hydrate_single_todo_image(
+async fn hydrate_single_todo_image_with_reader(
     store: &Store,
-    dp: &ResolvedDataPlane,
+    key_prefix: &str,
+    upload_marker: String,
+    primary_key: String,
+    wire_bytes: Vec<u8>,
     opt_key: &Option<[u8; 32]>,
     blob_file: &str,
-) -> Result<Option<(Vec<u8>, i64)>> {
+) -> Result<(Vec<u8>, i64)> {
+    let _ = key_prefix;
     let encrypted = opt_key.is_some();
-    let key_fp = opt_key.as_ref().map(key_fingerprint);
-    let primary_key = todo_image_remote_key(&dp.key_prefix, blob_file, key_fp.as_deref());
-    let Some(wire_bytes) = dp.read_optional(&primary_key).await? else {
-        return Ok(None);
-    };
-    let used_key = primary_key;
     let dl_sz = wire_bytes.len() as i64;
     let plain = match opt_key {
-        Some(k) => decrypt_segment(k, &used_key, &wire_bytes)?,
+        Some(k) => decrypt_segment(k, &primary_key, &wire_bytes)?,
         None => wire_bytes,
     };
     let actual_hash = blake3::hash(&plain).to_hex();
@@ -88,26 +88,77 @@ async fn hydrate_single_todo_image(
     }
     let ext = &blob_file[65..];
     store.write_todo_image_blob(&plain, ext)?;
-    let local_marker = dp.upload_marker("todo_image", &used_key);
     store.record_data_plane_upload(
-        &local_marker,
-        &used_key,
+        &upload_marker,
+        &primary_key,
         "todo_image",
         expected_hash,
         dl_sz,
         encrypted,
     )?;
-    Ok(Some((plain, dl_sz)))
+    Ok((plain, dl_sz))
+}
+
+async fn hydrate_single_todo_image(
+    store: &Store,
+    dp: &ResolvedDataPlane,
+    opt_key: &Option<[u8; 32]>,
+    blob_file: &str,
+) -> Result<Option<(Vec<u8>, i64)>> {
+    let key_fp = opt_key.as_ref().map(key_fingerprint);
+    let primary_key = todo_image_remote_key(&dp.key_prefix, blob_file, key_fp.as_deref());
+    let Some(wire_bytes) = dp.read_optional(&primary_key).await? else {
+        return Ok(None);
+    };
+    let marker = dp.upload_marker("todo_image", &primary_key);
+    let out = hydrate_single_todo_image_with_reader(
+        store,
+        &dp.key_prefix,
+        marker,
+        primary_key,
+        wire_bytes,
+        opt_key,
+        blob_file,
+    )
+    .await?;
+    Ok(Some(out))
+}
+
+async fn hydrate_single_todo_image_readonly(
+    store: &Store,
+    dp: &ReadDataPlane,
+    opt_key: &Option<[u8; 32]>,
+    blob_file: &str,
+) -> Result<Option<(Vec<u8>, i64)>> {
+    let key_fp = opt_key.as_ref().map(key_fingerprint);
+    let primary_key = todo_image_remote_key(dp.key_prefix(), blob_file, key_fp.as_deref());
+    let Some(wire_bytes) = dp.read_optional(&primary_key).await? else {
+        return Ok(None);
+    };
+    let marker = dp.upload_marker("todo_image", &primary_key);
+    let out = hydrate_single_todo_image_with_reader(
+        store,
+        dp.key_prefix(),
+        marker,
+        primary_key,
+        wire_bytes,
+        opt_key,
+        blob_file,
+    )
+    .await?;
+    Ok(Some(out))
 }
 
 pub async fn push_todo_image_if_configured(store: &Store, blob_file: &str, plain_bytes: &[u8]) {
-    let (cfg, creds) = store.live_config_and_credentials();
-    if !cfg.data_plane.sync_todo_images {
+    let Ok(snap) = DataPlaneRunSnapshot::capture(store, None) else {
+        return;
+    };
+    if !snap.cfg.data_plane.sync_todo_images {
         return;
     }
     if let (ResolveOutcome::Ready(dp), Ok(opt_key)) = (
-        resolve_data_plane(&cfg, &creds),
-        resolve_todo_image_key(store, &cfg),
+        resolve_data_plane(&snap.cfg, &snap.creds),
+        snap.resolve_todo_image_key(),
     ) {
         if let Ok(Some(rec)) = push_single_todo_image_staged(
             store, &dp, &opt_key, blob_file, plain_bytes, false, true,
@@ -127,15 +178,13 @@ pub async fn push_todo_image_if_configured(store: &Store, blob_file: &str, plain
 }
 
 pub async fn hydrate_todo_image_on_demand(store: &Store, blob_file: &str) -> Option<Vec<u8>> {
-    let (cfg, creds) = store.live_config_and_credentials();
-    if !cfg.data_plane.sync_todo_images {
+    let snap = DataPlaneRunSnapshot::capture(store, None).ok()?;
+    if !snap.cfg.data_plane.sync_todo_images {
         return None;
     }
-    let ResolveOutcome::Ready(dp) = resolve_data_plane(&cfg, &creds) else {
-        return None;
-    };
-    let opt_key = resolve_todo_image_key(store, &cfg).ok()?;
-    let hydrated = hydrate_single_todo_image(store, &dp, &opt_key, blob_file)
+    let dp = resolve_read_data_plane_with_cfg(&snap.cfg, &snap.creds)?;
+    let opt_key = snap.resolve_todo_image_key().ok()?;
+    let hydrated = hydrate_single_todo_image_readonly(store, &dp, &opt_key, blob_file)
         .await
         .ok()
         .flatten();
@@ -144,14 +193,14 @@ pub async fn hydrate_todo_image_on_demand(store: &Store, blob_file: &str) -> Opt
 
 pub(super) async fn sync_todo_images(
     store: &Store,
-    cfg: &Config,
+    snap: &DataPlaneRunSnapshot,
     dp: &ResolvedDataPlane,
     rekey: bool,
     verify_remote_budget: Option<usize>,
     pending_uploads: &mut Vec<PendingUploadRecord>,
     report: &mut DataPlaneSyncReport,
 ) -> Result<()> {
-    let opt_img_key = resolve_todo_image_key(store, cfg)?;
+    let opt_img_key = snap.resolve_todo_image_key()?;
     let blobs = collect_referenced_todo_image_blobs(store)?;
     let local_blobs: Vec<(String, std::path::PathBuf, bool)> = blobs
         .into_iter()
@@ -172,7 +221,10 @@ pub(super) async fn sync_todo_images(
         verify_remote_budget,
     );
     let mut local_idx = 0usize;
-    for (bf, local_path, is_local) in local_blobs {
+    for (loop_idx, (bf, local_path, is_local)) in local_blobs.into_iter().enumerate() {
+        if loop_idx > 0 && loop_idx % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
         if is_local {
             let verify_live = super::should_verify_slot(
                 local_idx,

@@ -35,6 +35,10 @@ pub struct UpsertMemoryInput {
     pub add_related_symbols: Vec<String>,
     pub source_learning_ids: Vec<String>,
     pub promote_learning_ids: Vec<String>,
+    /// Server-side learning-promotion merge intent (`S7_01`): preserves existing title/description
+    /// and appends a dated section to `existing.body` via `merge_promoted_memory_fields`. Requires
+    /// an explicit `expected_revision` (`""` for confirmed absence) and eligible `promote_learning_ids`.
+    pub promote_append: bool,
     pub scope_id: Option<String>,
     pub expected_revision: Option<String>,
     pub resolve_conflicts: bool,
@@ -129,6 +133,7 @@ pub struct UpdateLearningStatusInput {
 pub struct UpdateLearningStatusOutcome {
     pub id: String,
     pub status: String,
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +154,7 @@ pub enum ArchiveLearningsBatchOutcome {
         before_cutoff: Option<String>,
     },
     Archived {
+        matched_count: usize,
         archived_ids: Vec<String>,
         before_cutoff: Option<String>,
     },

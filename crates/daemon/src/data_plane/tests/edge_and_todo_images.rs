@@ -13,8 +13,8 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "personal_storage".into(),
-            root: remote_bucket.path().to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: remote_bucket.path().to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: true,
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
@@ -33,7 +33,7 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
         mk_mount("fs", "", "", ""),
     );
     write_config(home_c.path(), &cfg_c);
-    write_key_file(&resolve_key_path(home_c.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_c.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
     let store_c = Store::open(home_c.path()).unwrap();
     store_c
         .commit_ops(
@@ -73,7 +73,7 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: None,
-            rekey: false, verify_remote_budget: None
+            rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -95,7 +95,7 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
             sync_transcripts: Some(true),
             sync_tables: Some(false),
             sync_todo_images: None,
-            rekey: false, verify_remote_budget: None
+            rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -156,7 +156,7 @@ async fn data_plane_non_table_skip_empty_bucket_and_missing_or_isdir_errors() {
             sync_transcripts: Some(true),
             sync_tables: Some(false),
             sync_todo_images: None,
-            rekey: false, verify_remote_budget: None
+            rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -177,8 +177,8 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
             cfg.data_plane = DataPlaneConfig {
                 mode: "opendal".into(),
                 mount_name: "personal_storage".into(),
-                root: plain_bucket.path().to_string_lossy().to_string(),
-                mount_sentinel: String::new(),
+                root: plain_bucket.path().to_string_lossy().to_string().into(),
+                mount_sentinel: String::new().into(),
                 share_sync_opendal: false,
                 sync_transcripts: true,
                 transcript_encryption: mode,
@@ -387,8 +387,8 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
             cfg.data_plane = DataPlaneConfig {
                 mode: "opendal".into(),
                 mount_name: "enc_m".into(),
-                root: enc_bucket.path().to_string_lossy().to_string(),
-                mount_sentinel: String::new(),
+                root: enc_bucket.path().to_string_lossy().to_string().into(),
+                mount_sentinel: String::new().into(),
                 share_sync_opendal: false,
                 sync_transcripts: false,
                 transcript_encryption: TranscriptEncryptionMode::Unset,
@@ -414,8 +414,8 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
             .is_none());
 
         let img_key = generate_key_bytes();
-        write_key_file(&resolve_key_path(home_e1.path(), "sync.key"), &img_key, true).unwrap();
-        write_key_file(&resolve_key_path(home_e2.path(), "sync.key"), &img_key, true).unwrap();
+        write_key_file(&resolve_key_path(home_e1.path(), &"sync.key".into()).unwrap(), &img_key, true).unwrap();
+        write_key_file(&resolve_key_path(home_e2.path(), &"sync.key".into()).unwrap(), &img_key, true).unwrap();
 
         let img_fp = kernel_sync::crypto::key_fingerprint(&img_key);
         let (bf_enc, _) = store_e1.write_todo_image_blob(png_1x1, "png").unwrap();
@@ -466,7 +466,7 @@ async fn data_plane_explicit_consent_and_todo_images_sync_roundtrip() {
         // Directory at remote_key triggers non-NotFound OpenDAL read error
         let home_e3 = tempdir().unwrap();
         write_config(home_e3.path(), &mk_enc_img_cfg());
-        write_key_file(&resolve_key_path(home_e3.path(), "sync.key"), &img_key, true).unwrap();
+        write_key_file(&resolve_key_path(home_e3.path(), &"sync.key".into()).unwrap(), &img_key, true).unwrap();
         let store_e3 = Store::open(home_e3.path()).unwrap();
         let bf_isdir = format!("{}.png", "c".repeat(64));
         let isdir_rkey = todo_image_remote_key("", &bf_isdir, Some(&img_fp));
@@ -509,7 +509,7 @@ async fn p1_05_missing_remote_blobs_recover_on_sync_and_hydration_falls_back_to_
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "m_p105".into(),
-            root: bucket.path().to_string_lossy().to_string(),
+            root: bucket.path().to_string_lossy().to_string().into(),
             sync_transcripts: true,
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
             sync_todo_images: true,
@@ -520,7 +520,7 @@ async fn p1_05_missing_remote_blobs_recover_on_sync_and_hydration_falls_back_to_
     };
     for h in [home_a.path(), home_b.path()] {
         write_config(h, &mk_cfg());
-        write_key_file(&resolve_key_path(h, "sync.key"), &key, true).unwrap();
+        write_key_file(&resolve_key_path(h, &"sync.key".into()).unwrap(), &key, true).unwrap();
     }
     let store_a = Store::open(home_a.path()).unwrap();
     let store_b = Store::open(home_b.path()).unwrap();
@@ -676,7 +676,7 @@ async fn p1_05_missing_remote_blobs_recover_on_sync_and_hydration_falls_back_to_
     //    older receipt during scheduled sync_data_plane (not abort before trying remaining receipts)!
     let dir_c = tempdir().unwrap();
     write_config(dir_c.path(), &mk_cfg());
-    write_key_file(&resolve_key_path(dir_c.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(dir_c.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
     let store_c = Store::open(dir_c.path()).unwrap();
     let corrupt_newest_key = format!("corrupt_newest_{}", dead_tx_key);
     let corrupt_path = bucket.path().join(&corrupt_newest_key);
@@ -751,7 +751,7 @@ async fn p1_05_missing_remote_blobs_recover_on_sync_and_hydration_falls_back_to_
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "m_rot".into(),
-            root: bkt_rot.path().to_string_lossy().to_string(),
+            root: bkt_rot.path().to_string_lossy().to_string().into(),
             sync_transcripts: true,
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
             sync_todo_images: true,
@@ -762,7 +762,7 @@ async fn p1_05_missing_remote_blobs_recover_on_sync_and_hydration_falls_back_to_
     };
     for h in [sp_a_dir.path(), sp_b_dir.path()] {
         write_config(h, &mk_rot_cfg());
-        write_key_file(&resolve_key_path(h, "sync.key"), &key, true).unwrap();
+        write_key_file(&resolve_key_path(h, &"sync.key".into()).unwrap(), &key, true).unwrap();
     }
     let sp_a = Store::open(sp_a_dir.path()).unwrap();
     let sp_b = Store::open(sp_b_dir.path()).unwrap();

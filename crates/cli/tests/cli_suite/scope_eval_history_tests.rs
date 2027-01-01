@@ -257,8 +257,7 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
         0
     );
 
-    // 4. Uninstall CLI command (all + individual host flags)
-    let proj = short_tempdir();
+    // 4. Staged --out-dir Install (side-effect-free) + global Uninstall (isolated temp HOME)
     let cur_bundle_out = short_tempdir();
     assert_eq!(
         run_cli(Cli {
@@ -270,11 +269,9 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
                 codex: false,
                 antigravity: false,
                 cursor: true,
-                cursor_ssh_probe: Some(true),
-                project: None,
+                cursor_ssh_probe: None,
                 scope: None,
                 bin: Some("/opt/bin/chaosfold".into()),
-                write_agents_md: false,
                 out_dir: Some(cur_bundle_out.path().to_path_buf()),
                 json: false,
             },
@@ -293,11 +290,9 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
                 codex: true,
                 antigravity: false,
                 cursor: false,
-                cursor_ssh_probe: Some(false),
-                project: None,
+                cursor_ssh_probe: None,
                 scope: None,
                 bin: Some("/opt/bin/chaosfold".into()),
-                write_agents_md: false,
                 out_dir: Some(cur_bundle_out.path().to_path_buf()),
                 json: true,
             },
@@ -306,69 +301,59 @@ async fn cli_scope_eval_history_uninstall_and_online_uds_paths() {
         .unwrap(),
         0
     );
-    assert_eq!(
-        run_cli(Cli {
-            home: Some(home.path().to_path_buf()),
-            space: None,
-            session_id: None,
-            command: Commands::Install {
-                claude: false,
-                codex: false,
-                antigravity: false,
-                cursor: false,
-                cursor_ssh_probe: None,
-                project: Some(proj.path().to_path_buf()),
-                scope: Some("project:cli-un".into()),
-                bin: Some("/opt/bin/chaosfold".into()),
-                write_agents_md: false,
-                out_dir: None,
-                json: false,
-            },
-        })
-        .await
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        run_cli(Cli {
-            home: Some(home.path().to_path_buf()),
-            space: None,
-            session_id: None,
-            command: Commands::Uninstall {
-                claude: false,
-                codex: false,
-                antigravity: false,
-                cursor: false,
-                project: Some(proj.path().to_path_buf()),
-            },
-        })
-        .await
-        .unwrap(),
-        0
-    );
-    for (c, x, a, u) in [
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
-    ] {
-        assert_eq!(
-            run_cli(Cli {
-                home: Some(home.path().to_path_buf()),
-                space: None,
-                session_id: None,
-                command: Commands::Uninstall {
-                    claude: c,
-                    codex: x,
-                    antigravity: a,
-                    cursor: u,
-                    project: Some(proj.path().to_path_buf()),
-                },
-            })
-            .await
-            .unwrap(),
-            0
-        );
+    // Combining --cursor-ssh-probe with --out-dir MUST fail before mutating config.toml
+    let probe_err = run_cli(Cli {
+        home: Some(home.path().to_path_buf()),
+        space: None,
+        session_id: None,
+        command: Commands::Install {
+            claude: false,
+            codex: false,
+            antigravity: false,
+            cursor: true,
+            cursor_ssh_probe: Some(true),
+            scope: None,
+            bin: Some("/opt/bin/chaosfold".into()),
+            out_dir: Some(cur_bundle_out.path().to_path_buf()),
+            json: false,
+        },
+    })
+    .await
+    .unwrap_err();
+    assert!(probe_err.to_string().contains("--out-dir"));
+    assert!(!home.path().join("config.toml").exists());
+
+    // Isolated global install & uninstall (all + individual host flags) via subprocess with temp HOME
+    let fake_user_home = short_tempdir();
+    let home_str_un = home.path().to_str().unwrap();
+    let inst_iso = Command::new(cli_bin())
+        .args(["--home", home_str_un, "install", "--json", "--bin", "/opt/bin/chaosfold"])
+        .env("HOME", fake_user_home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CURSOR_CONFIG_DIR")
+        .output()
+        .unwrap();
+    assert!(inst_iso.status.success());
+    let un_iso = Command::new(cli_bin())
+        .args(["--home", home_str_un, "uninstall"])
+        .env("HOME", fake_user_home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CURSOR_CONFIG_DIR")
+        .output()
+        .unwrap();
+    assert!(un_iso.status.success());
+    for flag in ["--claude", "--codex", "--antigravity", "--cursor"] {
+        let out = Command::new(cli_bin())
+            .args(["--home", home_str_un, "uninstall", flag])
+            .env("HOME", fake_user_home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CURSOR_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
     }
 
     // 5. Online UDS paths against a live daemon: Doctor, Scope List/Merge,

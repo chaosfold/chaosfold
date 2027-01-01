@@ -3,7 +3,7 @@ use super::context::{
     empty_hook_decision, format_ui_base_url, format_ui_pair_url_with_explicit, open_browser_url,
     print_pretty_json, CliCtx,
 };
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds::{self, try_print_stdout_line};
 use crate::{demo, remote_cmds, vault_cmds};
 use anyhow::Result;
 use http::Method;
@@ -23,8 +23,17 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
         } => {
             if restart_if_running {
                 run_restart_if_running(&ctx.home).await?;
-            } else {
-                kernel_daemon::run_daemon_with_ui(&ctx.home, http_port, ui_dir.as_deref()).await?;
+            } else if let Err(err) =
+                kernel_daemon::run_daemon_with_ui(&ctx.home, http_port, ui_dir.as_deref()).await
+            {
+                if err
+                    .chain()
+                    .any(|e| e.downcast_ref::<kernel_daemon::DaemonInstanceLockContendedError>().is_some())
+                {
+                    eprintln!("Error: {err}");
+                    return Ok(kernel_core::protocol::DAEMON_LOCK_CONTENTION_EXIT_CODE);
+                }
+                return Err(err);
             }
         }
         Commands::Demo {
@@ -48,7 +57,9 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
         }
         Commands::Import(args) => {
             let resolved_ns = ctx.resolve_space()?;
-            vault_cmds::run_import_command(&ctx.home, &resolved_ns, args).await?;
+            let (client, sid, _, _) =
+                ctx.context_client(&resolved_ns.space, args.scope_id.as_deref());
+            vault_cmds::run_import_command_with_client(client, sid.as_deref(), args).await?;
         }
         _ => unreachable!("non-core command routed to dispatch_core"),
     }
@@ -59,23 +70,24 @@ async fn run_restart_if_running(home: &Path) -> Result<()> {
     let home_buf = home.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let startup_lock = kernel_uds::lock_daemon_startup(&home_buf)?;
-        let stopped = kernel_uds::stop_running_daemon_with_timeout(
+        match kernel_uds::stop_running_daemon_for_upgrade_with_timeout(
             &home_buf,
             std::time::Duration::from_secs(10),
-        )?;
-        if !stopped {
-            return Ok(());
+        )? {
+            kernel_uds::StopDaemonOutcome::NotRunning => return Ok(()),
+            kernel_uds::StopDaemonOutcome::Stopped
+            | kernel_uds::StopDaemonOutcome::ShutdownAcknowledgedLockHeld => {}
         }
         let exe = std::env::current_exe()?;
         let expected = (
             kernel_core::branding::APP_VERSION,
             kernel_core::branding::BUILD_GIT_SHA,
         );
-        if !crate::updater::restart_updated_daemon_verified_locked(
+        if !crate::updater::restart_updated_daemon_with_deadline_locked(
             &home_buf,
             &exe,
             Some(expected),
-            400,
+            kernel_uds::daemon_start_timeout(),
             25,
             &startup_lock,
         ) {
@@ -91,8 +103,8 @@ async fn run_restart_if_running(home: &Path) -> Result<()> {
 }
 
 async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, String)> {
-    let (status, pair_resp) = client
-        .request(
+    let pair_resp = client
+        .request_ok(
             Method::POST,
             "/api/v1/auth/pair",
             Some(json!({ "ttl_secs": 60 })),
@@ -100,11 +112,15 @@ async fn request_ui_pair_info(client: &kernel_uds::UdsClient) -> Result<(u64, St
             None,
         )
         .await?;
-    super::context::ensure_http_ok(status, &pair_resp, "failed to create UI pairing code")?;
     let port = pair_resp
         .get("http_port")
         .and_then(|v| v.as_u64())
         .unwrap_or(kernel_core::branding::DEFAULT_HTTP_PORT as u64);
+    if port == 0 {
+        anyhow::bail!(
+            "daemon HTTP listener is disabled (http_port = 0); set a non-zero http_port in config.toml"
+        );
+    }
     let code = pair_resp
         .get("code")
         .and_then(|v| v.as_str())
@@ -138,19 +154,19 @@ async fn run_ui(ctx: &CliCtx, open: bool, host: Option<String>) -> Result<()> {
                 explicit_space,
                 host.as_deref(),
             );
-            print_stdout_line(&base_url);
-            print_stdout_line(&format!(
+            try_print_stdout_line(&base_url)?;
+            try_print_stdout_line(&format!(
                 "Opened in your default browser. Need another browser? Run: {} ui",
                 kernel_core::branding::CLI_BIN
-            ));
+            ))?;
         } else {
-            print_stdout_line(&pair_url);
-            print_stdout_line(
+            try_print_stdout_line(&pair_url)?;
+            try_print_stdout_line(
                 "Could not launch a browser automatically; open the one-time link above manually.",
-            );
+            )?;
         }
     } else {
-        print_stdout_line(&pair_url);
+        try_print_stdout_line(&pair_url)?;
     }
     Ok(())
 }
@@ -158,12 +174,13 @@ async fn run_ui(ctx: &CliCtx, open: bool, host: Option<String>) -> Result<()> {
 async fn run_status(ctx: &CliCtx) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let val = if client.healthz().await {
-        let (status, val) = client
-            .request(Method::GET, "/api/v1/status", None, None, None)
-            .await?;
-        super::context::ensure_http_ok(status, &val, "status request failed")?;
-        val
+    let val = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
+        client
+            .request_ok(Method::GET, "/api/v1/status", None, None, None)
+            .await?
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
         let counts = store.table_counts()?;
@@ -208,7 +225,7 @@ async fn run_hook(ctx: &CliCtx, host: String, event: String, scope: Option<Strin
         Err(err) => {
             eprintln!("chaosfold hook: skipping hook because space resolution failed: {err}");
             let out = format_host_hook_stdout(host_kind, event_kind, &empty_hook_decision());
-            print_stdout_line(&serde_json::to_string(&out)?);
+            try_print_stdout_line(&serde_json::to_string(&out)?)?;
             return Ok(());
         }
     };
@@ -219,7 +236,7 @@ async fn run_hook(ctx: &CliCtx, host: String, event: String, scope: Option<Strin
         .with_cwd(&normalized.cwd);
     let decision: HookDaemonDecision = if client.ensure_daemon_running().await.is_ok() {
         match client
-            .request(
+            .request_ok(
                 Method::POST,
                 "/api/v1/hooks",
                 Some(serde_json::to_value(&normalized)?),
@@ -228,7 +245,7 @@ async fn run_hook(ctx: &CliCtx, host: String, event: String, scope: Option<Strin
             )
             .await
         {
-            Ok((_, v)) => serde_json::from_value(v).unwrap_or_else(|_| empty_hook_decision()),
+            Ok(v) => serde_json::from_value(v).unwrap_or_else(|_| empty_hook_decision()),
             Err(_) => empty_hook_decision(),
         }
     } else {
@@ -236,18 +253,20 @@ async fn run_hook(ctx: &CliCtx, host: String, event: String, scope: Option<Strin
     };
 
     let out = format_host_hook_stdout(host_kind, event_kind, &decision);
-    print_stdout_line(&serde_json::to_string(&out)?);
+    try_print_stdout_line(&serde_json::to_string(&out)?)?;
     Ok(())
 }
 
 async fn run_doctor(ctx: &CliCtx) -> Result<i32> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let (ok, val) = if client.healthz().await {
-        let (status, v) = client
-            .request(Method::POST, "/api/v1/doctor", None, None, None)
+    let (ok, val) = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
+        let v = client
+            .request_ok(Method::POST, "/api/v1/doctor", None, None, None)
             .await?;
-        super::context::ensure_http_ok(status, &v, "doctor failed")?;
         let is_ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
         (is_ok, v)
     } else {
@@ -262,19 +281,20 @@ async fn run_doctor(ctx: &CliCtx) -> Result<i32> {
 async fn run_history(ctx: &CliCtx, entity_id: String, limit: usize) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let encoded_id = super::context::encode_uri_path_segment(&entity_id);
-        let (status, v) = client
-            .request(
+        client
+            .request_ok(
                 Method::GET,
                 &format!("/api/v1/history/{}?limit={}", encoded_id, limit),
                 None,
                 None,
                 None,
             )
-            .await?;
-        super::context::ensure_http_ok(status, &v, "history request failed")?;
-        v
+            .await?
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
         json!({

@@ -588,8 +588,9 @@ async fn atomic_cas_concurrency_daily_occ_and_505_todo_cascade_e2e() {
         .commit_ops(kernel_core::ops::ActorRef::default(), Some("personal"), ops_505)
         .unwrap();
 
-    // Migrate workstream scope -> ALL 505 linked todos must move to the new scope!
-    let (st, mig_res) = call_json(
+    // Personal-scoped caller cannot pivot workstream into another project scope (403);
+    // unscoped Web UI / admin migration moves ALL 505 linked todos cleanly!
+    let (st_denied, _) = call_json(
         &app,
         Method::POST,
         "/api/v1/workstreams/manage",
@@ -599,6 +600,20 @@ async fn atomic_cas_concurrency_daily_occ_and_505_todo_cascade_e2e() {
             "scope": "project:acme/migrated-505"
         })),
         hdrs,
+    )
+    .await;
+    assert_eq!(st_denied, StatusCode::FORBIDDEN);
+
+    let (st, mig_res) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/workstreams/manage",
+        Some(json!({
+            "action": "update",
+            "slug": "bulk-505-ws",
+            "scope": "project:acme/migrated-505"
+        })),
+        &[],
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -618,7 +633,7 @@ async fn atomic_cas_concurrency_daily_occ_and_505_todo_cascade_e2e() {
             "status": "done",
             "complete_open_todos": true
         })),
-        hdrs,
+        &[("X-Kernel-Scope", "project:acme/migrated-505")],
     )
     .await;
     assert_eq!(st, StatusCode::OK);

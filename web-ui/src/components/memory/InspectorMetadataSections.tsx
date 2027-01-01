@@ -1,24 +1,13 @@
-import { ArrowRight, ArrowUp, FileCode2, GitBranch, Link2, Plus, Tag, X } from 'lucide-react';
+import { ArrowRight, ArrowUp, FileCode2, GitBranch, Link2, Tag } from 'lucide-react';
 import type { MemoryRecord } from '../../types';
 import type { GroupedMemoryEdges } from './inspectorTypes';
 
 interface InspectorAliasesCardProps {
   activeMemory: MemoryRecord;
-  newAlias: string;
-  aliasBusy?: boolean;
-  onNewAliasChange: (val: string) => void;
-  onAddAlias: (m: MemoryRecord) => void;
-  onRemoveAlias: (m: MemoryRecord, alias: string) => void;
 }
 
-export function InspectorAliasesCard({
-  activeMemory,
-  newAlias,
-  aliasBusy = false,
-  onNewAliasChange,
-  onAddAlias,
-  onRemoveAlias,
-}: InspectorAliasesCardProps) {
+export function InspectorAliasesCard({ activeMemory }: InspectorAliasesCardProps) {
+  if (activeMemory.aliases.length === 0) return null;
   return (
     <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-3.5">
       <div className="flex items-center justify-between">
@@ -30,41 +19,11 @@ export function InspectorAliasesCard({
         {activeMemory.aliases.map((a) => (
           <span
             key={a}
-            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
+            className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs"
           >
             {a}
-            <button
-              disabled={aliasBusy}
-              onClick={() => onRemoveAlias(activeMemory, a)}
-              className="text-[var(--ink-muted)] hover:text-rose-500 disabled:opacity-40"
-              title="Remove alias"
-            >
-              <X className="h-3 w-3" />
-            </button>
           </span>
         ))}
-        {activeMemory.aliases.length === 0 && (
-          <span className="text-xs text-[var(--ink-muted)]">
-            No search aliases yet — add multilingual or synonym triggers to improve white-box
-            recall.
-          </span>
-        )}
-      </div>
-      <div className="mt-2.5 flex gap-1.5">
-        <input
-          value={newAlias}
-          onChange={(e) => onNewAliasChange(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && !aliasBusy && onAddAlias(activeMemory)}
-          placeholder="Add search alias (e.g. cache-invalidation, auth-flow)…"
-          className="flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
-        />
-        <button
-          disabled={aliasBusy}
-          onClick={() => onAddAlias(activeMemory)}
-          className="inline-flex items-center gap-1 rounded-md bg-[var(--ink-primary)] px-2.5 py-1 text-xs font-medium text-[var(--bg-surface)] hover:opacity-90 disabled:opacity-40"
-        >
-          <Plus className="h-3 w-3" /> Add
-        </button>
       </div>
     </div>
   );
@@ -74,27 +33,58 @@ interface InspectorEdgesCardProps {
   activeMemory: MemoryRecord;
   parents: string[];
   groupedEdges: GroupedMemoryEdges;
-  newEdgeKind: string;
-  newEdgeDst: string;
-  onEdgeKindChange: (val: string) => void;
-  onEdgeDstChange: (val: string) => void;
-  onAddEdge: (m: MemoryRecord) => void;
-  onDetachParent: (m: MemoryRecord, parentKey: string) => void;
   onOpenMemory: (key: string) => void;
+  onOpenSkill?: (uri: string) => void;
+}
+
+function OtherEdgesSection({
+  edges,
+  onOpenSkill,
+}: {
+  edges: GroupedMemoryEdges['other'];
+  onOpenSkill?: (uri: string) => void;
+}) {
+  if (edges.length === 0) return null;
+  return (
+    <div>
+      <div className="text-[11px] font-medium text-sky-600 dark:text-sky-400">
+        assets &amp; skills ({edges.length})
+      </div>
+      <div className="mt-1 flex flex-wrap gap-1.5">
+        {edges.map((e) =>
+          e.kind === 'routes_skill' && onOpenSkill ? (
+            <button
+              key={`${e.kind}:${e.dst_id}`}
+              type="button"
+              onClick={() => onOpenSkill(e.dst_id)}
+              className="font-mono-code inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+            >
+              <span>{e.kind}:</span>
+              <span>{e.dst_id}</span>
+            </button>
+          ) : (
+            <span
+              key={`${e.kind}:${e.dst_id}`}
+              className="font-mono-code inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] text-sky-700 dark:text-sky-300"
+            >
+              <span>{e.kind}:</span>
+              <span>{e.dst_id}</span>
+            </span>
+          )
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function InspectorEdgesCard({
   activeMemory,
   parents,
   groupedEdges,
-  newEdgeKind,
-  newEdgeDst,
-  onEdgeKindChange,
-  onEdgeDstChange,
-  onAddEdge,
-  onDetachParent,
   onOpenMemory,
+  onOpenSkill,
 }: InspectorEdgesCardProps) {
+  if (activeMemory.edges.length === 0 && parents.length === 0) return null;
   return (
     <div className="space-y-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 p-3.5">
       <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-secondary)]">
@@ -108,26 +98,14 @@ export function InspectorEdgesCard({
           </div>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {parents.map((parentKey) => (
-              <span
+              <button
                 key={`parent:${parentKey}`}
-                className="font-mono-code inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-800 dark:text-emerald-300"
+                type="button"
+                onClick={() => onOpenMemory(parentKey)}
+                className="font-mono-code inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-300"
               >
-                <button
-                  type="button"
-                  onClick={() => onOpenMemory(parentKey)}
-                  className="inline-flex items-center gap-1 hover:underline"
-                >
-                  <ArrowUp className="h-3 w-3" /> {parentKey}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDetachParent(activeMemory, parentKey)}
-                  className="ml-0.5 text-emerald-700/70 hover:text-rose-500 dark:text-emerald-300/70"
-                  title={`Detach parent ${parentKey}`}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
+                <ArrowUp className="h-3 w-3" /> {parentKey}
+              </button>
             ))}
           </div>
         </div>
@@ -186,33 +164,7 @@ export function InspectorEdgesCard({
           </div>
         </div>
       )}
-      <div className="flex gap-1.5 pt-1">
-        <select
-          value={newEdgeKind}
-          onChange={(e) => onEdgeKindChange(e.target.value)}
-          className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-        >
-          <option value="load_next">load_next</option>
-          <option value="parent">parent (↑ incoming)</option>
-          <option value="related">related</option>
-          <option value="supersedes">supersedes</option>
-          <option value="governs_asset">governs_asset</option>
-          <option value="routes_skill">routes_skill</option>
-        </select>
-        <input
-          value={newEdgeDst}
-          onChange={(e) => onEdgeDstChange(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && onAddEdge(activeMemory)}
-          placeholder="Target memory key or asset URI…"
-          className="font-mono-code flex-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs"
-        />
-        <button
-          onClick={() => onAddEdge(activeMemory)}
-          className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
-        >
-          Link
-        </button>
-      </div>
+      <OtherEdgesSection edges={groupedEdges.other} onOpenSkill={onOpenSkill} />
     </div>
   );
 }
@@ -242,7 +194,7 @@ export function InspectorLinksAndAnchors({
                 <button
                   key={sk}
                   type="button"
-                  onClick={() => onOpenSkill?.(slug)}
+                  onClick={() => onOpenSkill?.(sk)}
                   className="font-mono-code inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-0.5 text-xs font-medium text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300"
                 >
                   <ArrowRight className="h-3 w-3" /> {slug}

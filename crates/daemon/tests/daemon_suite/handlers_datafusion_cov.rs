@@ -118,8 +118,8 @@ async fn datafusion_catalog_cloud_hydration_materialize_and_assertions_endpoints
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "personal_dp".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::Unset,

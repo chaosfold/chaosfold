@@ -1,5 +1,6 @@
 mod config;
 mod crypto;
+mod orchestrator;
 mod patch;
 mod purge;
 mod rekey;
@@ -11,12 +12,14 @@ mod sync_transcripts;
 mod tests;
 
 pub(crate) use config::{
-    resolve_read_data_plane, resolve_table_upload_data_plane, ReadDataPlane, TableUploadDataPlane,
+    resolve_read_data_plane, resolve_read_data_plane_with_cfg, resolve_table_upload_data_plane,
+    ReadDataPlane, TableUploadDataPlane,
 };
 #[cfg(test)]
 use config::resolve_ready_data_plane;
 pub use config::data_plane_status;
-pub use purge::purge_transcript_session_with_remote;
+pub use orchestrator::{orchestrate_post_cp_data_plane, OrchestratedDataPlaneOutcome};
+pub use purge::{cp_sync_is_enabled, purge_transcript_session_with_remote};
 pub use sync::sync_data_plane;
 pub use sync_todo_images::{hydrate_todo_image_on_demand, push_todo_image_if_configured};
 pub use sync_transcripts::hydrate_transcript_session_on_demand;
@@ -24,6 +27,7 @@ pub use sync_transcripts::hydrate_transcript_session_on_demand;
 use anyhow::Result;
 use kernel_core::config::{Config, TranscriptEncryptionMode};
 use kernel_store::Store;
+use kernel_sync::PublicationReceipt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -71,6 +75,10 @@ pub struct DataPlaneSyncRequest {
     /// `None` (default for explicit sync) verifies every uploaded receipt live on remote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_remote_budget: Option<usize>,
+    /// Optional sync key fingerprint pinning the Data Plane run against mid-flight key rotation
+    /// (`SEAM_02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_key_fingerprint: Option<String>,
 }
 
 pub fn auto_data_plane_sync_request(cfg: &Config) -> Option<DataPlaneSyncRequest> {
@@ -92,6 +100,20 @@ pub fn auto_data_plane_sync_request(cfg: &Config) -> Option<DataPlaneSyncRequest
         sync_todo_images: img_blocked.then_some(false),
         rekey: false,
         verify_remote_budget: Some(128),
+        expected_key_fingerprint: None,
+    })
+}
+
+/// Build the Data Plane sync request for explicit user-triggered `sync now` (HTTP or offline CLI),
+/// disabling the rotating 128-object verification cap so repeated fresh CLI invocations never
+/// leave objects beyond slot 128 permanently unverified.
+pub fn explicit_sync_now_data_plane_request(
+    store: &Store,
+    cfg: &Config,
+) -> Option<DataPlaneSyncRequest> {
+    auto_data_plane_sync_request_for_store(store, cfg).map(|mut req| {
+        req.verify_remote_budget = None;
+        req
     })
 }
 
@@ -111,6 +133,7 @@ pub fn auto_data_plane_sync_request_for_store(
             sync_todo_images: Some(false),
             rekey: false,
             verify_remote_budget: Some(128),
+            expected_key_fingerprint: None,
         });
     }
     None
@@ -171,8 +194,35 @@ impl DataPlaneRuntime {
         store: Arc<Store>,
         req: DataPlaneSyncRequest,
     ) -> Result<DataPlaneSyncReport> {
+        self.sync_with_receipt(store, req, None, false).await
+    }
+
+    pub(crate) async fn sync_with_receipt(
+        &self,
+        store: Arc<Store>,
+        req: DataPlaneSyncRequest,
+        cp_receipt: Option<&PublicationReceipt>,
+        defer_cp_note: bool,
+    ) -> Result<DataPlaneSyncReport> {
         let _guard = self.gate.lock().await;
-        sync::sync_data_plane_with_commit_lock(&store, req, Some(&self.commit_lock)).await
+        sync::sync_data_plane_with_options(
+            &store,
+            req,
+            Some(&self.commit_lock),
+            cp_receipt,
+            defer_cp_note,
+        )
+        .await
+    }
+
+    pub(crate) async fn sweep_pending_cleanup_with_receipt(
+        &self,
+        store: Arc<Store>,
+        expected_key_fingerprint: Option<&str>,
+        cp_receipt: Option<&PublicationReceipt>,
+    ) -> Result<DataPlaneSyncReport> {
+        let _guard = self.gate.lock().await;
+        sync::sweep_pending_cleanup_with_options(&store, expected_key_fingerprint, cp_receipt).await
     }
 
     /// Unified same-process purge gate (`B07-2/3` & `5.2`):

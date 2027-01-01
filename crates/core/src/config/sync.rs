@@ -1,4 +1,7 @@
+use super::{combine_mount_roots_display, ConfigPath, MountAccessMode, MountConfig};
+use crate::error::CoreError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub(crate) fn default_true() -> bool {
     true
@@ -52,7 +55,7 @@ impl TranscriptEncryptionMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitSyncConfig {
     #[serde(default)]
     pub url: String,
@@ -94,7 +97,7 @@ impl Default for GitSyncConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OpenDalSyncConfig {
     #[serde(default)]
     pub mount_name: String,
@@ -107,9 +110,9 @@ pub struct OpenDalSyncConfig {
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
-    pub root: String,
+    pub root: ConfigPath,
     #[serde(default)]
-    pub mount_sentinel: String,
+    pub mount_sentinel: ConfigPath,
     #[serde(default)]
     pub access_key_id_env: String,
     #[serde(default)]
@@ -122,7 +125,159 @@ pub struct OpenDalSyncConfig {
     pub single_writer: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Effective `[sync.opendal]` parameters resolved against `[mounts.<name>]` when referenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOpenDalSyncTarget {
+    pub provider: String,
+    pub mount_name: String,
+    pub access_mode: MountAccessMode,
+    pub bucket: String,
+    pub region: String,
+    pub endpoint: String,
+    pub mount_root: ConfigPath,
+    pub sub_root: ConfigPath,
+    pub mount_sentinel: ConfigPath,
+    pub ak_env: String,
+    pub sk_env: String,
+    pub virtual_host_style: bool,
+    pub disable_if_match: bool,
+}
+
+impl ResolvedOpenDalSyncTarget {
+    /// Single semantic authority for resolving the `[mounts.<key>]` credentials lookup key:
+    /// prefers the explicit `mount_name`, falling back to `provider` (`s3`/`r2`/`fs`) for inline
+    /// `[sync.opendal]` targets.
+    pub fn cred_lookup_key(&self) -> &str {
+        if !self.mount_name.is_empty() {
+            self.mount_name.as_str()
+        } else {
+            self.provider.as_str()
+        }
+    }
+
+    /// Enforce `access_mode = "read_write"` when this target references a named `[mounts.<name>]`
+    /// entry. Inline `[sync.opendal]` configs without `mount_name` are implicitly writable.
+    pub fn ensure_writable(&self, context: &str) -> Result<(), CoreError> {
+        if !self.mount_name.is_empty() && self.access_mode != MountAccessMode::ReadWrite {
+            return Err(CoreError::Validation(format!(
+                "mount '{}' has access_mode = '{}' and cannot be used for {} (set access_mode = \"read_write\" under [mounts.{}])",
+                self.mount_name,
+                self.access_mode.as_str(),
+                context,
+                self.mount_name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolve effective non-secret S3/R2 `(region, endpoint)` using the exact precedence shared
+    /// by Control Plane object-store construction and target digest verification:
+    /// config -> space credentials -> `AWS_REGION` (for region) -> `"us-east-1"` default region.
+    pub fn effective_non_secret_s3_params(
+        &self,
+        creds: &super::CredentialsFile,
+    ) -> (String, String) {
+        let lookup_key = self.cred_lookup_key();
+        let default_cred = super::MountCredentials::default();
+        let cred = creds
+            .find_mount(lookup_key, &self.bucket)
+            .unwrap_or(&default_cred);
+        let env_region = std::env::var("AWS_REGION").unwrap_or_default();
+        let region = first_non_empty(
+            &first_non_empty(&self.region, &cred.region),
+            &first_non_empty(&env_region, "us-east-1"),
+        );
+        let endpoint = first_non_empty(&self.endpoint, &cred.endpoint);
+        (region, endpoint)
+    }
+
+    /// Validate that the effective OpenDAL Control Plane sync target uses a supported provider
+    /// (`fs` | `s3` | `r2`), writable mount permissions (when referencing `[mounts.<name>]`), and
+    /// required provider-specific fields, returning the combined root.
+    pub fn validate_control_plane(&self) -> Result<String, CoreError> {
+        match self.provider.as_str() {
+            "fs" | "s3" | "r2" => {}
+            other => {
+                return Err(CoreError::Validation(format!(
+                    "unsupported sync.opendal provider '{}' (expected s3 | r2 | fs)",
+                    other
+                )));
+            }
+        }
+        self.ensure_writable("sync.opendal writes")?;
+        let eff_root = super::combine_mount_roots(&self.provider, &self.mount_root, &self.sub_root)?;
+        match self.provider.as_str() {
+            "fs" => {
+                if eff_root.is_empty() {
+                    return Err(CoreError::Validation(
+                        "fs backend requires non-empty root directory".into(),
+                    ));
+                }
+            }
+            "s3" | "r2" => {
+                if self.bucket.trim().is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "{} backend requires non-empty bucket",
+                        self.provider
+                    )));
+                }
+            }
+            _ => unreachable!("provider validated above"),
+        }
+        Ok(eff_root)
+    }
+}
+
+fn first_non_empty(a: &str, b: &str) -> String {
+    let at = a.trim();
+    if !at.is_empty() {
+        at.to_string()
+    } else {
+        b.trim().to_string()
+    }
+}
+
+impl OpenDalSyncConfig {
+    /// Resolve effective `[sync.opendal]` settings against `[mounts.<name>]` (failing closed if
+    /// `mount_name` is set but missing from `mounts`).
+    pub fn resolve_with_mounts(
+        &self,
+        mounts: &BTreeMap<String, MountConfig>,
+    ) -> Result<ResolvedOpenDalSyncTarget, CoreError> {
+        let mount_ref = self.mount_name.trim();
+        let default_mount = MountConfig::default();
+        let (mount_cfg, access_mode) = if !mount_ref.is_empty() {
+            let cfg = mounts.get(mount_ref).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "sync.opendal.mount_name '{}' not found in [mounts]",
+                    mount_ref
+                ))
+            })?;
+            let mode = cfg.parsed_access_mode()?;
+            (cfg, mode)
+        } else {
+            (&default_mount, MountAccessMode::ReadWrite)
+        };
+        Ok(ResolvedOpenDalSyncTarget {
+            provider: first_non_empty(&self.provider, &mount_cfg.backend).to_ascii_lowercase(),
+            mount_name: mount_ref.to_string(),
+            access_mode,
+            bucket: first_non_empty(&self.bucket, &mount_cfg.bucket),
+            region: first_non_empty(&self.region, &mount_cfg.region),
+            endpoint: first_non_empty(&self.endpoint, &mount_cfg.endpoint),
+            mount_root: mount_cfg.root.clone(),
+            sub_root: self.root.clone(),
+            mount_sentinel: self.mount_sentinel.clone(),
+            ak_env: first_non_empty(&self.access_key_id_env, &mount_cfg.access_key_id_env),
+            sk_env: first_non_empty(&self.secret_access_key_env, &mount_cfg.secret_access_key_env),
+            virtual_host_style: self.virtual_host_style || mount_cfg.virtual_host_style,
+            disable_if_match: self.disable_write_with_if_match
+                || mount_cfg.disable_write_with_if_match,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -133,7 +288,7 @@ pub struct SyncConfig {
     #[serde(default)]
     pub encryption: SyncEncryptionMode,
     #[serde(default = "default_sync_key_file")]
-    pub key_file: String,
+    pub key_file: ConfigPath,
     #[serde(default = "default_compact_min_segments")]
     pub compact_min_segments: usize,
     #[serde(default = "default_compact_min_interval_secs")]
@@ -151,30 +306,53 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
-    pub fn display_target(&self) -> (String, String) {
+    /// Resolve `(remote_url, branch)` for display/status, consulting `[mounts.<name>]` when
+    /// `backend = "opendal"` references a named mount.
+    pub fn display_target_with_mounts(
+        &self,
+        mounts: &BTreeMap<String, MountConfig>,
+    ) -> (String, String) {
         if self.backend.eq_ignore_ascii_case("opendal") {
-            let prov = if self.opendal.provider.trim().is_empty() {
-                "opendal"
+            let mount_ref = self.opendal.mount_name.trim();
+            let mount_cfg = (!mount_ref.is_empty())
+                .then(|| mounts.get(mount_ref))
+                .flatten();
+            let resolved_prov = first_non_empty(
+                &self.opendal.provider,
+                mount_cfg.map(|m| m.backend.as_str()).unwrap_or(""),
+            );
+            let prov = if resolved_prov.is_empty() {
+                "opendal".to_string()
             } else {
-                self.opendal.provider.trim()
+                resolved_prov.to_ascii_lowercase()
             };
-            let root = self.opendal.root.trim().trim_matches('/');
+            let bucket = first_non_empty(
+                &self.opendal.bucket,
+                mount_cfg.map(|m| m.bucket.as_str()).unwrap_or(""),
+            );
+            let default_root = ConfigPath::default();
+            let mount_root = mount_cfg.map(|m| &m.root).unwrap_or(&default_root);
+            let eff_root = combine_mount_roots_display(&prov, mount_root, &self.opendal.root);
             let url = if prov.eq_ignore_ascii_case("fs") {
-                format!("fs://{}", self.opendal.root.trim())
-            } else if root.is_empty() {
-                format!("{}://{}", prov, self.opendal.bucket.trim())
+                format!("fs://{eff_root}")
+            } else if eff_root.is_empty() {
+                format!("{prov}://{bucket}")
             } else {
-                format!("{}://{}/{}", prov, self.opendal.bucket.trim(), root)
+                format!("{prov}://{bucket}/{eff_root}")
             };
-            let branch = if !self.opendal.mount_name.trim().is_empty() {
-                self.opendal.mount_name.trim().to_string()
+            let branch = if !mount_ref.is_empty() {
+                mount_ref.to_string()
             } else {
-                prov.to_string()
+                prov
             };
             (url, branch)
         } else {
             (self.git.url.clone(), self.git.branch.clone())
         }
+    }
+
+    pub fn display_target(&self) -> (String, String) {
+        self.display_target_with_mounts(&BTreeMap::new())
     }
 }
 
@@ -186,8 +364,8 @@ fn default_sync_interval_secs() -> u64 {
     60
 }
 
-fn default_sync_key_file() -> String {
-    "sync.key".to_string()
+fn default_sync_key_file() -> ConfigPath {
+    ConfigPath::new("sync.key")
 }
 
 fn default_compact_min_segments() -> usize {
@@ -236,9 +414,9 @@ pub struct DataPlaneConfig {
     #[serde(default)]
     pub mount_name: String,
     #[serde(default)]
-    pub root: String,
+    pub root: ConfigPath,
     #[serde(default)]
-    pub mount_sentinel: String,
+    pub mount_sentinel: ConfigPath,
     #[serde(default = "default_true")]
     pub share_sync_opendal: bool,
     #[serde(default)]
@@ -266,8 +444,8 @@ impl Default for DataPlaneConfig {
         Self {
             mode: default_data_plane_mode(),
             mount_name: String::new(),
-            root: String::new(),
-            mount_sentinel: String::new(),
+            root: ConfigPath::default(),
+            mount_sentinel: ConfigPath::default(),
             share_sync_opendal: default_true(),
             sync_transcripts: false,
             transcript_encryption: TranscriptEncryptionMode::Unset,

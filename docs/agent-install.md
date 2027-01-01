@@ -31,10 +31,10 @@ curl -fsSL https://github.com/chaosfold/chaosfold/releases/latest/download/insta
 
 # Option C: Intel Mac (`uname -s` == Darwin && `uname -m` == x86_64) — build from source with embedded Web UI
 # Requires Rust (stable) and Node.js 22+ (>= 22.12); installs to ~/.cargo/bin/chaosfold
-rm -rf /tmp/chaosfold-src && git clone --depth 1 https://github.com/chaosfold/chaosfold.git /tmp/chaosfold-src && \
-  (cd /tmp/chaosfold-src/web-ui && npm ci && npm run build) && \
-  (cd /tmp/chaosfold-src && KERNEL_REQUIRE_EMBEDDED_UI=1 cargo install --path crates/cli --locked) && \
-  rm -rf /tmp/chaosfold-src
+(TMP_SRC=$(mktemp -d) && trap 'rm -rf "$TMP_SRC"' EXIT && \
+  git clone --depth 1 https://github.com/chaosfold/chaosfold.git "$TMP_SRC" && \
+  (cd "$TMP_SRC/web-ui" && npm ci && npm run build) && \
+  (cd "$TMP_SRC" && KERNEL_REQUIRE_EMBEDDED_UI=1 cargo install --path crates/cli --locked))
 ```
 
 *(Check `uname -sm` first: on Intel Mac `Darwin x86_64`, use Option C because prebuilt binaries target Apple Silicon `arm64` and Linux only; ensure `~/.cargo/bin` is on `PATH`. For manual provenance/signature verification details before installing, see [SECURITY.md](../SECURITY.md).)*
@@ -66,7 +66,7 @@ Install Chaosfold hooks, rules, and built-in skills for the detected (or user-re
 chaosfold install --claude --codex --cursor --antigravity
 ```
 
-- **Project-local mode**: Only pass `--project <repo_dir>` if the user explicitly asks for a repo-scoped install rather than a global daily install.
+- **Global-only by design**: `chaosfold install` configures your global host directories once and automatically resolves per-project scope from each workspace's Git remote / `cwd` at runtime (no per-repo dotfiles required).
 - **macOS GUI env-var caveat**: If `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or `CURSOR_CONFIG_DIR` is set in the shell while the default GUI directory (`~/.codex`, `~/.claude`, `~/.cursor`) also exists, ask whether the user uses that desktop app—if so, also install to the corresponding default GUI directory:
   - Codex Desktop: `env -u CODEX_HOME chaosfold install --codex`
   - Claude Code: `env -u CLAUDE_CONFIG_DIR chaosfold install --claude`
@@ -102,4 +102,4 @@ Share these handy commands with the user:
 - Open the local Workbench UI: `chaosfold ui --open`
 - Try a disposable demo workspace anytime: `chaosfold demo`
 - Diagnose hook/config/PATH issues later: run `/chaosfold-agent-doctor` in any connected agent
-- Cleanly remove all Chaosfold hooks & skills anytime: `chaosfold uninstall --claude --codex --cursor --antigravity` *(add `--project <repo_dir>` for project-local installs)*
+- Cleanly remove all Chaosfold hooks & skills anytime: `chaosfold uninstall --claude --codex --cursor --antigravity`

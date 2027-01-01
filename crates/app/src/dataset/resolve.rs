@@ -157,6 +157,7 @@ async fn run_promoted_branch_view_gate(
         let blake3_hash = blake3::hash(branch_bytes).to_hex().to_string();
         let cand = ViewGateCandidate {
             base_uri: &asset.uri,
+            scope_id: &asset.scope_id,
             existing_asset: Some(asset),
             plain_bytes: branch_bytes,
             next_version: next_ver,
@@ -166,14 +167,16 @@ async fn run_promoted_branch_view_gate(
         let outcome = runtime.run_view_pre_commit_gate(&[cand]).await?;
         return Ok((outcome.local_status_updates, outcome.read_set_rev_checks));
     }
-    if asset.kind == "structured_dataset"
-        && meta.kind == "structured_json"
-        && runtime.has_active_views_referencing_dataset(&asset.uri)
-    {
-        return Err(DatasetError::Unprocessable(format!(
-            "cannot promote structured_json branch onto '{}' while active views depend on it as a tabular structured_dataset",
-            asset.uri
-        )));
+    if asset.kind == "structured_dataset" && meta.kind == "structured_json" {
+        let (has_active, active_views_rev_check) =
+            runtime.check_active_head_views_for_dataset(&asset.uri)?;
+        if has_active {
+            return Err(DatasetError::Unprocessable(format!(
+                "cannot promote structured_json branch onto '{}' while active views depend on it as a tabular structured_dataset",
+                asset.uri
+            )));
+        }
+        return Ok((Vec::new(), vec![active_views_rev_check]));
     }
     Ok((Vec::new(), Vec::new()))
 }
@@ -393,6 +396,17 @@ pub async fn resolve_dataset(
         input.bound_slug.as_deref(),
         "resolve",
     )?;
+    if let Some(cap) = runtime.caller_read_cap() {
+        let canon_scope = store
+            .try_resolve_canonical_scope(&asset.scope_id)
+            .map_err(DatasetError::internal)?;
+        if !cap.matches(&canon_scope) {
+            return Err(DatasetError::Forbidden(format!(
+                "cannot resolve dataset '{}' owned by scope '{}' outside caller scope",
+                asset.uri, canon_scope
+            )));
+        }
+    }
     let resolve_req = if input.resolve_conflicts.is_empty() {
         vec!["all".to_string()]
     } else {

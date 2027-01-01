@@ -15,4 +15,5 @@ mod redact_ops_tests;
 mod scope_tests;
 mod skill_bundle_tests;
 mod space_tests;
+mod trace_sanitizer_tests;
 mod vault_tests;

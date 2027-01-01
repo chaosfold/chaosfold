@@ -146,7 +146,7 @@ fn p1_02_gapped_forked_tail_preserves_contiguous_frontier_and_recovers_on_gap_fi
     upsert_memory(&store_r, "mem_r1a", "r.one_a", "R1a", "Branch A seq 1", None);
     store_r.compact_local(30, false)?;
     let snap_before = store_r.latest_local_snapshot()?.unwrap();
-    assert_eq!(snap_before.covered_frontier.get(&rep_r).copied(), Some(1));
+    assert_eq!(snap_before.covered_frontier.claimed_seq_for(&rep_r), 1);
 
     // Backup clone (same replica_id `R`) writes seq 1 (forked), seq 2, seq 3 and pushes all 3 to S3.
     let store_clone = Arc::new(Store::open(&home_clone)?);
@@ -195,8 +195,8 @@ fn p1_02_gapped_forked_tail_preserves_contiguous_frontier_and_recovers_on_gap_fi
     // 1) covered_frontier["R"] MUST stay at 1 (NEVER jump to 3 over missing R/2!).
     let snap_mid = store_r.latest_local_snapshot()?.unwrap();
     assert_eq!(
-        snap_mid.covered_frontier.get(&rep_r).copied(),
-        Some(1),
+        snap_mid.covered_frontier.claimed_seq_for(&rep_r),
+        1,
         "P1-02: covered_frontier['R'] MUST stay 1 when R/2 is missing (got {:?})",
         snap_mid.covered_frontier
     );
@@ -245,8 +245,8 @@ fn p1_02_gapped_forked_tail_preserves_contiguous_frontier_and_recovers_on_gap_fi
 
     let snap_final = store_r.latest_local_snapshot()?.unwrap();
     assert_eq!(
-        snap_final.covered_frontier.get(&rep_r).copied(),
-        Some(3),
+        snap_final.covered_frontier.claimed_seq_for(&rep_r),
+        3,
         "once R/2-b arrives, contiguous [2, 3] must advance covered_frontier['R'] to 3"
     );
     assert!(store_r.frontier_state()?.is_clean_for_compaction());
@@ -270,5 +270,250 @@ fn p1_02_gapped_forked_tail_preserves_contiguous_frontier_and_recovers_on_gap_fi
     assert_eq!(store_c.get_memory("r.two_b")?.unwrap().body, "Branch B seq 2");
     assert_eq!(store_c.get_memory("r.three_b")?.unwrap().body, "Branch B seq 3");
     assert!(store_c.doctor_verify()?.ok);
+    Ok(())
+}
+
+#[test]
+fn wave_a_pull_rejects_inconsistent_remote_and_local_snapshot_manifests() -> Result<()> {
+    let srv = ConcurrentMockS3::start()?;
+    let tmp = tempfile::tempdir()?;
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "wave-a-manifest", SyncEncryptionMode::XChaCha20Poly1305, "");
+
+    let home_a = tmp.path().join("dev_a");
+    let home_b = tmp.path().join("dev_b");
+    write_s3_home_config(&home_a, &cfg)?;
+    write_s3_home_config(&home_b, &cfg)?;
+
+    let store_a = Arc::new(Store::open(&home_a)?);
+    let store_b = Arc::new(Store::open(&home_b)?);
+    upsert_memory(&store_a, "mem_wa_1", "wa.sync.one", "One", "Body 1", None);
+    let eng_a = SyncEngine::new(store_a.clone(), cfg.clone());
+    eng_a.compact_once(false, true)?;
+
+    // 1. Device B syncs cleanly first so it has the same local snapshot_id as remote.
+    let eng_b = SyncEngine::new(store_b.clone(), cfg.clone());
+    eng_b.sync_once(false)?;
+    let valid_snap = store_b.latest_local_snapshot()?.unwrap();
+
+    // 2. Corrupt Device B's LOCAL manifest (same snapshot_id, non-empty covered_segment_names at
+    //    seq 1, but claimed frontier inflated to seq 5) -> pull MUST NOT take the same-ID fast path,
+    //    and must fail closed with inconsistent snapshot manifest instead of silently skipping!
+    let mut bad_local = valid_snap.clone();
+    let rep_a = store_a.replica().replica_id;
+    bad_local.covered_frontier = kernel_store::ClaimedFrontier::from(
+        std::collections::BTreeMap::from([(rep_a.clone(), 5)]),
+    );
+    let local_manifest_path =
+        kernel_store::SnapshotManager::manifest_path(store_b.store_dir(), &valid_snap.snapshot_id);
+    fs::write(&local_manifest_path, serde_json::to_vec_pretty(&bad_local)?)?;
+    let local_err = eng_b
+        .sync_once(false)
+        .expect_err("pull must not take same-ID fast path on an inconsistent local manifest");
+    assert!(
+        local_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent manifest error for corrupted local manifest, got: {local_err:#}"
+    );
+    // Restore valid local manifest on B.
+    fs::write(&local_manifest_path, serde_json::to_vec_pretty(&valid_snap)?)?;
+
+    // 3. Tamper the REMOTE snapshot manifest object (re-encrypted with the valid key) so
+    //    covered_frontier claims seq=5 while covered_segment_names only contains seq=1 ->
+    //    a fresh Device C MUST reject the remote manifest before bootstrap!
+    let cipher = kernel_sync::crypto::SyncCipher::from_config(&home_a, &cfg)?;
+    let manifest_key = srv
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .find(|k| k.contains("/snapshots/manifests/") && k.ends_with(".json.enc"))
+        .cloned()
+        .expect("remote snapshot manifest object");
+    let remote_name = manifest_key
+        .rsplit('/')
+        .next()
+        .expect("manifest filename")
+        .to_string();
+    let plain_name = remote_name.strip_suffix(".enc").expect(".enc suffix");
+    let aad = format!("snapshots/manifests/{plain_name}");
+    let mut orig_obj = srv
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .get(&manifest_key)
+        .cloned()
+        .unwrap();
+    let orig_plain = cipher.decode_segment(&aad, &orig_obj.bytes)?;
+    let mut remote_manifest: kernel_store::SnapshotManifest = serde_json::from_slice(&orig_plain)?;
+    let rep_a = store_a.replica().replica_id;
+    remote_manifest.covered_frontier = kernel_store::ClaimedFrontier::from(
+        std::collections::BTreeMap::from([(rep_a, 5)]),
+    );
+    orig_obj.bytes = cipher.encode_segment(&aad, &serde_json::to_vec(&remote_manifest)?)?;
+    srv.state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(manifest_key, orig_obj);
+
+    let home_c = tmp.path().join("dev_c");
+    write_s3_home_config(&home_c, &cfg)?;
+    let store_c = Arc::new(Store::open(&home_c)?);
+    let remote_err = SyncEngine::new(store_c.clone(), cfg.clone())
+        .sync_once(false)
+        .expect_err("pull must fail closed on inconsistent remote snapshot manifest");
+    assert!(
+        remote_err.to_string().contains("inconsistent snapshot manifest"),
+        "expected inconsistent manifest error for tampered remote manifest, got: {remote_err:#}"
+    );
+    assert!(store_c.latest_local_snapshot()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn pull_repairs_recoverable_gap_only_local_manifest_when_missing_segment_arrives() -> Result<()> {
+    let srv = ConcurrentMockS3::start()?;
+    let tmp = tempfile::tempdir()?;
+    let cfg = make_s3_sync_cfg(&srv.endpoint(), "r1-gap-heal", SyncEncryptionMode::XChaCha20Poly1305, "");
+
+    let home_a = tmp.path().join("dev_a");
+    let home_b = tmp.path().join("dev_b");
+    write_s3_home_config(&home_a, &cfg)?;
+    write_s3_home_config(&home_b, &cfg)?;
+
+    let store_a = Arc::new(Store::open(&home_a)?);
+    let rep_a = store_a.replica().replica_id;
+    for seq in 1..=3u64 {
+        upsert_memory(
+            &store_a,
+            &format!("mem_heal_{seq}"),
+            &format!("heal.k{seq}"),
+            &format!("Heal {seq}"),
+            &format!("Body {seq}"),
+            None,
+        );
+        store_a.seal_wal()?;
+    }
+    // Push all 3 segments to remote without publishing any remote snapshot.
+    SyncEngine::new(store_a.clone(), cfg.clone()).sync_once(false)?;
+
+    // Device B pulls all 3 segments, compacts locally (without pushing snapshot), then we corrupt
+    // B's local manifest into a legacy gap-only manifest claiming R=3 with covered_segment_names={1,3}
+    // and remove local seg 2.
+    let store_b = Arc::new(Store::open(&home_b)?);
+    SyncEngine::new(store_b.clone(), cfg.clone()).sync_once(false)?;
+    store_b.compact_local(30, true)?;
+
+    let local_snap = store_b.latest_local_snapshot()?.expect("local snapshot on B");
+    let seg2_key = local_snap
+        .covered_segment_names
+        .iter()
+        .find(|k| k.starts_with(&format!("{rep_a}/000002-")))
+        .cloned()
+        .expect("seg 2 in local snapshot");
+    let mut gapped = local_snap.clone();
+    gapped.covered_segment_names.remove(&seg2_key);
+    let manifest_path =
+        kernel_store::SnapshotManager::manifest_path(store_b.store_dir(), &gapped.snapshot_id);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&gapped)?)?;
+    // Ensure seg 2 is absent locally (compaction already pruned it, remove defensively).
+    let seg2_fname = seg2_key.split_once('/').unwrap().1;
+    let seg2_local = store_b.store_dir().join("ops").join(&rep_a).join(seg2_fname);
+    let _ = fs::remove_file(&seg2_local);
+    assert!(!seg2_local.exists(), "seg 2 must be absent locally before gap heal");
+
+    // Without seg 2 on disk, shadow absorption MUST still fail closed.
+    let unhealed_err = store_b
+        .absorb_uncovered_tails_into_local_snapshot(&gapped, true)
+        .expect_err("unhealed gap-only local manifest must fail closed");
+    assert!(
+        unhealed_err.to_string().contains("inconsistent snapshot manifest"),
+        "unexpected error: {unhealed_err:#}"
+    );
+
+    // Pull downloads missing seg 2 from remote and heals the gap-only local snapshot cleanly!
+    SyncEngine::new(store_b.clone(), cfg.clone()).sync_once(true)?;
+    let healed = store_b.latest_local_snapshot()?.expect("healed local snapshot");
+    kernel_store::FrontierState::ensure_manifest_consistent(&healed)?;
+    assert!(healed.covered_segment_names.contains(&seg2_key));
+    let doc = store_b.doctor_verify()?;
+    assert!(doc.ok, "doctor_verify mismatch after gap heal: {doc:?}");
+    Ok(())
+}
+
+#[test]
+fn pull_heals_recoverable_gap_only_local_manifest_via_published_remote_snapshot() -> Result<()> {
+    let srv = ConcurrentMockS3::start()?;
+    let tmp = tempfile::tempdir()?;
+    let cfg = make_s3_sync_cfg(
+        &srv.endpoint(),
+        "remote-snap-gap-heal",
+        SyncEncryptionMode::XChaCha20Poly1305,
+        "",
+    );
+    let home_a = tmp.path().join("dev_a");
+    let home_b = tmp.path().join("dev_b");
+    write_s3_home_config(&home_a, &cfg)?;
+    write_s3_home_config(&home_b, &cfg)?;
+
+    let store_a = Arc::new(Store::open(&home_a)?);
+    let rep_a = store_a.replica().replica_id;
+    for seq in 1..=3u64 {
+        upsert_memory(
+            &store_a,
+            &format!("mem_sheal_{seq}"),
+            &format!("sheal.k{seq}"),
+            &format!("SHeal {seq}"),
+            &format!("Body {seq}"),
+            None,
+        );
+        store_a.seal_wal()?;
+    }
+    // Publish a complete remote snapshot covering rep_a sequences 1..=3.
+    SyncEngine::new(store_a.clone(), cfg.clone()).sync_once(true)?;
+    let compact_rep = SyncEngine::new(store_a.clone(), cfg.clone()).compact_once(false, true)?;
+    assert!(!compact_rep.local_only, "device A must publish remote snapshot");
+    assert!(
+        !compact_rep.snapshot_id.is_empty(),
+        "device A must record published remote snapshot id"
+    );
+
+    // Device B bootstraps from the published remote snapshot, then simulates a recoverable
+    // gap-only local manifest claiming rep_a=3 with covered_segment_names missing seq 2.
+    let store_b = Arc::new(Store::open(&home_b)?);
+    let boot = SyncEngine::new(store_b.clone(), cfg.clone()).sync_once(false)?;
+    assert!(boot.snapshot_bootstrapped, "device B must bootstrap from A's remote snapshot");
+    store_b.compact_local(30, true)?;
+
+    let local_snap = store_b.latest_local_snapshot()?.expect("local snapshot on B");
+    let seg2_key = local_snap
+        .covered_segment_names
+        .iter()
+        .find(|k| k.starts_with(&format!("{rep_a}/000002-")))
+        .cloned()
+        .expect("seg 2 in local snapshot");
+    let mut gapped = local_snap.clone();
+    gapped.covered_segment_names.remove(&seg2_key);
+    let manifest_path =
+        kernel_store::SnapshotManager::manifest_path(store_b.store_dir(), &gapped.snapshot_id);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&gapped)?)?;
+    let seg2_fname = seg2_key.split_once('/').unwrap().1;
+    let seg2_local_b = store_b.store_dir().join("ops").join(&rep_a).join(seg2_fname);
+    let _ = fs::remove_file(&seg2_local_b);
+    assert!(!seg2_local_b.exists(), "seg 2 must be absent from B tail before remote-snapshot heal");
+
+    // Pull MUST heal the gap-only local snapshot via the published remote snapshot (never deadlock).
+    let heal_rep = SyncEngine::new(store_b.clone(), cfg.clone()).sync_once(false)?;
+    assert!(
+        heal_rep.snapshot_bootstrapped,
+        "gap-only local manifest must heal via published remote snapshot merge"
+    );
+    let healed = store_b.latest_local_snapshot()?.expect("healed local snapshot");
+    kernel_store::FrontierState::ensure_manifest_consistent(&healed)?;
+    assert!(healed.covered_segment_names.contains(&seg2_key));
+    assert!(store_b.get_memory("sheal.k2")?.is_some());
+    let doc = store_b.doctor_verify()?;
+    assert!(doc.ok, "doctor_verify mismatch after remote-snapshot gap heal: {doc:?}");
     Ok(())
 }

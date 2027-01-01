@@ -22,6 +22,13 @@ const GOVERNED_VARIANTS: &[&str] = &[
     "EvalCaseUpsert",
 ];
 
+pub(crate) fn declared_governed_variants() -> Vec<String> {
+    GOVERNED_VARIANTS
+        .iter()
+        .map(|v| format!("{ENUM_NAME}::{v}"))
+        .collect()
+}
+
 pub(crate) fn norm_ident_str(raw: &str) -> &str {
     raw.strip_prefix("r#").unwrap_or(raw)
 }
@@ -120,6 +127,8 @@ impl VariantImportScope {
                     }
                 } else if src == ENUM_NAME || self.is_enum_alias(&src) {
                     push_unique(&mut self.op_payload_aliases, dst);
+                } else if let Some(variant) = self.bare_variant_target(&src) {
+                    push_unique_pair(&mut self.bare_variant_names, dst, variant);
                 }
             }
             UseTree::Glob(_) => {

@@ -90,6 +90,7 @@ fn fetch_reset_recopy_retry_and_fail_closed_integrity_checks() {
         head: RefCell::new(Some("h1".into())),
         manifest: RefCell::new(Some(SyncManifest {
             protocol_v: 99,
+            min_cli_version: None,
             cipher: cipher.name().into(),
             key_fingerprint: cipher.key_fingerprint(),
             latest_snapshot: None,
@@ -200,11 +201,11 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
         backend: "opendal".into(),
         interval_secs: 60,
         encryption: SyncEncryptionMode::XChaCha20Poly1305,
-        key_file: shared_key_path.to_string_lossy().to_string(),
+        key_file: shared_key_path.to_string_lossy().to_string().into(),
         git: GitSyncConfig::default(),
         opendal: OpenDalSyncConfig {
             provider: "fs".into(),
-            root: bucket_dir.to_string_lossy().to_string(),
+            root: bucket_dir.to_string_lossy().to_string().into(),
             ..Default::default()
         },
         ..SyncConfig::default()
@@ -218,7 +219,44 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
     assert_eq!(st_init.branch, "fs");
 
     let store_a = Arc::new(Store::open(&home_a)?);
-    let eng_a = SyncEngine::new(store_a.clone(), sync_cfg.clone());
+    // Expected key fingerprint verification fails closed BEFORE constructing remote (zero fs side effects)
+    let absent_remote = tmp.path().join("untouched-bucket");
+    let mut absent_cfg = sync_cfg.clone();
+    absent_cfg.opendal.root = absent_remote.to_string_lossy().to_string().into();
+    let mismatch_err = SyncEngine::new(store_a.clone(), absent_cfg.clone())
+        .with_expected_key_fingerprint(Some("0000000000000000".into()))
+        .sync_once(true)
+        .unwrap_err();
+    assert!(mismatch_err.to_string().contains("key fingerprint mismatch"));
+    assert!(
+        !absent_remote.exists(),
+        "fingerprint mismatch must not create remote fs directory or .tmp"
+    );
+    let empty_fp_err = SyncEngine::new(store_a.clone(), absent_cfg.clone())
+        .with_expected_key_fingerprint(Some("   ".into()))
+        .sync_once(true)
+        .unwrap_err();
+    assert!(empty_fp_err.to_string().contains("key fingerprint mismatch"));
+    assert!(!absent_remote.exists());
+    // Remote compaction also validates cipher & expected_key_fingerprint before touching remote
+    let compact_fp_err = SyncEngine::new(store_a.clone(), absent_cfg)
+        .with_expected_key_fingerprint(Some("0000000000000000".into()))
+        .compact_once(false, false)
+        .unwrap_err();
+    assert!(compact_fp_err.to_string().contains("key fingerprint mismatch"));
+    assert!(!absent_remote.exists());
+    // SyncEngine::from_live_snapshot uses the store's live atomic config snapshot
+    let mut live_snap_cfg = kernel_core::config::Config::default();
+    live_snap_cfg.sync = sync_cfg.clone();
+    live_snap_cfg.save(&home_a)?;
+    let snap_fp_err = SyncEngine::from_live_snapshot(store_a.clone())?
+        .with_expected_key_fingerprint(Some("0000000000000000".into()))
+        .sync_once(true)
+        .unwrap_err();
+    assert!(snap_fp_err.to_string().contains("key fingerprint mismatch"));
+
+    let eng_a = SyncEngine::new(store_a.clone(), sync_cfg.clone())
+        .with_expected_key_fingerprint(Some(kernel_sync::crypto::key_fingerprint(&key)));
 
     // 0) Initial sync on empty store initializes remote meta/manifest.json cleanly
     let r0 = eng_a.sync_once(true)?;
@@ -305,6 +343,7 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
 
     let dummy_manifest = SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: "xchacha20poly1305".into(),
         key_fingerprint: Some("fp".into()),
         latest_snapshot: None,
@@ -345,7 +384,7 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
     fs::create_dir_all(broken_bucket.join("meta/manifest.json"))?;
     fs::write(broken_bucket.join("ops"), b"not-a-dir")?;
     let mut broken_cfg = sync_cfg.clone();
-    broken_cfg.opendal.root = broken_bucket.to_string_lossy().to_string();
+    broken_cfg.opendal.root = broken_bucket.to_string_lossy().to_string().into();
     let broken_remote = OpenDalControlPlaneRemote::from_store(&store_a, &broken_cfg)?;
     assert!(broken_remote.read_manifest().is_err());
     let _ = broken_remote.list_segments();
@@ -357,7 +396,7 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
         serde_json::to_vec(&dummy_manifest)?,
     )?;
     let mut unwritable_cfg = sync_cfg.clone();
-    unwritable_cfg.opendal.root = unwritable_bucket.to_string_lossy().to_string();
+    unwritable_cfg.opendal.root = unwritable_bucket.to_string_lossy().to_string().into();
     let unwritable_remote = OpenDalControlPlaneRemote::from_store(&store_a, &unwritable_cfg)?;
     let _ = unwritable_remote.fetch_and_reset()?;
     fs::write(unwritable_bucket.join("ops"), b"file-blocks-ops-dir")?;
@@ -386,7 +425,7 @@ fn opendal_control_plane_two_replica_encrypted_sync_and_provider_guards() -> Res
 
     // Empty fs root fails cleanly
     let mut bad_fs = sync_cfg.clone();
-    bad_fs.opendal.root = String::new();
+    bad_fs.opendal.root = String::new().into();
     assert!(OpenDalControlPlaneRemote::from_configs(&full_cfg, &creds, &bad_fs).is_err());
 
     // Unsupported provider fails cleanly
@@ -474,9 +513,9 @@ fn wave2e_sync_engine_and_opendal_shutdown_cancellation() -> Result<()> {
     let mut cfg = SyncConfig::default();
     cfg.enabled = true;
     cfg.backend = "opendal".into();
-    cfg.key_file = shared_test_key_path(&remote_dir);
+    cfg.key_file = shared_test_key_path(&remote_dir).into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = remote_dir.to_string_lossy().to_string();
+    cfg.opendal.root = remote_dir.to_string_lossy().to_string().into();
 
     let (tx, rx) = tokio::sync::watch::channel(false);
 

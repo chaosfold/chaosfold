@@ -247,7 +247,7 @@ async fn cli_data_plane_rekey_exits_nonzero_when_missing_blobs_and_transcripts_o
     fs::write(
         home_dir.path().join("config.toml"),
         format!(
-            "[mounts.m_local]\nbackend = \"fs\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = true\ntodo_image_encryption = \"none\"\n",
+            "[mounts.m_local]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = true\ntodo_image_encryption = \"none\"\n",
             dp_dir.path().display()
         ),
     )
@@ -336,7 +336,7 @@ async fn cli_data_plane_rekey_exits_nonzero_when_missing_blobs_and_transcripts_o
     fs::write(
         home_dir.path().join("config.toml"),
         format!(
-            "[mounts.m_local]\nbackend = \"fs\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = true\ntodo_image_encryption = \"none\"\n",
+            "[mounts.m_local]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = true\ntodo_image_encryption = \"none\"\n",
             dp_dir_2.path().display()
         ),
     )
@@ -377,7 +377,7 @@ async fn cli_offline_purge_transcript_cleans_remote_or_retains_retry_record() {
     fs::write(
         home_dir.path().join("config.toml"),
         format!(
-            "[mounts.m_local]\nbackend = \"fs\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nmount_sentinel = \".dp-mounted\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = false\n",
+            "[mounts.m_local]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nmount_sentinel = \".dp-mounted\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = false\n",
             dp_dir.path().display()
         ),
     )
@@ -705,53 +705,41 @@ async fn cli_demo_seed_only_and_live_disposable_server_lifecycle() {
     );
     kernel_cli::demo::announce_demo_ready(empty_home.path(), 17789, true);
 
-    let swimlane_out = Command::new("curl")
+    let detail_out = Command::new("curl")
         .args([
             "-fsS",
             "-b",
             cookie_file.to_str().unwrap(),
-            &format!("{}/api/v1/workstreams/checkout-latency-v2/swimlane", parsed_base),
+            &format!("{}/api/v1/workstreams/checkout-latency-v2", parsed_base),
         ])
         .output()
         .unwrap();
-    assert!(swimlane_out.status.success());
-    let swimlane_resp: serde_json::Value = serde_json::from_slice(&swimlane_out.stdout).unwrap();
-    let swimlane_json = &swimlane_resp["swimlane"];
+    assert!(detail_out.status.success());
+    let detail_resp: serde_json::Value = serde_json::from_slice(&detail_out.stdout).unwrap();
+    assert!(detail_resp.get("swimlane").is_none());
+    let act_json = &detail_resp["activity_summary"];
+    assert_eq!(act_json["workstream_slug"], serde_json::json!("checkout-latency-v2"));
     assert_eq!(
-        swimlane_json["summary"]["has_explicit_transitions"],
-        serde_json::json!(true)
+        act_json["active_source"],
+        serde_json::json!("transcript_turns")
     );
     assert!(
-        swimlane_json["summary"]["stage_count"].as_u64().unwrap_or(0) >= 5,
-        "demo checkout swimlane should showcase >= 5 stages, got: {}",
-        swimlane_json["summary"]
+        act_json["active_ms"].as_i64().unwrap_or(0) > 0,
+        "demo checkout activity_summary should compute positive burst-clustered active_ms: {}",
+        act_json
     );
     assert!(
-        swimlane_json["summary"]["total_blocked_ms"].as_i64().unwrap_or(0) > 0,
-        "demo checkout swimlane should showcase blocked wait interval"
-    );
-    assert_eq!(
-        swimlane_json["summary"]["active_source"],
-        serde_json::json!("transcript_session")
+        act_json["session_count"].as_u64().unwrap_or(0) >= 6,
+        "demo checkout activity_summary should showcase synthetic multi-agent sessions: {}",
+        act_json
     );
     assert!(
-        swimlane_json["summary"]["session_count"].as_u64().unwrap_or(0) >= 6,
-        "demo checkout swimlane should showcase synthetic multi-agent sessions"
+        act_json["event_count"].as_u64().unwrap_or(0) > 0,
+        "demo checkout activity_summary should include unpaginated timeline counts: {}",
+        act_json
     );
-    let child_lanes: Vec<&serde_json::Value> = swimlane_json["lanes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|l| l["lane_kind"] == "child_workstream")
-        .collect();
-    assert_eq!(child_lanes.len(), 5);
-    for lane in child_lanes {
-        assert!(
-            lane["wall_ms"].as_i64().unwrap_or(0) > 0,
-            "every demo child workstream lane should have non-zero wall duration: {}",
-            lane
-        );
-    }
+    let dag_nodes = detail_resp["sub_workstreams_dag"]["nodes"].as_array().unwrap();
+    assert_eq!(dag_nodes.len(), 5);
 
     // Verify stub opener received the exact same live demo URL printed in the terminal,
     // AND verify the demo-only reusable session code exchanges cleanly a second time from
@@ -868,7 +856,7 @@ fn r13_p1_18_cli_rekey_exits_nonzero_when_incomplete_with_zero_skipped_blobs() {
     fs::write(
         home_dir.path().join("config.toml"),
         format!(
-            "[mounts.m_local]\nbackend = \"fs\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = false\n",
+            "[mounts.m_local]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_local\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"none\"\nsync_tables = true\nencrypt_tables = false\nsync_todo_images = false\n",
             dp_dir.path().display()
         ),
     )
@@ -957,4 +945,286 @@ fn r13_p1_18_cli_rekey_exits_nonzero_when_incomplete_with_zero_skipped_blobs() {
     assert_eq!(body["ok"], serde_json::json!(false));
     assert_eq!(body["report"]["incomplete"], serde_json::json!(true));
     assert_eq!(body["report"]["skipped_missing_blobs"], serde_json::json!(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn s8_01_install_sh_fails_closed_on_empty_malformed_or_failed_sha256_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/install.sh");
+
+    let run_case = |sha_body: &str, failing_hasher: bool| -> (Option<i32>, String, bool) {
+        let dir = short_tempdir();
+        let bin_dir = dir.path().join("bin");
+        let install_dir = dir.path().join("installed");
+        let tar_marker = dir.path().join("tar_invoked");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Stub curl: writes dummy payload for .tar.xz and controlled content for .sha256
+        let sha_fixture = dir.path().join("fixture.sha256");
+        fs::write(&sha_fixture, sha_body).unwrap();
+        let stub_curl = bin_dir.join("curl");
+        fs::write(
+            &stub_curl,
+            format!(
+                r#"#!/bin/sh
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  *.sha256) cp "{}" "$out" ;;
+  *) printf 'dummy-archive-bytes\n' > "$out" ;;
+esac
+"#,
+                sha_fixture.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub_curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stub tar to prove install.sh NEVER extracts when checksum validation fails
+        let stub_tar = bin_dir.join("tar");
+        fs::write(
+            &stub_tar,
+            format!("#!/bin/sh\necho extracted > \"{}\"\nexit 0\n", tar_marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&stub_tar, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if failing_hasher {
+            for tool in ["shasum", "sha256sum"] {
+                let p = bin_dir.join(tool);
+                fs::write(&p, "#!/bin/sh\nexit 2\n").unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", &path_env)
+            .env_remove("CHAOSFOLD_RELEASE_TOKEN")
+            .env("CHAOSFOLD_RELEASE_BASE_URL", "http://127.0.0.1:9")
+            .env("CHAOSFOLD_INSTALL_DIR", &install_dir)
+            .env("CHAOSFOLD_HOME", dir.path().join("home"))
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            tar_marker.exists(),
+        )
+    };
+
+    // 1. Empty .sha256 + failing shasum/sha256sum MUST NOT pass `"" == ""`!
+    let (code, _stderr, extracted) = run_case("", true);
+    assert_ne!(code, Some(0), "empty sha256 + failing hasher must fail");
+    assert!(!extracted, "tar must never run when hasher fails");
+
+    // 1b. Valid 64-hex .sha256 + failing hasher must also fail closed on hasher exit status
+    let valid_dummy_sha = format!("{}  chaosfold.tar.xz\n", "a".repeat(64));
+    let (code, _stderr, extracted) = run_case(&valid_dummy_sha, true);
+    assert_ne!(code, Some(0), "valid sha256 + failing hasher must fail");
+    assert!(!extracted, "tar must never run when hasher exits non-zero");
+
+    // 2. Empty .sha256 with working hasher must fail with invalid expected SHA-256
+    let (code, stderr, extracted) = run_case("", false);
+    assert_eq!(code, Some(1), "empty sha256 must fail: {stderr}");
+    assert!(stderr.contains("invalid expected SHA-256"), "stderr: {stderr}");
+    assert!(!extracted);
+
+    // 3. Non-hex / truncated .sha256 must fail strict 64-hex validation
+    let (code, stderr, extracted) = run_case("<html>not-a-hash</html>  chaosfold.tar.xz\n", false);
+    assert_eq!(code, Some(1), "malformed sha256 must fail: {stderr}");
+    assert!(stderr.contains("invalid expected SHA-256"), "stderr: {stderr}");
+    assert!(!extracted);
+
+    // 3b. Multiline .sha256 with conflicting/extra second line must fail closed
+    let multiline = format!(
+        "{}  chaosfold.tar.xz\n{}  other.tar.xz\n",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    let (code, stderr, extracted) = run_case(&multiline, false);
+    assert_eq!(code, Some(1), "multiline sha256 must fail: {stderr}");
+    assert!(stderr.contains("invalid expected SHA-256"), "stderr: {stderr}");
+    assert!(!extracted);
+
+    // 4. Valid 64-hex but wrong digest must fail with SHA-256 mismatch
+    let wrong = format!("{}  chaosfold.tar.xz\n", "0".repeat(64));
+    let (code, stderr, extracted) = run_case(&wrong, false);
+    assert_eq!(code, Some(1), "mismatched sha256 must fail: {stderr}");
+    assert!(stderr.contains("SHA-256 mismatch"), "stderr: {stderr}");
+    assert!(!extracted);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn w2_r1_offline_sync_now_runs_3plus1_orchestrator_and_cli_dp_sync_pins_env_key_fp() {
+    use kernel_sync::crypto::{generate_key_bytes, key_fingerprint, resolve_key_path, write_key_file};
+
+    let bin = cli_bin();
+    let home_dir = short_tempdir();
+    let cp_dir = short_tempdir();
+    let dp_dir = short_tempdir();
+
+    let key = generate_key_bytes();
+    let other_key = generate_key_bytes();
+    assert_ne!(key_fingerprint(&key), key_fingerprint(&other_key));
+    write_key_file(
+        &resolve_key_path(home_dir.path(), &"sync.key".into()).unwrap(),
+        &key,
+        true,
+    )
+    .unwrap();
+
+    // Configure OpenDAL fs Control Plane (encrypted) + Data Plane (initially plaintext transcripts).
+    let write_cfg = |tx_enc: &str| {
+        fs::write(
+            home_dir.path().join("config.toml"),
+            format!(
+                "[sync]\nenabled = true\nbackend = \"opendal\"\nencryption = \"xchacha20poly1305\"\n\n[sync.opendal]\nprovider = \"fs\"\nroot = \"{}\"\n\n[mounts.m_dp]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"\"\n\n[data_plane]\nmode = \"opendal\"\nmount_name = \"m_dp\"\nroot = \"{}\"\nsync_transcripts = true\ntranscript_encryption = \"{tx_enc}\"\nsync_tables = false\nsync_todo_images = false\n",
+                cp_dir.path().display(),
+                dp_dir.path().display(),
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg("none");
+
+    let store = kernel_store::Store::open(home_dir.path()).unwrap();
+    let t1 = home_dir.path().join("t_r1.jsonl");
+    fs::write(&t1, "{\"role\":\"user\",\"content\":\"offline sync now 3plus1\"}\n").unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &t1,
+            host_hint: "generic",
+            session_id_override: Some("ses_r1_off_sync"),
+            workstream_id: None,
+            cwd: "",
+            repo_root: "",
+            actor: kernel_core::ops::ActorRef::default(),
+        })
+        .unwrap();
+    drop(store);
+
+    // Step A: Initial offline `sync now` publishes plaintext K1 on both DP and CP.
+    let s1 = Command::new(&bin)
+        .args(["--home", home_dir.path().to_str().unwrap(), "sync", "now"])
+        .env_remove("CHAOSFOLD_SYNC_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        s1.status.success(),
+        "initial offline sync now failed: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let k1_key = {
+        let store = kernel_store::Store::open(home_dir.path()).unwrap();
+        let rows = store.list_transcript_remote_objects("ses_r1_off_sync").unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].remote_key.clone()
+    };
+    assert!(dp_dir.path().join(&k1_key).is_file());
+
+    // Step B: Switch transcript encryption on and run standalone offline `data-plane sync --rekey`.
+    //         K1 MUST stay alive (retiring) until CP publishes K2.
+    write_cfg("xchacha20poly1305");
+    let rekey_out = Command::new(&bin)
+        .args([
+            "--home",
+            home_dir.path().to_str().unwrap(),
+            "data-plane",
+            "sync",
+            "--rekey",
+        ])
+        .env_remove("CHAOSFOLD_SYNC_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        rekey_out.status.success(),
+        "offline rekey failed: {}",
+        String::from_utf8_lossy(&rekey_out.stderr)
+    );
+    assert!(
+        dp_dir.path().join(&k1_key).is_file(),
+        "standalone rekey must defer deleting K1 until CP publishes K2"
+    );
+
+    // Step C: Offline `chaosfold sync now` runs the unified 3+1 orchestrator,
+    //                    publishes K2 to CP, and sweeps retiring K1!
+    let s2 = Command::new(&bin)
+        .args(["--home", home_dir.path().to_str().unwrap(), "sync", "now"])
+        .env_remove("CHAOSFOLD_SYNC_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        s2.status.success(),
+        "post-rekey offline sync now failed: {}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    assert!(
+        !dp_dir.path().join(&k1_key).exists(),
+        "offline `chaosfold sync now` must sweep retiring K1 once CP publishes K2"
+    );
+
+    // Step D: Online `chaosfold data-plane sync` MUST send `expected_key_fingerprint`
+    //                    when `CHAOSFOLD_SYNC_KEY` is set, failing closed on daemon key mismatch!
+    let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+    let h_daemon = home_dir.path().to_path_buf();
+    let srv = tokio::spawn(async move {
+        let _ = kernel_daemon::run_daemon_with_shutdown(&h_daemon, Some(0), None, async move {
+            let _ = rx_stop.await;
+        })
+        .await;
+    });
+    let uds = UdsClient::new(home_dir.path());
+    for _ in 0..80 {
+        if uds.healthz().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(uds.healthz().await, "in-process test daemon failed to start");
+
+    let wrong_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, other_key);
+    let dp_mismatch = tokio::process::Command::new(&bin)
+        .args([
+            "--home",
+            home_dir.path().to_str().unwrap(),
+            "data-plane",
+            "sync",
+        ])
+        .env("CHAOSFOLD_SYNC_KEY", &wrong_b64)
+        .output()
+        .await
+        .unwrap();
+    let _ = tx_stop.send(());
+    let _ = srv.await;
+    assert!(
+        !dp_mismatch.status.success(),
+        "online `data-plane sync` with mismatched CHAOSFOLD_SYNC_KEY MUST fail closed (stdout: {}, stderr: {})",
+        String::from_utf8_lossy(&dp_mismatch.stdout),
+        String::from_utf8_lossy(&dp_mismatch.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&dp_mismatch.stdout),
+        String::from_utf8_lossy(&dp_mismatch.stderr)
+    );
+    assert!(
+        combined.contains("fingerprint mismatch"),
+        "expected fingerprint mismatch error, got: {combined}"
+    );
 }

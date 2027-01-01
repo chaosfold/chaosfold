@@ -16,10 +16,12 @@
 # (Keep all top-level keys above the first [section] header in TOML.)
 # ---------------------------------------------------------------------------
 
-# Secret guard before persisting memories, todos, notes, and transcripts:
+# Secret guard before persisting memories, workstreams, todos, views, and notes:
 #   "block" (default) — reject writes containing detected credentials
 #   "mask"            — replace detected credentials with redacted placeholders
-#   "off"             — disable secret scanning (not recommended)
+#   "off"             — disable secret scanning for Control Plane writes (not recommended)
+# Note: Layer 0 transcript archiving and recall trace logging ALWAYS enforce mandatory
+# masking ("mask") regardless of `redact_mode`.
 redact_mode = "block"
 
 # Localhost Workbench HTTP port (0 disables the TCP HTTP listener; UDS stays active)
@@ -94,7 +96,7 @@ exclude_paths = []
 # backend = "none"                # "none" | "git" | "opendal"
 # interval_secs = 60
 # encryption = "xchacha20poly1305" # Mandatory E2EE ("none" is rejected fail-closed)
-# key_file = "sync.key"           # chmod 0600; run `chaosfold sync keygen --passphrase ...` first
+# key_file = "sync.key"           # chmod 0600; run `chaosfold sync keygen` first (random 256-bit key)
 # compact_min_segments = 200
 # compact_min_interval_secs = 86400
 # compact_gc_grace_secs = 600
@@ -109,7 +111,7 @@ exclude_paths = []
 # max_segment_mb = 10
 #
 # [sync.opendal]
-# mount_name = ""                 # Reference a named [mounts.<name>] or set fields inline
+# mount_name = ""                 # Reference a named [mounts.<name>] (must set access_mode = "read_write") or set fields inline
 # provider = ""                   # "s3" | "r2" | "fs" (local/cloud-synced folder)
 # bucket = ""
 # region = ""
@@ -128,7 +130,7 @@ exclude_paths = []
 # [data_plane]
 # mode = "local"                  # "local" | "opendal"
 # share_sync_opendal = true       # Reuse [sync.opendal] bucket/folder & credentials
-# mount_name = ""
+# mount_name = ""                 # Named [mounts.<name>] (must set access_mode = "read_write" for writes/sync)
 # root = ""
 # mount_sentinel = ""
 # sync_transcripts = false
@@ -149,7 +151,7 @@ exclude_paths = []
 # region = "us-east-1"
 # endpoint = "https://s3.example.com"
 # root = "ops/"
-# access_mode = "read_only"       # "read_only" (default) | "read_write"
+# access_mode = "read_only"       # "read_only" (default: reads/hydration only) | "read_write" (required for [sync.opendal] & writable [data_plane])
 # access_key_id_env = "DEMO_S3_ACCESS_KEY_ID"
 # secret_access_key_env = "DEMO_S3_SECRET_ACCESS_KEY"
 # virtual_host_style = false

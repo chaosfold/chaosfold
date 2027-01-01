@@ -22,6 +22,18 @@ pub(crate) async fn spawn_mock_uds_server(sock_path: PathBuf) -> tokio::task::Jo
                     "/healthz" => ("200 OK", r#"{"ok":true}"#.to_string()),
                     "/empty" => ("204 No Content", String::new()),
                     "/plain" => ("200 OK", "plain-text-response".to_string()),
+                    "/err-400" => ("400 Bad Request", r#"{"error":"invalid query"}"#.to_string()),
+                    "/err-422-multi" => (
+                        "422 Unprocessable Entity",
+                        r#"{"error":"secret_detected","code":"SECRET_GUARD","findings":["token"]}"#
+                            .to_string(),
+                    ),
+                    "/err-409" => (
+                        "409 Conflict",
+                        r#"{"error":"stale","current_revision":"r2"}"#.to_string(),
+                    ),
+                    "/err-500" => ("500 Internal Server Error", r#"{"_raw":"disk full"}"#.to_string()),
+                    "/redir-302" => ("302 Found", r#"{"location":"/elsewhere"}"#.to_string()),
                     _ => (
                         "200 OK",
                         serde_json::json!({ "ok": true, "path": path }).to_string(),
@@ -50,7 +62,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
 
     // Missing socket fails connect
     assert!(client
-        .request(Method::GET, "/healthz", None, None, None)
+        .request_raw(Method::GET, "/healthz", None, None, None)
         .await
         .is_err());
 
@@ -248,13 +260,18 @@ async fn uds_client_requests_and_daemon_lifecycle() {
 
     // Single-spawn invariant: a deferred spawn that exits 0 without binding
     // a socket MUST be invoked strictly once (never fork-bombing across remaining poll ticks).
+    // Pre-warm the freshly created script once so macOS `syspolicyd` caches it before the bounded
+    // poll timeout starts under heavy parallel `nextest` load.
     let dir_once = std::env::temp_dir().join(format!("cf-uds-once-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir_once).unwrap();
     let marker = dir_once.join("spawn-count.log");
     let fake_bin = dir_once.join("exit0-daemon.sh");
     std::fs::write(
         &fake_bin,
-        format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", marker.display()),
+        format!(
+            "#!/bin/sh\nif [ \"${{CF_TEST_WARMUP:-0}}\" = \"1\" ]; then exit 0; fi\necho x >> \"{}\"\nexit 0\n",
+            marker.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -262,6 +279,11 @@ async fn uds_client_requests_and_daemon_lifecycle() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    assert!(Command::new(&fake_bin)
+        .env("CF_TEST_WARMUP", "1")
+        .status()
+        .unwrap()
+        .success());
     let off_lock2 = try_acquire_instance_lock(&dir_once).unwrap();
     let releaser_once = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -271,7 +293,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     let err_once = client_once
         .ensure_daemon_running_with_bin(
             &fake_bin,
-            Duration::from_millis(2500),
+            Duration::from_millis(1000),
             Duration::from_millis(15),
         )
         .await
@@ -316,10 +338,10 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     let _ = retry_lock.unlock();
     let _ = std::fs::remove_dir_all(&dir_retry);
 
-    // Request variations: JSON, empty body, plain text, headers
+    // Request variations: JSON, empty body, plain text, headers + fail-closed request_ok()
     assert!(client.healthz().await);
     let (st, val) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/echo",
             Some(serde_json::json!({"a":1})),
@@ -331,15 +353,65 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(val["ok"], true);
 
+    let ok_val = client
+        .request_ok(Method::GET, "/healthz", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ok_val["ok"], true);
+    let ok_empty = client
+        .request_ok(Method::GET, "/empty", None, None, None)
+        .await
+        .unwrap();
+    assert!(ok_empty.is_null());
+
+    let err_400 = client
+        .request_ok(Method::GET, "/err-400", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err_400, "daemon returned HTTP 400: invalid query");
+
+    let err_422 = client
+        .request_ok(Method::GET, "/err-422-multi", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_422.starts_with("daemon returned HTTP 422: "));
+    assert!(err_422.contains("SECRET_GUARD"));
+    assert!(err_422.contains("findings"));
+
+    let err_409 = client
+        .request_ok(Method::GET, "/err-409", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_409.starts_with("daemon returned HTTP 409: "));
+    assert!(err_409.contains("current_revision"));
+
+    let err_500 = client
+        .request_ok(Method::GET, "/err-500", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_500.starts_with("daemon returned HTTP 500: "));
+    assert!(err_500.contains("disk full"));
+
+    let err_302 = client
+        .request_ok(Method::GET, "/redir-302", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_302.starts_with("daemon returned HTTP 302: "));
+
     let (st_empty, val_empty) = client
-        .request(Method::GET, "/empty", None, None, None)
+        .request_raw(Method::GET, "/empty", None, None, None)
         .await
         .unwrap();
     assert_eq!(st_empty, StatusCode::NO_CONTENT);
     assert!(val_empty.is_null());
 
     let (st_plain, val_plain) = client
-        .request(Method::GET, "/plain", None, None, None)
+        .request_raw(Method::GET, "/plain", None, None, None)
         .await
         .unwrap();
     assert_eq!(st_plain, StatusCode::OK);
@@ -368,7 +440,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
         .with_space("corp")
         .with_space("  ");
     let (st_sc, _) = scoped_client
-        .request(Method::GET, "/healthz", None, Some("s1"), None)
+        .request_raw(Method::GET, "/healthz", None, Some("s1"), None)
         .await
         .unwrap();
     assert_eq!(st_sc, StatusCode::OK);
@@ -631,7 +703,7 @@ async fn ensure_daemon_running_uses_uds_shutdown_verifies_lock_and_rejects_stale
 
     // 3. Verify upgraded daemon answers expected version and fast-path skips restart
     let (st, val) = client
-        .request(Method::GET, "/healthz", None, None, None)
+        .request_raw(Method::GET, "/healthz", None, None, None)
         .await
         .unwrap();
     assert_eq!(st, StatusCode::OK);
@@ -701,5 +773,355 @@ async fn ensure_daemon_running_uses_uds_shutdown_verifies_lock_and_rejects_stale
         );
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn running_daemon_matches_expected_fails_closed_without_restarting_stale_daemon() {
+    let dir = std::env::temp_dir().join(format!("cf-uds-match-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = UdsClient::new(&dir);
+
+    // Offline -> Ok(false) without spawning anything.
+    assert!(!client
+        .running_daemon_matches_expected("0.2.1", "newsha")
+        .await
+        .unwrap());
+
+    // Running daemon on older release -> Err without sending shutdown or restarting.
+    let srv = spawn_custom_healthz_uds_server(
+        resolve_socket_path(&dir),
+        r#"{"status":"ok","version":"0.2.0","git_sha":"oldsha","replica_id":"rep_old"}"#
+            .to_string(),
+        true,
+        Some(dir.clone()),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let err = client
+        .running_daemon_matches_expected("0.2.1", "newsha")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("release 0.2.0 (oldsha)") && err.contains("restart the daemon explicitly"),
+        "unexpected mismatch err: {err}"
+    );
+    // Matching release -> Ok(true), confirming the stale daemon was never killed.
+    assert!(client
+        .running_daemon_matches_expected("0.2.0", "oldsha")
+        .await
+        .unwrap());
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn w3_non_ascii_b64_context_headers_probe_and_lock_contention_respawn() {
+    use std::sync::Mutex;
+
+    let dir = std::env::temp_dir().join(format!("cf-uds-w3-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    let sock = resolve_socket_path(&dir);
+
+    // 1. Offline probe_daemon_for_dispatch returns NotRunning
+    let cjk_cwd = "/tmp/中文项目/demo-lab";
+    let cjk_scope = "project:local/中文项目-12345678";
+    let client = UdsClient::new(&dir).with_cwd(cjk_cwd).with_scope(cjk_scope);
+    assert_eq!(
+        client.probe_daemon_for_dispatch().await.unwrap(),
+        DaemonDispatchState::NotRunning
+    );
+
+    // 2. Mock daemon WITHOUT b64_context_headers: /healthz stays context-free and succeeds,
+    //    while non-ASCII API request fails closed (never silently dropping UTF-8 headers).
+    let seen_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let b64_supported = Arc::new(AtomicBool::new(false));
+    let seen_srv = Arc::clone(&seen_headers);
+    let b64_srv = Arc::clone(&b64_supported);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_c = Arc::clone(&seen_srv);
+            let b64_c = Arc::clone(&b64_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = req.lines().next().unwrap_or("");
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                seen_c.lock().unwrap().push((path.clone(), req));
+                let body = if path == "/healthz" {
+                    if b64_c.load(Ordering::Acquire) {
+                        serde_json::json!({
+                            "status": "ok",
+                            "version": APP_VERSION,
+                            "git_sha": BUILD_GIT_SHA,
+                            "b64_context_headers": true,
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "status": "ok",
+                            "version": APP_VERSION,
+                            "git_sha": BUILD_GIT_SHA,
+                        })
+                        .to_string()
+                    }
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    // Context-free /healthz succeeds even with CJK cwd/scope and sends ZERO cwd/scope headers
+    assert!(client.healthz().await);
+    assert_eq!(
+        client.probe_daemon_for_dispatch().await.unwrap(),
+        DaemonDispatchState::Compatible
+    );
+    {
+        let logs = seen_headers.lock().unwrap();
+        let (_, health_req) = logs.last().unwrap();
+        assert!(!health_req.to_ascii_lowercase().contains("x-kernel-cwd"));
+        assert!(!health_req.to_ascii_lowercase().contains("x-kernel-scope"));
+    }
+
+    // Without b64_context_headers capability, non-ASCII request fails closed
+    let unsupported_err = client
+        .request_ok(Method::GET, "/api/v1/status", None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unsupported_err.contains("UTF-8 companion headers (X-Kernel-*-B64)"),
+        "expected capability error, got: {unsupported_err}"
+    );
+
+    // Enable b64_context_headers -> non-ASCII request negotiates capability and sends X-Kernel-*-B64
+    b64_supported.store(true, Ordering::Release);
+    let ok_val = client
+        .request_ok(Method::GET, "/api/v1/status", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ok_val["ok"], true);
+    {
+        let logs = seen_headers.lock().unwrap();
+        let (path, status_req) = logs.last().unwrap();
+        assert_eq!(path, "/api/v1/status");
+        let lower = status_req.to_ascii_lowercase();
+        assert!(lower.contains("x-kernel-cwd-b64:"));
+        assert!(lower.contains("x-kernel-scope-b64:"));
+        assert!(!lower.contains("\nx-kernel-cwd:"));
+        assert!(!lower.contains("\nx-kernel-scope:"));
+    }
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. S6_08: transient offline CLI writer holding daemon.instance.lock causes spawn #1 to exit
+    //    non-zero under contention; once lock clears, wait_for_daemon_healthy respawns spawn #2!
+    let dir_c = std::env::temp_dir().join(format!("cf-uds-contend-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(dir_c.join("run")).unwrap();
+    let count_file = dir_c.join("spawns.log");
+    let fake_daemon = dir_c.join("contended-daemon.sh");
+    std::fs::write(
+        &fake_daemon,
+        format!(
+            "#!/bin/sh\nif [ \"${{CF_TEST_WARMUP:-0}}\" = \"1\" ]; then exit 0; fi\necho s >> \"{}\"\nsleep 0.08\nexit 1\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(Command::new(&fake_daemon)
+        .env("CF_TEST_WARMUP", "1")
+        .status()
+        .unwrap()
+        .success());
+
+    let client_c = UdsClient::new(&dir_c);
+    let dir_c_lock = dir_c.clone();
+    let sock_c = resolve_socket_path(&dir_c);
+    let count_watch = count_file.clone();
+    let contender = tokio::spawn(async move {
+        // Wait for spawn #1 to start, then grab instance lock briefly so spawn #1 exits under contention
+        for _ in 0..100 {
+            if count_watch.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let lock = try_acquire_instance_lock(&dir_c_lock).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(lock);
+        // Once spawn #2 starts, bring up mock UDS healthz server
+        for _ in 0..100 {
+            let n = std::fs::read_to_string(&count_watch)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            if n >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        spawn_mock_uds_server(sock_c).await
+    });
+
+    client_c
+        .ensure_daemon_running_with_bin(
+            &fake_daemon,
+            Duration::from_millis(2000),
+            Duration::from_millis(15),
+        )
+        .await
+        .unwrap();
+    let mock_srv = contender.await.unwrap();
+    mock_srv.abort();
+    let spawns = std::fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(
+        spawns >= 2,
+        "S6_08: expected bounded respawn after lock contention exit, got {spawns} spawns"
+    );
+    let _ = std::fs::remove_dir_all(&dir_c);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ensure_daemon_running_does_not_deadlock_single_thread_runtime_on_daemon_lock() {
+    let dir = std::env::temp_dir().join(format!("cf-uds-1t-lock-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(dir.join("run")).unwrap();
+    let sock = resolve_socket_path(&dir);
+    let client_a = UdsClient::new(&dir);
+    let client_b = UdsClient::new(&dir);
+
+    // 1. Bounded lock-contention timeout: while another owner holds `daemon.lock`,
+    //    `ensure_daemon_running_with_bin` yields without blocking the single-thread executor
+    //    and fails closed with a startup-lock timeout error at `total_timeout`.
+    let held = lock_daemon_startup(&dir).unwrap();
+    let err = client_a
+        .ensure_daemon_running_with_bin(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::from_millis(60),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out waiting for daemon startup lock"),
+        "expected startup-lock timeout error, got: {err}"
+    );
+    drop(held);
+
+    // 2. Concurrent `ensure_daemon_running_with_bin` futures on a `current_thread` Tokio runtime:
+    //    one task holds `daemon.lock` across `.await` while starting the mock UDS server, and the
+    //    peer task on the EXACT SAME thread contends on `daemon.lock`, yields cooperatively, and
+    //    succeeds cleanly once the lock is dropped (zero single-thread deadlock).
+    let dir_holder = dir.clone();
+    let sock_holder = sock.clone();
+    let (tx_locked, rx_locked) = tokio::sync::oneshot::channel();
+    let holder_task = tokio::spawn(async move {
+        let lock = lock_daemon_startup_async(
+            &dir_holder,
+            std::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap();
+        let _ = tx_locked.send(());
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let srv = spawn_mock_uds_server(sock_holder).await;
+        drop(lock);
+        srv
+    });
+
+    rx_locked.await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client_b.ensure_daemon_running_with_bin(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        ),
+    )
+    .await
+    .expect("single-thread Tokio runtime must not deadlock waiting on daemon.lock")
+    .expect("peer ensure_daemon_running must observe healthy daemon after lock release");
+
+    let srv = holder_task.await.unwrap();
+    srv.abort();
+
+    // 3. Expired deadline before spawn: even if the startup lock is free immediately,
+    //    `ensure_daemon_running_with_bin` with `Duration::ZERO` must fail closed without spawning.
+    let zero_dir = std::env::temp_dir().join(format!("cf-uds-zero-budget-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(zero_dir.join("run")).unwrap();
+    let zero_client = UdsClient::new(&zero_dir);
+    let zero_err = zero_client
+        .ensure_daemon_running_with_bin(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::ZERO,
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        zero_err.to_string().contains("timed out"),
+        "zero-budget ensure_daemon_running must fail closed before spawn, got: {zero_err}"
+    );
+
+    // 4. Stalled healthz socket must NOT exceed `total_timeout` via an unbudgeted 1500ms pre-deadline probe.
+    let stall_dir = std::env::temp_dir().join(format!("cf-uds-stall-budget-{}", ulid::Ulid::new()));
+    let stall_run = stall_dir.join("run");
+    std::fs::create_dir_all(&stall_run).unwrap();
+    let stall_sock = resolve_socket_path(&stall_dir);
+    let stall_listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+    let stall_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall_listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let stall_client = UdsClient::new(&stall_dir);
+    let started = std::time::Instant::now();
+    let stall_err = stall_client
+        .ensure_daemon_running_with_bin(
+            Path::new("/nonexistent/must-not-spawn"),
+            Duration::from_millis(250),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    stall_srv.abort();
+    assert!(
+        stall_err.to_string().contains("timed out"),
+        "stalled healthz within short budget must time out, got: {stall_err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "ensure_daemon_running exceeded 250ms total_timeout (took {:?})",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&stall_dir);
+    let _ = std::fs::remove_dir_all(&zero_dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

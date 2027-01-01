@@ -36,6 +36,7 @@ const SERVER_EVENT_NAMES = [
   'scope_merged',
   'sync_completed',
   'sync_compacted',
+  'system_status_changed',
   'vault_imported',
   'daily_note_updated',
   'admin_ops_committed',

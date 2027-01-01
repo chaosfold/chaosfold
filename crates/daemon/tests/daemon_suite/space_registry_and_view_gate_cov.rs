@@ -102,6 +102,7 @@ async fn p2_10_pre_commit_gate_blocks_corrupt_dependent_view_spec_without_blocki
     // 1. Updating the referenced dataset MUST be blocked (422) rather than silently passing green!
     let cand_dep = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/service_metrics",
+        scope_id: "personal",
         existing_asset: None,
         plain_bytes: b"",
         next_version: "v1",
@@ -117,6 +118,7 @@ async fn p2_10_pre_commit_gate_blocks_corrupt_dependent_view_spec_without_blocki
     // 2. Updating a completely unrelated dataset is NOT blocked by an unrelated corrupt view
     let cand_other = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/unrelated_table",
+        scope_id: "personal",
         existing_asset: None,
         plain_bytes: b"",
         next_version: "v1",
@@ -232,6 +234,7 @@ async fn p2_04_pre_commit_gate_prefilters_unrelated_views_without_sibling_io_and
     //    intersection without issuing ANY sibling lookups or RevisionTarget::Asset checks!
     let cand_other = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/other_only",
+        scope_id: "personal",
         existing_asset: None,
         plain_bytes: b"",
         next_version: "v1",
@@ -252,6 +255,7 @@ async fn p2_04_pre_commit_gate_prefilters_unrelated_views_without_sibling_io_and
     //    `dep-1` and `dep-2` (reusing cached sibling resolution for `shared_sib`).
     let cand_x = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/target_x",
+        scope_id: "personal",
         existing_asset: None,
         plain_bytes: b"",
         next_version: "v1",
@@ -381,6 +385,7 @@ async fn p1_04_pre_commit_view_gate_emits_active_views_and_sibling_read_set_cas_
     // 3. Run pre-commit view gate for candidate A -> passes AND captures BOTH ActiveViewsSet + sibling B CAS!
     let cand_a = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/cand_a",
+        scope_id: "personal",
         existing_asset: None,
         plain_bytes: &pq_a.parquet_bytes,
         next_version: "v1",
@@ -734,6 +739,7 @@ async fn p2_04_pre_commit_view_gate_scopes_assertion_baseline_by_query_name() {
     .unwrap();
     let cand_ok = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/scoped_assert",
+        scope_id: &existing.scope_id,
         existing_asset: Some(&existing),
         plain_bytes: &pq_v2.parquet_bytes,
         next_version: "v2",
@@ -757,6 +763,7 @@ async fn p2_04_pre_commit_view_gate_scopes_assertion_baseline_by_query_name() {
     .unwrap();
     let cand_bad = InMemoryDatasetCandidate {
         base_uri: "data://shared/demo-lab/scoped_assert",
+        scope_id: &existing.scope_id,
         existing_asset: Some(&existing),
         plain_bytes: &pq_bad.parquet_bytes,
         next_version: "v2",
@@ -857,4 +864,400 @@ async fn p2_04_list_evals_returns_latest_run_even_when_outside_global_top_200() 
     assert_eq!(post_runs.len(), 1);
     assert_eq!(post_runs[0]["case_id"], "eval.older-target");
     assert_eq!(post_runs[0]["verdict"], "fail");
+}
+
+#[tokio::test]
+async fn w2_4_s4_02_head_view_cas_and_s5_06_view_input_canonicalization() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Method, Request, StatusCode};
+    use kernel_daemon::router::build_router;
+    use kernel_daemon::view_handlers::check_active_head_views_for_dataset;
+    use tower::ServiceExt;
+
+    let tmp = tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let app = AppState::new(store.clone(), 0).unwrap();
+    let router = build_router(app.clone(), false);
+
+    // 1. Seed two workstreams (`ws-alpha` and `ws-beta`) and distinct `@ws/metrics` datasets.
+    for (slug, svc) in [("ws-alpha", "ALPHA"), ("ws-beta", "BETA")] {
+        let ws_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/workstreams/manage")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "action": "create", "slug": slug, "title": slug, "goal": "test" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let ws_resp = router.clone().oneshot(ws_req).await.unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::OK);
+
+        let put_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/data/manage")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "action": "put",
+                    "target": format!("data://ws/{slug}/metrics"),
+                    "format": "csv",
+                    "content": format!("svc,val\n{svc},10\n")
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let put_resp = router.clone().oneshot(put_req).await.unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+    }
+
+    // 2. S5_06: Publish shared view linked to `ws-alpha` using shorthand `@ws/metrics`.
+    let spec = json!({
+        "schema_v": 1,
+        "mount": "nav",
+        "title": "Alpha Watch",
+        "inputs": { "m": "@ws/metrics" },
+        "queries": {
+            "q": {
+                "sql": "SELECT svc, val FROM m",
+                "assertions": [
+                    { "id": "has_rows", "label": "rows", "severity": "error", "rule": { "type": "min_rows", "value": 1 } }
+                ]
+            }
+        },
+        "blocks": [{ "id": "b1", "type": "assertion_banner", "query": "q" }]
+    });
+    let put_view = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "put",
+                "target": "view://shared/ops/alpha_watch",
+                "workstream": "ws-alpha",
+                "content": spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let put_view_resp = router.clone().oneshot(put_view).await.unwrap();
+    assert_eq!(put_view_resp.status(), StatusCode::OK);
+    let saved_recipe = store
+        .get_recipe_by_id_or_uri("view://shared/ops/alpha_watch")
+        .unwrap()
+        .unwrap();
+    let persisted_spec: serde_json::Value = serde_json::from_str(&saved_recipe.body).unwrap();
+    assert_eq!(
+        persisted_spec["inputs"]["m"], "data://ws/ws-alpha/metrics",
+        "S5_06: shorthand @ws/* input must be canonicalized before persisting view.body"
+    );
+
+    // Re-link view to `ws-beta` via `classify`, then run `check` -> must STILL query `ws-alpha`!
+    let classify_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "classify",
+                "target": "view://shared/ops/alpha_watch",
+                "workstream": "ws-beta"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let classify_resp = router.clone().oneshot(classify_req).await.unwrap();
+    assert_eq!(classify_resp.status(), StatusCode::OK);
+
+    let check_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "action": "check", "target": "view://shared/ops/alpha_watch" }).to_string(),
+        ))
+        .unwrap();
+    let check_resp = router.clone().oneshot(check_req).await.unwrap();
+    assert_eq!(check_resp.status(), StatusCode::OK);
+    let check_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(check_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        check_json["snapshot"]["queries"]["q"]["rows"][0]["svc"], "ALPHA",
+        "re-linking view workstream must never silently retarget persisted inputs"
+    );
+
+    // S5_06: Draft check with `target: view://ws/ws-beta/draft_v` resolves `@ws/metrics` against `ws-beta`!
+    let draft_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "check",
+                "target": "view://ws/ws-beta/draft_v",
+                "content": spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let draft_resp = router.clone().oneshot(draft_req).await.unwrap();
+    assert_eq!(draft_resp.status(), StatusCode::OK);
+    let draft_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(draft_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        draft_json["snapshot"]["queries"]["q"]["rows"][0]["svc"], "BETA"
+    );
+
+    // 3. S4_02: `check_active_head_views_for_dataset` detects head-dependent view on `ws-alpha`,
+    //    ignores pinned `@v1` views on `ws-beta`, and returns a valid `ActiveViewsSet` CAS token.
+    let (alpha_dep, alpha_chk) =
+        check_active_head_views_for_dataset(&store, "data://ws/ws-alpha/metrics").unwrap();
+    assert!(alpha_dep);
+    assert_eq!(alpha_chk.target, RevisionTarget::ActiveViewsSet);
+
+    let pinned_spec = json!({
+        "schema_v": 1,
+        "mount": "nav",
+        "title": "Beta Pinned",
+        "inputs": { "m": "data://ws/ws-beta/metrics@v1" },
+        "queries": { "q": { "sql": "SELECT svc, val FROM m" } },
+        "blocks": [{ "id": "b1", "type": "assertion_banner", "query": "q" }]
+    });
+    let put_pinned = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "put",
+                "target": "view://shared/ops/beta_pinned",
+                "content": pinned_spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let put_pinned_resp = router.clone().oneshot(put_pinned).await.unwrap();
+    assert_eq!(put_pinned_resp.status(), StatusCode::OK);
+
+    let (beta_dep, beta_chk) =
+        check_active_head_views_for_dataset(&store, "data://ws/ws-beta/metrics").unwrap();
+    assert!(
+        !beta_dep,
+        "pinned @v1 view must not block head-dependent dataset kind check"
+    );
+    assert_ne!(
+        alpha_chk.expected_revision, beta_chk.expected_revision,
+        "adding a new active view must change the ActiveViewsSet CAS token"
+    );
+
+    // 4. S5_06: Corrupt stored active view spec MUST fail closed (422) on `view put`, not bypass ratchet!
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![OpPayload::RecipeUpsert {
+                id: saved_recipe.id.clone(),
+                uri: saved_recipe.uri.clone(),
+                title: saved_recipe.title.clone(),
+                description: String::new(),
+                tier: "view_v1".into(),
+                version: saved_recipe.version + 1,
+                body: "{corrupt_json".into(),
+                input_assets: saved_recipe.input_assets.clone(),
+                output_asset: String::new(),
+                assertions: json!([]),
+                provenance: saved_recipe.provenance.clone(),
+                verification_status: "verified".into(),
+                timestamp: kernel_core::models::now_utc_rfc3339(),
+            }],
+        )
+        .unwrap();
+    let corrupt_put = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "put",
+                "target": "view://shared/ops/alpha_watch",
+                "workstream": "ws-alpha",
+                "content": spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let corrupt_put_resp = router.clone().oneshot(corrupt_put).await.unwrap();
+    assert_eq!(
+        corrupt_put_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "corrupt stored active spec must fail closed instead of bypassing Red-Flip ratchet"
+    );
+
+    // 5. Legacy saved view with raw `@ws/metrics` in `body` gets canonicalized to its
+    //    originating workstream (`ws-alpha`) when re-linked via `view classify --workstream ws-beta`!
+    let ws_alpha = store.get_workstream_by_id_or_slug("ws-alpha").unwrap().unwrap();
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![OpPayload::RecipeUpsert {
+                id: "rcp_legacy_ws_shorthand".into(),
+                uri: "view://shared/ops/legacy_shorthand".into(),
+                title: "Legacy Shorthand".into(),
+                description: String::new(),
+                tier: "view_v1".into(),
+                version: 1,
+                body: spec.to_string(),
+                input_assets: vec!["data://ws/ws-alpha/metrics".into()],
+                output_asset: String::new(),
+                assertions: json!([]),
+                provenance: json!({
+                    "mount": "nav",
+                    "category": "Ops",
+                    "workstream_id": ws_alpha.id,
+                    "workstream_slug": "ws-alpha",
+                }),
+                verification_status: "verified".into(),
+                timestamp: kernel_core::models::now_utc_rfc3339(),
+            }],
+        )
+        .unwrap();
+    let classify_legacy = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "classify",
+                "target": "view://shared/ops/legacy_shorthand",
+                "workstream": "ws-beta"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let classify_legacy_resp = router.clone().oneshot(classify_legacy).await.unwrap();
+    assert_eq!(classify_legacy_resp.status(), StatusCode::OK);
+    let migrated_legacy = store
+        .get_recipe_by_id_or_uri("view://shared/ops/legacy_shorthand")
+        .unwrap()
+        .unwrap();
+    let migrated_spec: serde_json::Value = serde_json::from_str(&migrated_legacy.body).unwrap();
+    assert_eq!(
+        migrated_spec["inputs"]["m"], "data://ws/ws-alpha/metrics",
+        "classifying legacy view must canonicalize raw @ws/* inputs against old workstream"
+    );
+
+    // 6. Draft `check` with `--workstream none` detaches (rejecting `@ws/metrics`),
+    //    and unknown `--workstream` returns 404 instead of falling back to existing view's workstream!
+    let draft_none = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "check",
+                "target": "view://shared/ops/legacy_shorthand",
+                "workstream": "none",
+                "content": spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let draft_none_resp = router.clone().oneshot(draft_none).await.unwrap();
+    assert_eq!(
+        draft_none_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "draft check with workstream='none' must detach and reject @ws/metrics"
+    );
+
+    let draft_missing_ws = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "check",
+                "target": "view://shared/ops/legacy_shorthand",
+                "workstream": "ws-no-such-slug",
+                "content": spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let draft_missing_resp = router.clone().oneshot(draft_missing_ws).await.unwrap();
+    assert_eq!(
+        draft_missing_resp.status(),
+        StatusCode::NOT_FOUND,
+        "draft check with unknown workstream must return 404"
+    );
+
+    // 7. Draft `check` on an existing project-scoped shared view inherits its project
+    //    scope (matching `view put`), so project-scoped shared datasets remain visible without
+    //    passing an explicit `--scope` flag!
+    let proj_put = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/data/manage")
+        .header("content-type", "application/json")
+        .header("x-kernel-scope", "project:demo-lab")
+        .body(Body::from(
+            json!({
+                "action": "put",
+                "target": "data://shared/ops/proj_scoped_ds",
+                "format": "csv",
+                "content": "svc,val\nPROJ,42\n"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(router.clone().oneshot(proj_put).await.unwrap().status(), StatusCode::OK);
+    let proj_spec = json!({
+        "schema_v": 1,
+        "mount": "nav",
+        "title": "Project Scoped Shared View",
+        "inputs": { "p": "data://shared/ops/proj_scoped_ds" },
+        "queries": { "q": { "sql": "SELECT svc, val FROM p" } },
+        "blocks": [{ "id": "b1", "type": "assertion_banner", "query": "q" }]
+    });
+    let put_proj_view = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .header("x-kernel-scope", "project:demo-lab")
+        .body(Body::from(
+            json!({
+                "action": "put",
+                "target": "view://shared/ops/proj_scoped_view",
+                "scope": "project:demo-lab",
+                "content": proj_spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(put_proj_view).await.unwrap().status(),
+        StatusCode::OK
+    );
+    // Now run draft check WITHOUT `scope` field -> inherits `project:demo-lab` and succeeds!
+    let draft_proj_check = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/views/manage")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "action": "check",
+                "target": "view://shared/ops/proj_scoped_view",
+                "content": proj_spec.to_string()
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let draft_proj_resp = router.oneshot(draft_proj_check).await.unwrap();
+    assert_eq!(
+        draft_proj_resp.status(),
+        StatusCode::OK,
+        "draft check on existing project-scoped shared view must inherit existing scope"
+    );
 }

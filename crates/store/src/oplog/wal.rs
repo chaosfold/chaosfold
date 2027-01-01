@@ -1,23 +1,81 @@
 use anyhow::{Context, Result};
 use kernel_core::ops::OpEnvelope;
-use serde::{Deserialize, Serialize};
+use kernel_core::upgrade::UpgradeSource;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
 /// Atomic single-line WAL batch frame for multi-op commits (all-or-nothing crash recovery).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 struct WalBatchFrame {
     wal_batch_v: u8,
     ops: Vec<OpEnvelope>,
     blake3: String,
 }
 
+/// Zero-copy raw batch frame verifying BLAKE3 directly over the embedded on-disk `ops` JSON slice
+/// before typed `OpEnvelope` decoding so future `#[serde(default)]` fields never invalidate
+/// historical batch checksums.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum WalRecord {
-    Batch(WalBatchFrame),
-    Single(OpEnvelope),
+struct WalBatchRawFrame<'a> {
+    wal_batch_v: u8,
+    #[serde(borrow)]
+    ops: &'a RawValue,
+    blake3: String,
+}
+
+#[derive(Default)]
+struct WalDiscrimProbe {
+    wal_batch_v: Option<u64>,
+    schema_v: Option<u64>,
+    duplicate_or_invalid: bool,
+}
+
+struct WalDiscrimProbeVisitor;
+
+impl<'de> Visitor<'de> for WalDiscrimProbeVisitor {
+    type Value = WalDiscrimProbe;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object WAL frame")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+        let mut out = WalDiscrimProbe::default();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "wal_batch_v" => {
+                    let val: serde_json::Value = map.next_value()?;
+                    match val.as_u64() {
+                        Some(v) if out.wal_batch_v.is_none() => out.wal_batch_v = Some(v),
+                        _ => out.duplicate_or_invalid = true,
+                    }
+                }
+                "schema_v" => {
+                    let val: serde_json::Value = map.next_value()?;
+                    match val.as_u64() {
+                        Some(v) if out.schema_v.is_none() => out.schema_v = Some(v),
+                        _ => out.duplicate_or_invalid = true,
+                    }
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<'de> Deserialize<'de> for WalDiscrimProbe {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_map(WalDiscrimProbeVisitor)
+    }
 }
 
 pub(super) fn encode_wal_batch_line(ops: &[OpEnvelope]) -> Result<String> {
@@ -36,7 +94,7 @@ enum WalLineError {
     /// Truncated UTF-8 or incomplete JSON syntax from a crash mid-append on the trailing line.
     TornFrame(anyhow::Error),
     /// Syntactically complete JSON record with an unsupported schema/batch version, bad checksum,
-    /// or invalid semantic envelope — MUST fail closed without truncating WAL bytes.
+    /// ambiguous discriminators, or invalid semantic envelope — MUST fail closed without truncating.
     CorruptOrUnsupported(anyhow::Error),
 }
 
@@ -48,46 +106,67 @@ impl WalLineError {
     }
 }
 
+fn decode_wal_batch_v1(line: &str) -> std::result::Result<Vec<OpEnvelope>, WalLineError> {
+    let frame: WalBatchRawFrame<'_> = serde_json::from_str(line).map_err(|e| {
+        WalLineError::CorruptOrUnsupported(anyhow::Error::new(e).context("parse wal batch frame"))
+    })?;
+    crate::capabilities::check_wal_batch_version(u64::from(frame.wal_batch_v))
+        .map_err(WalLineError::CorruptOrUnsupported)?;
+    let actual = blake3::hash(frame.ops.get().as_bytes()).to_hex().to_string();
+    if actual != frame.blake3 {
+        return Err(WalLineError::CorruptOrUnsupported(anyhow::anyhow!(
+            "wal batch checksum mismatch"
+        )));
+    }
+    let raw_ops: Vec<&RawValue> = serde_json::from_str(frame.ops.get()).map_err(|e| {
+        WalLineError::CorruptOrUnsupported(
+            anyhow::Error::new(e).context("parse ops array in wal batch frame"),
+        )
+    })?;
+    let mut out = Vec::with_capacity(raw_ops.len());
+    for raw_op in raw_ops {
+        let env = super::decode_and_validate_op_line(
+            raw_op.get(),
+            "current.wal batch",
+            UpgradeSource::Local,
+        )
+        .map_err(WalLineError::CorruptOrUnsupported)?;
+        out.push(env);
+    }
+    Ok(out)
+}
+
 fn decode_wal_line_classified(line: &str) -> std::result::Result<Vec<OpEnvelope>, WalLineError> {
-    let record = match serde_json::from_str::<WalRecord>(line) {
-        Ok(rec) => rec,
+    let probe = match serde_json::from_str::<WalDiscrimProbe>(line) {
+        Ok(p) => p,
         Err(err) => {
-            if serde_json::from_str::<serde_json::Value>(line).is_ok() {
-                return Err(WalLineError::CorruptOrUnsupported(
+            if err.is_eof() {
+                return Err(WalLineError::TornFrame(
                     anyhow::Error::new(err).context("parse op in current.wal"),
                 ));
             }
-            return Err(WalLineError::TornFrame(
+            return Err(WalLineError::CorruptOrUnsupported(
                 anyhow::Error::new(err).context("parse op in current.wal"),
             ));
         }
     };
-    match record {
-        WalRecord::Single(env) => {
-            super::validate_op_envelope(&env).map_err(WalLineError::CorruptOrUnsupported)?;
-            Ok(vec![env])
-        }
-        WalRecord::Batch(frame) => {
-            if frame.wal_batch_v != 1 {
-                return Err(WalLineError::CorruptOrUnsupported(anyhow::anyhow!(
-                    "unsupported wal_batch_v {}",
-                    frame.wal_batch_v
-                )));
-            }
-            let canonical =
-                serde_json::to_string(&frame.ops).map_err(|e| WalLineError::CorruptOrUnsupported(e.into()))?;
-            let actual = blake3::hash(canonical.as_bytes()).to_hex().to_string();
-            if actual != frame.blake3 {
-                return Err(WalLineError::CorruptOrUnsupported(anyhow::anyhow!(
-                    "wal batch checksum mismatch"
-                )));
-            }
-            for env in &frame.ops {
-                super::validate_op_envelope(env).map_err(WalLineError::CorruptOrUnsupported)?;
-            }
-            Ok(frame.ops)
-        }
+    if probe.duplicate_or_invalid || (probe.wal_batch_v.is_some() && probe.schema_v.is_some()) {
+        return Err(WalLineError::CorruptOrUnsupported(anyhow::anyhow!(
+            "ambiguous or duplicate version discriminator in current.wal frame"
+        )));
     }
+    if let Some(batch_v) = probe.wal_batch_v {
+        crate::capabilities::check_wal_batch_version(batch_v)
+            .map_err(WalLineError::CorruptOrUnsupported)?;
+        return decode_wal_batch_v1(line);
+    }
+    if let Some(schema_v) = probe.schema_v {
+        crate::capabilities::check_oplog_schema_version(schema_v, UpgradeSource::Local)
+            .map_err(WalLineError::CorruptOrUnsupported)?;
+    }
+    let env = super::decode_and_validate_op_line(line, "current.wal", UpgradeSource::Local)
+        .map_err(WalLineError::CorruptOrUnsupported)?;
+    Ok(vec![env])
 }
 
 fn decode_wal_line(line: &str) -> Result<Vec<OpEnvelope>> {
@@ -395,5 +474,27 @@ mod tests {
         fs::write(&wal_path, bad_batch.as_bytes()).unwrap();
         assert!(OpLogManager::open(store_dir, "rep_test".into()).is_err());
         assert_eq!(fs::read_to_string(&wal_path).unwrap(), bad_batch);
+
+        // Non-object JSON, legacy wal_batch_v=0, missing blake3, non-array ops, non-u64 schema_v
+        let bad_ops_raw = r#""not-an-array""#;
+        let bad_ops_hash = blake3::hash(bad_ops_raw.as_bytes()).to_hex().to_string();
+        let bad_ops_batch = format!(
+            r#"{{"wal_batch_v":1,"ops":{},"blake3":"{}"}}"#,
+            bad_ops_raw, bad_ops_hash
+        );
+        for case in [
+            "123".to_string(),
+            r#"{"wal_batch_v":0,"ops":[],"blake3":"00"}"#.to_string(),
+            r#"{"wal_batch_v":1,"ops":[]}"#.to_string(),
+            bad_ops_batch,
+            r#"{"schema_v":"2","op_id":"x"}"#.to_string(),
+        ] {
+            fs::write(&wal_path, case.as_bytes()).unwrap();
+            assert!(
+                OpLogManager::open(store_dir, "rep_test".into()).is_err(),
+                "expected error for WAL case: {case}"
+            );
+            assert_eq!(fs::read_to_string(&wal_path).unwrap(), case);
+        }
     }
 }

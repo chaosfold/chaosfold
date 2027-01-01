@@ -8,6 +8,7 @@ interface InspectorHeaderProps {
   loading: boolean;
   editing: boolean;
   saving: boolean;
+  saveDisabled?: boolean;
   savedToast: string | null;
   activationScore: number;
   citationDays: number;
@@ -25,6 +26,7 @@ export function InspectorHeader({
   loading,
   editing,
   saving,
+  saveDisabled = false,
   savedToast,
   activationScore,
   citationDays,
@@ -85,7 +87,7 @@ export function InspectorHeader({
               <span className="font-mono-code rounded-full bg-violet-500/12 px-2 py-0.5 text-violet-700 dark:text-violet-300">
                 {activeMemory.scope_id}
               </span>
-              {activeMemory.scope_id !== 'personal' && (
+              {activeMemory.scope_id !== 'personal' && !editing && (
                 <button
                   onClick={() => onPromotePersonal(activeMemory)}
                   disabled={saving}
@@ -134,7 +136,7 @@ export function InspectorHeader({
         )}
         {activeMemory && editing && (
           <button
-            disabled={saving}
+            disabled={saving || saveDisabled}
             onClick={() => onSave(activeMemory)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >

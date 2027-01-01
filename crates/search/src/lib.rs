@@ -8,7 +8,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use fts::search_transcript_turns;
+pub use fts::{search_transcript_turns, search_transcript_turns_scoped};
 pub use types::{
     CrossEntityHit, GoverningRouterBrief, LocateHit, LocateRequest, LocateResponse, NavigateNode,
     NavigateRequest, NavigateResponse, SearchDiagnostics,
@@ -18,6 +18,13 @@ use anyhow::Result;
 use kernel_store::Store;
 
 pub const MAX_EXPANDED_CHILDREN_PER_ROUTER: usize = 20;
+
+/// Internal retrieval execution policy controlling whether local diagnostic telemetry is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TracePolicy {
+    Record,
+    Suppress,
+}
 
 /// Pluggable Retriever trait reserving a clean seam for optional hybrid retrieval later.
 pub trait Retriever: Send + Sync {
@@ -33,14 +40,30 @@ impl<'a> WhiteBoxRetriever<'a> {
     pub fn new(store: &'a Store) -> Self {
         Self { store }
     }
+
+    pub fn navigate_with_policy(
+        &self,
+        req: NavigateRequest,
+        policy: TracePolicy,
+    ) -> Result<NavigateResponse> {
+        navigate::run_navigate(self.store, req, policy)
+    }
+
+    pub fn locate_with_policy(
+        &self,
+        req: LocateRequest,
+        policy: TracePolicy,
+    ) -> Result<LocateResponse> {
+        locate::run_locate(self.store, req, policy)
+    }
 }
 
 impl<'a> Retriever for WhiteBoxRetriever<'a> {
     fn navigate(&self, req: NavigateRequest) -> Result<NavigateResponse> {
-        navigate::run_navigate(self.store, req)
+        self.navigate_with_policy(req, TracePolicy::Record)
     }
 
     fn locate(&self, req: LocateRequest) -> Result<LocateResponse> {
-        locate::run_locate(self.store, req)
+        self.locate_with_policy(req, TracePolicy::Record)
     }
 }

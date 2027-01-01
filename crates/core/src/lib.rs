@@ -13,6 +13,7 @@ pub mod remote;
 pub mod scope;
 pub mod skill_bundle;
 pub mod space;
+pub mod upgrade;
 pub mod url_parser;
 pub mod vault;
 pub mod view;

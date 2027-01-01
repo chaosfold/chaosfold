@@ -10,14 +10,14 @@ async fn paired_sanitized_transcript_sessions_purge_isolated_locally_remotely_an
     cfg.sync.encryption = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305;
     cfg.data_plane.mode = "opendal".into();
     cfg.data_plane.mount_name = "m_fs".into();
-    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string().into();
     cfg.data_plane.sync_transcripts = true;
     cfg.data_plane.transcript_encryption =
         kernel_core::config::TranscriptEncryptionMode::XChaCha20Poly1305;
     cfg.data_plane.sync_tables = false;
     write_config(home_a.path(), &cfg);
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store_a = Store::open(home_a.path()).unwrap();
     let f_under = home_a.path().join("u.jsonl");
@@ -151,7 +151,7 @@ async fn paired_sanitized_transcript_sessions_purge_isolated_locally_remotely_an
     let dp_tx_fail = tempdir().unwrap();
     fs::write(dp_tx_fail.path().join("transcripts"), b"blocker").unwrap();
     let mut fail_cfg = cfg.clone();
-    fail_cfg.data_plane.root = dp_tx_fail.path().to_string_lossy().to_string();
+    fail_cfg.data_plane.root = dp_tx_fail.path().to_string_lossy().to_string().into();
     write_config(home_b.path(), &fail_cfg);
     assert!(sync_data_plane(
         &store_b,
@@ -159,7 +159,7 @@ async fn paired_sanitized_transcript_sessions_purge_isolated_locally_remotely_an
             sync_transcripts: Some(true),
             sync_tables: Some(false),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -199,7 +199,7 @@ async fn legacy_fs_trailing_slash_receipts_hydrate_rekey_retire_and_purge_across
     cfg.sync.encryption = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305;
     cfg.data_plane.mode = "opendal".into();
     cfg.data_plane.mount_name = "m_fs".into();
-    cfg.data_plane.root = raw_slash_root.clone();
+    cfg.data_plane.root = raw_slash_root.clone().into();
     cfg.data_plane.sync_transcripts = true;
     cfg.data_plane.transcript_encryption =
         kernel_core::config::TranscriptEncryptionMode::XChaCha20Poly1305;
@@ -208,8 +208,8 @@ async fn legacy_fs_trailing_slash_receipts_hydrate_rekey_retire_and_purge_across
     write_config(home_b.path(), &cfg);
     let key = generate_key_bytes();
     let key_fp = kernel_sync::crypto::key_fingerprint(&key);
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key, true).unwrap();
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store_a = Store::open(home_a.path()).unwrap();
     let dp = resolve_ready_data_plane(&store_a).unwrap();
@@ -373,7 +373,7 @@ async fn legacy_fs_trailing_slash_receipts_hydrate_rekey_retire_and_purge_across
             sync_tables: Some(false),
             sync_todo_images: Some(false),
             rekey: true,
-            verify_remote_budget: None,
+            verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -429,7 +429,7 @@ async fn ambiguous_legacy_tilde_destination_id_never_triggers_foreign_purge_conf
         cfg.sync.encryption = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305;
         cfg.data_plane.mode = "opendal".into();
         cfg.data_plane.mount_name = "m_fs".into();
-        cfg.data_plane.root = root.to_string_lossy().to_string();
+        cfg.data_plane.root = root.to_string_lossy().to_string().into();
         cfg.data_plane.sync_transcripts = true;
         cfg.data_plane.transcript_encryption =
             kernel_core::config::TranscriptEncryptionMode::None;

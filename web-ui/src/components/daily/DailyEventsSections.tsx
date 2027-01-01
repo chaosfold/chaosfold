@@ -60,12 +60,16 @@ export function DailyChronologicalFeedSection({
   selectedDate,
   sourceFilter,
   filteredItems,
+  detailLoading = false,
+  detailError = null,
   onSelectSourceFilter,
   onOpenItem,
 }: {
   selectedDate: string;
   sourceFilter: string;
   filteredItems: DailyEventItem[];
+  detailLoading?: boolean;
+  detailError?: string | null;
   onSelectSourceFilter: (source: string) => void;
   onOpenItem: (item: DailyEventItem) => void;
 }) {
@@ -93,9 +97,11 @@ export function DailyChronologicalFeedSection({
       </div>
 
       {filteredItems.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--ink-muted)]">
-          No events matching this filter for {selectedDate}.
-        </div>
+        detailLoading || detailError ? null : (
+          <div className="rounded-2xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] p-8 text-center text-xs text-[var(--ink-muted)]">
+            No events matching this filter for {selectedDate}.
+          </div>
+        )
       ) : (
         <div className="space-y-2">
           {filteredItems.map((item) => {

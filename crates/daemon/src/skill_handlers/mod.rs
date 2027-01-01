@@ -1,9 +1,11 @@
 mod actions;
+mod commands;
 mod save;
 
-use crate::handlers::{err_resp, resolve_read_scope};
+use commands::SkillCommand;
+
+use crate::handlers::DaemonRequestContext;
 use crate::state::{AppState, SpaceState};
-use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use kernel_core::scope::ScopeFilter;
@@ -33,23 +35,12 @@ pub struct SkillManageBody {
     pub include_inactive: bool,
     pub reason: Option<String>,
     pub replaced_by: Option<String>,
-    #[serde(alias = "scope_id")]
     pub scope: Option<String>,
+    pub scope_id: Option<String>,
+    pub expected_revision: Option<String>,
 }
 
-pub(crate) fn bump_version_label(prev: Option<&str>, changed: bool) -> String {
-    match prev {
-        None => "v1".to_string(),
-        Some(ver) if !changed => ver.to_string(),
-        Some(ver) => {
-            let n = ver
-                .strip_prefix('v')
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
-            format!("v{}", n + 1)
-        }
-    }
-}
+pub(crate) use crate::skill_push::bump_version_label;
 
 pub(super) fn resolve_bundle_target_dir(raw_path: &str) -> PathBuf {
     let p = Path::new(raw_path);
@@ -86,7 +77,11 @@ pub(super) fn canonical_skill_cli_target(
     }
 }
 
-pub(super) fn linked_memories_for_uri(state: &AppState, uri: &str) -> Vec<Value> {
+pub(super) fn linked_memories_for_uri(
+    state: &AppState,
+    uri: &str,
+    scope_filter: &ScopeFilter,
+) -> Vec<Value> {
     let graph = state.store.graph();
     graph
         .by_asset_uri
@@ -95,30 +90,73 @@ pub(super) fn linked_memories_for_uri(state: &AppState, uri: &str) -> Vec<Value>
         .unwrap_or_default()
         .iter()
         .filter_map(|k| graph.nodes_by_key.get(k))
+        .filter(|m| scope_filter.matches(&state.store.resolve_canonical_scope(&m.scope_id)))
         .map(|m| json!({ "key": m.key, "title": m.title, "description": m.description }))
         .collect()
 }
 
 pub async fn skill_manage(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<SkillManageBody>,
 ) -> Response {
-    let (active_scope, scope_filter) =
-        resolve_read_scope(&state, &headers, req.scope.as_deref(), false);
+    let (scope, cmd) = match req.into_command(&req_ctx) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, kernel_app::common::ScopePreset::ScopedAction, scope.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let eff_cap = match cap.effective_authority_cap(&state.store) {
+        Ok(c) => c,
+        Err(err) => return crate::handlers::control_plane_err_resp(err),
+    };
+    let active_scope = cap.active_scope();
 
-    match req.action.as_str() {
-        "list" => actions::handle_list(&state, &req, &active_scope, &scope_filter),
-        "save" => save::handle_save(&state, &headers, req),
-        "use" => actions::handle_use(&state, &req, &scope_filter),
-        "push" => actions::handle_push(&state, &headers, &req, &scope_filter),
-        "inspect" => actions::handle_inspect(&state, &req, &scope_filter),
-        "disable" | "enable" | "deprecate" => {
-            actions::handle_lifecycle(&state, &headers, &req, &scope_filter)
+    match cmd {
+        SkillCommand::List(c) => actions::handle_list(&state, &c, active_scope, eff_cap.filter()),
+        SkillCommand::Save(c) => save::handle_save(&state, &req_ctx, &cap, c),
+        SkillCommand::Use(c) => actions::handle_use(&state, &c, &eff_cap),
+        SkillCommand::Push(c) => {
+            let mut_cap = match req_ctx
+                .resolve_scope_cap(
+                    &state,
+                    kernel_app::common::ScopePreset::CollectionRead,
+                    scope.as_deref(),
+                )
+                .await
+            {
+                Ok(c) => c,
+                Err(resp) => return *resp,
+            };
+            let mut_eff = match mut_cap.monotonic_mutation_read_cap(&state.store, true) {
+                Ok(c) => c,
+                Err(err) => return crate::handlers::control_plane_err_resp(err),
+            };
+            actions::handle_push(&state, &req_ctx, &c, &mut_eff)
         }
-        other => err_resp(
-            StatusCode::BAD_REQUEST,
-            format!("unknown skill action: {}", other),
-        ),
+        SkillCommand::Inspect(c) => actions::handle_inspect(&state, &c, &eff_cap),
+        SkillCommand::Lifecycle(c) => {
+            let mut_cap = match req_ctx
+                .resolve_scope_cap(
+                    &state,
+                    kernel_app::common::ScopePreset::CollectionRead,
+                    scope.as_deref(),
+                )
+                .await
+            {
+                Ok(c) => c,
+                Err(resp) => return *resp,
+            };
+            let eff_cap = match mut_cap.monotonic_mutation_read_cap(&state.store, true) {
+                Ok(c) => c,
+                Err(err) => return crate::handlers::control_plane_err_resp(err),
+            };
+            actions::handle_lifecycle(&state, &req_ctx, &c, &eff_cap)
+        }
     }
 }

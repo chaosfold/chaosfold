@@ -242,6 +242,18 @@ export interface ViewSpec {
   detail_drawer?: DetailDrawerSpec;
 }
 
+export interface ViewDiagnostic {
+  severity: string;
+  code: string;
+  path: string;
+  message: string;
+  allowed?: string[];
+  available_columns?: string[];
+  did_you_mean?: string | null;
+  fix_hint?: string | null;
+  example?: string | null;
+}
+
 export interface ViewSnapshot {
   uri: string;
   title: string;

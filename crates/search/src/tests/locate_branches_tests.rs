@@ -447,7 +447,8 @@ fn covers_all_navigate_locate_and_cross_entity_branches() {
         &ScopeFilter::All,
         (None, None),
         5,
-    );
+    )
+    .unwrap();
     assert_eq!(eval_hits.len(), 2);
     assert_eq!(eval_hits[0].title, "eval-sort-two");
 }
@@ -812,4 +813,162 @@ fn locate_other_scope_hint_recommends_project_scope_all_flag() {
         "expected `--project-scope all` in hint, got: {}",
         other_hint.diagnostics.hint
     );
+}
+
+#[test]
+fn s2_17_locate_propagates_fts_and_catalog_database_errors() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let retriever = WhiteBoxRetriever::new(&store);
+
+    // Baseline all-scope locate succeeds cleanly with SearchReadSession dropped before catalog reads
+    let ok = retriever
+        .locate(LocateRequest {
+            query: Some("demo".into()),
+            scopes: vec!["all".into(), "transcripts".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(ok.hits.is_empty());
+
+    // Drop each backing table in index.db one by one and confirm locate fails closed (never silent empty)
+    let index_db = dir.path().join("cache").join("index.db");
+    for (scope, drop_sql) in [
+        ("workstreams", "DROP TABLE workstreams_fts"),
+        ("refs", "DROP TABLE workstream_refs_fts"),
+        ("learnings", "DROP TABLE learnings_fts"),
+        ("transcripts", "DROP TABLE transcript_turns_fts"),
+        ("todos", "DROP TABLE todos"),
+        ("assets", "DROP TABLE assets"),
+        ("views", "DROP TABLE recipes"),
+        ("evals", "DROP TABLE eval_cases"),
+    ] {
+        let sub_dir = tempdir().unwrap();
+        let sub_store = Store::open(sub_dir.path()).unwrap();
+        let sub_db = sub_dir.path().join("cache").join("index.db");
+        let conn = rusqlite::Connection::open(&sub_db).unwrap();
+        conn.execute(drop_sql, []).unwrap();
+        drop(conn);
+
+        let err = WhiteBoxRetriever::new(&sub_store)
+            .locate(LocateRequest {
+                query: Some("demo".into()),
+                scopes: vec![scope.into()],
+                ..Default::default()
+            })
+            .expect_err(&format!("locate(scope={scope}) must propagate DB error after `{drop_sql}`"));
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty error for scope={scope}"
+        );
+    }
+    assert!(index_db.exists());
+}
+
+#[test]
+fn wave_c_locate_explicit_scopes_never_auto_cross_leak() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let actor = ActorRef {
+        kind: "test".into(),
+        client: "wave-c".into(),
+        session_id: None,
+    };
+    store
+        .commit_ops(
+            actor,
+            Some("personal"),
+            vec![
+                OpPayload::WorkstreamUpsert {
+                    id: "ws_wave_c_cross".into(),
+                    slug: "wave-c-cross".into(),
+                    title: "Demo Lab Cross Token".into(),
+                    goal: "Inspect p99_ms crossonly_needle_991 telemetry".into(),
+                    status: "active".into(),
+                    current_state: String::new(),
+                    decisions: vec![],
+                    blockers: vec![],
+                    next_steps: vec![],
+                    open_questions: vec![],
+                    touched_files: vec![],
+                    repo_refs: vec![],
+                    canvas_layout: serde_json::json!({}),
+                    cautions: vec![],
+                    provenance: serde_json::json!({}),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                },
+                OpPayload::LearningCapture {
+                    id: "lrn_wave_c_cross".into(),
+                    external_dl_id: None,
+                    timestamp: "2026-01-01T00:00:01Z".into(),
+                    source_workstream_id: None,
+                    source_slug: "wave-c-cross".into(),
+                    source_sections: "audit".into(),
+                    learning_type: "discovery".into(),
+                    pattern_key: "crossonly_needle_991".into(),
+                    summary: "crossonly_needle_991 learning observation".into(),
+                    details: "crossonly_needle_991 learning details".into(),
+                    why_reusable: "reusable".into(),
+                    suggested_targets: vec![],
+                    related_files: vec![],
+                    see_also: String::new(),
+                    status: "inbox".into(),
+                    promoted_memory_ids: vec![],
+                },
+                OpPayload::TodoUpsert {
+                    id: "tod_wave_c_cross".into(),
+                    workstream_id: None,
+                    title: "Fix crossonly_needle_991 budget".into(),
+                    description: String::new(),
+                    status: "inbox".into(),
+                    priority: 1,
+                    due_at: None,
+                    source: "user".into(),
+                    blocker_reason: String::new(),
+                    tags: vec![],
+                    attachments: vec![],
+                    timestamp: "2026-01-01T00:00:02Z".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let retriever = WhiteBoxRetriever::new(&store);
+
+    // Explicit `scopes: ["memories"]` with 0 memory hits MUST NOT auto-cross leak other entities.
+    let mem_only = retriever
+        .locate(LocateRequest {
+            query: Some("crossonly_needle_991".into()),
+            scopes: vec!["memories".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(mem_only.hits.is_empty());
+    assert!(
+        mem_only.related_evidence.is_empty(),
+        "explicit memories-only locate must not leak cross-entity hits: {:?}",
+        mem_only.related_evidence
+    );
+
+    // Explicit `scopes: ["workstreams"]` with 0 memory hits MUST return ONLY workstreams.
+    let ws_only = retriever
+        .locate(LocateRequest {
+            query: Some("crossonly_needle_991".into()),
+            scopes: vec!["workstreams".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(ws_only.hits.is_empty());
+    assert_eq!(ws_only.related_evidence.len(), 1);
+    assert_eq!(ws_only.related_evidence[0].entity_type, "workstream");
+
+    // Unscoped default (`scopes: []`) with 0 memory hits MUST still auto-cross across entities.
+    let default_auto = retriever
+        .locate(LocateRequest {
+            query: Some("crossonly_needle_991".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(default_auto.hits.is_empty());
+    assert_eq!(default_auto.related_evidence.len(), 3);
 }

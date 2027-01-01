@@ -121,7 +121,7 @@ pub(crate) async fn run_updater_install_flows(
     fs::write(
         &brew_stub_bin,
         format!(
-            "#!/bin/sh\nprintf '%s' \"$CHAOSFOLD_HOME\" > \"{}\"\nprintf '{{\"hooks\":{{\"Stop\":[]}}}}\\n' > \"$CODEX_HOME/hooks.json\"\nprintf '{{\"chaosfold\":{{\"Stop\":[]}}}}\\n' > \"$HOME/.gemini/config/plugins/chaosfold/hooks.json\"\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.2.0 (abcdef1)'; exit 0; fi\nprintf '%s' \"$CHAOSFOLD_HOME\" > \"{}\"\nprintf '{{\"hooks\":{{\"Stop\":[]}}}}\\n' > \"$CODEX_HOME/hooks.json\"\nprintf '{{\"chaosfold\":{{\"Stop\":[]}}}}\\n' > \"$HOME/.gemini/config/plugins/chaosfold/hooks.json\"\nexit 0\n",
             seen_home_file.display()
         ),
     )
@@ -232,7 +232,7 @@ pub(crate) async fn run_updater_install_flows(
     fs::write(
         &wrap_bin,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"serve\" ]; then\n  shift\n  exec \"{}\" serve \"$@\" --http-port 0\nfi\necho '{{\"ok\":true}}'\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  exec \"{0}\" --version\nfi\nif [ \"$1\" = \"serve\" ]; then\n  shift\n  exec \"{0}\" serve \"$@\" --http-port 0\nfi\necho '{{\"ok\":true}}'\nexit 0\n",
             cli_bin()
         ),
     )
@@ -416,12 +416,471 @@ pub(crate) async fn run_updater_install_flows(
         5
     ));
 
-    // Refresh host non-zero exit fallback (v0.1.5 stub chaosfold exits 1)
+    // Refresh host non-zero exit fallback (v0.1.5 stub passes --version but exits 1 on `install`):
+    // binary update succeeds, refreshed_hosts is empty, AND host_refresh_error is explicitly surfaced!
     let mut fail_hk_opts = make_opts();
     fail_hk_opts.tag = Some("v0.1.5".into());
     let rep_fail_hk = run_self_update_with_env(&fail_hk_opts, &|_| None).unwrap();
     assert!(rep_fail_hk.updated);
     assert!(rep_fail_hk.refreshed_hosts.is_empty());
+    assert!(
+        rep_fail_hk
+            .host_refresh_error
+            .as_deref()
+            .is_some_and(|e| e.contains("host permission denied")),
+        "S6_06: host refresh failure must be surfaced separately, got: {:?}",
+        rep_fail_hk.host_refresh_error
+    );
+
+    // S6_06: Homebrew tap-lag guard — `brew upgrade` exits 0 while installed binary still reports
+    // old version `0.1.0` instead of manifest `0.2.0` -> MUST fail instead of claiming `updated: true`!
+    {
+        let lag_sim = short_tempdir();
+        let lag_cellar = lag_sim.path().join("Cellar/chaosfold/0.1.0/bin");
+        let lag_linked = lag_sim.path().join("bin");
+        fs::create_dir_all(&lag_cellar).unwrap();
+        fs::create_dir_all(&lag_linked).unwrap();
+        let lag_bin = lag_linked.join(kernel_core::branding::CLI_BIN);
+        fs::write(
+            &lag_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.1.0 (0123456)'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&lag_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_brew_noop = lag_sim.path().join("mock-brew-noop.sh");
+        fs::write(&mock_brew_noop, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_brew_noop, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut lag_opts = make_opts();
+        lag_opts.install_dir = Some(lag_cellar);
+        let lag_err = run_self_update_with_env(&lag_opts, &|k| {
+            (k == "CHAOSFOLD_BREW_BIN").then(|| mock_brew_noop.to_string_lossy().to_string())
+        })
+        .unwrap_err();
+        let msg = format!("{:#}", lag_err);
+        assert!(
+            msg.contains("Homebrew tap may still be lagging") && msg.contains("0.1.0"),
+            "S6_06: expected Homebrew tap-lag mismatch error, got: {msg}"
+        );
+    }
+
+    // S6_06: Pre-swap `--version` smoke-test failure leaves prior installed binary untouched!
+    {
+        let bad_ver_src = build_dir.path().join("bad_ver_pkg");
+        fs::create_dir_all(&bad_ver_src).unwrap();
+        let bad_ver_bin = bad_ver_src.join(kernel_core::branding::CLI_BIN);
+        fs::write(&bad_ver_bin, "#!/bin/sh\necho 'broken binary' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&bad_ver_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_ver_tar = build_dir.path().join("bad_ver.tar.gz");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                bad_ver_tar.to_str().unwrap(),
+                "-C",
+                bad_ver_src.to_str().unwrap(),
+                kernel_core::branding::CLI_BIN,
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let bad_ver_bytes = fs::read(&bad_ver_tar).unwrap();
+        let bad_ver_sha = sha256_hex(&bad_ver_bytes);
+        {
+            let mut m = routes.lock().unwrap();
+            m.insert(
+                "/releases/download/v0.2.8/latest.json".into(),
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "version": "0.2.8",
+                        "tag": "v0.2.8",
+                        "git_sha": "badver1",
+                        "targets": { "aarch64-apple-darwin": { "asset": "bad_ver.tar.gz", "sha256": bad_ver_sha } }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            m.insert("/releases/download/v0.2.8/bad_ver.tar.gz".into(), (200, bad_ver_bytes));
+        }
+        let guard_install = short_tempdir();
+        let prior_bin = guard_install.path().join(kernel_core::branding::CLI_BIN);
+        fs::write(&prior_bin, b"#!/bin/sh\necho 'prior-good-binary'\n").unwrap();
+        fs::set_permissions(&prior_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut bad_opts = make_opts();
+        bad_opts.install_dir = Some(guard_install.path().to_path_buf());
+        bad_opts.tag = Some("v0.2.8".into());
+        let err = run_self_update_with_env(&bad_opts, &|_| None).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("pre-swap --version smoke test"),
+            "S6_06: expected pre-swap smoke test failure, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read(&prior_bin).unwrap(),
+            b"#!/bin/sh\necho 'prior-good-binary'\n",
+            "S6_06: prior binary must remain untouched when smoke test fails"
+        );
+    }
+
+    // S6_06 + S6_08: Binary passes `--version` smoke-test, stops running daemon, then crashes on
+    // `serve` -> updater MUST atomically restore prior binary from `.bak`, leave zero `.bak.` files,
+    // honor CHAOSFOLD_DAEMON_START_TIMEOUT_MS, and NEVER run host refresh before daemon health!
+    {
+        let crash_src = build_dir.path().join("crash_serve_pkg");
+        fs::create_dir_all(&crash_src).unwrap();
+        let host_touch_marker = build_dir.path().join("host-must-not-run.txt");
+        let crash_bin = crash_src.join(kernel_core::branding::CLI_BIN);
+        fs::write(
+            &crash_bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.2.9 (crash99)'; exit 0; fi\nif [ \"$1\" = \"install\" ]; then echo ran > \"{}\"; exit 0; fi\nexit 1\n",
+                host_touch_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&crash_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let crash_tar = build_dir.path().join("crash_serve.tar.gz");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                crash_tar.to_str().unwrap(),
+                "-C",
+                crash_src.to_str().unwrap(),
+                kernel_core::branding::CLI_BIN,
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let crash_bytes = fs::read(&crash_tar).unwrap();
+        let crash_sha = sha256_hex(&crash_bytes);
+        {
+            let mut m = routes.lock().unwrap();
+            m.insert(
+                "/releases/download/v0.2.9/latest.json".into(),
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "version": "0.2.9",
+                        "tag": "v0.2.9",
+                        "git_sha": "crash99",
+                        "targets": { "aarch64-apple-darwin": { "asset": "crash_serve.tar.gz", "sha256": crash_sha } }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            m.insert(
+                "/releases/download/v0.2.9/crash_serve.tar.gz".into(),
+                (200, crash_bytes),
+            );
+        }
+
+        let rb_home = short_tempdir();
+        let rb_install = short_tempdir();
+        let rb_user_home = short_tempdir();
+        fs::create_dir_all(rb_user_home.path().join(".claude/skills/chaosfold")).unwrap();
+        fs::write(
+            rb_user_home.path().join(".claude/skills/chaosfold/SKILL.md"),
+            "old",
+        )
+        .unwrap();
+        let rb_dst = rb_install.path().join(kernel_core::branding::CLI_BIN);
+        let prior_contents = b"#!/bin/sh\necho 'prior-working-v0.1.0'\n";
+        fs::write(&rb_dst, prior_contents).unwrap();
+        fs::set_permissions(&rb_dst, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut old_d = Command::new(cli_bin())
+            .args([
+                "--home",
+                rb_home.path().to_str().unwrap(),
+                "serve",
+                "--http-port",
+                "0",
+            ])
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let rb_uds = UdsClient::new(rb_home.path());
+        for _ in 0..200 {
+            if rb_uds.healthz().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(rb_uds.healthz().await);
+
+        let mut rb_opts = make_opts();
+        rb_opts.home = rb_home.path().to_path_buf();
+        rb_opts.user_home = rb_user_home.path().to_path_buf();
+        rb_opts.install_dir = Some(rb_install.path().to_path_buf());
+        rb_opts.tag = Some("v0.2.9".into());
+        let rb_err = run_self_update_with_env(&rb_opts, &|k| {
+            (k == "CHAOSFOLD_DAEMON_START_TIMEOUT_MS").then(|| "1500".into())
+        })
+        .unwrap_err();
+        let _ = old_d.wait();
+        let rb_msg = format!("{:#}", rb_err);
+        assert!(
+            rb_msg.contains("restored previous binary from backup"),
+            "S6_06: expected rollback notice on restart failure, got: {rb_msg}"
+        );
+        assert_eq!(
+            fs::read(&rb_dst).unwrap(),
+            prior_contents,
+            "S6_06: prior binary must be restored after failed daemon verification"
+        );
+        assert!(
+            !host_touch_marker.exists(),
+            "S6_06: host refresh MUST NOT run when replacement daemon fails health verification"
+        );
+        let leftover_bak = fs::read_dir(rb_install.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".bak."));
+        assert!(!leftover_bak, "S6_06: rollback must leave zero .bak. files");
+    }
+
+    // Slow/wedged replacement daemon holding `daemon.instance.lock` past timeout MUST be
+    // killed & reaped before rolling back `.bak` so the lock is released cleanly!
+    {
+        let hang_src = build_dir.path().join("hang_serve_pkg");
+        fs::create_dir_all(&hang_src).unwrap();
+        let hang_bin = hang_src.join(kernel_core::branding::CLI_BIN);
+        fs::write(
+            &hang_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold 0.2.7 (hang07)'; exit 0; fi\nsleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hang_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let hang_tar = build_dir.path().join("hang_serve.tar.gz");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                hang_tar.to_str().unwrap(),
+                "-C",
+                hang_src.to_str().unwrap(),
+                kernel_core::branding::CLI_BIN,
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let hang_bytes = fs::read(&hang_tar).unwrap();
+        let hang_sha = sha256_hex(&hang_bytes);
+        {
+            let mut m = routes.lock().unwrap();
+            m.insert(
+                "/releases/download/v0.2.7/latest.json".into(),
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "version": "0.2.7",
+                        "tag": "v0.2.7",
+                        "git_sha": "hang07",
+                        "targets": { "aarch64-apple-darwin": { "asset": "hang_serve.tar.gz", "sha256": hang_sha } }
+                    }))
+                    .unwrap(),
+                ),
+            );
+            m.insert("/releases/download/v0.2.7/hang_serve.tar.gz".into(), (200, hang_bytes));
+        }
+
+        let hg_home = short_tempdir();
+        let hg_install = short_tempdir();
+        let hg_dst = hg_install.path().join(kernel_core::branding::CLI_BIN);
+        let prior_bytes = b"#!/bin/sh\necho 'prior-v0.1.0'\n";
+        fs::write(&hg_dst, prior_bytes).unwrap();
+        fs::set_permissions(&hg_dst, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut old_d = Command::new(cli_bin())
+            .args(["--home", hg_home.path().to_str().unwrap(), "serve", "--http-port", "0"])
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let hg_uds = UdsClient::new(hg_home.path());
+        for _ in 0..200 {
+            if hg_uds.healthz().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(hg_uds.healthz().await);
+
+        let mut hg_opts = make_opts();
+        hg_opts.home = hg_home.path().to_path_buf();
+        hg_opts.install_dir = Some(hg_install.path().to_path_buf());
+        hg_opts.tag = Some("v0.2.7".into());
+        let hg_err = run_self_update_with_env(&hg_opts, &|k| {
+            (k == "CHAOSFOLD_DAEMON_START_TIMEOUT_MS").then(|| "1000".into())
+        })
+        .unwrap_err();
+        let _ = old_d.wait();
+        assert!(format!("{:#}", hg_err).contains("restored previous binary from backup"));
+        assert_eq!(fs::read(&hg_dst).unwrap(), prior_bytes);
+        assert!(
+            !kernel_uds::is_daemon_running(hg_home.path()),
+            "wedged replacement daemon must be killed before rollback completes"
+        );
+    }
+
+    // Slow `launchd` KeepAlive replacement holding `daemon.instance.lock` past `stop_timeout`
+    // after `HTTP 200 /api/v1/admin/shutdown`, then binding `/healthz` with expected identity inside
+    // `restart_timeout`, MUST succeed without premature rollback!
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let ka_home = short_tempdir();
+        let ka_install = short_tempdir();
+        let _ka_lock = kernel_uds::try_acquire_instance_lock(ka_home.path()).unwrap();
+        let ka_sock = resolve_socket_path(ka_home.path());
+        fs::create_dir_all(ka_sock.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&ka_sock).unwrap();
+        let ka_sock_bg = ka_sock.clone();
+        let ka_sim = tokio::spawn(async move {
+            // 1. Old daemon acknowledges HTTP 200 shutdown and unlinks socket while KeepAlive keeps lock held
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+            drop(listener);
+            let _ = fs::remove_file(&ka_sock_bg);
+            // 2. Simulate slow cold Store::open lasting longer than stop_timeout (1500ms when start_timeout=3000ms)
+            tokio::time::sleep(Duration::from_millis(1800)).await;
+            let new_listener = UnixListener::bind(&ka_sock_bg).unwrap();
+            let hz_body = r#"{"status":"ok","version":"0.2.0","git_sha":"abcdef1"}"#;
+            loop {
+                let Ok((mut s, _)) = new_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    hz_body.len(),
+                    hz_body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut ka_opts = make_opts();
+        ka_opts.home = ka_home.path().to_path_buf();
+        ka_opts.install_dir = Some(ka_install.path().to_path_buf());
+        let ka_rep = tokio::task::spawn_blocking(move || {
+            run_self_update_with_env(&ka_opts, &|k| {
+                (k == "CHAOSFOLD_DAEMON_START_TIMEOUT_MS").then(|| "3000".into())
+            })
+        })
+        .await
+        .unwrap()
+        .expect("slow KeepAlive replacement within restart_timeout must succeed");
+        ka_sim.abort();
+        assert!(ka_rep.updated && ka_rep.daemon_stopped && ka_rep.daemon_restarted);
+    }
+
+    // Homebrew running-daemon upgrade where bottle reports `unknown` SHA against manifest
+    // SHA `brewman` verifies version-only cleanly without 120s SHA mismatch hang!
+    {
+        let hb_sim = short_tempdir();
+        let hb_cellar = hb_sim.path().join("Cellar/chaosfold/0.1.0/bin");
+        let hb_linked = hb_sim.path().join("bin");
+        fs::create_dir_all(&hb_cellar).unwrap();
+        fs::create_dir_all(&hb_linked).unwrap();
+        let hb_bin = hb_linked.join(kernel_core::branding::CLI_BIN);
+        fs::write(
+            &hb_bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'chaosfold {} (unknown)'; exit 0; fi\nif [ \"$1\" = \"serve\" ]; then shift; exec \"{}\" serve \"$@\" --http-port 0; fi\nexit 0\n",
+                kernel_core::branding::APP_VERSION,
+                cli_bin()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hb_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_brew = hb_sim.path().join("mock-brew-live.sh");
+        fs::write(&mock_brew, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mock_brew, fs::Permissions::from_mode(0o755)).unwrap();
+        {
+            let mut m = routes.lock().unwrap();
+            m.insert(
+                "/releases/latest/download/latest.json".into(),
+                (
+                    200,
+                    serde_json::to_vec(&json!({
+                        "version": kernel_core::branding::APP_VERSION,
+                        "tag": format!("v{}", kernel_core::branding::APP_VERSION),
+                        "git_sha": "different_manifest_sha",
+                        "targets": { "aarch64-apple-darwin": { "asset": "unused.tar.gz", "sha256": "0000" } }
+                    }))
+                    .unwrap(),
+                ),
+            );
+        }
+
+        let hb_home = short_tempdir();
+        let mut old_d = Command::new(cli_bin())
+            .args(["--home", hb_home.path().to_str().unwrap(), "serve", "--http-port", "0"])
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let hb_uds = UdsClient::new(hb_home.path());
+        for _ in 0..200 {
+            if hb_uds.healthz().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(hb_uds.healthz().await);
+
+        let mut hb_opts = make_opts();
+        hb_opts.home = hb_home.path().to_path_buf();
+        hb_opts.install_dir = Some(hb_cellar);
+        hb_opts.current_version = "0.0.9".into();
+        let hb_rep = run_self_update_with_env(&hb_opts, &|k| match k {
+            "CHAOSFOLD_BREW_BIN" => Some(mock_brew.to_string_lossy().to_string()),
+            "CHAOSFOLD_DAEMON_START_TIMEOUT_MS" => Some("5000".into()),
+            _ => None,
+        })
+        .unwrap();
+        let _ = old_d.wait();
+        assert!(hb_rep.updated && hb_rep.daemon_stopped && hb_rep.daemon_restarted);
+        let _ = kernel_uds::stop_running_daemon_with_timeout(hb_home.path(), Duration::from_secs(5));
+        // Restore latest.json manifest for remaining tests below!
+        let valid_sha_orig = routes
+            .lock()
+            .unwrap()
+            .get("/releases/latest/download/chaosfold-aarch64-apple-darwin.tar.gz")
+            .map(|(_, b)| (sha256_hex(b), b.len()))
+            .unwrap();
+        let target_e = json!({
+            "asset": "chaosfold-aarch64-apple-darwin.tar.gz",
+            "sha256": valid_sha_orig.0,
+            "size": valid_sha_orig.1,
+        });
+        routes.lock().unwrap().insert(
+            "/releases/latest/download/latest.json".into(),
+            (
+                200,
+                serde_json::to_vec(&json!({
+                    "version": "0.2.0",
+                    "tag": "v0.2.0",
+                    "git_sha": "abcdef1",
+                    "built_at": "2026-01-26T12:00:00Z",
+                    "targets": {
+                        "aarch64-apple-darwin": target_e,
+                        "x86_64-unknown-linux-gnu": target_e,
+                        "aarch64-unknown-linux-gnu": target_e,
+                    }
+                }))
+                .unwrap(),
+            ),
+        );
+    }
 
     // D. Private Token mode (latest + explicit tag + base_url via env lookup + default install_dir)
     let mut tok_opts = make_opts();

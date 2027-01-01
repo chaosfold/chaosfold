@@ -98,10 +98,13 @@ fn obj_str_trimmed<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
+pub(crate) const UNWATERMARKED_ACK_INFINITY_MARKER: &str = "*";
+
 fn decode_ack_watermarks(
     raw: &BTreeMap<String, String>,
-) -> Result<BTreeMap<PublicationId, (String, String)>> {
-    let mut out = BTreeMap::new();
+) -> Result<(BTreeMap<PublicationId, (String, String)>, BTreeSet<PublicationId>)> {
+    let mut out: BTreeMap<PublicationId, (String, String)> = BTreeMap::new();
+    let mut infinity_acks: BTreeSet<PublicationId> = BTreeSet::new();
     for (raw_tok, raw_wm) in raw {
         let pid = PublicationId::new(raw_tok).ok_or_else(|| {
             anyhow!(
@@ -109,6 +112,11 @@ fn decode_ack_watermarks(
                 raw_tok
             )
         })?;
+        if raw_wm.trim() == UNWATERMARKED_ACK_INFINITY_MARKER {
+            infinity_acks.insert(pid.clone());
+            out.remove(&pid);
+            continue;
+        }
         let (hlc, op) = raw_wm.split_once('|').unwrap_or((raw_wm.as_str(), ""));
         let hlc_t = hlc.trim();
         if hlc_t.is_empty() {
@@ -117,9 +125,22 @@ fn decode_ack_watermarks(
                 pid
             );
         }
-        out.insert(pid, (hlc_t.to_string(), op.trim().to_string()));
+        if infinity_acks.contains(&pid) {
+            continue;
+        }
+        let next_wm = (hlc_t.to_string(), op.trim().to_string());
+        match out.get_mut(&pid) {
+            Some(prev) => {
+                if (next_wm.0.as_str(), next_wm.1.as_str()) > (prev.0.as_str(), prev.1.as_str()) {
+                    *prev = next_wm;
+                }
+            }
+            None => {
+                out.insert(pid, next_wm);
+            }
+        }
     }
-    Ok(out)
+    Ok((out, infinity_acks))
 }
 
 fn decode_entry_identities(
@@ -225,7 +246,10 @@ fn decode_wire_entry(entry: PublicationWireEntry) -> Result<PublicationFacts> {
             location_hlc_sort: entry.location_hlc_sort,
         },
         verification: PublicationVerification {
-            status: entry.verification_status.filter(|s| !s.trim().is_empty()),
+            status: entry.verification_status.filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && !matches!(t, "disabled" | "deprecated")
+            }),
             hlc_sort: entry.verification_hlc_sort.filter(|s| !s.trim().is_empty()),
             assertions: entry.assertions.filter(|v| !v.is_null()),
         },
@@ -254,7 +278,7 @@ pub(crate) fn decode_dataset_content_state(
     }
     let parsed: DatasetProvenance =
         serde_json::from_value(prov.clone()).context("invalid managed dataset provenance")?;
-    let ack_watermarks = decode_ack_watermarks(&parsed.resolved_conflict_watermarks)?;
+    let (ack_watermarks, infinity_acks) = decode_ack_watermarks(&parsed.resolved_conflict_watermarks)?;
 
     let mut entries = Vec::with_capacity(parsed.versions.len());
     let mut entry_acks = BTreeSet::new();
@@ -271,7 +295,10 @@ pub(crate) fn decode_dataset_content_state(
                 raw_id
             )
         })?;
-        if !ack_watermarks.contains_key(&pid) && !entry_acks.contains(&pid) {
+        if !ack_watermarks.contains_key(&pid)
+            && !infinity_acks.contains(&pid)
+            && !entry_acks.contains(&pid)
+        {
             bail!(
                 "resolved_conflict_ids entry '{}' missing causal watermark in resolved_conflict_watermarks",
                 pid
@@ -279,7 +306,11 @@ pub(crate) fn decode_dataset_content_state(
         }
     }
 
-    Ok(PublicationSet::from_entries(entries, ack_watermarks))
+    Ok(PublicationSet::from_entries_with_infinity_acks(
+        entries,
+        ack_watermarks,
+        infinity_acks,
+    ))
 }
 
 fn ensure_watermarks_map(prov_obj: &mut Map<String, Value>) -> Result<&mut Map<String, Value>> {
@@ -425,6 +456,45 @@ fn finalize_ack_watermarks(
     Ok(())
 }
 
+fn finalize_authored_versions_array(
+    prov_obj: &mut Map<String, Value>,
+    uri: &str,
+    ctx: &AuthoredAssetCtx<'_>,
+) -> Result<Vec<(String, String)>> {
+    let versions = prov_obj
+        .get_mut("versions")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            anyhow!(
+                "managed dataset '{}' AssetUpsert missing required provenance.versions array",
+                uri
+            )
+        })?;
+    let mut entry_ack_watermarks = Vec::new();
+    let mut seen_pids = BTreeSet::new();
+    for item in versions.iter_mut() {
+        let obj = item.as_object_mut().ok_or_else(|| {
+            anyhow!("managed dataset '{}' publication entry must be a JSON object", uri)
+        })?;
+        if let Some(pid) = obj
+            .get("publication_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seen_pids.insert(pid.to_string()) {
+                bail!(
+                    "managed dataset '{}' AssetUpsert contains duplicate publication_id '{}'",
+                    uri,
+                    pid
+                );
+            }
+        }
+        finalize_single_authored_entry(obj, ctx, &mut entry_ack_watermarks)?;
+    }
+    Ok(entry_ack_watermarks)
+}
+
 /// Producer-side finalization hook called inside `Store::build_envelopes_for_batch` right after
 /// allocating `(hlc_sort, op_id, replica_id)` and before budget validation, WAL append, and apply.
 /// Stamps ONLY newly authored unstamped publication origins, location clocks, verification clocks,
@@ -478,24 +548,7 @@ pub(crate) fn finalize_authored_asset_payload(
         op_id,
         replica_id,
     };
-    let mut entry_ack_watermarks = Vec::new();
-    {
-        let versions = prov_obj
-            .get_mut("versions")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| {
-                anyhow!(
-                    "managed dataset '{}' AssetUpsert missing required provenance.versions array",
-                    uri
-                )
-            })?;
-        for item in versions.iter_mut() {
-            let obj = item.as_object_mut().ok_or_else(|| {
-                anyhow!("managed dataset '{}' publication entry must be a JSON object", uri)
-            })?;
-            finalize_single_authored_entry(obj, &ctx, &mut entry_ack_watermarks)?;
-        }
-    }
+    let entry_ack_watermarks = finalize_authored_versions_array(prov_obj, uri, &ctx)?;
     finalize_ack_watermarks(prov_obj, entry_ack_watermarks, hlc_sort, op_id)?;
     let _ = decode_dataset_content_state(provenance, kind, storage_mode)
         .with_context(|| format!("authored dataset '{}' failed strict provenance validation", uri))?;

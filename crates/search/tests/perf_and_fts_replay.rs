@@ -285,11 +285,16 @@ fn p1_07_locate_redacts_private_tags_and_secrets_before_persisting_trace_terms()
         })
         .unwrap();
 
-    let traces = store.list_recall_traces(10).unwrap();
+    // Routine read-only locate must not pollute Control Plane recall_traces or WAL.
+    assert!(store.list_recall_traces(10).unwrap().is_empty());
+
+    let traces = store
+        .list_diagnostic_recall_traces(10, &ScopeFilter::All)
+        .unwrap();
     let trace = traces
         .into_iter()
         .find(|t| t.trace_id == resp.trace_id)
-        .expect("locate trace recorded");
+        .expect("locate diagnostic trace recorded locally");
     let serialized = serde_json::to_string(&trace).unwrap();
     assert!(
         !serialized.contains("ultra_private_canary"),

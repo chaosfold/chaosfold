@@ -116,8 +116,8 @@ impl LiveSecurityBundle {
         space_id: &str,
         explicit_creds: Option<&Path>,
         initial_config: Config,
+        stamps: SecurityFileStamps,
     ) -> Self {
-        let stamps = SecurityFileStamps::capture(global_home, explicit_creds);
         let global_credentials = CredentialsFile::load_or_default(global_home);
         let space_credentials =
             CredentialsFile::load_for_space(global_home, space_id, explicit_creds);

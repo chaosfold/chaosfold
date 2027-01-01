@@ -1,18 +1,16 @@
-use super::InstallBinMode;
 use kernel_core::branding::CLI_BIN;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Resolve the CLI binary invocation string:
-/// 1. Explicit `--bin` override if non-empty (both global and project modes)
-/// 2. Project-local mode (`--project <dir>`): portable bare `chaosfold`
-/// 3. Global mode: absolute executable path (`current_exe()` canonicalized, preferring stable
-///    `~/.local/bin/chaosfold` when it resolves to the same binary) so GUI/IDE hosts with stale `PATH`
-///    snapshots never fail with `sh: chaosfold: command not found`
-/// 4. Fallback `chaosfold` if `current_exe()` fails
+/// Resolve the CLI binary invocation string for global host hook configs:
+/// 1. Explicit `--bin` override if non-empty
+/// 2. Absolute executable path (`current_exe()` canonicalized, preferring stable
+///    `~/.local/bin/chaosfold` or Homebrew stable symlink when it resolves to the same binary)
+///    so GUI/IDE hosts with stale `PATH` snapshots never fail with `sh: chaosfold: command not found`
+/// 3. Fallback `chaosfold` if `current_exe()` fails
 pub fn resolve_cli_command_path(exe: std::io::Result<PathBuf>) -> String {
     let home = default_user_home();
-    resolve_cli_command_path_for(InstallBinMode::Global, exe, None, Some(&home))
+    resolve_cli_command_path_for(exe, None, Some(&home))
 }
 
 /// If `canonical_exe` lives inside a Homebrew Cellar (`<prefix>/Cellar/<formula>/<ver>/bin/<bin>`),
@@ -45,16 +43,12 @@ pub fn resolve_homebrew_stable_bin(canonical_exe: &Path) -> Option<PathBuf> {
 }
 
 pub fn resolve_cli_command_path_for(
-    mode: InstallBinMode,
     exe: std::io::Result<PathBuf>,
     explicit_bin: Option<&str>,
     user_home: Option<&Path>,
 ) -> String {
     if let Some(b) = explicit_bin.map(str::trim).filter(|s| !s.is_empty()) {
         return b.to_string();
-    }
-    if mode == InstallBinMode::Project {
-        return CLI_BIN.to_string();
     }
     match exe {
         Ok(p) => {
@@ -76,21 +70,7 @@ pub fn resolve_cli_command_path_for(
 
 pub(super) fn global_cli_command_path(explicit_bin: Option<&str>) -> String {
     let home = default_user_home();
-    resolve_cli_command_path_for(
-        InstallBinMode::Global,
-        std::env::current_exe(),
-        explicit_bin,
-        Some(&home),
-    )
-}
-
-pub(super) fn project_cli_command_path(explicit_bin: Option<&str>) -> String {
-    resolve_cli_command_path_for(
-        InstallBinMode::Project,
-        std::env::current_exe(),
-        explicit_bin,
-        None,
-    )
+    resolve_cli_command_path_for(std::env::current_exe(), explicit_bin, Some(&home))
 }
 
 pub(super) fn default_user_home() -> PathBuf {

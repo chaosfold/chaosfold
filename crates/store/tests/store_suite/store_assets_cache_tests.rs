@@ -383,8 +383,8 @@ fn split_memory_and_data_dir_namespace_layout_and_strict_credentials() {
     );
     let mut ns_cfg = kernel_core::config::SpaceConfig::default();
     ns_cfg.label = "Analytics Split".into();
-    ns_cfg.memory_dir = mem_dir.to_string_lossy().to_string();
-    ns_cfg.data_dir = data_dir.to_string_lossy().to_string();
+    ns_cfg.memory_dir = mem_dir.to_string_lossy().to_string().into();
+    ns_cfg.data_dir = data_dir.to_string_lossy().to_string().into();
     ns_cfg.mounts.insert(
         "telemetry_s3".into(),
         kernel_core::config::MountConfig {

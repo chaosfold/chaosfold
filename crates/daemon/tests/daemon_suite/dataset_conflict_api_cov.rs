@@ -152,7 +152,7 @@ async fn wave1b_two_replica_parquet_conflict_inspect_diff_3rd_branch_409_and_res
     fs::write(
         home.path().join("config.toml"),
         format!(
-            "[mounts.m_dp]\nbackend = \"fs\"\nroot = \"{dp_root}\"\n\n\
+            "[mounts.m_dp]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"{dp_root}\"\n\n\
              [data_plane]\nmode = \"opendal\"\nmount_name = \"m_dp\"\nroot = \"{dp_root}\"\n\
              sync_transcripts = false\ntranscript_encryption = \"none\"\n\
              sync_tables = true\nencrypt_tables = false\nsync_todo_images = false\n"
@@ -1120,7 +1120,7 @@ async fn wave1b1_encrypt_disabled_guard_rekey_conflict_branch_and_unhydrated_sql
         fs::write(
             home.path().join("config.toml"),
             format!(
-                "# cfg {tag}\n[mounts.m_dp]\nbackend = \"fs\"\nroot = \"{dp_root}\"\n\n\
+                "# cfg {tag}\n[mounts.m_dp]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"{dp_root}\"\n\n\
                  [data_plane]\nmode = \"opendal\"\nmount_name = \"m_dp\"\nroot = \"{dp_root}\"\n\
                  sync_transcripts = false\ntranscript_encryption = \"none\"\n\
                  sync_tables = {sync_tables}\nencrypt_tables = {encrypt_tables}\nsync_todo_images = false\n"
@@ -1216,7 +1216,7 @@ async fn wave1b1_encrypt_disabled_guard_rekey_conflict_branch_and_unhydrated_sql
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -1333,7 +1333,7 @@ async fn wave1b2_reverse_json_promotion_mixed_consumers_empty_batch_precond_and_
     fs::write(
         home.path().join("config.toml"),
         format!(
-            "[mounts.m_dp]\nbackend = \"fs\"\nroot = \"{dp_root}\"\n\n\
+            "[mounts.m_dp]\nbackend = \"fs\"\naccess_mode = \"read_write\"\nroot = \"{dp_root}\"\n\n\
              [data_plane]\nmode = \"opendal\"\nmount_name = \"m_dp\"\nroot = \"{dp_root}\"\n\
              sync_transcripts = false\ntranscript_encryption = \"none\"\n\
              sync_tables = true\nencrypt_tables = false\nsync_todo_images = false\n"
@@ -1402,7 +1402,7 @@ async fn wave1b2_reverse_json_promotion_mixed_consumers_empty_batch_precond_and_
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: false, verify_remote_budget: None
+            rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -2038,13 +2038,14 @@ async fn wave2a_same_version_assertions_mixed_view_resolve_and_legacy_ack_scopin
     .await;
     assert_eq!(st_m3, StatusCode::OK, "materialize with matching If-Match header must succeed: {m3_resp}");
 
-    // P2-06 + P2-07 regression: mutable Head preview returns `private, no-store` + `Vary: X-Chaosfold-Space`,
-    // while historical mixed-format download (`subpath=<pq_pid>`) under the promoted JSON Head returns
-    // `application/vnd.apache.parquet` and `private, max-age=31536000, immutable`.
+    // P2-06 + P2-07 + S5_05 regression: mutable Head/alias/version selectors return
+    // `private, no-store` + `Vary: X-Kernel-Space`, while immutable PublicationId selectors
+    // (`subpath=<pq_pid>`) under the promoted JSON Head return `application/vnd.apache.parquet`
+    // and `private, max-age=31536000, immutable`.
     let mix_after_promote = store.get_asset_by_uri(mix_uri).unwrap().unwrap();
     assert_eq!(mix_after_promote.mime_type, "application/json");
 
-    // Mutable Head request -> `private, no-store` + `Vary: X-Chaosfold-Space` + JSON MIME
+    // Mutable Head request -> `private, no-store` + `Vary: X-Kernel-Space` + JSON MIME
     let head_req = axum::http::Request::builder()
         .method(Method::GET)
         .uri(format!("/api/v1/assets/{}/content?preview=1", mix_after_promote.id))
@@ -2053,8 +2054,33 @@ async fn wave2a_same_version_assertions_mixed_view_resolve_and_legacy_ack_scopin
     let head_resp = tower::ServiceExt::oneshot(app.clone(), head_req).await.unwrap();
     assert_eq!(head_resp.status(), StatusCode::OK);
     assert_eq!(head_resp.headers()["cache-control"], "private, no-store");
-    assert_eq!(head_resp.headers()["vary"], "X-Chaosfold-Space");
+    assert_eq!(head_resp.headers()["vary"], "X-Kernel-Space");
     assert_eq!(head_resp.headers()["content-type"], "application/json");
+
+    // S5_05 regression: mutable alias (`?subpath=latest`, `?subpath=head`) and version label
+    // (`?subpath=v1`) selectors MUST NOT receive `immutable` caching.
+    for mutable_sel in ["latest", "head", "v1"] {
+        let alias_req = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/v1/assets/{}/content?subpath={mutable_sel}",
+                mix_after_promote.id
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let alias_resp = tower::ServiceExt::oneshot(app.clone(), alias_req).await.unwrap();
+        assert_eq!(
+            alias_resp.status(),
+            StatusCode::OK,
+            "selector {mutable_sel} must succeed"
+        );
+        assert_eq!(
+            alias_resp.headers()["cache-control"],
+            "private, no-store",
+            "mutable selector {mutable_sel} must never be cached as immutable"
+        );
+        assert_eq!(alias_resp.headers()["vary"], "X-Kernel-Space");
+    }
 
     // Historical Parquet download under JSON Head -> Parquet MIME + immutable cache + Vary
     let hist_req = axum::http::Request::builder()
@@ -2071,7 +2097,7 @@ async fn wave2a_same_version_assertions_mixed_view_resolve_and_legacy_ack_scopin
         hist_resp.headers()["cache-control"],
         "private, max-age=31536000, immutable"
     );
-    assert_eq!(hist_resp.headers()["vary"], "X-Chaosfold-Space");
+    assert_eq!(hist_resp.headers()["vary"], "X-Kernel-Space");
     assert_eq!(
         hist_resp.headers()["content-type"],
         "application/vnd.apache.parquet"

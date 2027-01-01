@@ -113,21 +113,21 @@ pub(crate) fn load_resolved_scope_map(conn: &Connection) -> rusqlite::Result<BTr
     Ok(build_resolved_scope_map(&edges))
 }
 
-pub(crate) fn resolve_scope_in_tx(tx: &Transaction<'_>, raw_scope: &str) -> rusqlite::Result<String> {
+pub(crate) fn resolve_scope_in_tx(conn: &Connection, raw_scope: &str) -> rusqlite::Result<String> {
     let trimmed = raw_scope.trim();
     let raw = if trimmed.is_empty() {
         DEFAULT_SCOPE_ID
     } else {
         trimmed
     };
-    let has_any = tx
+    let has_any = conn
         .query_row("SELECT 1 FROM scope_redirects LIMIT 1", [], |_| Ok(()))
         .optional()?
         .is_some();
     if !has_any {
         return Ok(raw.to_string());
     }
-    let edges = load_scope_redirects(tx)?;
+    let edges = load_scope_redirects(conn)?;
     Ok(resolve_canonical_scope_in_map(raw, &edges))
 }
 

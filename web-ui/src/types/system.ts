@@ -20,6 +20,35 @@ export interface SessionRecord {
   status: string;
 }
 
+export type UpgradeLayer =
+  | 'sync_protocol'
+  | 'snapshot'
+  | 'oplog'
+  | 'wal_batch'
+  | 'sqlite_projection';
+
+export type UpgradeSource = 'local' | 'remote';
+
+export interface UpgradeRequiredInfo {
+  layer: UpgradeLayer;
+  source: UpgradeSource;
+  observed_v: number;
+  supported_versions: number[];
+  min_cli_version?: string | null;
+  space_id?: string | null;
+  detected_at?: string | null;
+}
+
+export interface StorageCapabilitiesSnapshot {
+  readable_snapshots: number[];
+  writable_snapshots: number[];
+  readable_oplogs: number[];
+  writable_oplogs: number[];
+  readable_wal_batches: number[];
+  supported_sync_protocols: number[];
+  sqlite_schema_version: number;
+}
+
 export interface SpaceSummary {
   id: string;
   label: string;
@@ -30,6 +59,9 @@ export interface SpaceSummary {
   sync_enabled: boolean;
   data_plane_mode: string;
   loaded: boolean;
+  upgrade_required?: UpgradeRequiredInfo | null;
+  sync_paused_for_upgrade?: boolean;
+  reprobe_pending?: boolean;
 }
 
 export interface StatusResponse {
@@ -44,6 +76,10 @@ export interface StatusResponse {
   counts: Record<string, number>;
   active_sessions: SessionRecord[];
   init_memory_count: number;
+  status_revision?: number;
+  storage_capabilities?: StorageCapabilitiesSnapshot;
+  upgrade_required?: UpgradeRequiredInfo | null;
+  upgrade_required_spaces?: UpgradeRequiredInfo[];
 }
 
 export interface DoctorReport {
@@ -73,6 +109,9 @@ export interface SyncStatus {
   last_error: string | null;
   total_pushes: number;
   total_pulls: number;
+  upgrade_required?: UpgradeRequiredInfo | null;
+  sync_paused_for_upgrade?: boolean;
+  reprobe_pending?: boolean;
 }
 
 export interface SyncReport {
@@ -143,6 +182,8 @@ export interface CacheStatusReport {
 export interface CachePruneReport {
   evicted_entries: number;
   freed_bytes: number;
+  logical_evicted_bytes?: number;
+  unlink_failures?: number;
   remaining_bytes: number;
   remaining_entries: number;
 }

@@ -1,5 +1,6 @@
+import { useLayoutEffect } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { WorkstreamsView } from '../WorkstreamsView';
 import { api } from '../../lib/api';
 import type { Todo } from '../../types';
@@ -86,34 +87,27 @@ describe('WorkstreamsView todos', () => {
       });
     const manageTodoSpy = vi.spyOn(api, 'manageTodo').mockResolvedValue({ todo: todoNext });
 
-    render(<WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    const { rerender } = render(<WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} />);
 
     await waitFor(() => {
-      expect(screen.getByText('No todos linked yet.')).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          /No todos linked yet — connected agents capture milestones and blockers automatically/i
+        )
+      ).toBeInTheDocument();
     });
 
-    const todoInput = screen.getByPlaceholderText('Add todo for this workstream…');
+    // Agent-First simplification: manual quick-todo composer and empty filter controls are omitted
+    expect(screen.queryByPlaceholderText('Add todo for this workstream…')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Upload workstream todo image')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Filter workstream todos')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('tablist', { name: 'Filter workstream todos by status' })
+    ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    expect(manageTodoSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(todoInput, { target: { value: 'Enter Todo' } });
-    fireEvent.keyDown(todoInput, { key: 'Escape' });
-    fireEvent.keyDown(todoInput, { key: 'Enter' });
-    // Pressing Enter MUST NOT auto-submit (prevents accidental IME/composition submits)
-    expect(manageTodoSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => {
-      expect(manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'Enter Todo',
-        workstream_id: 'ws-alpha',
-        status: 'next',
-        source: 'user',
-      });
-    });
-
+    // Refresh loads agent-tracked todos -> filters, sort, expand, toggle, edit, and delete work
+    rerender(<WorkstreamsView refreshTick={1} onOpenMemory={vi.fn()} />);
     await waitFor(() => {
       expect(screen.getByText('Pending Todo')).toBeInTheDocument();
     });
@@ -171,65 +165,6 @@ describe('WorkstreamsView todos', () => {
         Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
 
-    fireEvent.change(todoInput, { target: { value: 'Button Todo' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => {
-      expect(manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'Button Todo',
-        workstream_id: 'ws-alpha',
-        status: 'next',
-        source: 'user',
-      });
-    });
-
-    // Attach + deduplicate + paste + remove + submit image Todo inside WorkstreamsView
-    const wsAtt1 = {
-      blob_file: 'c'.repeat(64) + '.png',
-      filename: 'ws-shot.png',
-      mime_type: 'image/png',
-      byte_size: 400,
-    };
-    const wsAtt2 = {
-      blob_file: 'd'.repeat(64) + '.png',
-      filename: 'ws-paste.png',
-      mime_type: 'image/png',
-      byte_size: 300,
-    };
-    vi.spyOn(api, 'uploadTodoImage')
-      .mockResolvedValueOnce({ attachment: wsAtt1 })
-      .mockResolvedValueOnce({ attachment: wsAtt1 })
-      .mockResolvedValueOnce({ attachment: wsAtt2 });
-
-    const wsImgInput = screen.getByLabelText('Upload workstream todo image');
-    const wf1 = new File([new Uint8Array([9, 9])], 'ws-shot.png', { type: 'image/png' });
-    fireEvent.change(wsImgInput, { target: { files: [wf1] } });
-    await waitFor(() => {
-      expect(screen.getByText('ws-shot.png')).toBeInTheDocument();
-    });
-    fireEvent.change(wsImgInput, { target: { files: [wf1] } });
-    const wf2 = new File([new Uint8Array([8, 8])], 'ws-paste.png', { type: 'image/png' });
-    fireEvent.paste(todoInput, {
-      clipboardData: { items: [{ type: 'image/png', getAsFile: () => wf2 }] },
-    });
-    await waitFor(() => {
-      expect(screen.getByText('ws-paste.png')).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Remove ws-shot.png' }));
-
-    manageTodoSpy.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => {
-      expect(manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'ws-paste.png',
-        workstream_id: 'ws-alpha',
-        status: 'next',
-        source: 'user',
-        attachments: [wsAtt2],
-      });
-    });
-
     const pendingToggle = screen.getByText('Pending Todo').parentElement!.previousElementSibling as HTMLButtonElement;
     fireEvent.click(pendingToggle);
     await waitFor(() => {
@@ -260,6 +195,8 @@ describe('WorkstreamsView todos', () => {
     const editTitleInp = screen.getByLabelText('Edit todo title');
     fireEvent.change(editTitleInp, { target: { value: '   ' } });
     manageTodoSpy.mockClear();
+    expect(screen.getByRole('button', { name: 'Save todo changes' })).toBeDisabled();
+    expect(screen.getByText('Enter a title to save changes.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
     expect(manageTodoSpy).not.toHaveBeenCalled();
 
@@ -439,10 +376,14 @@ describe('WorkstreamsView todos', () => {
       target: { value: 'all' },
     });
 
-    // Explicit workstream switch resets todo filter
+    // Explicit workstream switch to 0-todo Beta Stream hides todo filters and resets search for Alpha
     fireEvent.click(screen.getByText('Beta Stream').closest('button')!);
     await waitFor(() => {
       expect(detailSpy).toHaveBeenCalledWith('beta');
+      expect(screen.queryByLabelText('Filter workstream todos')).not.toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText('Alpha Stream').closest('button')!);
+    await waitFor(() => {
       expect(screen.getByLabelText('Filter workstream todos')).toHaveValue('');
     });
   });
@@ -512,16 +453,7 @@ describe('WorkstreamsView todos', () => {
     });
     const initialListCalls = listSpy.mock.calls.length;
 
-    // 1. Adding a quick todo when backend returns `reopened_workstream: true` reloads sidebar list
-    fireEvent.change(screen.getByPlaceholderText(/Add todo for this workstream/i), {
-      target: { value: 'Reopen trigger task' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-    await waitFor(() => {
-      expect(listSpy).toHaveBeenCalledTimes(initialListCalls + 1);
-    });
-
-    // 2. Switching workstream todo tab to `done` and reopening a done todo reloads sidebar list too
+    // Switching workstream todo tab to `done` and reopening a done todo reloads sidebar list
     const wsTodoTabs = screen.getByRole('tablist', { name: 'Filter workstream todos by status' });
     fireEvent.click(Array.from(wsTodoTabs.querySelectorAll('button')).find((b) => b.textContent === 'done')!);
     const row = screen.getByText('Completed item').closest('.rounded-lg')!;
@@ -533,7 +465,114 @@ describe('WorkstreamsView todos', () => {
         status: 'next',
         expected_revision: 'r1',
       });
-      expect(listSpy).toHaveBeenCalledTimes(initialListCalls + 2);
+      expect(listSpy).toHaveBeenCalledTimes(initialListCalls + 1);
+    });
+  });
+
+  it('resets wsStatusFilter synchronously on Frame 1 across scopeGen transitions without bleed', async () => {
+    vi.spyOn(api, 'listWorkstreams').mockResolvedValue({
+      workstreams: [
+        makeSummary({ id: 'ws-act', slug: 'ws-active', title: 'Active Stream', status: 'active' }),
+        makeSummary({ id: 'ws-don', slug: 'ws-done', title: 'Done Stream', status: 'done' }),
+      ],
+    });
+    vi.spyOn(api, 'graphOverview').mockResolvedValue({
+      nodes: [],
+      edges: [],
+      init_keys: [],
+      domain_counts: {},
+    });
+    vi.spyOn(api, 'getWorkstreamDetail').mockResolvedValue({
+      workstream: makeWorkstream({ id: 'ws-act', slug: 'ws-active', title: 'Active Stream' }),
+      refs_total: 0,
+      refs_preview: [],
+      todos: [],
+      learnings: [],
+      learnings_total: 0,
+      timeline: [],
+    });
+
+    const observedLayoutSelectValues: Array<{ scopeGen: number; value: string | null }> = [];
+    function Frame1Probe({
+      scopeGen,
+      initialStatusFilter,
+    }: {
+      scopeGen: number;
+      initialStatusFilter: 'active' | 'done' | 'all';
+    }) {
+      useLayoutEffect(() => {
+        const sel = document.querySelector(
+          'select[aria-label="Filter workstreams by status"]'
+        ) as HTMLSelectElement | null;
+        observedLayoutSelectValues.push({ scopeGen, value: sel?.value ?? null });
+      }, [scopeGen, initialStatusFilter]);
+      return (
+        <WorkstreamsView
+          refreshTick={0}
+          scopeGen={scopeGen}
+          initialStatusFilter={initialStatusFilter}
+          onOpenMemory={vi.fn()}
+        />
+      );
+    }
+
+    const { rerender } = render(<Frame1Probe scopeGen={0} initialStatusFilter="active" />);
+    const sidebar = document.querySelector('aside')!;
+    await waitFor(() => {
+      expect(within(sidebar).getByText('Active Stream')).toBeInTheDocument();
+    });
+
+    // Mutate local wsStatusFilter to 'done'
+    fireEvent.change(screen.getByLabelText('Filter workstreams by status'), {
+      target: { value: 'done' },
+    });
+    expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('done');
+    expect(within(sidebar).getByText('Done Stream')).toBeInTheDocument();
+
+    // 1. Standard scope switch (0 -> 1) resets local 'done' -> route 'active' synchronously on Frame 1
+    rerender(<Frame1Probe scopeGen={1} initialStatusFilter="active" />);
+    expect(observedLayoutSelectValues.find((x) => x.scopeGen === 1)).toEqual({
+      scopeGen: 1,
+      value: 'active',
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('active');
+      expect(within(sidebar).getByText('Active Stream')).toBeInTheDocument();
+    });
+
+    // 2. Cross-scope popstate restoration to destination 'done' (1 -> 2) MUST observe 'done' on Frame 1
+    // (proving wsStatusFilter uses destination initialStatusFilter, not hardcoded 'active')
+    rerender(<Frame1Probe scopeGen={2} initialStatusFilter="done" />);
+    expect(observedLayoutSelectValues.find((x) => x.scopeGen === 2)).toEqual({
+      scopeGen: 2,
+      value: 'done',
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('done');
+      expect(within(sidebar).getByText('Done Stream')).toBeInTheDocument();
+    });
+
+    // 3. Cross-scope popstate to 'all' (2 -> 3) then back to 'active' (3 -> 4, A->B->A cycle)
+    rerender(<Frame1Probe scopeGen={3} initialStatusFilter="all" />);
+    expect(observedLayoutSelectValues.find((x) => x.scopeGen === 3)).toEqual({
+      scopeGen: 3,
+      value: 'all',
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('all');
+      expect(within(sidebar).getByText('Active Stream')).toBeInTheDocument();
+      expect(within(sidebar).getByText('Done Stream')).toBeInTheDocument();
+    });
+
+    rerender(<Frame1Probe scopeGen={4} initialStatusFilter="active" />);
+    expect(observedLayoutSelectValues.find((x) => x.scopeGen === 4)).toEqual({
+      scopeGen: 4,
+      value: 'active',
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Filter workstreams by status')).toHaveValue('active');
+      expect(within(sidebar).getByText('Active Stream')).toBeInTheDocument();
+      expect(within(sidebar).queryByText('Done Stream')).not.toBeInTheDocument();
     });
   });
 });

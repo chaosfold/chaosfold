@@ -69,22 +69,33 @@ try {
     'isolated embedded-UI daemon /healthz'
   );
 
-  const indexResp = await fetch(`${baseUrl}/`);
-  if (!indexResp.ok) {
-    throw new Error(`GET / failed with HTTP ${indexResp.status}`);
+  const indexResp = await fetch(`${baseUrl}/`, { redirect: 'manual' });
+  if (indexResp.status !== 200) {
+    throw new Error(`GET / failed with HTTP ${indexResp.status} (expected direct 200)`);
+  }
+  const indexMime = (indexResp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (indexMime !== 'text/html') {
+    throw new Error(`GET / returned unexpected Content-Type '${indexMime || '(missing)'}' (expected text/html)`);
   }
   const html = await indexResp.text();
   if (!html.includes('<div id="root">') && !html.includes('Chaosfold')) {
     throw new Error('GET / did not return expected Chaosfold Workbench HTML');
   }
 
-  const assetMatch = html.match(/src="(\/assets\/[^"]+\.js)"/);
+  const assetMatch = html.match(/<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"/i);
   if (!assetMatch) {
-    throw new Error('Embedded index.html is missing a /assets/*.js module script tag');
+    throw new Error('Embedded index.html is missing a <script ... src="/assets/*.js"> module tag');
   }
-  const assetResp = await fetch(`${baseUrl}${assetMatch[1]}`);
-  if (!assetResp.ok) {
-    throw new Error(`GET ${assetMatch[1]} failed with HTTP ${assetResp.status}`);
+  const assetResp = await fetch(`${baseUrl}${assetMatch[1]}`, { redirect: 'manual' });
+  if (assetResp.status !== 200) {
+    throw new Error(`GET ${assetMatch[1]} failed with HTTP ${assetResp.status} (expected direct 200)`);
+  }
+  const assetMime = (assetResp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  const validJsMimes = new Set(['text/javascript', 'application/javascript']);
+  if (!validJsMimes.has(assetMime)) {
+    throw new Error(
+      `GET ${assetMatch[1]} returned unexpected Content-Type '${assetMime || '(missing)'}' (expected text/javascript or application/javascript)`
+    );
   }
   const jsBody = await assetResp.text();
   if (jsBody.length < 1024) {
@@ -92,7 +103,7 @@ try {
   }
 
   console.log(
-    `EMBEDDED UI SMOKE PASSED (isolated cwd, no --ui-dir: / [${html.length} B], ${assetMatch[1]} [${jsBody.length} B]).`
+    `EMBEDDED UI SMOKE PASSED (isolated cwd, no --ui-dir: / [${html.length} B, ${indexMime}], ${assetMatch[1]} [${jsBody.length} B, ${assetMime}]).`
   );
 } finally {
   if (proc) {

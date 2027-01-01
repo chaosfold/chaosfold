@@ -637,29 +637,107 @@ pub(crate) async fn run_handlers_ws_todos_routes(app: &axum::Router) {
 }
 
 #[tokio::test]
-async fn workstream_swimlane_route_manage_action_and_timeline_stage_contract() {
+async fn wave2a_activity_summary_removed_swimlane_and_s4_06_authoritative_sse() {
     let dir = tempfile::tempdir().unwrap();
     let store = std::sync::Arc::new(kernel_store::Store::open(dir.path()).unwrap());
     let state = kernel_daemon::state::AppState::new(store, 23659).unwrap();
-    let app = kernel_daemon::router::build_router(state, false);
-    let hdr = [("X-Session-Id", "ses_swim_http")];
+    let mut sse_rx = state.events_tx.subscribe();
+    let app = kernel_daemon::router::build_router(state.clone(), false);
+    let hdr = [("X-Session-Id", "ses_act_http")];
 
-    let (st, created) = call_json(
+    // Create two master parents and one child workstream (passing legacy ignored `stage` must stay 200 OK)
+    let (st, p1) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/workstreams/manage",
+        Some(json!({ "action": "create", "slug": "master-old", "title": "Old Master", "stage": "Ignored" })),
+        &hdr,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let old_parent_id = p1["workstream"]["id"].as_str().unwrap().to_string();
+
+    let (st, p2) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/workstreams/manage",
+        Some(json!({ "action": "create", "slug": "master-new", "title": "New Master" })),
+        &hdr,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let new_parent_id = p2["workstream"]["id"].as_str().unwrap().to_string();
+
+    let (st, child) = call_json(
         &app,
         Method::POST,
         "/api/v1/workstreams/manage",
         Some(json!({
             "action": "create",
-            "slug": "http-swim",
-            "title": "HTTP Swimlane Stream",
-            "goal": "Verify swimlane endpoint",
+            "slug": "child-act",
+            "title": "Child Stream",
+            "parent": "master-old",
             "stage": "Discovery"
         })),
         &hdr,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ws_id = created["workstream"]["id"].as_str().unwrap().to_string();
+    let child_id = child["workstream"]["id"].as_str().unwrap().to_string();
+
+    // Create a todo on child-act so closing with complete_open_todos triggers authoritative todo_updated SSE
+    let (st, todo_resp) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/todos/manage",
+        Some(json!({
+            "action": "create",
+            "title": "Cascaded child todo",
+            "workstream_id": child_id
+        })),
+        &hdr,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let todo_id = todo_resp["todo"]["id"].as_str().unwrap().to_string();
+
+    // Legacy `stage` field in POST /api/v1/timeline is ignored (200 OK)
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/timeline",
+        Some(json!({
+            "summary": "Milestone with legacy stage field",
+            "stage": "Verification",
+            "workstream_id": child_id
+        })),
+        &hdr,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Swimlane route & manage action are removed; detail exposes `activity_summary` without `swimlane`
+    let (st, _) = call_json(&app, Method::GET, "/api/v1/workstreams/child-act/swimlane", None, &hdr).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/workstreams/manage",
+        Some(json!({ "action": "swimlane", "slug": "child-act" })),
+        &hdr,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, detail) = call_json(&app, Method::GET, "/api/v1/workstreams/child-act", None, &hdr).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(detail.get("swimlane").is_none());
+    assert_eq!(detail["activity_summary"]["workstream_id"], child_id);
+    assert_eq!(detail["activity_summary"]["event_count"], 1);
+    assert_eq!(detail["activity_summary"]["milestone_count"], 1);
+
+    // Drain prior SSE events before testing S4_06 reparent + cascade todo completion
+    while sse_rx.try_recv().is_ok() {}
 
     let (st, _) = call_json(
         &app,
@@ -667,85 +745,93 @@ async fn workstream_swimlane_route_manage_action_and_timeline_stage_contract() {
         "/api/v1/workstreams/manage",
         Some(json!({
             "action": "update",
-            "slug": "http-swim",
-            "stage": "Implementation"
+            "slug": "child-act",
+            "parent": "master-new",
+            "status": "done",
+            "complete_open_todos": true
         })),
         &hdr,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Timeline stage tagging + SecretGuard rejection on secret inside `stage`
+    let mut events = Vec::new();
+    while let Ok(ev) = sse_rx.try_recv() {
+        events.push(ev);
+    }
+    let ws_ev_ids: Vec<&str> = events
+        .iter()
+        .filter(|e| e.event_type == "workstream_updated")
+        .map(|e| e.entity_id.as_str())
+        .collect();
+    assert!(ws_ev_ids.contains(&child_id.as_str()));
+    assert!(
+        ws_ev_ids.contains(&old_parent_id.as_str()),
+        "S4_06: reparent must notify PREVIOUS parent workstream: {ws_ev_ids:?}"
+    );
+    assert!(
+        ws_ev_ids.contains(&new_parent_id.as_str()),
+        "S4_06: reparent must notify NEW parent workstream: {ws_ev_ids:?}"
+    );
+    let todo_evs: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "todo_updated")
+        .collect();
+    assert_eq!(todo_evs.len(), 1);
+    assert_eq!(
+        todo_evs[0].entity_id, todo_id,
+        "S4_06: todo_updated MUST carry actual todo id, never ws_id"
+    );
+    assert_eq!(
+        todo_evs[0].workstream_id.as_deref(),
+        Some(child_id.as_str())
+    );
+    let committed_todo = state.store.get_todo(&todo_id).unwrap().unwrap();
+    assert_eq!(
+        todo_evs[0].revision.as_deref(),
+        Some(committed_todo.revision.as_str()),
+        "S4_06: todo_updated MUST carry exact committed todo revision"
+    );
+
+    // Explicit new stage_transition writes are rejected with 400 Bad Request
     let (st, _) = call_json(
         &app,
         Method::POST,
         "/api/v1/timeline",
         Some(json!({
-            "summary": "Tagged stage milestone",
-            "stage": "Verification",
-            "workstream_id": ws_id
+            "kind": "stage_transition",
+            "summary": "Should be rejected",
+            "workstream_id": "child-act"
         })),
         &hdr,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let fake_tok = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-    let (st, _) = call_json(
-        &app,
-        Method::POST,
-        "/api/v1/timeline",
-        Some(json!({
-            "summary": "Safe summary",
-            "stage": fake_tok,
-            "workstream_id": ws_id
-        })),
-        &hdr,
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // GET /api/v1/workstreams/{slug}/swimlane + detail["swimlane"] + manage(action="swimlane") parity
-    let (st, sw_route) = call_json(&app, Method::GET, "/api/v1/workstreams/http-swim/swimlane", None, &hdr).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(sw_route["swimlane"]["workstream_slug"], "http-swim");
-    assert_eq!(sw_route["swimlane"]["summary"]["has_explicit_transitions"], true);
-    assert!(sw_route["swimlane"]["stage_totals"].as_array().unwrap().len() >= 2);
-
-    let (st, detail) = call_json(&app, Method::GET, "/api/v1/workstreams/http-swim", None, &hdr).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(detail["swimlane"]["workstream_id"], sw_route["swimlane"]["workstream_id"]);
-
-    let (st, managed) = call_json(
-        &app,
-        Method::POST,
-        "/api/v1/workstreams/manage",
-        Some(json!({ "action": "swimlane" })),
-        &hdr,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(managed["swimlane"]["workstream_slug"], "http-swim");
-
-    // 404 & 400 error paths
-    let (st, _) = call_json(&app, Method::GET, "/api/v1/workstreams/no-such-ws/swimlane", None, &[]).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    let (st, _) = call_json(
-        &app,
-        Method::POST,
-        "/api/v1/workstreams/manage",
-        Some(json!({ "action": "swimlane" })),
-        &[],
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Detach-only reparent (parent: "") notifies previous parent once without duplicate self event
+    while sse_rx.try_recv().is_ok() {}
     let (st, _) = call_json(
         &app,
         Method::POST,
         "/api/v1/workstreams/manage",
-        Some(json!({ "action": "swimlane", "slug": "missing-ws" })),
-        &[],
+        Some(json!({
+            "action": "update",
+            "slug": "child-act",
+            "parent": ""
+        })),
+        &hdr,
     )
     .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(st, StatusCode::OK);
+    let mut detach_events = Vec::new();
+    while let Ok(ev) = sse_rx.try_recv() {
+        detach_events.push(ev);
+    }
+    let detach_ws_ids: Vec<&str> = detach_events
+        .iter()
+        .filter(|e| e.event_type == "workstream_updated")
+        .map(|e| e.entity_id.as_str())
+        .collect();
+    assert_eq!(detach_ws_ids.iter().filter(|&&id| id == child_id).count(), 1);
+    assert_eq!(detach_ws_ids.iter().filter(|&&id| id == new_parent_id).count(), 1);
 }

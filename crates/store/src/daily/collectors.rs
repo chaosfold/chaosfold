@@ -4,7 +4,7 @@ use super::date_range::{
 use super::sessions::collect_session_items;
 use crate::store::push_scope_sql;
 use anyhow::Result;
-use chrono::{Duration, FixedOffset, NaiveDate};
+use chrono::{FixedOffset, NaiveDate};
 use kernel_core::models::{DailyEventItem, DailySessionSummary};
 use kernel_core::scope::ScopeFilter;
 use rusqlite::Connection;
@@ -52,7 +52,7 @@ fn collect_timeline_items(
     let mut sql = String::from(
         "SELECT id, scope_id, timestamp, workstream_id, kind, summary, details, commit_sha
          FROM timeline_events
-         WHERE timestamp >= ?1 AND timestamp < ?2",
+         WHERE timestamp >= ?1 AND timestamp < ?2 AND kind != 'stage_transition'",
     );
     let mut pv: Vec<rusqlite::types::Value> =
         vec![q.wide_start.clone().into(), q.wide_end.clone().into()];
@@ -477,11 +477,17 @@ pub(super) fn collect_daily_window(
     let to_d = NaiveDate::parse_from_str(to_date, "%Y-%m-%d")?;
     // Broaden SQL bounds by ±1 day to capture timezone boundaries and date-only legacy strings,
     // then filter strictly by exact local_date in [from_date, to_date].
+    let Some(wide_start) = kernel_core::models::checked_sub_days_date(from_d, 1) else {
+        anyhow::bail!("daily window start date {} underflowed", from_date);
+    };
+    let Some(wide_end) = kernel_core::models::checked_add_days_date(to_d, 2) else {
+        anyhow::bail!("daily window end date {} overflowed", to_date);
+    };
     let query = WindowQuery {
         from_date,
         to_date,
-        wide_start: (from_d - Duration::days(1)).format("%Y-%m-%d").to_string(),
-        wide_end: (to_d + Duration::days(2)).format("%Y-%m-%d").to_string(),
+        wide_start: wide_start.format("%Y-%m-%d").to_string(),
+        wide_end: wide_end.format("%Y-%m-%d").to_string(),
         tz: make_tz_offset(tz_offset_minutes),
         scope,
     };

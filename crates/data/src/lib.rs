@@ -21,7 +21,8 @@ pub use query::{
 pub(crate) use sql_guard::arrow_cell_to_json;
 pub use sql_guard::{
     canonical_cell_token, canonicalize_decimal_str, detect_analytical_format,
-    extract_external_sql_tables, extract_referenced_sql_tables, readonly_sql_options,
-    sanitize_sql_table_name, validate_readonly_sql, AnalyticalFormat, AnalyticalQueryResult,
+    extract_external_sql_tables, extract_reachable_external_sql_tables,
+    extract_referenced_sql_tables, readonly_sql_options, sanitize_sql_table_name,
+    validate_readonly_sql, validate_strict_select_sql, AnalyticalFormat, AnalyticalQueryResult,
     AnalyticalTableSource, MaterializedParquetOutput, PreservedDecimalType,
 };

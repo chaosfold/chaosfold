@@ -12,7 +12,7 @@ use kernel_sync::SyncEngine;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Round-7 P0-01 Oracle:
+/// Pre-cached fork absorption oracle:
 /// Device C pre-caches `R/1:b` (writing `Y`) BEFORE Device A publishes `S1(R/1:a)` (writing `X`).
 /// When C subsequently syncs `S1`, C MUST absorb pre-cached `R/1:b` into a new snapshot `S2`
 /// covering BOTH `R/1:a` and `R/1:b`, publish `S2`, survive immediate GC (`prune_now=true`),
@@ -90,7 +90,7 @@ fn r7_oracle_p0_01_precached_fork_segment_absorbed_survives_immediate_gc_and_col
     Ok(())
 }
 
-/// Round-7 P1-01 Oracle:
+/// Single-batch colliding same-`(R, 1)` fork preservation oracle:
 /// Without any snapshot on remote, a single-batch pull of colliding same-`(R, 1)` segments
 /// `R/1:a` (X) and `R/1:b` (Y) MUST preserve BOTH heads on Device C, compact cleanly, and
 /// restore identically on Cold Device D.
@@ -149,7 +149,7 @@ fn r7_oracle_p1_01_no_snapshot_single_batch_same_seq_fork_preserves_both_and_com
     Ok(())
 }
 
-/// Round-7 P1-02 Oracle:
+/// Arrival-batch invariance and causal dot-distinction oracle:
 /// Proves arrival-batch / repack invariance AND exact causal distinction:
 /// - `R/1:a` writes `X`, `R/1:b` writes `Y` (same `(R, 1)` fork).
 /// - Peer P observes ONLY `Y` and writes `Z_observes_Y` (`dot:<op_y>`).

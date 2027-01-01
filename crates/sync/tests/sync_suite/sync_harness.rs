@@ -69,7 +69,7 @@ pub(crate) fn git_sync_cfg(bare_repo: &Path) -> SyncConfig {
         backend: "git".into(),
         interval_secs: 60,
         encryption: SyncEncryptionMode::XChaCha20Poly1305,
-        key_file: shared_test_key_path(bare_repo),
+        key_file: shared_test_key_path(bare_repo).into(),
         git: GitSyncConfig {
             url: bare_repo.to_string_lossy().to_string(),
             branch: "main".into(),

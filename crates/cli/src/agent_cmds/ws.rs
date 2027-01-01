@@ -22,9 +22,6 @@ pub struct WsCreateArgs {
     /// Initial status (`active` by default; `planned` is only supported on child workstreams with `--parent <master>`)
     #[arg(long)]
     pub status: Option<String>,
-    /// Optional explicit execution stage label for the Timeline Swimlane (e.g. "Design", "Implementation", "Verification")
-    #[arg(long)]
-    pub stage: Option<String>,
     /// Optional parent master workstream slug or ID (strict max depth 1)
     #[arg(long = "parent", alias = "parent-workstream")]
     pub parent: Option<String>,
@@ -61,9 +58,6 @@ pub struct WsUpdateArgs {
     pub state_file: Option<PathBuf>,
     #[arg(long)]
     pub status: Option<String>,
-    /// Optional explicit execution stage label for the Timeline Swimlane (emits an immutable stage_transition event)
-    #[arg(long)]
-    pub stage: Option<String>,
     /// Pin this top-level workstream as a standing active stream (auto-reopens if done)
     #[arg(long, conflicts_with = "unpin")]
     pub pin: bool,
@@ -139,12 +133,6 @@ pub enum WsAction {
     },
     /// Inspect the execution DAG (waves, edges, readiness, ready_to_launch) and roadmap context of a workstream
     Dag {
-        slug: Option<String>,
-        #[arg(long)]
-        scope: Option<String>,
-    },
-    /// Inspect stage-duration Timeline Swimlane (wall, active, and blocked time across stages, child workstreams, and todos)
-    Swimlane {
         slug: Option<String>,
         #[arg(long)]
         scope: Option<String>,
@@ -230,7 +218,6 @@ fn build_ws_create_payload(input: WsCreateArgs, stdin: &mut dyn Read) -> Result<
         read_text_arg(input.state, input.state_file, stdin)?,
     );
     insert_opt_str(&mut m, "status", input.status);
-    insert_opt_str(&mut m, "stage", input.stage);
     insert_opt_str(&mut m, "parent_workstream", input.parent);
     insert_opt_str(&mut m, "parent_todo_id", input.parent_todo);
     insert_non_empty_vec(&mut m, "depends_on", input.depends_on);
@@ -256,7 +243,6 @@ fn build_ws_update_payload(input: WsUpdateArgs, stdin: &mut dyn Read) -> Result<
         read_text_arg(input.state, input.state_file, stdin)?,
     );
     insert_opt_str(&mut m, "status", input.status);
-    insert_opt_str(&mut m, "stage", input.stage);
     if input.pin {
         m.insert("pinned".into(), Value::Bool(true));
     } else if input.unpin {
@@ -353,7 +339,6 @@ pub async fn run_ws_action(
         WsAction::Status { slug, scope, cwd, full: _ } => build_ws_status_payload(slug, scope, cwd),
         WsAction::Get { slug, scope } => ws_scoped_slug_payload("get", slug, scope),
         WsAction::Dag { slug, scope } => ws_scoped_slug_payload("dag", slug, scope),
-        WsAction::Swimlane { slug, scope } => ws_scoped_slug_payload("swimlane", slug, scope),
         WsAction::List { status, scope } => build_ws_list_payload(status, scope),
         WsAction::Create(args) => build_ws_create_payload(*args, &mut stdin)?,
         WsAction::Bind { slug } => (None, None, json!({ "action": "bind", "slug": slug })),

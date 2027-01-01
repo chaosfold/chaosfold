@@ -4,18 +4,22 @@ use crate::transport::{
     is_remote_not_found, validate_segment_component, ControlPlaneRemote, PendingUpload,
     RemoteSegmentEntry, SyncManifest, SYNC_PROTOCOL_VERSION,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use kernel_core::models::now_utc_rfc3339;
 use kernel_store::oplog::{
     extract_hash_from_seg_name, extract_seq_from_seg_name, OpLogManager,
 };
-use kernel_store::{RetentionSummary, SnapshotManager, SnapshotManifest, Store};
+use kernel_store::{
+    RetentionSummary, SnapshotManager, SnapshotManifest, StagedTailBag, StagedTailEntry, Store,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
 const MAX_NOT_FOUND_RETRIES: usize = 2;
+const SEGMENT_FETCH_BATCH_SIZE: usize = 32;
 
+#[derive(Default)]
 pub(crate) struct PullStats {
     pub(crate) pulled_segments: usize,
     pub(crate) pulled_keys: BTreeSet<String>,
@@ -26,6 +30,7 @@ pub(crate) struct PullStats {
     pub(crate) snapshot_id: Option<String>,
     pub(crate) needs_snapshot_publish: bool,
     pub(crate) remote_snap: Option<SnapshotManifest>,
+    pub(crate) verified_local_snap: Option<SnapshotManifest>,
 }
 
 impl PullStats {
@@ -38,10 +43,15 @@ impl PullStats {
         self.snapshot_bootstrapped |= retry.snapshot_bootstrapped;
         self.needs_snapshot_publish |= retry.needs_snapshot_publish;
         self.remote_snap = retry.remote_snap;
+        self.verified_local_snap = retry.verified_local_snap;
         if retry.snapshot_id.is_some() {
             self.snapshot_id = retry.snapshot_id;
         }
     }
+}
+
+fn load_local_manifest_by_id(store_dir: &std::path::Path, snapshot_id: &str) -> Result<SnapshotManifest> {
+    SnapshotManager::load_local_manifest_by_id(store_dir, snapshot_id)
 }
 
 pub(crate) fn verify_or_build_manifest(
@@ -49,13 +59,10 @@ pub(crate) fn verify_or_build_manifest(
     cipher: &SyncCipher,
 ) -> Result<SyncManifest> {
     if let Some(manifest) = remote.read_manifest()? {
-        if manifest.protocol_v != SYNC_PROTOCOL_VERSION {
-            return Err(anyhow!(
-                "unsupported remote sync protocol_v {} (expected exact protocol_v {})",
-                manifest.protocol_v,
-                SYNC_PROTOCOL_VERSION
-            ));
-        }
+        crate::transport::check_sync_protocol_version(
+            u64::from(manifest.protocol_v),
+            manifest.min_cli_version.clone(),
+        )?;
         if manifest.manifest_epoch == 0 {
             return Err(anyhow!(
                 "invalid remote sync manifest: manifest_epoch must be >= 1"
@@ -77,6 +84,7 @@ pub(crate) fn verify_or_build_manifest(
     }
     Ok(SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().to_string(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: None,
@@ -96,8 +104,10 @@ pub(crate) fn read_and_verify_remote_snapshot_manifest(
     let plain_name = cipher.plain_snapshot_manifest_name(epoch, snapshot_id)?;
     let aad = format!("snapshots/manifests/{}", plain_name);
     let plain = cipher.decode_segment(&aad, &wire)?;
-    let parsed: SnapshotManifest =
-        serde_json::from_slice(&plain).context("parse decrypted remote snapshot manifest")?;
+    let parsed = SnapshotManager::parse_manifest_bytes_checked(
+        &plain,
+        kernel_core::upgrade::UpgradeSource::Remote,
+    )?;
     if parsed.snapshot_id != snapshot_id {
         return Err(anyhow!(
             "remote snapshot manifest id mismatch: expected '{}', got '{}'",
@@ -105,7 +115,6 @@ pub(crate) fn read_and_verify_remote_snapshot_manifest(
             parsed.snapshot_id
         ));
     }
-    SnapshotManager::validate_manifest_contract(&parsed)?;
     for ch in &parsed.chunks {
         if ch.remote_epoch == 0 || ch.origin_snapshot_id.is_empty() {
             return Err(anyhow!(
@@ -114,6 +123,7 @@ pub(crate) fn read_and_verify_remote_snapshot_manifest(
             ));
         }
     }
+    kernel_store::FrontierState::ensure_manifest_consistent(&parsed)?;
     Ok(parsed)
 }
 
@@ -128,6 +138,7 @@ fn find_unpublished_local_snapshot<'a>(
     remote_snap: &SnapshotManifest,
     cursor: &crate::cursor::SyncCursorState,
     remote: &dyn ControlPlaneRemote,
+    cipher: &SyncCipher,
 ) -> Option<LocalSnapshotMergeHint<'a>> {
     local_snap.as_ref().and_then(|ls| {
         if !kernel_store::FrontierState::manifest_has_covered_history(ls)
@@ -135,11 +146,16 @@ fn find_unpublished_local_snapshot<'a>(
         {
             return None;
         }
-        let confirmed_same_remote = cursor.protocol_v == SYNC_PROTOCOL_VERSION
+        let same_remote_and_key = cursor.protocol_v == SYNC_PROTOCOL_VERSION
             && cursor.remote_url == remote.remote_url()
             && cursor.branch == remote.branch()
-            && !cursor.needs_snapshot_publish
-            && cursor.last_snapshot_id.as_deref() == Some(ls.snapshot_id.as_str());
+            && cursor.cipher == cipher.name()
+            && cursor.key_fingerprint == cipher.key_fingerprint()
+            && !cursor.needs_snapshot_publish;
+        let ls_id = ls.snapshot_id.as_str();
+        let confirmed_same_remote = same_remote_and_key
+            && (cursor.last_snapshot_id.as_deref() == Some(ls_id)
+                || cursor.last_local_snapshot_id.as_deref() == Some(ls_id));
         if confirmed_same_remote
             && kernel_store::FrontierState::manifest_subsumes(remote_snap, ls)
         {
@@ -224,7 +240,12 @@ fn prepare_remote_snapshot_pull(
             needs_snapshot_publish,
         });
     };
-    if local_snap_id == Some(snap_id.as_str()) {
+    if local_snap_id == Some(snap_id.as_str())
+        && ctx
+            .local_snap
+            .as_ref()
+            .is_some_and(|ls| kernel_store::FrontierState::validate_manifest(ls).is_consistent())
+    {
         return Ok(SnapshotPrepOutcome::Continue {
             remote_snap: ctx.local_snap.clone(),
             needs_snapshot_publish: false,
@@ -239,7 +260,7 @@ fn prepare_remote_snapshot_pull(
     )?;
     let rescued_fork = rescue_unconfirmed_same_replica_segments(store, &remote_snap)?;
     let unpublished_local =
-        find_unpublished_local_snapshot(ctx.local_snap, &remote_snap, ctx.cursor, remote);
+        find_unpublished_local_snapshot(ctx.local_snap, &remote_snap, ctx.cursor, remote, cipher);
     if rescued_fork
         || unpublished_local.is_some()
         || !local_frontier_state.covers_manifest(&remote_snap)
@@ -247,6 +268,7 @@ fn prepare_remote_snapshot_pull(
         let input = BootstrapSnapshotInput {
             remote_snap: &remote_snap,
             unpublished_local_snap: unpublished_local,
+            expected_local_snap_id: local_snap_id,
             local_frontier: &local_frontier_state.verified_contiguous,
             confirmed_cursor_keys: ctx.confirmed_cursor_keys,
             already_rotated: rescued_fork,
@@ -337,6 +359,7 @@ pub(crate) fn pull_or_bootstrap(
 struct BootstrapSnapshotInput<'a> {
     remote_snap: &'a SnapshotManifest,
     unpublished_local_snap: Option<LocalSnapshotMergeHint<'a>>,
+    expected_local_snap_id: Option<&'a str>,
     local_frontier: &'a BTreeMap<String, u64>,
     confirmed_cursor_keys: &'a HashSet<String>,
     already_rotated: bool,
@@ -416,20 +439,32 @@ fn apply_bootstrapped_snapshot(
     store: &Store,
     remote_snap: &SnapshotManifest,
     unpublished_local_snap: Option<LocalSnapshotMergeHint<'_>>,
+    expected_local_snap_id: Option<&str>,
     downloaded_chunks: &[(String, Vec<u8>)],
+    staged_tails: &[StagedTailEntry],
 ) -> Result<(kernel_store::SnapshotRestoreReport, bool)> {
     if let Some(hint) = unpublished_local_snap {
         if !remote_dominates_confirmed_local(store, remote_snap, hint, downloaded_chunks)? {
-            let rep = store.merge_remote_snapshot(
+            let rep = store.merge_remote_snapshot_with_staged_tails(
                 remote_snap,
                 downloaded_chunks,
                 hint.snap,
+                staged_tails,
                 true,
             )?;
             return Ok((rep, true));
         }
     }
-    let mut rep = store.restore_from_remote_snapshot(remote_snap, downloaded_chunks, true)?;
+    let (mut rep, merged_concurrent_local) = store.restore_or_merge_remote_snapshot_with_staged_tails(
+        remote_snap,
+        downloaded_chunks,
+        staged_tails,
+        expected_local_snap_id,
+        true,
+    )?;
+    if merged_concurrent_local {
+        return Ok((rep, true));
+    }
     let mut publish = false;
     if has_uncovered_segment_at_or_below_frontier(store, remote_snap)? {
         let absorbed = store.absorb_uncovered_tails_into_local_snapshot(remote_snap, true)?;
@@ -480,7 +515,7 @@ fn bootstrap_from_remote_snapshot(
     let downloaded_chunks =
         download_missing_snapshot_chunks(store, remote, cipher, remote_snap, input.concurrency)?;
 
-    let downloaded = download_missing_segment_files(
+    let staged = fetch_and_validate_missing_segments(
         store,
         remote,
         cipher,
@@ -491,18 +526,28 @@ fn bootstrap_from_remote_snapshot(
             concurrency: input.concurrency,
         },
     )?;
-    replica_rotated |= downloaded.replica_rotated;
+    replica_rotated |= staged.replica_rotated;
 
     let (restore, needs_snapshot_publish) = apply_bootstrapped_snapshot(
         store,
         remote_snap,
         input.unpublished_local_snap,
+        input.expected_local_snap_id,
         &downloaded_chunks,
+        staged.bag.entries(),
     )?;
 
+    let verified_local_snap = if !needs_snapshot_publish
+        && restore.snapshot_id == remote_snap.snapshot_id
+    {
+        Some(remote_snap.clone())
+    } else {
+        Some(load_local_manifest_by_id(store.store_dir(), &restore.snapshot_id)?)
+    };
+
     Ok(PullStats {
-        pulled_segments: downloaded.paths.len(),
-        pulled_keys: downloaded.pulled_keys,
+        pulled_segments: staged.pulled_keys.len(),
+        pulled_keys: staged.pulled_keys,
         ops_applied: restore.rows_loaded + restore.tail_ops_applied,
         graph_changed: true,
         replica_rotated,
@@ -510,6 +555,7 @@ fn bootstrap_from_remote_snapshot(
         snapshot_id: Some(restore.snapshot_id),
         needs_snapshot_publish,
         remote_snap: Some(remote_snap.clone()),
+        verified_local_snap,
     })
 }
 
@@ -618,34 +664,33 @@ fn rotate_or_rescue_local_fork(
     Ok(())
 }
 
+struct ValidatedDownloadedSegments {
+    bag: StagedTailBag,
+    pulled_keys: BTreeSet<String>,
+    replica_rotated: bool,
+}
+
 fn write_downloaded_segments(
     store: &Store,
-    validated: Vec<(String, String, u64, Vec<u8>)>,
-    replica_rotated: bool,
+    validated: ValidatedDownloadedSegments,
 ) -> Result<DownloadedSegments> {
-    let mut paths = Vec::with_capacity(validated.len());
-    let mut pulled_keys = BTreeSet::new();
-    for (replica_id, local_name, _, plain_zst) in validated {
-        let target_dir = store.store_dir().join("ops").join(&replica_id);
-        fs::create_dir_all(&target_dir)?;
-        let target_path = target_dir.join(&local_name);
-        kernel_store::replica::atomic_write_bytes(&target_path, &plain_zst)?;
-        pulled_keys.insert(format!("{replica_id}/{local_name}"));
-        paths.push(target_path);
+    let mut paths = Vec::with_capacity(validated.bag.len());
+    for entry in validated.bag.entries() {
+        paths.push(entry.publish_to_ops(store.store_dir())?);
     }
     Ok(DownloadedSegments {
         paths,
-        pulled_keys,
-        replica_rotated,
+        pulled_keys: validated.pulled_keys,
+        replica_rotated: validated.replica_rotated,
     })
 }
 
-fn download_missing_segment_files(
+fn fetch_and_validate_missing_segments(
     store: &Store,
     remote: &dyn ControlPlaneRemote,
     cipher: &SyncCipher,
     input: &PullMissingInput<'_>,
-) -> Result<DownloadedSegments> {
+) -> Result<ValidatedDownloadedSegments> {
     let remote_entries = remote.list_segments()?;
     let local_segs = OpLogManager::list_sealed_segments(store.store_dir())?;
     let local_set: HashSet<(String, String)> = local_segs
@@ -666,39 +711,49 @@ fn download_missing_segment_files(
         rotate_or_rescue_local_fork(store, cipher, &my_replica_id, &remote_entries)?;
         replica_rotated = true;
     }
-    if mapped_missing.is_empty() {
-        return Ok(DownloadedSegments {
-            paths: Vec::new(),
-            pulled_keys: BTreeSet::new(),
-            replica_rotated,
-        });
-    }
-
-    let rel_paths: Vec<String> = mapped_missing.iter().map(|(e, _, _, _)| e.rel_path.clone()).collect();
-    let wire_batches = remote.read_segments_batch(&rel_paths, input.concurrency)?;
-    let mut validated = Vec::with_capacity(mapped_missing.len());
-    for ((entry, local_name, seg_seq, expected_hash), wire_bytes) in
-        mapped_missing.into_iter().zip(wire_batches)
-    {
-        let aad = format!("ops/{}/{}", entry.replica_id, local_name);
-        let plain_zst = cipher.decode_segment(&aad, &wire_bytes)?;
-        let actual_hash = blake3::hash(&plain_zst).to_hex()[..16].to_string();
-        if actual_hash != expected_hash {
-            return Err(anyhow!(
-                "remote segment '{}' failed BLAKE3 integrity check (expected {}, got {})",
-                entry.rel_path,
-                expected_hash,
-                actual_hash
-            ));
+    let mut bag = StagedTailBag::new(store.store_dir().to_path_buf());
+    let mut pulled_keys = BTreeSet::new();
+    for batch in mapped_missing.chunks(SEGMENT_FETCH_BATCH_SIZE) {
+        let rel_paths: Vec<String> = batch.iter().map(|(e, _, _, _)| e.rel_path.clone()).collect();
+        let wire_batches = remote.read_segments_batch(&rel_paths, input.concurrency)?;
+        for ((entry, local_name, _, expected_hash), wire_bytes) in
+            batch.iter().zip(wire_batches)
+        {
+            let aad = format!("ops/{}/{}", entry.replica_id, local_name);
+            let plain_zst = cipher.decode_segment(&aad, &wire_bytes)?;
+            let actual_hash = blake3::hash(&plain_zst).to_hex()[..16].to_string();
+            if actual_hash != *expected_hash {
+                return Err(anyhow!(
+                    "remote segment '{}' failed BLAKE3 integrity check (expected {}, got {})",
+                    entry.rel_path,
+                    expected_hash,
+                    actual_hash
+                ));
+            }
+            kernel_store::OpLogManager::decode_and_validate_compressed_segment_with_source(
+                &plain_zst,
+                &entry.rel_path,
+                kernel_core::upgrade::UpgradeSource::Remote,
+            )?;
+            pulled_keys.insert(format!("{}/{}", entry.replica_id, local_name));
+            bag.push(entry.replica_id.clone(), local_name.clone(), plain_zst)?;
         }
-        kernel_store::OpLogManager::decode_and_validate_compressed_segment(
-            &plain_zst,
-            &entry.rel_path,
-        )?;
-        validated.push((entry.replica_id, local_name, seg_seq, plain_zst));
     }
+    Ok(ValidatedDownloadedSegments {
+        bag,
+        pulled_keys,
+        replica_rotated,
+    })
+}
 
-    write_downloaded_segments(store, validated, replica_rotated)
+fn download_missing_segment_files(
+    store: &Store,
+    remote: &dyn ControlPlaneRemote,
+    cipher: &SyncCipher,
+    input: &PullMissingInput<'_>,
+) -> Result<DownloadedSegments> {
+    let validated = fetch_and_validate_missing_segments(store, remote, cipher, input)?;
+    write_downloaded_segments(store, validated)
 }
 
 fn pull_missing_segments(
@@ -709,8 +764,12 @@ fn pull_missing_segments(
 ) -> Result<PullStats> {
     let downloaded = download_missing_segment_files(store, remote, cipher, input)?;
     if let Some(ls) = input.local_snap {
-        if has_uncovered_segment_at_or_below_frontier(store, ls)? {
+        if !kernel_store::FrontierState::validate_manifest(ls).is_consistent()
+            || has_uncovered_segment_at_or_below_frontier(store, ls)?
+        {
             let rep = store.absorb_uncovered_tails_into_local_snapshot(ls, true)?;
+            let verified_local_snap =
+                Some(load_local_manifest_by_id(store.store_dir(), &rep.snapshot_id)?);
             return Ok(PullStats {
                 pulled_segments: downloaded.paths.len(),
                 pulled_keys: downloaded.pulled_keys,
@@ -721,6 +780,7 @@ fn pull_missing_segments(
                 snapshot_id: Some(rep.snapshot_id),
                 needs_snapshot_publish: true,
                 remote_snap: None,
+                verified_local_snap,
             });
         }
     }
@@ -737,6 +797,7 @@ fn pull_missing_segments(
         snapshot_id: None,
         needs_snapshot_publish: false,
         remote_snap: None,
+        verified_local_snap: input.local_snap.cloned(),
     })
 }
 
@@ -745,13 +806,13 @@ pub(crate) fn collect_pending_uploads(
     remote: &dyn ControlPlaneRemote,
     cipher: &SyncCipher,
     remote_snap: Option<&SnapshotManifest>,
+    verified_local_snap: Option<&SnapshotManifest>,
 ) -> Result<(Vec<PendingUpload>, BTreeSet<String>)> {
     let remote_entries = remote.list_segments()?;
     let remote_set: HashSet<(String, String)> = remote_entries
         .into_iter()
         .map(|e| (e.replica_id, e.filename))
         .collect();
-    let local_snap = store.latest_local_snapshot()?;
 
     let mut local_segs = OpLogManager::list_sealed_segments(store.store_dir())?;
     local_segs.sort_by(|a, b| {
@@ -768,7 +829,7 @@ pub(crate) fn collect_pending_uploads(
     let mut uploads = Vec::new();
     for seg in local_segs {
         synced_snapshot.insert(format!("{}/{}", seg.replica_id, seg.filename));
-        let covered_local = local_snap.as_ref().is_some_and(|m| {
+        let covered_local = verified_local_snap.is_some_and(|m| {
             kernel_store::FrontierState::is_segment_covered_by_manifest(
                 m,
                 &seg.replica_id,

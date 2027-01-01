@@ -1,12 +1,15 @@
 mod assets_recipes;
 mod cache_sync;
 mod commit;
+mod commit_receipts;
 mod compaction;
 mod evals_reflect;
 mod learnings;
 mod memories_todos;
 mod monotonic_op;
 mod open;
+mod open_recovery;
+mod read_gate;
 mod revision_cas;
 mod row_mappers;
 mod search_queries;
@@ -15,17 +18,19 @@ mod session_delta;
 mod session_signals;
 mod sessions;
 mod shadow_db;
+mod staged_tails;
+mod transcript_activity;
 mod transcript_chunk;
 mod transcript_ingest;
 mod transcripts;
 mod workstreams;
 
 pub use crate::apply::AssetMutationOutcome;
-pub use assets_recipes::AssetSearchCandidate;
+pub use assets_recipes::{AssetSearchCandidate, FolderRenameScan};
 pub use commit::{CommitOutcome, ForkRescueDecision};
 pub use revision_cas::{
-    compute_active_views_set_token, compute_eval_case_revision, compute_linked_todos_state_token,
-    RevisionCheck, RevisionConflictError, RevisionTarget,
+    compute_active_views_set_token, compute_eval_case_revision, compute_folder_assets_state_token,
+    compute_linked_todos_state_token, RevisionCheck, RevisionConflictError, RevisionTarget,
 };
 pub use compaction::DoctorReport;
 pub use evals_reflect::eval_case_matches_memory_refs;
@@ -33,7 +38,7 @@ pub use learnings::{
     compute_learning_state_token, learning_state_check, merge_promoted_memory_ids,
     InboxLearningSummary,
 };
-pub use memories_todos::ActivityItem;
+pub use memories_todos::{ActivityItem, WorkstreamTimelineStats};
 pub use monotonic_op::MonotonicOp;
 pub use open::{inspect_existing_index_db, ExistingIndexState};
 pub(crate) use row_mappers::push_scope_sql;
@@ -44,9 +49,13 @@ pub use search_queries::{
 pub use security::LiveSecurityBundle;
 pub use session_delta::LONG_GAP_RESUME_SECS;
 pub use sessions::is_repo_file_touch;
+pub use staged_tails::{StagedTailBag, StagedTailEntry};
 pub use transcript_chunk::sanitize_session_dir_name;
 pub use transcript_ingest::TranscriptIngestReport;
-pub use transcripts::{AtomicTranscriptPurgePlan, HydrateChunkOutcome, TranscriptRemoteObjectRecord};
+pub use transcripts::{
+    AtomicTranscriptPurgePlan, HydrateChunkOutcome, TranscriptRemoteObjectRecord,
+    WorkstreamActivityEvidence,
+};
 pub use workstreams::{WorkstreamRefMeta, WorkstreamSummary};
 
 use crate::apply::{
@@ -213,7 +222,93 @@ impl Drop for InstanceLockGuard {
     }
 }
 
-pub struct Store {
+mod writer_gate {
+    use super::{StoreShared, WriteState};
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    thread_local! {
+        static HELD_WRITER_GATES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct ReentryGuard {
+        gate_addr: usize,
+    }
+
+    impl ReentryGuard {
+        fn enter(gate: &StoreGate) -> Self {
+            let gate_addr = std::ptr::from_ref(gate) as usize;
+            HELD_WRITER_GATES.with(|held| {
+                let mut stack = held.borrow_mut();
+                assert!(
+                    !stack.contains(&gate_addr),
+                    "re-entrant acquisition of Store::writer on the same thread (gate=0x{gate_addr:x})"
+                );
+                stack.push(gate_addr);
+            });
+            Self { gate_addr }
+        }
+    }
+
+    impl Drop for ReentryGuard {
+        fn drop(&mut self) {
+            HELD_WRITER_GATES.with(|held| {
+                let mut stack = held.borrow_mut();
+                if let Some(pos) = stack.iter().rposition(|&addr| addr == self.gate_addr) {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+
+    /// Co-located ownership gate pairing one store's `StoreShared` with its exclusive
+    /// `Mutex<WriteState>`.
+    ///
+    /// Defense-in-depth guarantees:
+    /// 1. `mutex` is private to `mod writer_gate`, so no sibling submodule under `store::*`
+    ///    can acquire `.writer.lock()` directly or pair one store's lock with another's state.
+    /// 2. `call_locked` accepts a non-capturing function pointer
+    ///    `fn(&StoreShared, &mut WriteState, A) -> R`, so rustc rejects accidental lexical
+    ///    `&self` (`&Store`) captures inside locked closures at compile time.
+    /// 3. `ReentryGuard` detects per-thread same-gate re-entry BEFORE locking `mutex`, so even
+    ///    explicit smuggling of `&Store` through `arg: A` or indirect synchronous callbacks fails
+    ///    fast with a diagnostic panic instead of deadlocking forever.
+    pub(super) struct StoreGate {
+        shared: StoreShared,
+        mutex: Mutex<WriteState>,
+    }
+
+    impl StoreGate {
+        pub(super) fn new(shared: StoreShared, state: WriteState) -> Self {
+            Self {
+                shared,
+                mutex: Mutex::new(state),
+            }
+        }
+
+        pub(super) fn shared(&self) -> &StoreShared {
+            &self.shared
+        }
+
+        pub(super) fn call_locked<A, R>(
+            &self,
+            arg: A,
+            f: fn(&StoreShared, &mut WriteState, A) -> R,
+        ) -> R {
+            let _reentry = ReentryGuard::enter(self);
+            let mut ws = self.mutex.lock().expect("store writer mutex poisoned");
+            f(&self.shared, &mut ws, arg)
+        }
+    }
+}
+
+/// Shared non-writer-locked state of a `Store`.
+///
+/// Structurally never holds `Mutex<WriteState>` and exposes no `Store::writer`-acquiring
+/// methods (`Store::graph()`, `Store::wal_op_count()`, `Store::open_read_conn()`). Locked
+/// helpers operating solely on `(&StoreShared, &mut WriteState)` therefore cannot accidentally
+/// capture `&Store` to re-enter `Store::writer` on the same thread.
+struct StoreShared {
     space_id: String,
     global_home: PathBuf,
     home: PathBuf,
@@ -229,72 +324,45 @@ pub struct Store {
     security_reload_lock: Mutex<()>,
     replica: RwLock<ReplicaIdentity>,
     clock: HlcClock,
-    writer: Mutex<WriteState>,
     graph: ArcSwap<MemoryGraph>,
     graph_dirty: std::sync::atomic::AtomicBool,
+    projection_dirty_for_reads: std::sync::atomic::AtomicBool,
+    transcript_remote_objects_gen: std::sync::atomic::AtomicU64,
     scope_redirects: ArcSwap<BTreeMap<String, String>>,
+    swap_gate: Arc<read_gate::SwapDrainGate>,
     in_flight_staged_snapshots: Arc<Mutex<HashSet<String>>>,
     metrics: StoreMetrics,
-    // Drop order matters: `writer` (SQLite + WAL) drops BEFORE `_storage_lock`, which drops
-    // BEFORE `_instance_lock` (exact reverse of acquisition order `instance -> storage -> writer`).
+    telemetry: crate::telemetry::db::TelemetryStore,
+}
+
+pub(super) struct RemoteObjectsGenGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicU64,
+}
+
+impl<'a> RemoteObjectsGenGuard<'a> {
+    pub(super) fn arm(counter: &'a std::sync::atomic::AtomicU64) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for RemoteObjectsGenGuard<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub struct Store {
+    gate: writer_gate::StoreGate,
+    // Drop order matters: `gate` (`StoreShared`, then SQLite + WAL `WriteState`) drops BEFORE
+    // `_storage_lock`, which drops BEFORE `_instance_lock` (exact reverse of acquisition order).
     _storage_lock: StorageWriterLock,
     _instance_lock: Option<Arc<InstanceLockGuard>>,
 }
 
-impl Store {
-    /// Attach an exclusive OS file lock (e.g. `run/daemon.instance.lock`) held for this `Store`'s lifetime.
-    pub fn with_instance_lock(mut self, lock: fs::File) -> Self {
-        self._instance_lock = Some(Arc::new(InstanceLockGuard::new(lock)));
-        self
-    }
-
-    /// Share an exclusive OS file lock across every `Store` instance owned by a daemon process so
-    /// `daemon.instance.lock` cannot unlock until the very last `Store` has dropped its
-    /// `store.writer.lock` (even if an async connection task drops `AppState` after server return).
-    pub fn with_shared_instance_lock(mut self, lock: Arc<InstanceLockGuard>) -> Self {
-        self._instance_lock = Some(lock);
-        self
-    }
-
-    /// Clone the shared `daemon.instance.lock` guard attached to this `Store`, if any.
-    pub fn shared_instance_lock(&self) -> Option<Arc<InstanceLockGuard>> {
-        self._instance_lock.clone()
-    }
-
-    pub fn space_id(&self) -> &str {
-        &self.space_id
-    }
-    pub fn global_home(&self) -> &Path {
-        &self.global_home
-    }
-    pub fn home(&self) -> &Path {
-        &self.home
-    }
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-    pub fn store_dir(&self) -> &Path {
-        &self.store_dir
-    }
-    pub fn data_store_dir(&self) -> &Path {
-        &self.data_store_dir
-    }
-    pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
-    }
-    pub fn data_cache_dir(&self) -> &Path {
-        &self.data_cache_dir
-    }
-    pub fn hydrated_cache_dir(&self) -> PathBuf {
-        self.data_cache_dir.join("hydrated")
-    }
-    pub fn run_dir(&self) -> &Path {
-        &self.run_dir
-    }
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-    pub fn live_security(&self) -> Arc<LiveSecurityBundle> {
+impl StoreShared {
+    fn live_security(&self) -> Arc<LiveSecurityBundle> {
         let current = self.security.load_full();
         let stamps = security::SecurityFileStamps::capture(
             &self.global_home,
@@ -319,6 +387,163 @@ impl Store {
         self.security.store(next.clone());
         next
     }
+
+    fn replica(&self) -> ReplicaIdentity {
+        self.replica.read().expect("replica lock poisoned").clone()
+    }
+
+    fn ensure_reads_clean(&self) -> Result<()> {
+        if self
+            .projection_dirty_for_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(anyhow!(
+                "store SQLite projection is behind WAL / dirty after an interrupted swap or commit; reopen store to recover"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_tx_with_remote_gen(
+        &self,
+        tx: rusqlite::Transaction<'_>,
+        remote_objects_changed: bool,
+    ) -> rusqlite::Result<()> {
+        let _guard = remote_objects_changed
+            .then(|| RemoteObjectsGenGuard::arm(&self.transcript_remote_objects_gen));
+        tx.commit()
+    }
+
+    pub(super) fn mark_projection_dirty(&self, ws: &mut WriteState) {
+        ws.wal_projection_dirty = true;
+        self.projection_dirty_for_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.transcript_remote_objects_gen
+            .fetch_add(2, std::sync::atomic::Ordering::SeqCst);
+        self.graph.store(Arc::new(MemoryGraph::default()));
+        self.scope_redirects.store(Arc::new(BTreeMap::new()));
+    }
+
+    fn try_graph_with_writer_locked(&self, ws: &WriteState) -> Result<Arc<MemoryGraph>> {
+        super::store::commit::ensure_projection_clean(ws)?;
+        self.ensure_reads_clean()?;
+        if self.graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            let rebuilt = MemoryGraph::build_from_db(&ws.conn)?;
+            self.graph.store(Arc::new(rebuilt));
+            self.graph_dirty
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        Ok(self.graph.load_full())
+    }
+
+    fn graph_with_writer_locked(&self, ws: &WriteState) -> Arc<MemoryGraph> {
+        if ws.wal_projection_dirty
+            || self
+                .projection_dirty_for_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Arc::new(MemoryGraph::default());
+        }
+        if self.graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(rebuilt) = MemoryGraph::build_from_db(&ws.conn) {
+                self.graph.store(Arc::new(rebuilt));
+                self.graph_dirty
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.graph.load_full()
+    }
+
+    fn resolve_canonical_scope(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return DEFAULT_SCOPE_ID.to_string();
+        }
+        self.scope_redirects
+            .load()
+            .get(trimmed)
+            .cloned()
+            .unwrap_or_else(|| trimmed.to_string())
+    }
+
+    fn in_flight_staged_snapshot_ids(&self) -> HashSet<String> {
+        self.in_flight_staged_snapshots
+            .lock()
+            .expect("in-flight staged snapshots mutex poisoned")
+            .clone()
+    }
+}
+
+impl Store {
+    fn shared(&self) -> &StoreShared {
+        self.gate.shared()
+    }
+
+    /// Execute a locked writer operation through a non-capturing function pointer so the body
+    /// receives only `(&StoreShared, &mut WriteState)` and cannot accidentally capture `&Store`.
+    fn with_writer<A, R>(
+        &self,
+        arg: A,
+        f: fn(&StoreShared, &mut WriteState, A) -> R,
+    ) -> R {
+        self.gate.call_locked(arg, f)
+    }
+
+    /// Attach an exclusive OS file lock (e.g. `run/daemon.instance.lock`) held for this `Store`'s lifetime.
+    pub fn with_instance_lock(mut self, lock: fs::File) -> Self {
+        self._instance_lock = Some(Arc::new(InstanceLockGuard::new(lock)));
+        self
+    }
+
+    /// Share an exclusive OS file lock across every `Store` instance owned by a daemon process so
+    /// `daemon.instance.lock` cannot unlock until the very last `Store` has dropped its
+    /// `store.writer.lock` (even if an async connection task drops `AppState` after server return).
+    pub fn with_shared_instance_lock(mut self, lock: Arc<InstanceLockGuard>) -> Self {
+        self._instance_lock = Some(lock);
+        self
+    }
+
+    /// Clone the shared `daemon.instance.lock` guard attached to this `Store`, if any.
+    pub fn shared_instance_lock(&self) -> Option<Arc<InstanceLockGuard>> {
+        self._instance_lock.clone()
+    }
+
+    pub fn space_id(&self) -> &str {
+        &self.shared().space_id
+    }
+    pub fn global_home(&self) -> &Path {
+        &self.shared().global_home
+    }
+    pub fn home(&self) -> &Path {
+        &self.shared().home
+    }
+    pub fn data_dir(&self) -> &Path {
+        &self.shared().data_dir
+    }
+    pub fn store_dir(&self) -> &Path {
+        &self.shared().store_dir
+    }
+    pub fn data_store_dir(&self) -> &Path {
+        &self.shared().data_store_dir
+    }
+    pub fn cache_dir(&self) -> &Path {
+        &self.shared().cache_dir
+    }
+    pub fn data_cache_dir(&self) -> &Path {
+        &self.shared().data_cache_dir
+    }
+    pub fn hydrated_cache_dir(&self) -> PathBuf {
+        self.shared().data_cache_dir.join("hydrated")
+    }
+    pub fn run_dir(&self) -> &Path {
+        &self.shared().run_dir
+    }
+    pub fn config(&self) -> &Config {
+        &self.shared().config
+    }
+    pub fn live_security(&self) -> Arc<LiveSecurityBundle> {
+        self.shared().live_security()
+    }
     pub fn live_config(&self) -> Config {
         self.live_security().config.clone()
     }
@@ -332,43 +557,55 @@ impl Store {
         (sec.config.clone(), sec.space_credentials.clone())
     }
     pub fn replica(&self) -> ReplicaIdentity {
-        self.replica.read().expect("replica lock poisoned").clone()
+        self.shared().replica()
     }
     pub fn wal_op_count(&self) -> usize {
-        self.writer
-            .lock()
-            .expect("store writer mutex poisoned")
-            .oplog
-            .wal_op_count()
+        self.with_writer((), |_, ws, ()| ws.oplog.wal_op_count())
     }
-    fn graph_with_writer_locked(&self, ws: &WriteState) -> Arc<MemoryGraph> {
-        if self.graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
-            if let Ok(rebuilt) = MemoryGraph::build_from_db(&ws.conn) {
-                self.graph.store(Arc::new(rebuilt));
-                self.graph_dirty
-                    .store(false, std::sync::atomic::Ordering::Release);
-            }
+    pub fn is_projection_dirty(&self) -> bool {
+        self.shared()
+            .projection_dirty_for_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn try_graph(&self) -> Result<Arc<MemoryGraph>> {
+        self.shared().ensure_reads_clean()?;
+        if self.shared().graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            return self.with_writer((), |shared, ws, ()| shared.try_graph_with_writer_locked(ws));
         }
-        self.graph.load_full()
+        // Load snapshot BEFORE checking `projection_dirty_for_reads` so a concurrent poison
+        // (`dirty=true` -> clear `ArcSwap`) can never produce `Ok(empty)` on a stale read.
+        let g = self.shared().graph.load_full();
+        self.shared().ensure_reads_clean()?;
+        Ok(g)
     }
     pub fn graph(&self) -> Arc<MemoryGraph> {
-        if self.graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
-            let ws = self.writer.lock().expect("store writer mutex poisoned");
-            return self.graph_with_writer_locked(&ws);
+        if self.is_projection_dirty() {
+            return Arc::new(MemoryGraph::default());
         }
-        self.graph.load_full()
+        if self.shared().graph_dirty.load(std::sync::atomic::Ordering::Acquire) {
+            return self.with_writer((), |shared, ws, ()| shared.graph_with_writer_locked(ws));
+        }
+        let g = self.shared().graph.load_full();
+        if self.is_projection_dirty() {
+            return Arc::new(MemoryGraph::default());
+        }
+        g
+    }
+    /// Checked scope redirect resolution that fails closed when the projection is dirty (`SEAM_01`).
+    pub fn try_resolve_canonical_scope(&self, raw: &str) -> Result<String> {
+        let resolved = self.shared().resolve_canonical_scope(raw);
+        self.shared().ensure_reads_clean()?;
+        Ok(resolved)
+    }
+    /// Checked scope filter resolution that fails closed when the projection is dirty (`SEAM_01`).
+    pub fn try_resolve_scope_filter(&self, filter: ScopeFilter) -> Result<ScopeFilter> {
+        let resolved = self.resolve_scope_filter(filter);
+        self.shared().ensure_reads_clean()?;
+        Ok(resolved)
     }
     /// Resolve any scope ID through the active cycle-safe `scope_redirects` projection.
     pub fn resolve_canonical_scope(&self, raw: &str) -> String {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return DEFAULT_SCOPE_ID.to_string();
-        }
-        self.scope_redirects
-            .load()
-            .get(trimmed)
-            .cloned()
-            .unwrap_or_else(|| trimmed.to_string())
+        self.shared().resolve_canonical_scope(raw)
     }
     /// Resolve any `ScopeFilter` through the active cycle-safe `scope_redirects` projection.
     pub fn resolve_scope_filter(&self, filter: ScopeFilter) -> ScopeFilter {
@@ -390,26 +627,38 @@ impl Store {
         }
     }
     pub fn metrics_snapshot(&self) -> StoreMetricsSnapshot {
-        self.metrics.snapshot()
+        self.shared().metrics.snapshot()
     }
 
-    pub(super) fn in_flight_staged_snapshot_ids(&self) -> HashSet<String> {
-        self.in_flight_staged_snapshots
-            .lock()
-            .expect("in-flight staged snapshots mutex poisoned")
-            .clone()
-    }
-
-    pub(crate) fn open_read_conn(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.index_db_path)?;
+    pub(crate) fn open_read_conn(&self) -> Result<read_gate::ReadConnGuard> {
+        let swap_guard = self.shared().swap_gate.acquire_read();
+        self.shared().ensure_reads_clean()?;
+        let conn = Connection::open_with_flags(
+            &self.shared().index_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")?;
-        Ok(conn)
+        Ok(read_gate::ReadConnGuard::from_parts(conn, swap_guard))
+    }
+
+    /// Execute a multi-statement read-only closure inside a single SQLite `DEFERRED` snapshot
+    /// transaction so alias lookups and dependent queries always observe the same MVCC generation.
+    pub(crate) fn with_read_snapshot<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.open_read_conn()?;
+        let tx = guard
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        f(&tx)
     }
 
     /// Persist a managed blob into content-addressed `store/blobs/sha256/<ab>/<cd>/<hash>`.
     pub fn write_managed_blob(&self, bytes: &[u8]) -> Result<String> {
         let hash = blake3::hash(bytes).to_hex().to_string();
         let dir = self
+            .shared()
             .data_store_dir
             .join("blobs")
             .join("sha256")
@@ -427,9 +676,10 @@ impl Store {
 
     pub fn managed_blob_path(&self, hash: &str) -> PathBuf {
         if hash.len() < 4 {
-            return self.data_store_dir.join("blobs").join("sha256").join(hash);
+            return self.shared().data_store_dir.join("blobs").join("sha256").join(hash);
         }
-        self.data_store_dir
+        self.shared()
+            .data_store_dir
             .join("blobs")
             .join("sha256")
             .join(&hash[0..2])
@@ -441,7 +691,7 @@ impl Store {
     pub fn write_todo_image_blob(&self, bytes: &[u8], ext: &str) -> Result<(String, PathBuf)> {
         let hash = blake3::hash(bytes).to_hex().to_string();
         let blob_file = format!("{}.{}", hash, ext);
-        let dir = self.data_store_dir.join("blobs").join("images");
+        let dir = self.shared().data_store_dir.join("blobs").join("images");
         fs::create_dir_all(&dir)?;
         let target = dir.join(&blob_file);
         if !target.exists() {
@@ -452,12 +702,12 @@ impl Store {
 
     pub fn todo_image_blob_path(&self, blob_file: &str) -> Option<(PathBuf, &'static str)> {
         let mime = kernel_core::models::mime_for_valid_image_blob_file(blob_file)?;
-        let path = self.data_store_dir.join("blobs").join("images").join(blob_file);
+        let path = self.shared().data_store_dir.join("blobs").join("images").join(blob_file);
         Some((path, mime))
     }
 
     fn enrich_todo_attachments(&self, todo: &mut Todo) {
-        memories_todos::enrich_todo_attachments_in_dir(&self.data_store_dir, todo);
+        memories_todos::enrich_todo_attachments_in_dir(&self.shared().data_store_dir, todo);
     }
 
     pub fn secret_guard(&self) -> SecretGuard {
@@ -471,5 +721,92 @@ impl Store {
         let sec = self.live_security();
         sec.secret_guard.apply(text, &sec.config.redact_mode)
     }
+}
 
+#[cfg(test)]
+mod split_lock_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn writer_gate_self_heals_dirty_graph_and_fails_fast_on_reentry_without_poisoning() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store = Store::open(dir_a.path()).unwrap();
+        let other = Store::open(dir_b.path()).unwrap();
+
+        // Direct `Store::with_writer` and `StoreGate::call_locked` both accept non-capturing fn pointers.
+        let gate_fn: fn(&Store, (), fn(&StoreShared, &mut WriteState, ()) -> usize) -> usize =
+            Store::with_writer::<(), usize>;
+        let raw_gate_fn: fn(
+            &writer_gate::StoreGate,
+            (),
+            fn(&StoreShared, &mut WriteState, ()) -> usize,
+        ) -> usize = writer_gate::StoreGate::call_locked::<(), usize>;
+        assert_eq!(gate_fn(&store, (), |_, ws, ()| ws.oplog.wal_op_count()), 0);
+        assert_eq!(raw_gate_fn(&store.gate, (), |_, ws, ()| ws.oplog.wal_op_count()), 0);
+
+        // Distinct stores may nest `with_writer` on the same thread without false-positive panic.
+        assert_eq!(store.with_writer(&other, |_, _, b| b.wal_op_count()), 0);
+
+        // Even explicit `&Store` or capturing-closure smuggling through `arg: A` fails fast via
+        // `ReentryGuard` BEFORE acquiring the mutex; catching the inner panic leaves the outer
+        // critical section and mutex completely intact and unpoisoned.
+        let (direct_smuggle_err, closure_smuggle_err) = store.with_writer(&store, |_, _, s| {
+            let direct =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.wal_op_count()));
+            let via_closure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let cb = || s.wal_op_count();
+                cb()
+            }));
+            (direct.is_err(), via_closure.is_err())
+        });
+        assert!(direct_smuggle_err, "same-store re-entry via arg must fail fast");
+        assert!(closure_smuggle_err, "same-store re-entry via closure arg must fail fast");
+
+        // Mutex remains healthy and unpoisoned after caught inner re-entry panics.
+        assert_eq!(store.wal_op_count(), 0);
+
+        store
+            .commit_ops(
+                ActorRef::default(),
+                Some("personal"),
+                vec![OpPayload::MemoryUpsert {
+                    id: "mem_split_lock".into(),
+                    key: "demo.split-lock".into(),
+                    name: "split-lock".into(),
+                    title: "Split Lock Proof".into(),
+                    layer: "detailed".into(),
+                    status: "active".into(),
+                    is_init: true,
+                    freshness_profile: "conceptual".into(),
+                    description: "Proves StoreShared locked graph self-heal without re-locking".into(),
+                    body: "Body".into(),
+                    base_op_id: String::new(),
+                    causality: None,
+                    pattern_key: String::new(),
+                    component: String::new(),
+                    kind: "knowledge".into(),
+                    stage: String::new(),
+                    actionability: "reference".into(),
+                    recurrence_count: 1,
+                    last_updated_at: "2026-02-12T10:00:00Z".into(),
+                    last_confirmed_at: None,
+                    verification_status: "verified".into(),
+                    provenance: serde_json::json!({}),
+                }],
+            )
+            .unwrap();
+
+        store.shared().graph.store(Arc::new(MemoryGraph::default()));
+        store.shared().graph_dirty.store(true, Ordering::Release);
+        let healed = store.with_writer((), |shared, ws, ()| {
+            shared
+                .graph_with_writer_locked(ws)
+                .nodes_by_key
+                .contains_key("demo.split-lock")
+        });
+        assert!(healed);
+        assert!(!store.shared().graph_dirty.load(Ordering::Acquire));
+    }
 }

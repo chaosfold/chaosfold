@@ -147,6 +147,39 @@ impl fmt::Display for Selector {
     }
 }
 
+pub(super) fn canonical_opt_str(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+pub(super) fn canonicalize_json_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(val));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, val) in sorted {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+pub(super) fn canonical_json_bytes(v: &Value) -> String {
+    serde_json::to_string(&canonicalize_json_value(v)).unwrap_or_default()
+}
+
+pub(super) fn canonical_opt_json(raw: Option<Value>) -> Option<Value> {
+    raw.and_then(|v| (!v.is_null()).then(|| canonicalize_json_value(&v)))
+}
+
 /// Immutable creation origin and causal sort metadata for a publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationOrigin {
@@ -157,6 +190,15 @@ pub struct PublicationOrigin {
 }
 
 impl PublicationOrigin {
+    pub(super) fn normalized(&self) -> Self {
+        Self {
+            hlc_sort: canonical_opt_str(self.hlc_sort.clone()),
+            op_id: canonical_opt_str(self.op_id.clone()),
+            replica_id: canonical_opt_str(self.replica_id.clone()),
+            created_at: canonical_opt_str(self.created_at.clone()),
+        }
+    }
+
     pub fn hlc_sort(&self) -> &str {
         self.hlc_sort.as_deref().map(str::trim).unwrap_or("")
     }
@@ -185,6 +227,21 @@ pub struct RankedLocation {
 }
 
 impl RankedLocation {
+    pub(super) fn normalized(&self) -> Self {
+        let object_key = canonical_opt_str(self.object_key.clone());
+        let encrypted = self.encrypted
+            || object_key
+                .as_deref()
+                .is_some_and(|k| k.ends_with(".enc"));
+        Self {
+            object_key,
+            source_url: canonical_opt_str(self.source_url.clone()),
+            mount_name: canonical_opt_str(self.mount_name.clone()),
+            encrypted,
+            location_hlc_sort: canonical_opt_str(self.location_hlc_sort.clone()),
+        }
+    }
+
     pub fn object_key(&self) -> &str {
         self.object_key.as_deref().map(str::trim).unwrap_or("")
     }
@@ -205,13 +262,17 @@ impl RankedLocation {
         self.encrypted || self.object_key().ends_with(".enc")
     }
 
-    pub(super) fn rank(&self) -> (u8, u8, &str, &str) {
+    /// Strict total order over all coupled location fields so equal-epoch location joins
+    /// never fabricate hybrid `(source_url, mount_name)` pairs.
+    pub(super) fn rank(&self) -> (u8, u8, &str, &str, &str, &str) {
         let key = self.object_key();
         (
             u8::from(!key.is_empty()),
             u8::from(self.effective_encrypted()),
             self.location_hlc_sort(),
             key,
+            self.source_url(),
+            self.mount_name(),
         )
     }
 }
@@ -225,6 +286,15 @@ pub struct PublicationVerification {
 }
 
 impl PublicationVerification {
+    pub(super) fn normalized(&self) -> Self {
+        Self {
+            status: canonical_opt_str(self.status.clone())
+                .filter(|s| !matches!(s.as_str(), "disabled" | "deprecated")),
+            hlc_sort: canonical_opt_str(self.hlc_sort.clone()),
+            assertions: canonical_opt_json(self.assertions.clone()),
+        }
+    }
+
     pub fn status(&self) -> &str {
         self.status.as_deref().map(str::trim).unwrap_or("")
     }
@@ -249,7 +319,7 @@ impl PublicationVerification {
         let canon_assert = self
             .assertions
             .as_ref()
-            .and_then(|v| serde_json::to_string(v).ok())
+            .map(canonical_json_bytes)
             .unwrap_or_default();
         (has_ev, self.hlc_sort(), st, canon_assert)
     }
@@ -263,6 +333,13 @@ pub struct CrystallizedLineage {
 }
 
 impl CrystallizedLineage {
+    pub(super) fn normalized(&self) -> Self {
+        Self {
+            sql: canonical_opt_str(self.sql.clone()),
+            recipe_uri: canonical_opt_str(self.recipe_uri.clone()),
+        }
+    }
+
     pub fn sql(&self) -> Option<&str> {
         self.sql.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
@@ -406,10 +483,38 @@ impl PublicationFacts {
         )
     }
 
-    pub(super) fn earliest_origin_key(&self) -> (bool, &str, bool, &str, &str) {
-        let hlc = self.origin.hlc_sort();
-        let op = self.origin.op_id();
-        (hlc.is_empty(), hlc, op.is_empty(), op, self.id.as_str())
+    pub(super) fn origin_epoch(&self) -> (&str, &str) {
+        (self.origin.hlc_sort(), self.origin.op_id())
+    }
+
+    /// Canonicalize every field at ingress so singletons and joins share the exact same domain
+    /// and strict idempotency `x ⊔ x == x` holds for every constructed `PublicationFacts`.
+    pub(super) fn normalized(&self) -> Self {
+        let mut extra = BTreeMap::new();
+        for (k, v) in &self.extra {
+            extra.insert(k.clone(), canonicalize_json_value(v));
+        }
+        Self {
+            id: self.id.clone(),
+            parent: self.parent.clone(),
+            resolved_acks: self.resolved_acks.clone(),
+            version: self.version.clone(),
+            kind: self.kind,
+            mime_type: canonical_opt_str(self.mime_type.clone()),
+            blake3: canonical_opt_str(self.blake3.clone()),
+            local_blob_sha256: canonical_opt_str(self.local_blob_sha256.clone()),
+            byte_size: self.byte_size,
+            row_count: canonical_opt_json(self.row_count.clone()),
+            columns: canonical_opt_json(self.columns.clone()),
+            schema: canonical_opt_json(self.schema.clone()),
+            catalog_sql_table: canonical_opt_str(self.catalog_sql_table.clone()),
+            note: canonical_opt_str(self.note.clone()),
+            origin: self.origin.normalized(),
+            location: self.location.normalized(),
+            verification: self.verification.normalized(),
+            lineage: self.lineage.normalized(),
+            extra,
+        }
     }
 
     pub(super) fn is_suppressed(
@@ -452,24 +557,65 @@ pub(super) fn merge_ack_watermarks(
     }
 }
 
+pub(super) fn merge_resolved_and_watermarks(
+    r1: &BTreeSet<PublicationId>,
+    w1: &BTreeMap<PublicationId, (String, String)>,
+    r2: &BTreeSet<PublicationId>,
+    w2: &BTreeMap<PublicationId, (String, String)>,
+) -> (BTreeSet<PublicationId>, BTreeMap<PublicationId, (String, String)>) {
+    let mut resolved = r1.clone();
+    resolved.extend(r2.iter().cloned());
+    let mut watermarks = BTreeMap::new();
+    merge_ack_watermarks(&mut watermarks, w1);
+    merge_ack_watermarks(&mut watermarks, w2);
+    // Any ack present in `resolved` without a finite watermark represents `UnwatermarkedInfinity`,
+    // which dominates every finite watermark so `prune_t(A ⊔ B) == prune_t(A) ⊔ prune_t(B)` holds
+    // even if a state contains an unwatermarked legacy acknowledgement.
+    for id in r1 {
+        if w1.get(id).is_none_or(|(h, _)| h.is_empty()) {
+            watermarks.remove(id);
+        }
+    }
+    for id in r2 {
+        if w2.get(id).is_none_or(|(h, _)| h.is_empty()) {
+            watermarks.remove(id);
+        }
+    }
+    watermarks.retain(|k, (h, _)| resolved.contains(k) && !h.is_empty());
+    (resolved, watermarks)
+}
+
 impl PublicationSet {
     /// Construct canonical [`AssetContentState`] (`Empty` or `Published`) from decoded entries
-    /// and causal per-ack watermarks, deriving top-level `resolved_acks` directly from
-    /// `ack_watermarks.keys()` so watermark-only conflict resolutions survive without a new
-    /// publication and duplicate `PublicationId`s join automatically.
+    /// and causal per-ack watermarks, normalizing every entry at ingress and deriving top-level
+    /// `resolved_acks` + `ack_watermarks` consistently across duplicate `PublicationId`s.
+    #[cfg(test)]
     pub(crate) fn from_entries(
         raw_entries: Vec<PublicationFacts>,
-        mut ack_watermarks: BTreeMap<PublicationId, (String, String)>,
+        ack_watermarks: BTreeMap<PublicationId, (String, String)>,
     ) -> AssetContentState {
-        ack_watermarks.retain(|_, (h, _)| !h.is_empty());
+        Self::from_entries_with_infinity_acks(raw_entries, ack_watermarks, BTreeSet::new())
+    }
+
+    pub(crate) fn from_entries_with_infinity_acks(
+        raw_entries: Vec<PublicationFacts>,
+        mut ack_watermarks: BTreeMap<PublicationId, (String, String)>,
+        infinity_acks: BTreeSet<PublicationId>,
+    ) -> AssetContentState {
+        ack_watermarks.retain(|k, (h, _)| !h.is_empty() && !infinity_acks.contains(k));
         let mut entries: BTreeMap<PublicationId, PublicationFacts> = BTreeMap::new();
-        let mut resolved_acks: BTreeSet<PublicationId> = ack_watermarks.keys().cloned().collect();
-        for entry in raw_entries {
+        let mut resolved_acks: BTreeSet<PublicationId> = ack_watermarks
+            .keys()
+            .chain(infinity_acks.iter())
+            .cloned()
+            .collect();
+        for raw_entry in raw_entries {
+            let entry = raw_entry.normalized();
             let e_hlc = entry.origin.hlc_sort().to_string();
             let e_op = entry.origin.op_id().to_string();
             for ack in &entry.resolved_acks {
                 resolved_acks.insert(ack.clone());
-                if !e_hlc.is_empty() {
+                if !e_hlc.is_empty() && !infinity_acks.contains(ack) {
                     let replace = ack_watermarks.get(ack).is_none_or(|(ph, pop)| {
                         (e_hlc.as_str(), e_op.as_str()) > (ph.as_str(), pop.as_str())
                     });
@@ -489,7 +635,9 @@ impl PublicationSet {
                 }
             }
         }
-        ack_watermarks.retain(|k, (h, _)| resolved_acks.contains(k) && !h.is_empty());
+        ack_watermarks.retain(|k, (h, _)| {
+            resolved_acks.contains(k) && !infinity_acks.contains(k) && !h.is_empty()
+        });
         if entries.is_empty() {
             AssetContentState::Empty {
                 resolved_acks,

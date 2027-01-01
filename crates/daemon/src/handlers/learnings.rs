@@ -1,17 +1,18 @@
 use super::request_ctx::{
-    control_plane_err_resp, err_resp, extract_request_facts, mark_persisted_from_headers,
-    resolve_read_scope,
+    control_plane_err_resp, err_resp, reconcile_query_scope, DaemonRequestContext,
 };
 use crate::state::SpaceState;
 use axum::extract::{Path, Query};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::ScopePreset;
 pub use kernel_app::knowledge::parse_archive_before_cutoff;
 use kernel_app::knowledge::{
-    archive_learnings_batch as app_archive_learnings_batch, capture_learning,
-    update_learning_status as app_update_learning_status, ArchiveLearningsBatchInput,
-    ArchiveLearningsBatchOutcome, CaptureLearningInput, UpdateLearningStatusInput,
+    archive_learnings_batch_with_cap as app_archive_learnings_batch, capture_learning_with_cap,
+    update_learning_status_with_cap as app_update_learning_status_with_cap,
+    ArchiveLearningsBatchInput, ArchiveLearningsBatchOutcome, CaptureLearningInput,
+    UpdateLearningStatusInput,
 };
 use kernel_core::models::LearningRecord;
 use serde::Deserialize;
@@ -20,10 +21,34 @@ use std::collections::HashMap;
 
 pub async fn get_learning(
     SpaceState(state): SpaceState,
+    req_ctx: DaemonRequestContext,
     Path(id_or_dl_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let req_scope = match reconcile_query_scope(&q) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::CollectionRead, req_scope.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let eff_cap = match cap.effective_authority_cap(&state.store) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
     match state.store.get_learning(&id_or_dl_id) {
-        Ok(Some(lrn)) => Json(json!({ "learning": lrn })).into_response(),
+        Ok(Some(lrn)) => {
+            if let Err(err) =
+                eff_cap.ensure_entity_in_scope(&state.store, "learning", &lrn.id, &lrn.scope_id)
+            {
+                return control_plane_err_resp(err);
+            }
+            Json(json!({ "learning": lrn })).into_response()
+        }
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             format!("learning not found: {}", id_or_dl_id),
@@ -57,10 +82,17 @@ fn default_learning_type() -> String {
 
 pub async fn create_learning(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<CaptureLearningBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "api");
+    let facts = req_ctx.request_facts("api");
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::ScopedAction, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let input = CaptureLearningInput {
         summary: req.summary,
         details: req.details,
@@ -72,9 +104,9 @@ pub async fn create_learning(
         workstream_id: req.workstream_id,
         scope_id: req.scope_id,
     };
-    match capture_learning(&state.store, &facts, input) {
+    match capture_learning_with_cap(&state.store, &facts, &cap, input) {
         Ok(out) => {
-            mark_persisted_from_headers(&state, &headers);
+            req_ctx.mark_persisted(&state);
             state.emit("learning_captured", &out.id, out.workstream_id, None);
             Json(json!({
                 "id": out.id,
@@ -89,7 +121,7 @@ pub async fn create_learning(
 
 pub async fn list_learnings(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let query = q.get("q").map(|s| s.as_str());
@@ -101,8 +133,18 @@ pub async fn list_learnings(
     let source_slug = q.get("source_slug").map(|s| s.as_str());
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
     let offset = q.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let (_, scope_filter) =
-        resolve_read_scope(&state, &headers, q.get("scope").map(|s| s.as_str()), true);
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::CollectionRead,
+            q.get("scope").map(|s| s.as_str()),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let scope_filter = cap.read_filter();
     match state.store.search_learnings(
         &kernel_store::LearningSearchFilter {
             query,
@@ -135,19 +177,32 @@ pub struct UpdateLearningStatusBody {
 
 pub async fn update_learning_status(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Path(id): Path<String>,
     Json(req): Json<UpdateLearningStatusBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "ui");
+    let facts = req_ctx.request_facts("ui");
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::ScopedAction, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let eff_cap = match cap.effective_authority_cap(&state.store) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
     let input = UpdateLearningStatusInput {
         status: req.status,
         promoted_memory_ids: req.promoted_memory_ids,
         expected_revision: req.expected_revision,
     };
-    match app_update_learning_status(&state.store, &facts, &id, input) {
+    match app_update_learning_status_with_cap(&state.store, &facts, &eff_cap, &id, input) {
         Ok(out) => {
-            state.emit("learning_updated", &out.id, None, None);
+            if out.changed {
+                state.emit("learning_updated", &out.id, None, None);
+            }
             Json(json!({ "ok": true, "id": out.id, "status": out.status })).into_response()
         }
         Err(err) => control_plane_err_resp(err),
@@ -164,6 +219,8 @@ pub struct ArchiveLearningsBatchBody {
     pub dl_prefix: Option<String>,
     pub status: Option<String>,
     pub scope: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -195,10 +252,23 @@ fn build_archive_dry_run_response(matched: &[LearningRecord], before_ts: Option<
 
 pub async fn archive_learnings_batch(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<ArchiveLearningsBatchBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "ui");
+    if let Err(r) = req_ctx.reject_explicit_precondition(
+        req.expected_revision.as_deref(),
+        "expected_revision / If-Match is not supported on learnings archive-batch",
+    ) {
+        return *r;
+    }
+    let facts = req_ctx.request_facts("ui");
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::CollectionRead, req.scope.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let input = ArchiveLearningsBatchInput {
         ids: req.ids,
         learning_type: req.learning_type,
@@ -208,12 +278,13 @@ pub async fn archive_learnings_batch(
         scope: req.scope,
         dry_run: req.dry_run,
     };
-    match app_archive_learnings_batch(&state.store, &facts, input) {
+    match app_archive_learnings_batch(&state.store, &facts, &cap, input) {
         Ok(ArchiveLearningsBatchOutcome::DryRun {
             matched,
             before_cutoff,
         }) => build_archive_dry_run_response(&matched, before_cutoff.as_deref()),
         Ok(ArchiveLearningsBatchOutcome::Archived {
+            matched_count,
             archived_ids,
             before_cutoff,
         }) => {
@@ -223,7 +294,7 @@ pub async fn archive_learnings_batch(
             Json(json!({
                 "ok": true,
                 "dry_run": false,
-                "matched_count": archived_ids.len(),
+                "matched_count": matched_count,
                 "archived_count": archived_ids.len(),
                 "before_cutoff": before_cutoff,
                 "archived_ids": archived_ids,

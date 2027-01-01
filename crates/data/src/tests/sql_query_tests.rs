@@ -766,3 +766,63 @@ async fn decimal128_and_decimal256_preserve_exact_precision_across_json_ingest_d
         })
     ));
 }
+
+#[test]
+fn w2_2_extract_external_sql_tables_respects_cte_scoping_and_ignores_literals() {
+    let tables = extract_external_sql_tables(
+        "/* fake_comment_tbl */
+         WITH cte_a AS (SELECT * FROM real_a),
+              shadow AS (SELECT * FROM shadow WHERE note = 'fake_literal_tbl')
+         SELECT * FROM cte_a
+         JOIN shadow ON cte_a.id = shadow.id
+         WHERE EXISTS (SELECT 1 FROM real_b WHERE real_b.k LIKE (SELECT max(k) FROM real_c))",
+    )
+    .unwrap();
+    assert!(tables.contains("real_a"));
+    assert!(tables.contains("shadow"));
+    assert!(tables.contains("real_b"));
+    assert!(tables.contains("real_c"));
+    assert!(!tables.contains("cte_a"));
+    assert!(!tables.contains("fake_comment_tbl"));
+    assert!(!tables.contains("fake_literal_tbl"));
+
+    let rec = extract_external_sql_tables(
+        "WITH RECURSIVE seq AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < 3)
+         SELECT seq.n FROM seq JOIN real_d ON 1=1",
+    )
+    .unwrap();
+    assert!(rec.contains("real_d"));
+    assert!(!rec.contains("seq"));
+
+    // Schema-qualified table (`public.service_metrics`) MUST NOT be suppressed by an
+    // unqualified CTE of the same name (`service_metrics`).
+    let qualified = extract_external_sql_tables(
+        "WITH service_metrics AS (SELECT 1 AS x)
+         SELECT * FROM public.service_metrics JOIN service_metrics ON 1=1",
+    )
+    .unwrap();
+    assert!(
+        qualified.contains("service_metrics"),
+        "schema-qualified table must not be shadowed by CTE name: {qualified:?}"
+    );
+
+    // Quoted CTE alias preserves case in DataFusion (`"Service_Metrics"` != `service_metrics`).
+    let quoted_cte_unquoted_tbl = extract_external_sql_tables(
+        "WITH \"Service_Metrics\" AS (SELECT 1 AS n)
+         SELECT COUNT(*) FROM service_metrics",
+    )
+    .unwrap();
+    assert!(
+        quoted_cte_unquoted_tbl.contains("service_metrics"),
+        "quoted CTE must NOT shadow unquoted lowercase physical table: {quoted_cte_unquoted_tbl:?}"
+    );
+    let quoted_cte_quoted_ref = extract_external_sql_tables(
+        "WITH \"Service_Metrics\" AS (SELECT 1 AS n)
+         SELECT COUNT(*) FROM \"Service_Metrics\"",
+    )
+    .unwrap();
+    assert!(
+        !quoted_cte_quoted_ref.contains("service_metrics"),
+        "exact-case quoted CTE reference must still be recognized as CTE: {quoted_cte_quoted_ref:?}"
+    );
+}

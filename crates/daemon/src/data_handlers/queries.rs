@@ -8,11 +8,12 @@ use super::uri::{parse_data_uri, ParsedDataUri};
 use super::workstream::format_artifact_summary;
 use super::{DataManageBody, HandlerResult};
 use crate::dataset_errors::dataset_error_to_response;
-use crate::handlers::{actor_from_headers, err_resp};
+use crate::handlers::{err_resp, DaemonRequestContext};
 use crate::state::AppState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::CallerReadCap;
 use kernel_app::dataset::{
     build_put_batch_unlinked_hint, enrich_conflict_branches, put_dataset, put_dataset_batch,
     resolve_default_diff_pair, resolve_target_dataset, PutBatchRequest, PutDatasetItem,
@@ -20,7 +21,7 @@ use kernel_app::dataset::{
 use kernel_core::models::AssetRecord;
 use kernel_core::scope::ScopeFilter;
 use kernel_data::{diff_parquet_bytes, preview_parquet_bytes};
-use kernel_store::dataset::{DatasetView, WritePrecondition};
+use kernel_store::dataset::DatasetView;
 use serde_json::{json, Value};
 
 pub(super) fn handle_ls(
@@ -30,38 +31,43 @@ pub(super) fn handle_ls(
     scope_filter: &ScopeFilter,
 ) -> Response {
     let raw_target = req.target.as_deref().map(str::trim).unwrap_or("");
-    let prefix = if raw_target.is_empty() || raw_target == "@ws" || raw_target == "@ws/" {
+    let prefix = if raw_target.is_empty() || raw_target.trim_end_matches('/') == "@ws" {
         match bound_slug {
             Some(ws) => format!("data://ws/{}/", ws),
             None => "data://".to_string(),
         }
-    } else if kernel_core::models::is_structured_data_uri(raw_target) {
-        if raw_target.ends_with('/') {
-            raw_target.to_string()
+    } else if raw_target == "@shared" || raw_target.starts_with("@shared/") {
+        let rest = raw_target
+            .strip_prefix("@shared")
+            .unwrap_or("")
+            .trim_matches('/');
+        if rest.is_empty() {
+            "data://shared/".to_string()
         } else {
-            format!("{}/", raw_target)
+            format!("data://shared/{}/", rest)
         }
-    } else if let Some(rest) = raw_target.strip_prefix("@shared/") {
-        format!("data://shared/{}/", rest.trim_matches('/'))
+    } else if kernel_core::models::is_structured_data_uri(raw_target) {
+        let stripped = raw_target.trim_end_matches('/');
+        if stripped == "data:" || stripped == "dataset:" {
+            format!("{}//", stripped)
+        } else {
+            format!("{}/", stripped)
+        }
     } else {
         match parse_data_uri(raw_target, bound_slug) {
-            Ok(p) => p.base_uri,
+            Ok(p) => format!("{}/", p.base_uri.trim_end_matches('/')),
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
         }
     };
     let exact = prefix.trim_end_matches('/');
-    let effective_filter = if kernel_core::models::is_ws_data_uri(&prefix) {
-        &ScopeFilter::All
-    } else {
-        scope_filter
-    };
-    let items: Vec<Value> = state
+    let assets = match state
         .store
-        .list_assets_by_uri_prefix(exact, &prefix, effective_filter)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| format_artifact_summary(&a))
-        .collect();
+        .list_assets_by_uri_prefix(exact, &prefix, scope_filter)
+    {
+        Ok(list) => list,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let items: Vec<Value> = assets.into_iter().map(|a| format_artifact_summary(&a)).collect();
     Json(json!({
         "status": "ok",
         "prefix": prefix,
@@ -71,30 +77,14 @@ pub(super) fn handle_ls(
     .into_response()
 }
 
-pub(crate) fn resolve_single_put_precondition(
-    headers: &HeaderMap,
-    body_rev: Option<&str>,
-) -> HandlerResult<WritePrecondition> {
-    let raw_if_match = match headers.get(axum::http::header::IF_MATCH) {
-        None => None,
-        Some(raw) => Some(raw.to_str().map_err(|_| {
-            Box::new(err_resp(
-                StatusCode::BAD_REQUEST,
-                "invalid non-ASCII If-Match header",
-            ))
-        })?),
-    };
-    WritePrecondition::from_if_match_and_body(raw_if_match, body_rev)
-        .map_err(|e| Box::new(err_resp(StatusCode::BAD_REQUEST, e.to_string())))
-}
-
 pub(super) async fn handle_put(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     req: DataManageBody,
     bound_slug: Option<&str>,
+    read_cap: CallerReadCap,
 ) -> Response {
-    let precond = match resolve_single_put_precondition(headers, req.expected_revision.as_deref()) {
+    let precond = match req_ctx.resolve_precondition(req.expected_revision.as_deref()) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -119,11 +109,11 @@ pub(super) async fn handle_put(
         resolve_conflicts: req.resolve_conflicts,
     };
     let _put_guard = state.data_put_lock.lock().await;
-    let runtime = DaemonDatasetRuntime::new(state);
+    let runtime = DaemonDatasetRuntime::with_read_cap(state, read_cap);
     let out = match put_dataset(
         &state.store,
         &runtime,
-        actor_from_headers(headers, "api"),
+        req_ctx.actor("api"),
         &item,
         bound_slug,
         req.scope.as_deref(),
@@ -135,7 +125,7 @@ pub(super) async fn handle_put(
     };
     finalize_committed_data_puts(
         state,
-        headers,
+        req_ctx,
         PostCommitDataPutEffects {
             candidate_paths: out.candidate_paths,
             unlinked_datasets: out.unlinked_datasets,
@@ -148,10 +138,10 @@ pub(super) async fn handle_put(
 }
 
 fn reject_outer_batch_preconditions(
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     req: &DataManageBody,
 ) -> Option<Response> {
-    let has_outer = headers.contains_key(axum::http::header::IF_MATCH)
+    let has_outer = req_ctx.if_match().is_some()
         || req.expected_revision.is_some()
         || req.expected_version.is_some()
         || !req.resolve_conflicts.is_empty();
@@ -165,20 +155,27 @@ fn reject_outer_batch_preconditions(
 
 pub(super) async fn handle_put_batch(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     req: &DataManageBody,
     bound_slug: Option<&str>,
+    read_cap: CallerReadCap,
 ) -> Response {
-    if let Some(resp) = reject_outer_batch_preconditions(headers, req) {
+    if let Some(resp) = reject_outer_batch_preconditions(req_ctx, req) {
         return resp;
     }
-    let app_items: Vec<PutDatasetItem> = req.items.iter().map(|i| i.to_app_item()).collect();
+    let mut app_items = Vec::with_capacity(req.items.len());
+    for item_req in &req.items {
+        match item_req.to_app_item() {
+            Ok(it) => app_items.push(it),
+            Err(resp) => return *resp,
+        }
+    }
     let _put_guard = state.data_put_lock.lock().await;
-    let runtime = DaemonDatasetRuntime::new(state);
+    let runtime = DaemonDatasetRuntime::with_read_cap(state, read_cap);
     let out = match put_dataset_batch(
         &state.store,
         &runtime,
-        actor_from_headers(headers, "api"),
+        req_ctx.actor("api"),
         PutBatchRequest {
             items: &app_items,
             explicit_outer_ws: req.workstream.as_deref(),
@@ -194,7 +191,7 @@ pub(super) async fn handle_put_batch(
     let unlinked = out.unlinked_datasets.clone();
     finalize_committed_data_puts(
         state,
-        headers,
+        req_ctx,
         PostCommitDataPutEffects {
             candidate_paths: out.candidate_paths,
             unlinked_datasets: out.unlinked_datasets,
@@ -218,16 +215,39 @@ pub(super) async fn handle_put_batch(
     Json(resp_obj).into_response()
 }
 
+fn ensure_dataset_visible(
+    state: &AppState,
+    asset: &AssetRecord,
+    scope_filter: &ScopeFilter,
+) -> HandlerResult<()> {
+    let resolved = state.store.resolve_scope_filter(scope_filter.clone());
+    let canon = state.store.resolve_canonical_scope(&asset.scope_id);
+    if !resolved.matches(&canon) {
+        return Err(Box::new(err_resp(
+            StatusCode::FORBIDDEN,
+            format!(
+                "dataset '{}' owned by scope '{}' is outside caller scope",
+                asset.uri, asset.scope_id
+            ),
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn handle_stat(
     state: &AppState,
     req: &DataManageBody,
     bound_slug: Option<&str>,
+    scope_filter: &ScopeFilter,
 ) -> Response {
     let (_, asset) =
         match resolve_target_dataset(&state.store, req.target.as_deref(), bound_slug, "stat") {
             Ok(pair) => pair,
             Err(err) => return dataset_error_to_response(err),
         };
+    if let Err(resp) = ensure_dataset_visible(state, &asset, scope_filter) {
+        return *resp;
+    }
     let conflicts = enrich_conflict_branches(&state.store, &asset);
     let mut summary = format_artifact_summary(&asset);
     let obj = summary.as_object_mut().expect("summary object");
@@ -242,12 +262,16 @@ pub(super) async fn handle_head(
     state: &AppState,
     req: &DataManageBody,
     bound_slug: Option<&str>,
+    scope_filter: &ScopeFilter,
 ) -> Response {
     let (parsed, asset) =
         match resolve_target_dataset(&state.store, req.target.as_deref(), bound_slug, "head") {
             Ok(pair) => pair,
             Err(err) => return dataset_error_to_response(err),
         };
+    if let Err(resp) = ensure_dataset_visible(state, &asset, scope_filter) {
+        return *resp;
+    }
     let want_ver = req.version.as_deref().or(parsed.version.as_deref());
     let limit = req.limit.unwrap_or(20).clamp(1, 200);
     let bytes = match read_materialized_artifact_bytes(state, &asset, want_ver).await {
@@ -295,12 +319,16 @@ pub(super) async fn handle_get(
     state: &AppState,
     req: &DataManageBody,
     bound_slug: Option<&str>,
+    scope_filter: &ScopeFilter,
 ) -> Response {
     let (parsed, asset) =
         match resolve_target_dataset(&state.store, req.target.as_deref(), bound_slug, "get") {
             Ok(pair) => pair,
             Err(err) => return dataset_error_to_response(err),
         };
+    if let Err(resp) = ensure_dataset_visible(state, &asset, scope_filter) {
+        return *resp;
+    }
     let want_ver = req.version.as_deref().or(parsed.version.as_deref());
     let local_path = match materialize_data_artifact_version(state, &asset, want_ver).await {
         Ok(p) => p,
@@ -362,17 +390,24 @@ pub(super) async fn handle_diff(
     state: &AppState,
     req: &DataManageBody,
     bound_slug: Option<&str>,
+    scope_filter: &ScopeFilter,
 ) -> Response {
     let (parsed_left, left_asset) =
         match resolve_target_dataset(&state.store, req.target.as_deref(), bound_slug, "diff") {
             Ok(pair) => pair,
             Err(err) => return dataset_error_to_response(err),
         };
+    if let Err(resp) = ensure_dataset_visible(state, &left_asset, scope_filter) {
+        return *resp;
+    }
     let (right_asset, left_ver, right_ver) =
         match resolve_diff_targets(state, req, bound_slug, parsed_left, &left_asset) {
             Ok(t) => t,
             Err(resp) => return *resp,
         };
+    if let Err(resp) = ensure_dataset_visible(state, &right_asset, scope_filter) {
+        return *resp;
+    }
 
     let l_bytes = match read_materialized_artifact_bytes(state, &left_asset, Some(&left_ver)).await
     {

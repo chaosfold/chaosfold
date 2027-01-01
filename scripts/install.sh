@@ -35,13 +35,21 @@ detect_target() {
 
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print $1}'
+    raw_sum="$(shasum -a 256 "$1")" || return 1
   elif command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
+    raw_sum="$(sha256sum "$1")" || return 1
   else
     echo "Error: neither shasum nor sha256sum found" >&2
-    exit 1
+    return 1
   fi
+  printf '%s\n' "$raw_sum" | awk 'NR == 1 {print $1}'
+}
+
+is_valid_sha256() {
+  case "$1" in
+    ""|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
 }
 
 escape_toml_str() {
@@ -126,8 +134,18 @@ else
   curl -fsSL "${DL_PREFIX}/${SHA_NAME}" -o "${TMP_DIR}/${SHA_NAME}"
 fi
 
-EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${SHA_NAME}" | tr 'A-F' 'a-f')"
-ACTUAL_SHA="$(sha256_file "${TMP_DIR}/${ASSET_NAME}" | tr 'A-F' 'a-f')"
+EXPECTED_SHA_RAW="$(awk 'NF > 0 { n++; if (n == 1) h = $1 } END { if (n == 1) print h }' "${TMP_DIR}/${SHA_NAME}")"
+EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA_RAW" | tr 'A-F' 'a-f')"
+ACTUAL_SHA_RAW="$(sha256_file "${TMP_DIR}/${ASSET_NAME}")"
+ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA_RAW" | tr 'A-F' 'a-f')"
+if ! is_valid_sha256 "$EXPECTED_SHA"; then
+  echo "Error: invalid expected SHA-256 in ${SHA_NAME}: '${EXPECTED_SHA}'" >&2
+  exit 1
+fi
+if ! is_valid_sha256 "$ACTUAL_SHA"; then
+  echo "Error: failed to compute valid SHA-256 for ${ASSET_NAME}: '${ACTUAL_SHA}'" >&2
+  exit 1
+fi
 if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   echo "Error: SHA-256 mismatch (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})" >&2
   exit 1

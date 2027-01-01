@@ -1,9 +1,12 @@
 use super::eval::{
-    check_red_flip_ban, df_err, eval_base_coverage, eval_row_key_uniqueness, eval_single_assertion,
+    df_err, eval_base_coverage, eval_row_key_uniqueness, eval_single_assertion_with_schema,
 };
+use super::ratchet::{check_red_flip_ban, RedFlipBanCtx};
 use super::kpi::compute_kpis;
 use super::schema_validate::validate_block_bindings_against_schema;
-use super::sql_security::{build_restricted_view_context, validate_strict_view_query_sql};
+use super::sql_security::{
+    build_restricted_view_context_prepared, validate_strict_view_query_sql, PreparedViewSources,
+};
 use super::{
     compute_view_fingerprint, EvaluatedAssertion, QuerySnapshot, ViewInputSource, ViewSnapshot,
     MAX_VIEW_EVAL_ROWS, VIEW_SQL_TIMEOUT_MS,
@@ -84,7 +87,7 @@ async fn collect_query_into_context(
 
 async fn compile_and_check_schemas(
     spec: &ViewSpec,
-    sources: &[ViewInputSource],
+    prepared: &PreparedViewSources,
 ) -> Result<(), ViewValidationReport> {
     let mut issues = Vec::new();
     for (qname, qspec) in &spec.queries {
@@ -102,15 +105,17 @@ async fn compile_and_check_schemas(
         return Err(ViewValidationReport::from_issues(issues));
     }
 
-    let base_ctx = build_restricted_view_context(sources).await.map_err(|e| {
-        ViewValidationReport::from_issues(vec![simple_error_diag(
-            "INPUT_BIND_FAILED",
-            "$.inputs".into(),
-            format!("Failed to mount declared inputs: {}", e),
-            None,
-            Vec::new(),
-        )])
-    })?;
+    let base_ctx = build_restricted_view_context_prepared(prepared)
+        .await
+        .map_err(|e| {
+            ViewValidationReport::from_issues(vec![simple_error_diag(
+                "INPUT_BIND_FAILED",
+                "$.inputs".into(),
+                format!("Failed to mount declared inputs: {}", e),
+                None,
+                Vec::new(),
+            )])
+        })?;
 
     let mut schemas: BTreeMap<String, Arc<Schema>> = BTreeMap::new();
     for (qname, qspec) in &spec.queries {
@@ -146,39 +151,48 @@ struct QueryEvalInput<'a> {
     old_spec_for_ratchet: Option<&'a ViewSpec>,
 }
 
-async fn evaluate_query_invariants_and_assertions(
-    input: &QueryEvalInput<'_>,
+fn find_bound_row_key<'a>(spec: &'a ViewSpec, qname: &str) -> Option<&'a [String]> {
+    spec.blocks.iter().find_map(|b| match b {
+        ViewBlock::DataTable { query, row_key, .. } if query == qname => Some(row_key.as_slice()),
+        _ => None,
+    })
+}
+
+async fn evaluate_base_coverage_for_query(
+    qname: &str,
+    bc: &kernel_core::view::BaseCoverageSpec,
+    new_row_key: Option<&[String]>,
     qctx: &SessionContext,
-    columns: &[String],
+    result_cols: &std::collections::BTreeSet<String>,
     full_rows: &[Map<String, Value>],
+    max_eval_rows: usize,
     issues: &mut Vec<ViewDiagnostic>,
-) -> Vec<EvaluatedAssertion> {
-    let QueryEvalInput { spec, qname, qspec, old_spec_for_ratchet } = *input;
-    let mut evaluated = Vec::new();
-    for block in &spec.blocks {
-        if let ViewBlock::DataTable { id, query, row_key, .. } = block {
-            if query == qname {
-                evaluated.push(eval_row_key_uniqueness(id, row_key, full_rows));
-            }
-        }
-    }
-    if let Some(ref bc) = qspec.base_coverage {
-        let rk_opt = spec.blocks.iter().find_map(|b| match b {
-            ViewBlock::DataTable { query, row_key, .. } if query == qname => Some(row_key.as_slice()),
-            _ => None,
-        });
-        match rk_opt {
-            Some(rk) => match eval_base_coverage(qctx, bc, rk, full_rows).await {
-                Ok(chk) => evaluated.push(chk),
-                Err(msg) => issues.push(simple_error_diag(
+) -> Option<EvaluatedAssertion> {
+    match new_row_key {
+        Some(rk) => match eval_base_coverage(
+            qctx,
+            bc,
+            rk,
+            Some(result_cols),
+            full_rows,
+            max_eval_rows,
+        )
+        .await
+        {
+            Ok(chk) => Some(chk),
+            Err(msg) => {
+                issues.push(simple_error_diag(
                     "BASE_COVERAGE_INVALID",
                     format!("$.queries.{}.base_coverage", qname),
                     msg,
                     None,
                     Vec::new(),
-                )),
-            },
-            None => issues.push(simple_error_diag(
+                ));
+                None
+            }
+        },
+        None => {
+            issues.push(simple_error_diag(
                 "BASE_COVERAGE_MISSING_ROW_KEY",
                 format!("$.queries.{}.base_coverage", qname),
                 format!(
@@ -187,11 +201,50 @@ async fn evaluate_query_invariants_and_assertions(
                 ),
                 Some("Add a `data_table` block bound to this query with an explicit `row_key` so base coverage can be verified.".into()),
                 Vec::new(),
-            )),
+            ));
+            None
+        }
+    }
+}
+
+async fn evaluate_query_invariants_and_assertions(
+    input: &QueryEvalInput<'_>,
+    qctx: &SessionContext,
+    columns: &[String],
+    full_rows: &[Map<String, Value>],
+    max_eval_rows: usize,
+    issues: &mut Vec<ViewDiagnostic>,
+) -> Vec<EvaluatedAssertion> {
+    let QueryEvalInput { spec, qname, qspec, old_spec_for_ratchet } = *input;
+    let result_cols: std::collections::BTreeSet<String> = columns.iter().cloned().collect();
+    let mut evaluated = Vec::new();
+    for block in &spec.blocks {
+        if let ViewBlock::DataTable { id, query, row_key, .. } = block {
+            if query == qname {
+                evaluated.push(eval_row_key_uniqueness(id, row_key, Some(&result_cols), full_rows));
+            }
+        }
+    }
+    let new_row_key = find_bound_row_key(spec, qname);
+    if let Some(ref bc) = qspec.base_coverage {
+        if let Some(chk) = evaluate_base_coverage_for_query(
+            qname, bc, new_row_key, qctx, &result_cols, full_rows, max_eval_rows, issues,
+        )
+        .await
+        {
+            evaluated.push(chk);
         }
     }
     for (aidx, aspec) in qspec.assertions.iter().enumerate() {
-        match eval_single_assertion(qctx, aspec, full_rows).await {
+        match eval_single_assertion_with_schema(
+            qctx,
+            aspec,
+            Some(&result_cols),
+            full_rows,
+            max_eval_rows,
+        )
+        .await
+        {
             Ok(chk) => evaluated.push(chk),
             Err(msg) => issues.push(simple_error_diag(
                 "ASSERTION_INVALID",
@@ -204,7 +257,23 @@ async fn evaluate_query_invariants_and_assertions(
     }
     if let Some(old_spec) = old_spec_for_ratchet {
         if let Some(old_q) = old_spec.queries.get(qname) {
-            check_red_flip_ban(qname, old_q, qspec, qctx, full_rows, issues).await;
+            check_red_flip_ban(
+                &RedFlipBanCtx {
+                    qname,
+                    old_q,
+                    new_q: qspec,
+                    old_inputs: &old_spec.inputs,
+                    new_inputs: &spec.inputs,
+                    old_row_key: find_bound_row_key(old_spec, qname),
+                    new_row_key,
+                    new_ctx: qctx,
+                    new_result_cols: &result_cols,
+                    new_rows: full_rows,
+                    max_eval_rows,
+                },
+                issues,
+            )
+            .await;
         }
     }
     evaluated
@@ -255,34 +324,29 @@ pub struct ViewRunMeta<'a> {
     pub revision: &'a str,
 }
 
-async fn execute_single_view_query(
-    input: &QueryEvalInput<'_>,
-    sources: &[ViewInputSource],
+async fn run_view_query_with_deadline(
+    qctx: &SessionContext,
+    qname: &str,
+    sql: &str,
     limits: ViewExecLimits,
+    deadline: tokio::time::Instant,
     issues: &mut Vec<ViewDiagnostic>,
-) -> Option<(QuerySnapshot, Vec<Map<String, Value>>)> {
-    let QueryEvalInput { qname, qspec, .. } = *input;
-    let ViewExecLimits { timeout_ms, max_eval_rows } = limits;
-    let qctx = build_restricted_view_context(sources)
-        .await
-        .expect("rebuild restricted context");
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let exec_res = tokio::time::timeout_at(
+) -> Option<(Vec<String>, Vec<Map<String, Value>>)> {
+    match tokio::time::timeout_at(
         deadline,
-        collect_query_into_context(&qctx, &qspec.sql, max_eval_rows),
+        collect_query_into_context(qctx, sql, limits.max_eval_rows),
     )
-    .await;
-
-    let (columns, full_rows) = match exec_res {
+    .await
+    {
         Err(_) => {
             issues.push(simple_error_diag(
                 "SQL_TIMEOUT",
                 format!("$.queries.{}.sql", qname),
-                format!("Query '{}' timed out after {} ms.", qname, timeout_ms),
+                format!("Query '{}' timed out after {} ms.", qname, limits.timeout_ms),
                 Some("Pre-aggregate large inputs in CTEs or filter rows earlier.".into()),
                 Vec::new(),
             ));
-            return None;
+            None
         }
         Ok(Err(msg)) => {
             let code = if msg.contains("MAX_VIEW_EVAL_ROWS") {
@@ -297,21 +361,53 @@ async fn execute_single_view_query(
                 Some("Aggregate rows or add filtering to stay within 50,000 evaluated rows.".into()),
                 Vec::new(),
             ));
+            None
+        }
+        Ok(Ok(pair)) => Some(pair),
+    }
+}
+
+async fn execute_single_view_query(
+    input: &QueryEvalInput<'_>,
+    prepared: &PreparedViewSources,
+    limits: ViewExecLimits,
+    issues: &mut Vec<ViewDiagnostic>,
+) -> Option<(QuerySnapshot, Vec<Map<String, Value>>)> {
+    let QueryEvalInput { qname, qspec, .. } = *input;
+    let qctx = match build_restricted_view_context_prepared(prepared).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            issues.push(simple_error_diag(
+                "INPUT_BIND_FAILED",
+                "$.inputs".into(),
+                format!("Failed to mount declared inputs: {}", e),
+                None,
+                Vec::new(),
+            ));
             return None;
         }
-        Ok(Ok(pair)) => pair,
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.timeout_ms);
+    let (columns, full_rows) =
+        run_view_query_with_deadline(&qctx, qname, &qspec.sql, limits, deadline, issues).await?;
 
     let Ok(evaluated_assertions) = tokio::time::timeout_at(
         deadline,
-        evaluate_query_invariants_and_assertions(input, &qctx, &columns, &full_rows, issues),
+        evaluate_query_invariants_and_assertions(
+            input,
+            &qctx,
+            &columns,
+            &full_rows,
+            limits.max_eval_rows,
+            issues,
+        ),
     )
     .await
     else {
         issues.push(simple_error_diag(
             "SQL_TIMEOUT",
             format!("$.queries.{}.assertions", qname),
-            format!("Query '{}' assertions timed out after {} ms.", qname, timeout_ms),
+            format!("Query '{}' assertions timed out after {} ms.", qname, limits.timeout_ms),
             Some("Simplify assertion SQL or reduce evaluated rows.".into()),
             Vec::new(),
         ));
@@ -331,17 +427,21 @@ fn check_deleted_queries_ratchet(
         return;
     };
     for (old_qname, old_q) in &old_spec.queries {
+        let has_error_assertions = old_q
+            .assertions
+            .iter()
+            .any(|a| a.severity == AssertionSeverity::Error);
         if !spec.queries.contains_key(old_qname)
-            && old_q.assertions.iter().any(|a| a.severity == AssertionSeverity::Error)
+            && (has_error_assertions || old_q.base_coverage.is_some())
         {
             issues.push(simple_error_diag(
                 "ASSERTION_RATCHET_BLOCKED",
                 "$.queries".into(),
                 format!(
-                    "Cannot delete query '{}' which holds active error-level assertions (Red-Flip Ban).",
+                    "Cannot delete query '{}' which holds active error-level assertions or `base_coverage` (Red-Flip Ban).",
                     old_qname
                 ),
-                Some("Keep query name intact so existing assertions continue to guard output.".into()),
+                Some("Keep query name intact so existing assertions and `base_coverage` continue to guard output.".into()),
                 Vec::new(),
             ));
         }
@@ -386,7 +486,16 @@ pub async fn compile_and_run_view_with_limits(
     limits: ViewExecLimits,
 ) -> Result<ViewSnapshot, ViewValidationReport> {
     let ViewRunMeta { uri, fallback_title, fallback_desc, version, revision } = *meta;
-    compile_and_check_schemas(spec, sources).await?;
+    let prepared = PreparedViewSources::prepare(sources).await.map_err(|e| {
+        ViewValidationReport::from_issues(vec![simple_error_diag(
+            "INPUT_BIND_FAILED",
+            "$.inputs".into(),
+            format!("Failed to prepare declared inputs: {}", e),
+            None,
+            Vec::new(),
+        )])
+    })?;
+    compile_and_check_schemas(spec, &prepared).await?;
 
     let mut issues = Vec::new();
     let mut query_snapshots = BTreeMap::new();
@@ -399,7 +508,7 @@ pub async fn compile_and_run_view_with_limits(
             old_spec_for_ratchet,
         };
         if let Some((qsnap, full_rows)) =
-            execute_single_view_query(&eval_input, sources, limits, &mut issues).await
+            execute_single_view_query(&eval_input, &prepared, limits, &mut issues).await
         {
             query_snapshots.insert(qname.clone(), qsnap);
             all_rows_by_query.insert(qname.clone(), full_rows);

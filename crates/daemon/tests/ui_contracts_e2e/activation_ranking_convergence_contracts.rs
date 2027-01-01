@@ -23,7 +23,7 @@ async fn memory_activation_piggyback_ranking_dream_and_two_replica_sync_converge
             encryption: SyncEncryptionMode::XChaCha20Poly1305,
             opendal: OpenDalSyncConfig {
                 provider: "fs".into(),
-                root: cp_bucket.to_string_lossy().to_string(),
+                root: cp_bucket.to_string_lossy().to_string().into(),
                 ..Default::default()
             },
             ..Default::default()

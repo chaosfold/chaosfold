@@ -1,24 +1,28 @@
-import { CLI_BIN } from '../../branding';
 import {
   AlertOctagon,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   FolderKanban,
   Search,
+  Sparkles,
 } from 'lucide-react';
+import { CLI_BIN } from '../../branding';
+import { useGuardedCopy } from '../useGuardedCopy';
 import type {
   TodoGroupMode,
   TodoSortMode,
   TodoWorkstreamGroup,
 } from '../../lib/todoSort';
 import type { TodoHandlerWorkstream } from '../../lib/workstreamDag';
-import type { Todo, TodoAttachment, WorkstreamSummary } from '../../types';
+import type { Todo, WorkstreamSummary } from '../../types';
 import type { TodoFilterMode } from './nowSelectors';
 import { TodoCard } from './TodoCard';
-import { TodoComposer } from './TodoComposer';
 
 const TODO_FILTERS: readonly TodoFilterMode[] = ['open', 'blocked', 'done', 'all'];
+const AGENT_TODO_PROMPT = 'Record this plan as a Chaosfold todo';
 
 function TodoFilterControls({
   todoSearch,
@@ -60,6 +64,7 @@ function TodoFilterControls({
           {TODO_FILTERS.map((f) => (
             <button
               key={f}
+              type="button"
               onClick={() => onSelectFilter(f)}
               className={`flex-1 rounded-md px-2 py-0.5 capitalize transition ${
                 todoFilter === f
@@ -166,10 +171,50 @@ function TodoGroupSection({
   );
 }
 
+function TodoAgentOnboardingCard({ scopeGen }: { scopeGen: number }) {
+  const copy = useGuardedCopy(scopeGen);
+  const copied = copy.copiedId === 'todo-onboarding';
+
+  return (
+    <div className="rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-canvas)]/55 px-4 py-6 text-center text-xs text-[var(--ink-secondary)]">
+      <div className="mx-auto inline-flex items-center gap-1.5 rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+        <Sparkles className="h-3 w-3" /> Agent-First Todo Inbox
+      </div>
+      <p className="mt-2 font-medium text-[var(--ink-primary)]">
+        No todos yet — ask your coding agent to capture plans and blockers
+      </p>
+      <p className="mt-1 text-[11px] text-[var(--ink-muted)]">
+        Agents push structured todos via{' '}
+        <code className="font-mono-code">{CLI_BIN} todo create</code>; use this board to triage
+        priority, advance status, or inspect full specs.
+      </p>
+      <div className="mt-3 flex flex-col items-center gap-2">
+        <button
+          type="button"
+          disabled={copy.copying}
+          onClick={() => void copy.runCopy('todo-onboarding', AGENT_TODO_PROMPT, 'prompt')}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--ink-primary)] hover:border-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? 'Copied prompt' : `Copy prompt: "${AGENT_TODO_PROMPT}"`}
+        </button>
+        {copy.copyError && (
+          <span role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">
+            {copy.copyError}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function TodoPanel({
+  scopeGen = 0,
+  loaded = false,
+  loadFailed = false,
+  totalTodosCount = 0,
   openTodosCount,
   blockedTodosCount,
-  activeWorkstreams,
   filteredTodos,
   groupedTodos,
   wsById,
@@ -180,22 +225,25 @@ export function TodoPanel({
   todoSearch,
   collapsedTodoGroups,
   expandedTodoIds,
+  busyTodoIds,
   onSelectTodoFilter,
   onSelectTodoSort,
   onSelectTodoGroupMode,
   onChangeTodoSearch,
   onToggleTodoGroup,
   onToggleTodoExpand,
-  onCreateTodo,
   onCycleTodo,
+  onChangeTodoPriority,
   onOpenTodoDoc,
-  onEditTodo,
   onDeleteTodo,
   onOpenWorkstream,
 }: {
+  scopeGen?: number;
+  loaded?: boolean;
+  loadFailed?: boolean;
+  totalTodosCount?: number;
   openTodosCount: number;
   blockedTodosCount: number;
-  activeWorkstreams: WorkstreamSummary[];
   filteredTodos: Todo[];
   groupedTodos: TodoWorkstreamGroup[];
   wsById: Map<string, WorkstreamSummary>;
@@ -206,21 +254,16 @@ export function TodoPanel({
   todoSearch: string;
   collapsedTodoGroups: Record<string, boolean>;
   expandedTodoIds: Record<string, boolean>;
+  busyTodoIds?: Set<string>;
   onSelectTodoFilter: (f: TodoFilterMode) => void;
   onSelectTodoSort: (s: TodoSortMode) => void;
   onSelectTodoGroupMode: (m: TodoGroupMode) => void;
   onChangeTodoSearch: (q: string) => void;
   onToggleTodoGroup: (key: string) => void;
   onToggleTodoExpand: (id: string) => void;
-  onCreateTodo: (args: {
-    title: string;
-    priority: number;
-    workstreamId: string;
-    attachments: TodoAttachment[];
-  }) => Promise<void>;
   onCycleTodo: (t: Todo) => void;
+  onChangeTodoPriority: (t: Todo, priority: number) => void;
   onOpenTodoDoc: (t: Todo) => void;
-  onEditTodo: (t: Todo) => void;
   onDeleteTodo: (todo: Todo) => void;
   onOpenWorkstream: (slug: string, mode?: 'overview' | 'canvas' | 'refs') => void;
 }) {
@@ -231,10 +274,11 @@ export function TodoPanel({
       linkedWs={t.workstream_id ? wsById.get(t.workstream_id) : undefined}
       handlers={todoHandlersById.get(t.id) ?? []}
       expanded={Boolean(expandedTodoIds[t.id])}
+      busy={busyTodoIds?.has(t.id) ?? false}
       onCycle={onCycleTodo}
+      onChangePriority={onChangeTodoPriority}
       onToggleExpand={onToggleTodoExpand}
       onOpenDoc={onOpenTodoDoc}
-      onEdit={onEditTodo}
       onDelete={onDeleteTodo}
       onOpenWorkstream={onOpenWorkstream}
     />
@@ -249,7 +293,7 @@ export function TodoPanel({
         </div>
         <div className="flex items-center gap-1.5 text-[11px]">
           <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 font-medium">
-            {openTodosCount} open
+            {loadFailed ? 'unavailable' : !loaded ? '— open' : `${openTodosCount} open`}
           </span>
           {blockedTodosCount > 0 && (
             <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-300">
@@ -258,8 +302,6 @@ export function TodoPanel({
           )}
         </div>
       </div>
-
-      <TodoComposer activeWorkstreams={activeWorkstreams} onCreateTodo={onCreateTodo} />
 
       <TodoFilterControls
         todoSearch={todoSearch}
@@ -272,14 +314,30 @@ export function TodoPanel({
         onSelectGroupMode={onSelectTodoGroupMode}
       />
 
-      <div className="mt-2.5 max-h-[560px] min-h-0 flex-1 space-y-2 overflow-y-auto pb-1 pr-1 lg:max-h-none">
+      <div
+        className={`mt-2.5 max-h-[560px] min-h-0 flex-1 overflow-y-auto pb-1 pr-1 lg:max-h-none ${
+          filteredTodos.length === 0 ? 'flex flex-col' : 'space-y-2'
+        }`}
+      >
         {filteredTodos.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
-            <p className="font-medium text-[var(--ink-secondary)]">No Todos in this view</p>
-            <p className="mt-1">
-              Add a next step above or let Agents push blockers via{' '}
-              <code className="font-mono-code">{CLI_BIN} todo create</code>.
-            </p>
+          <div className="my-auto">
+            {loadFailed ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                <p className="font-medium text-[var(--ink-secondary)]">Unable to load Todos</p>
+                <p className="mt-1">Retry loading the board above to restore Todo state.</p>
+              </div>
+            ) : !loaded ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                Loading todos…
+              </div>
+            ) : totalTodosCount === 0 ? (
+              <TodoAgentOnboardingCard scopeGen={scopeGen} />
+            ) : (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                <p className="font-medium text-[var(--ink-secondary)]">No Todos in this view</p>
+                <p className="mt-1">Adjust your status filter or search query to inspect other todos.</p>
+              </div>
+            )}
           </div>
         ) : todoGroupMode === 'flat' ? (
           filteredTodos.map(renderCard)

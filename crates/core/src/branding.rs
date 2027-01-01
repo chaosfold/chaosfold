@@ -25,7 +25,9 @@ pub const DEFAULT_HTTP_PORT: u16 = 23653;
 pub const DEFAULT_SCOPE_ID: &str = "personal";
 pub const DEFAULT_SPACE_ID: &str = "default";
 pub const OPLOG_SCHEMA_VERSION: u16 = 2;
-pub const SQLITE_SCHEMA_VERSION: u32 = 30;
+/// Bump whenever derived SQLite `cache/index.db` projection columns, canonical JSON serialization,
+/// or merge/winner semantics change so upgrading binaries auto-rebuild warm caches cleanly.
+pub const SQLITE_SCHEMA_VERSION: u32 = 31;
 pub const RELEASE_REPO: &str = "chaosfold/chaosfold";
 pub const ENV_RELEASE_REPO: &str = "CHAOSFOLD_RELEASE_REPO";
 pub const ENV_RELEASE_TOKEN: &str = "CHAOSFOLD_RELEASE_TOKEN";

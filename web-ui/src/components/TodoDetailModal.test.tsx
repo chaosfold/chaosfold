@@ -78,7 +78,7 @@ describe('TodoDetailModal', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('renders full Markdown in view mode, status badges, blocker, tags, copy ID, workstream link, edit switch, and close triggers', () => {
+  it('renders full Markdown in view mode, status badges, blocker, tags, copy ID, workstream link, edit switch, and close triggers', async () => {
     const onClose = vi.fn();
     const onModeChange = vi.fn();
     const onOpenWorkstream = vi.fn();
@@ -115,10 +115,18 @@ describe('TodoDetailModal', () => {
     fireEvent.click(screen.getByText('Waiting on schema benchmark'));
     expect(onClose).not.toHaveBeenCalled();
 
-    // Copy ID chip toggles copied state
+    // Copy ID chip toggles copied state only when clipboard write succeeds
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
     const copyBtn = screen.getByRole('button', { name: /Copy modal todo ID/i });
     fireEvent.click(copyBtn);
-    expect(screen.getByText(/· copied/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/· copied/)).toBeInTheDocument();
+    });
+    expect(writeText).toHaveBeenCalledWith('tod_01TESTTODO00000000000000');
 
     // Clicking linked workstream pill closes modal and navigates
     fireEvent.click(screen.getByRole('button', { name: 'cf-core-server' }));
@@ -411,7 +419,7 @@ describe('TodoDetailModal', () => {
     });
 
     // Trigger 409 again then click Reload Latest -> loads remote v2 draft cleanly
-    onSave.mockRejectedValueOnce(new ApiError(409, 'Conflict again'));
+    onSave.mockRejectedValueOnce(new ApiError(409, 'Revision conflict', { error: 'revision_conflict' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();

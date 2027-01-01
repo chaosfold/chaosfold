@@ -16,9 +16,11 @@ pub mod reflection;
 pub mod router;
 pub mod security;
 pub mod skill_handlers;
+pub(crate) mod skill_push;
 pub mod state;
 pub mod ui;
 pub mod view_handlers;
+pub use kernel_app::dataset::catalog as asset_catalog_app;
 pub use kernel_app::eval as eval_app;
 pub use kernel_app::workstream::dag as workstream_dag;
 
@@ -32,6 +34,19 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::net::{TcpListener, UnixListener};
+
+/// Typed error returned when `run/daemon.instance.lock` is held by another daemon or offline CLI
+/// writer, allowing `serve` to exit with `DAEMON_LOCK_CONTENTION_EXIT_CODE` (`75`) (`S6_08`).
+#[derive(Debug)]
+pub struct DaemonInstanceLockContendedError(pub String);
+
+impl std::fmt::Display for DaemonInstanceLockContendedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DaemonInstanceLockContendedError {}
 
 pub async fn run_daemon(home: &Path, http_port_override: Option<u16>) -> Result<()> {
     run_daemon_with_ui(home, http_port_override, None).await
@@ -143,11 +158,11 @@ fn acquire_daemon_instance_lock(home: &Path) -> Result<Arc<kernel_store::Instanc
         }
     }
     if !locked {
-        anyhow::bail!(
+        return Err(anyhow::Error::new(DaemonInstanceLockContendedError(format!(
             "{} daemon is already running for {}",
             kernel_core::branding::APP_NAME,
             home.display()
-        );
+        ))));
     }
     Ok(Arc::new(kernel_store::InstanceLockGuard::new(instance_lock)))
 }

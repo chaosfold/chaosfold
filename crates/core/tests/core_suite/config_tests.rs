@@ -373,13 +373,59 @@ fn namespace_effective_config_and_strict_credentials_isolation() {
     assert_eq!(sc.display_target(), ("fs:///tmp/cp-fs".into(), "fs".into()));
     sc.opendal.provider = "s3".into();
     sc.opendal.bucket = "demo-bkt".into();
-    sc.opendal.root = String::new();
+    sc.opendal.root = String::new().into();
     assert_eq!(sc.display_target(), ("s3://demo-bkt".into(), "s3".into()));
     sc.opendal.root = "/control-plane/".into();
     sc.opendal.mount_name = "work_store".into();
     assert_eq!(
         sc.display_target(),
         ("s3://demo-bkt/control-plane".into(), "work_store".into())
+    );
+
+    // SyncConfig::display_target_with_mounts & Config::sync_display_target resolve `[mounts.<name>]`
+    // including provider, bucket, and combined mount.root + sync.opendal.root prefixes.
+    let mut full_cfg = Config::default();
+    full_cfg.mounts.insert(
+        "alpha_r2".into(),
+        MountConfig {
+            backend: "r2".into(),
+            bucket: "team-alpha-memory".into(),
+            root: "chaosfold/".into(),
+            ..MountConfig::default()
+        },
+    );
+    full_cfg.mounts.insert(
+        "nas_fs".into(),
+        MountConfig {
+            backend: "fs".into(),
+            root: "/Volumes/DemoDrive/cf/".into(),
+            ..MountConfig::default()
+        },
+    );
+    full_cfg.sync.backend = "opendal".into();
+    full_cfg.sync.opendal.mount_name = "alpha_r2".into();
+    assert_eq!(
+        full_cfg.sync_display_target(),
+        ("r2://team-alpha-memory/chaosfold".into(), "alpha_r2".into())
+    );
+    full_cfg.sync.opendal.root = "control-plane".into();
+    assert_eq!(
+        full_cfg.sync_display_target(),
+        (
+            "r2://team-alpha-memory/chaosfold/control-plane".into(),
+            "alpha_r2".into()
+        )
+    );
+    full_cfg.sync.opendal.mount_name = "nas_fs".into();
+    full_cfg.sync.opendal.root = "cp".into();
+    assert_eq!(
+        full_cfg.sync_display_target(),
+        ("fs:///Volumes/DemoDrive/cf/cp".into(), "nas_fs".into())
+    );
+    full_cfg.sync.opendal.root = ConfigPath::default();
+    assert_eq!(
+        full_cfg.sync_display_target(),
+        ("fs:///Volumes/DemoDrive/cf".into(), "nas_fs".into())
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -564,6 +610,39 @@ fn docs_config_and_credentials_templates_match_live_schema() {
     assert!(full_cfg.mounts.contains_key("demo_s3"));
     assert!(full_cfg.spaces.contains_key("team_alpha"));
     assert_eq!(full_cfg.spaces["team_alpha"].sync.encryption, SyncEncryptionMode::XChaCha20Poly1305);
+
+    // 4. Cross-process `Config::update_locked` serializes concurrent RMW updates without lost writes
+    let lock_home = std::env::temp_dir().join(format!("cf-cfg-lock-{}", new_ulid()));
+    std::fs::create_dir_all(&lock_home).unwrap();
+    let shared_home = std::sync::Arc::new(lock_home.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let h = std::sync::Arc::clone(&shared_home);
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            Config::update_locked(&h, |cfg| -> Result<(), kernel_core::error::CoreError> {
+                let mut sp = SpaceConfig::default();
+                sp.label = format!("Space {idx}");
+                cfg.spaces.insert(format!("sp-{idx}"), sp);
+                Ok(())
+            })
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let final_cfg = Config::load_strict(&lock_home).unwrap();
+    assert_eq!(final_cfg.spaces.len(), 8);
+    for idx in 0..8usize {
+        assert_eq!(final_cfg.spaces[&format!("sp-{idx}")].label, format!("Space {idx}"));
+    }
+    let guard = lock_config_mutation(&lock_home).unwrap();
+    assert!(guard.file().metadata().unwrap().is_file());
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&lock_home);
 
     // 3. `credentials.toml` example block in `docs/configuration.md` parses into CredentialsFile cleanly
     let cfg_doc = std::fs::read_to_string(repo_root.join("docs/configuration.md")).unwrap();

@@ -66,3 +66,20 @@ export function mergeUniqueTodoAttachments(
   const seen = new Set(prev.map((a) => a.blob_file));
   return [...prev, ...added.filter((a) => !seen.has(a.blob_file))];
 }
+
+/**
+ * Single semantic authority for resolving the effective title of a Todo creation draft:
+ * uses the trimmed user title, falling back to the first attachment with a nonblank filename.
+ */
+export function resolveEffectiveTodoTitle(
+  rawTitle: string,
+  attachments: readonly TodoAttachment[] = []
+): string {
+  const trimmed = rawTitle.trim();
+  if (trimmed) return trimmed;
+  for (const att of attachments) {
+    const name = (att.filename ?? '').trim();
+    if (name) return name;
+  }
+  return '';
+}

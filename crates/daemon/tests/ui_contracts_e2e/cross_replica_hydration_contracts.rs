@@ -340,13 +340,13 @@ pub(crate) async fn run_cross_replica_hydration(
     assert_eq!(tx_nokey["turns"].as_array().unwrap().len(), 0);
 
     let wrong_key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &wrong_key, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &wrong_key, true).unwrap();
     let (st, tx_badkey) = call_json(&app_b, Method::GET, "/api/v1/transcripts/ses_tx_ok", None, &[]).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tx_badkey["turns"].as_array().unwrap().len(), 0);
 
     // Provision real `sync.key`: `ses_tx_ok` hydrates on demand!
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &key_bytes, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &key_bytes, true).unwrap();
 
     // Missing remote transcript chunk (`ses_tx_gone`) degrades gracefully, while `ses_tx_ok` hydrates all 2 turns on demand!
     let (st, tx_gone_res) =

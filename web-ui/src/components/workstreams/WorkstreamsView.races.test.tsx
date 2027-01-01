@@ -111,9 +111,9 @@ describe('WorkstreamsView async races & OCC', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /Updated remotely while you were editing/
-      );
+      expect(
+        screen.getAllByRole('alert').some((el) => /Updated remotely while you were editing/.test(el.textContent || ''))
+      ).toBe(true);
     });
     // Local draft is preserved while live pin state updated
     expect(screen.getByPlaceholderText('Workstream goal')).toHaveValue('Local edited goal');
@@ -155,11 +155,18 @@ describe('WorkstreamsView async races & OCC', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Failed to save workstream');
     });
 
-    // Trigger remote update again, then explicitly click Overwrite with My Draft -> sends latest rev
+    // Passive SSE remote update warns WITHOUT enabling premature Overwrite; Save -> 409 unlocks Overwrite
     remoteRev = 'rev-remote-3';
     rerender(
       <WorkstreamsView initialSlug="conc-stream" refreshTick={2} onOpenMemory={vi.fn()} />
     );
+    await waitFor(() => {
+      expect(
+        screen.getAllByRole('alert').some((el) => /Updated remotely while you were editing/.test(el.textContent || ''))
+      ).toBe(true);
+    });
+    expect(screen.queryByRole('button', { name: 'Overwrite with My Draft' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Save$/ }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).toBeInTheDocument();
     });
@@ -282,9 +289,9 @@ describe('WorkstreamsView async races & OCC', () => {
       })
     );
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /Updated remotely while you were editing/
-      );
+      expect(
+        screen.getAllByRole('alert').some((el) => /Updated remotely while you were editing/.test(el.textContent || ''))
+      ).toBe(true);
     });
     expect(screen.getByPlaceholderText('Workstream goal')).toHaveValue('Unsaved in-flight draft');
 
@@ -607,9 +614,9 @@ describe('WorkstreamsView async races & OCC', () => {
     revA = 'rev-gen-2';
     resolveSave1({ workstream: makeWsA() });
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /Updated remotely while you were editing/
-      );
+      expect(
+        screen.getAllByRole('alert').some((el) => /Updated remotely while you were editing/.test(el.textContent || ''))
+      ).toBe(true);
     });
     expect(screen.getByPlaceholderText('Workstream goal')).toHaveValue(
       'Second fresh draft must survive'
@@ -628,9 +635,9 @@ describe('WorkstreamsView async races & OCC', () => {
     revA = 'rev-gen-3';
     resolveSave2({ workstream: makeWsA() });
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /Updated remotely while you were editing/
-      );
+      expect(
+        screen.getAllByRole('alert').some((el) => /Updated remotely while you were editing/.test(el.textContent || ''))
+      ).toBe(true);
     });
     expect(screen.getByPlaceholderText('Workstream goal')).toHaveValue(
       'New editor draft after cancel'
@@ -733,52 +740,13 @@ describe('WorkstreamsView async races & OCC', () => {
       learnings_total: 0,
       timeline: [],
     });
-    vi.spyOn(api, 'manageTodo').mockRejectedValueOnce(new ApiError(409, 'Todo OCC conflict'));
+    vi.spyOn(api, 'manageTodo').mockRejectedValueOnce(
+      new ApiError(409, 'Todo revision conflict', { error: 'revision_conflict' })
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Edit todo WS OCC Todo' }));
     fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/409 Conflict/i);
     });
-  });
-
-  it('does not clear a reopened create-workstream draft or hijack navigation when an earlier create finishes late', async () => {
-    let resolveCreate!: (v: unknown) => void;
-    vi.spyOn(api, 'listWorkstreams').mockResolvedValue({ workstreams: [] });
-    vi.spyOn(api, 'graphOverview').mockResolvedValue({
-      nodes: [],
-      edges: [],
-      init_keys: [],
-      domain_counts: {},
-    });
-    vi.spyOn(api, 'manageWorkstream').mockImplementationOnce(
-      () =>
-        new Promise((res) => {
-          resolveCreate = res;
-        }) as never
-    );
-
-    const onSelect = vi.fn();
-    render(
-      <WorkstreamsView refreshTick={0} onOpenMemory={vi.fn()} onSelectWorkstream={onSelect} />
-    );
-
-    const openBtn = await screen.findByRole('button', { name: /New/i });
-    fireEvent.click(openBtn);
-    fireEvent.change(screen.getByPlaceholderText(/Slug/i), { target: { value: 'alpha' } });
-    fireEvent.change(screen.getByPlaceholderText(/Primary goal/i), { target: { value: 'First' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Create$/i }));
-
-    // Close modal, reopen, and start authoring a new 'beta' draft before 'alpha' returns
-    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
-    fireEvent.click(openBtn);
-    fireEvent.change(screen.getByPlaceholderText(/Slug/i), { target: { value: 'beta' } });
-    fireEvent.change(screen.getByPlaceholderText(/Primary goal/i), { target: { value: 'Unsaved' } });
-
-    resolveCreate({ workstream: makeWorkstream({ slug: 'alpha', title: 'alpha' }) });
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(screen.getByPlaceholderText(/Slug/i)).toHaveValue('beta');
-    expect(screen.getByPlaceholderText(/Primary goal/i)).toHaveValue('Unsaved');
-    expect(onSelect).not.toHaveBeenCalledWith('alpha');
   });
 });

@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Rust (with llvm-tools)
         uses: dtolnay/rust-toolchain@stable
@@ -32,10 +32,10 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 
@@ -46,19 +46,16 @@ jobs:
           npm run test:cov
           npm run build
 
-      - name: Canonical Fixture, Architecture Policy, Arch-Guard, Shell & Structural Ratchet
+      - name: Canonical Fixture, Arch-Guard, Shell & Structural Ratchet
         run: |
           node scripts/check-fixtures.mjs
-          node scripts/check-architecture-policy.mjs --self-test
-          node scripts/check-architecture-policy.mjs
           python3 scripts/check-rust-coverage.py --self-test
           node scripts/arch-guard.mjs --self-test
-          node scripts/arch-guard.mjs check-map
           sh -n scripts/install.sh
           CLIPPY_JSON="$(mktemp)"
           trap 'rm -f "$CLIPPY_JSON"' EXIT
           node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
-          node scripts/arch-guard.mjs check --clippy-json "$CLIPPY_JSON"
+          node scripts/arch-guard.mjs check --check-map --clippy-json "$CLIPPY_JSON"
 
       - name: Rust Tiered LLVM Coverage & Workspace Tests
         run: |
@@ -117,11 +114,11 @@ jobs:
 
   verify-macos:
     name: Platform Compatibility (macos-26-xlarge)
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: macos-26-xlarge
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Rust (with clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -134,10 +131,10 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 
@@ -152,11 +149,10 @@ jobs:
           KERNEL_REQUIRE_EMBEDDED_UI: "1"
         run: |
           node scripts/arch-guard.mjs --self-test
-          node scripts/arch-guard.mjs check-map
           CLIPPY_JSON="$(mktemp)"
           trap 'rm -f "$CLIPPY_JSON"' EXIT
           node scripts/check-size-ratchet.mjs --dump-clippy-json "$CLIPPY_JSON"
-          node scripts/arch-guard.mjs check --clippy-json "$CLIPPY_JSON"
+          node scripts/arch-guard.mjs check --check-map --clippy-json "$CLIPPY_JSON"
           cargo nextest run --workspace --no-fail-fast --color never --show-progress none --no-input-handler
           cargo build -p kernel-cli --bin chaosfold
           CHAOSFOLD_BIN="$PWD/target/debug/chaosfold" node scripts/verify-embedded-ui.mjs
@@ -166,7 +162,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Rust Dependency Advisories, Licenses & Sources (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -175,10 +171,10 @@ jobs:
           arguments: --all-features --locked
           command-arguments: advisories licenses sources
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 

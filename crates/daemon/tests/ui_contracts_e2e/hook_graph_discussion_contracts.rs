@@ -698,10 +698,15 @@ async fn hook_engine_graph_connectivity_and_deep_discussion_contracts() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let gather = &dream_prep["packet"]["gather"];
-    assert_eq!(gather["unpersisted_sessions"][0]["session_id"], "agy-deep-chat");
-    assert_eq!(gather["unpersisted_sessions"][0]["deep_discussion"], true);
-    assert!(gather["unpersisted_sessions"][0]["total_chars"].as_i64().unwrap() >= 3500);
-    assert!(gather["unpersisted_sessions"][0]["first_user_preview"]
+    let deep_session = gather["unpersisted_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == "agy-deep-chat")
+        .unwrap_or_else(|| panic!("expected agy-deep-chat in unpersisted_sessions: {gather}"));
+    assert_eq!(deep_session["deep_discussion"], true);
+    assert!(deep_session["total_chars"].as_i64().unwrap() >= 3500);
+    assert!(deep_session["first_user_preview"]
         .as_str()
         .unwrap()
         .contains("capacity budgeting"));

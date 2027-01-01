@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { buildSkillFileTree, SkillsView } from './SkillsView';
 import { api } from '../lib/api';
 import type { SkillInspectResponse, SkillSummary } from '../types';
@@ -210,7 +210,7 @@ describe('SkillsView & buildSkillFileTree', () => {
 
     let localInspectCount = 0;
     const inspectSpy = vi.spyOn(api, 'inspectSkill').mockImplementation(async (target, file) => {
-      if (target === 'local-only') {
+      if (target === 'local-only' || target === 'ast_sk_2') {
         localInspectCount += 1;
         return makeInspect({
           skill_id: 'ast_sk_2',
@@ -301,7 +301,7 @@ describe('SkillsView & buildSkillFileTree', () => {
     expect(screen.getByText('Cached')).toBeInTheDocument();
     expect(screen.getByText('Local')).toBeInTheDocument();
     expect(screen.getByText('Package Files (5)')).toBeInTheDocument();
-    expect(onSelectSkill).toHaveBeenCalledWith('quality-audit', 'SKILL.md');
+    expect(onSelectSkill).toHaveBeenCalledWith('ast_sk_1', 'SKILL.md');
 
     // Governing memory deep-link
     fireEvent.click(screen.getByRole('button', { name: /Ops Research Router/i }));
@@ -324,14 +324,14 @@ describe('SkillsView & buildSkillFileTree', () => {
     await waitFor(() => {
       expect(screen.getByText(/echo quality-audit-ok/)).toBeInTheDocument();
     });
-    expect(onSelectSkill).toHaveBeenCalledWith('quality-audit', 'scripts/audit.sh');
+    expect(onSelectSkill).toHaveBeenCalledWith('ast_sk_1', 'scripts/audit.sh');
     // Non-markdown file hides Rendered/Raw toggle
     expect(screen.queryByRole('button', { name: 'Raw' })).not.toBeInTheDocument();
 
     // Materialize to Cache (unpacked)
     fireEvent.click(screen.getByRole('button', { name: 'Materialize to Cache' }));
     await waitFor(() => {
-      expect(useSpy).toHaveBeenCalledWith('quality-audit');
+      expect(useSpy).toHaveBeenCalledWith('ast_sk_1');
       expect(screen.getByText(/\(unpacked\)/)).toBeInTheDocument();
     });
 
@@ -372,11 +372,14 @@ describe('SkillsView & buildSkillFileTree', () => {
     expect(screen.getByText('Local Directory')).toBeInTheDocument();
     expect(screen.getByText(/cache: \/tmp\/cache\/skills\/local-only/)).toBeInTheDocument();
 
-    // Refresh Local Cache (cache_hit === true with active query)
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh Local Cache' }));
-    await waitFor(() => {
-      expect(screen.getByText(/\(cache hit\)/)).toBeInTheDocument();
-    });
+    // Non-inline local-directory skills disable Materialize/Refresh Local Cache to avoid guaranteed HTTP 400
+    const localRefreshBtn = screen.getByRole('button', { name: 'Refresh Local Cache' });
+    expect(localRefreshBtn).toBeDisabled();
+    expect(localRefreshBtn).toHaveAttribute(
+      'title',
+      'Only inline Control Plane skills can be materialized to local cache'
+    );
+    expect(useSpy).toHaveBeenCalledTimes(1);
 
     // External URL prop change (`initialSkill` + `initialFile` null fallback & explicit file)
     rerender(
@@ -498,17 +501,19 @@ describe('SkillsView & buildSkillFileTree', () => {
       }));
 
     let currentLifecycle: 'verified' | 'disabled' | 'deprecated' = 'verified';
-    vi.spyOn(api, 'inspectSkill').mockImplementation(async (slug) => {
-      if (slug === 'paused-sop') {
+    vi.spyOn(api, 'inspectSkill').mockImplementation(async (target) => {
+      if (target === 'paused-sop' || target === 'ast_sk_dis') {
         return makeInspect({
+          skill_id: 'ast_sk_dis',
           slug: 'paused-sop',
           title: 'Paused SOP',
           lifecycle_status: 'disabled',
           disabled_reason: 'Temporarily paused',
         });
       }
-      if (slug === 'old-sop') {
+      if (target === 'old-sop' || target === 'ast_sk_dep') {
         return makeInspect({
+          skill_id: 'ast_sk_dep',
           slug: 'old-sop',
           title: 'Old SOP',
           lifecycle_status: 'deprecated',
@@ -589,7 +594,7 @@ describe('SkillsView & buildSkillFileTree', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Deprecate' }));
     await waitFor(() => {
-      expect(lifecycleSpy).toHaveBeenCalledWith('deprecate', 'quality-audit', {
+      expect(lifecycleSpy).toHaveBeenCalledWith('deprecate', 'ast_sk_1', {
         reason: 'Replaced by v3',
         replaced_by: 'skill://workspace/v3',
       });
@@ -599,7 +604,7 @@ describe('SkillsView & buildSkillFileTree', () => {
     // Enable back to verified
     fireEvent.click(screen.getByRole('button', { name: 'Enable Skill' }));
     await waitFor(() => {
-      expect(lifecycleSpy).toHaveBeenCalledWith('enable', 'quality-audit', undefined);
+      expect(lifecycleSpy).toHaveBeenCalledWith('enable', 'ast_sk_1', undefined);
       expect(screen.getByText(/Lifecycle updated: verified/)).toBeInTheDocument();
     });
 
@@ -609,7 +614,7 @@ describe('SkillsView & buildSkillFileTree', () => {
     fireEvent.change(screen.getByLabelText('Replacement skill URI'), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Deprecate' }));
     await waitFor(() => {
-      expect(lifecycleSpy).toHaveBeenCalledWith('deprecate', 'quality-audit', {
+      expect(lifecycleSpy).toHaveBeenCalledWith('deprecate', 'ast_sk_1', {
         reason: undefined,
         replaced_by: undefined,
       });
@@ -686,15 +691,16 @@ describe('SkillsView & buildSkillFileTree', () => {
       total: 2,
       active_scope: 'all',
     });
-    vi.spyOn(api, 'inspectSkill').mockImplementation(async (slug, file) =>
-      makeInspect({
-        skill_id: slug === 'skill-b' ? 'ast_sk_b' : 'ast_sk_a',
-        slug,
-        title: slug === 'skill-b' ? 'Skill Beta' : 'Skill Alpha',
+    vi.spyOn(api, 'inspectSkill').mockImplementation(async (target, file) => {
+      const isB = target === 'skill-b' || target === 'ast_sk_b';
+      return makeInspect({
+        skill_id: isB ? 'ast_sk_b' : 'ast_sk_1',
+        slug: isB ? 'skill-b' : 'skill-a',
+        title: isB ? 'Skill Beta' : 'Skill Alpha',
         selected_file: file || 'SKILL.md',
-        content: slug === 'skill-b' ? '# Beta SOP Body' : '# Alpha SOP Body',
-      })
-    );
+        content: isB ? '# Beta SOP Body' : '# Alpha SOP Body',
+      });
+    });
 
     let resolveLifecycleA!: (v: {
       status: string;
@@ -723,12 +729,9 @@ describe('SkillsView & buildSkillFileTree', () => {
       expect(screen.getByRole('heading', { name: 'Skill Alpha' })).toBeInTheDocument();
     });
 
-    // Start both materialize (will reject late) and deprecate lifecycle (will resolve late) on Skill A
+    // 1. Start materialize (will reject late) on Skill A, then switch immediately to Skill B
     fireEvent.click(screen.getByRole('button', { name: 'Materialize to Cache' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Deprecate' }));
-
-    // Switch immediately to Skill B and start typing a deprecation draft on Skill B
+    expect(screen.getByRole('button', { name: 'Materialize to Cache' })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: /Skill Beta/i }));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
@@ -738,8 +741,32 @@ describe('SkillsView & buildSkillFileTree', () => {
       target: { value: 'Beta unsaved draft' },
     });
 
-    // Late Skill A responses settle -> MUST NOT clobber Skill B's detail, draft, or show Alpha error!
-    rejectMatA(new Error('late alpha materialize error'));
+    // Late Skill A materialize rejection MUST NOT clobber Skill B's detail, draft, or show Alpha error!
+    await act(async () => {
+      rejectMatA(new Error('late alpha materialize error'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Deprecation reason')).toHaveValue('Beta unsaved draft');
+    expect(screen.queryByText('late alpha materialize error')).not.toBeInTheDocument();
+
+    // 2. Switch back to Skill A, start deprecate lifecycle (will resolve late), switch back to Skill B
+    fireEvent.click(screen.getByRole('button', { name: /Skill Alpha/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Skill Alpha' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Deprecate' }));
+    fireEvent.click(screen.getByRole('button', { name: /Skill Beta/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+    fireEvent.change(screen.getByLabelText('Deprecation reason'), {
+      target: { value: 'Beta unsaved draft' },
+    });
+
     resolveLifecycleA({
       status: 'ok',
       skill_id: 'ast_sk_a',
@@ -753,7 +780,122 @@ describe('SkillsView & buildSkillFileTree', () => {
       expect(screen.getByRole('heading', { name: 'Skill Beta' })).toBeInTheDocument();
       expect(screen.getByLabelText('Deprecation reason')).toHaveValue('Beta unsaved draft');
     });
-    expect(screen.queryByText('late alpha materialize error')).not.toBeInTheDocument();
     expect(screen.queryByText(/Alpha SOP Body/)).not.toBeInTheDocument();
+  });
+
+  it('S7_03 & S7_08: targets duplicate-slug skills by canonical skill_id and reads live filtersRef on post-mutation refresh', async () => {
+    const skA = makeSkillSummary({
+      skill_id: 'ast_dup_a',
+      uri: 'skill://proj-a/deploy-check',
+      slug: 'deploy-check',
+      title: 'Deploy Check (Proj A)',
+      scope_id: 'project:a',
+    });
+    const skB = makeSkillSummary({
+      skill_id: 'ast_dup_b',
+      uri: 'skill://proj-b/deploy-check',
+      slug: 'deploy-check',
+      title: 'Deploy Check (Proj B)',
+      scope_id: 'project:b',
+    });
+    const listSpy = vi.spyOn(api, 'listSkills').mockResolvedValue({
+      skills: [skA, skB],
+      total: 2,
+      active_scope: 'all',
+    });
+    const inspectSpy = vi.spyOn(api, 'inspectSkill').mockImplementation(async (target) =>
+      makeInspect({
+        skill_id: target === 'ast_dup_b' ? 'ast_dup_b' : 'ast_dup_a',
+        uri: target === 'ast_dup_b' ? skB.uri : skA.uri,
+        slug: 'deploy-check',
+        title: target === 'ast_dup_b' ? skB.title : skA.title,
+        scope_id: target === 'ast_dup_b' ? 'project:b' : 'project:a',
+      })
+    );
+    let resolveUse!: (v: Awaited<ReturnType<typeof api.useSkill>>) => void;
+    const useSpy = vi.spyOn(api, 'useSkill').mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveUse = r;
+        })
+    );
+
+    render(<SkillsView refreshTick={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Deploy Check (Proj A)' })).toBeInTheDocument());
+
+    // Select second skill sharing the same slug -> MUST inspect & materialize by canonical `ast_dup_b`
+    fireEvent.click(screen.getByRole('button', { name: /Deploy Check \(Proj B\)/i }));
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith('ast_dup_b', 'SKILL.md');
+      expect(screen.getByRole('heading', { name: 'Deploy Check (Proj B)' })).toBeInTheDocument();
+    });
+
+    // Start materialize, then change search query while in-flight -> refreshAfterMutation MUST use live 'proj-b' filter!
+    fireEvent.click(screen.getByRole('button', { name: 'Materialize to Cache' }));
+    expect(useSpy).toHaveBeenCalledWith('ast_dup_b');
+    fireEvent.change(screen.getByPlaceholderText('Search skills, slugs, triggers…'), {
+      target: { value: 'proj-b' },
+    });
+    resolveUse({
+      status: 'ok',
+      skill_id: 'ast_dup_b',
+      slug: 'deploy-check',
+      uri: skB.uri,
+      version: 'v2',
+      local_dir: '/tmp/cache/b',
+      local_path: '/tmp/cache/b',
+      entry_path: '/tmp/cache/b/SKILL.md',
+      cache_hit: false,
+      bundle_blake3: 'bbb',
+      files: ['SKILL.md'],
+      linked_memories: [],
+      next_hint: 'ok',
+    });
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenLastCalledWith('proj-b', 100, undefined);
+    });
+  });
+
+  it('S7_08 R1: canonicalizes short-slug deep link to skill_id on subsequent SSE refreshes without losing UI state', async () => {
+    const skA = makeSkillSummary({
+      skill_id: 'ast_canon_a',
+      uri: 'skill://proj-a/deploy-check',
+      slug: 'deploy-check',
+      title: 'Canonical Deploy Check',
+      scope_id: 'project:a',
+    });
+    vi.spyOn(api, 'listSkills').mockResolvedValue({
+      skills: [skA],
+      total: 1,
+      active_scope: 'all',
+    });
+    const inspectSpy = vi.spyOn(api, 'inspectSkill').mockResolvedValue(
+      makeInspect({
+        skill_id: 'ast_canon_a',
+        uri: skA.uri,
+        slug: 'deploy-check',
+        title: skA.title,
+        scope_id: 'project:a',
+      })
+    );
+
+    const { rerender } = render(
+      <SkillsView initialSkill="deploy-check" refreshTick={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('heading', { name: 'Canonical Deploy Check' })).toBeInTheDocument()
+    );
+    // Open deprecate form (per-skill UI state) before SSE refreshTick
+    fireEvent.click(screen.getByRole('button', { name: /Deprecate/i }));
+    const reasonInput = screen.getByPlaceholderText(/Reason/i);
+    fireEvent.change(reasonInput, { target: { value: 'Replaced by v3' } });
+
+    rerender(<SkillsView initialSkill="deploy-check" refreshTick={1} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenLastCalledWith('ast_canon_a', 'SKILL.md');
+    });
+    // Per-skill draft MUST remain intact across slug -> canonical skill_id upgrade + SSE refresh
+    expect(screen.getByDisplayValue('Replaced by v3')).toBeInTheDocument();
   });
 });

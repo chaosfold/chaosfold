@@ -3,7 +3,6 @@ import type { TodoHandlerWorkstream } from '../../lib/workstreamDag';
 import type {
   GraphOverviewNode,
   Todo,
-  TodoAttachment,
   Workstream,
   WorkstreamRefMeta,
 } from '../../types';
@@ -19,12 +18,18 @@ import { WorkstreamTimelineSection } from './WorkstreamTimelineSection';
 import { WorkstreamTodosCard } from './WorkstreamTodosCard';
 
 function FullStateDocSection({
+  workstreamSlug,
   currentState,
   touchedFiles,
+  highlightQuery,
+  onClearHighlight,
   onCollapse,
 }: {
+  workstreamSlug: string;
   currentState: string;
   touchedFiles: string[];
+  highlightQuery?: string | null;
+  onClearHighlight?: () => void;
   onCollapse: () => void;
 }) {
   return (
@@ -41,7 +46,12 @@ function FullStateDocSection({
         </button>
       </div>
       <div className="max-h-[420px] overflow-y-auto pr-1">
-        <MarkdownView content={currentState} />
+        <MarkdownView
+          content={currentState}
+          highlightQuery={highlightQuery}
+          highlightDocId={`ws-doc:${workstreamSlug}`}
+          onClearHighlight={onClearHighlight}
+        />
       </div>
       {touchedFiles.length > 0 && (
         <div className="mt-4 border-t border-[var(--border-hairline)] pt-3">
@@ -67,8 +77,11 @@ function FullStateDocSection({
 export interface WorkstreamOverviewTabProps {
   detail: Workstream;
   bundle: WorkstreamDetailBundle;
+  scopeGen?: number;
   goalRefs: WorkstreamRefMeta[];
   linkedMemories: GraphOverviewNode[];
+  highlightQuery?: string | null;
+  onClearHighlight?: () => void;
   visibleTodos: Todo[];
   doneCount: number;
   openCount: number;
@@ -79,30 +92,23 @@ export interface WorkstreamOverviewTabProps {
   visibleTimeline: UnifiedTimelineEntry[];
   cautionsOpen: boolean;
   newCaution: string;
+  addingCaution?: boolean;
   showFullDoc: boolean;
   expandedIds: Record<string, boolean>;
   tlFilter: TimelineFilter;
   tlSort: 'desc' | 'asc';
   artifactState: ActiveArtifactState;
-  quickTodo: string;
-  quickTodoAttachments: TodoAttachment[];
-  quickTodoErr: string | null;
   wsTodoFilter: 'open' | 'blocked' | 'done' | 'all';
   wsTodoSort: TodoSortMode;
   wsTodoSearch: string;
   onToggleCautions: () => void;
   onNewCautionChange: (v: string) => void;
   onAddCaution: () => void;
-  onRemoveCaution: (c: string) => void;
+  onRemoveCaution: (c: string, index: number) => void;
   onOpenSubWorkstream: (slug: string) => void;
   onExpandFullDag: () => void;
   onOpenRef: (refId: string) => void;
   onOpenMemory: (key: string) => void;
-  onQuickTodoChange: (v: string) => void;
-  onAppendAttachments: (added: TodoAttachment[]) => void;
-  onRemoveAttachment: (bf: string) => void;
-  onQuickTodoErr: (err: string | null) => void;
-  onAddTodo: () => void;
   onTodoFilterChange: (f: 'open' | 'blocked' | 'done' | 'all') => void;
   onTodoSortChange: (s: TodoSortMode) => void;
   onTodoSearchChange: (q: string) => void;
@@ -131,6 +137,7 @@ export function WorkstreamOverviewTab(p: WorkstreamOverviewTabProps) {
           pendingCorrections={p.bundle.pendingCorrections}
           cautionsOpen={p.cautionsOpen}
           newCaution={p.newCaution}
+          addingCaution={p.addingCaution}
           onToggleOpen={p.onToggleCautions}
           onNewCautionChange={p.onNewCautionChange}
           onAddCaution={p.onAddCaution}
@@ -151,6 +158,7 @@ export function WorkstreamOverviewTab(p: WorkstreamOverviewTabProps) {
             detail={p.detail}
             goalRefs={p.goalRefs}
             linkedMemories={p.linkedMemories}
+            highlightQuery={p.highlightQuery}
             onOpenRef={p.onOpenRef}
             onOpenMemory={p.onOpenMemory}
           />
@@ -164,17 +172,9 @@ export function WorkstreamOverviewTab(p: WorkstreamOverviewTabProps) {
             hasSubWorkstreams={p.hasSubWorkstreams}
             todoHandlersById={p.todoHandlersById}
             expandedIds={p.expandedIds}
-            quickTodo={p.quickTodo}
-            quickTodoAttachments={p.quickTodoAttachments}
-            quickTodoErr={p.quickTodoErr}
             wsTodoFilter={p.wsTodoFilter}
             wsTodoSort={p.wsTodoSort}
             wsTodoSearch={p.wsTodoSearch}
-            onQuickTodoChange={p.onQuickTodoChange}
-            onAppendAttachments={p.onAppendAttachments}
-            onRemoveAttachment={p.onRemoveAttachment}
-            onQuickTodoErr={p.onQuickTodoErr}
-            onAddTodo={p.onAddTodo}
             onFilterChange={p.onTodoFilterChange}
             onSortChange={p.onTodoSortChange}
             onSearchChange={p.onTodoSearchChange}
@@ -206,15 +206,21 @@ export function WorkstreamOverviewTab(p: WorkstreamOverviewTabProps) {
 
         {p.showFullDoc && (
           <FullStateDocSection
+            workstreamSlug={p.detail.slug}
             currentState={p.detail.current_state}
             touchedFiles={touchedFiles}
+            highlightQuery={p.highlightQuery}
+            onClearHighlight={p.onClearHighlight}
             onCollapse={p.onToggleFullDoc}
           />
         )}
 
         <WorkstreamTimelineSection
+          workstreamId={p.detail.id}
+          workstreamSlug={p.detail.slug}
+          scopeGen={p.scopeGen}
           visibleTimeline={p.visibleTimeline}
-          swimlane={p.bundle.swimlane}
+          activitySummary={p.bundle.activitySummary}
           tlFilter={p.tlFilter}
           tlSort={p.tlSort}
           expandedIds={p.expandedIds}
@@ -223,7 +229,6 @@ export function WorkstreamOverviewTab(p: WorkstreamOverviewTabProps) {
           onToggleExpand={p.onToggleExpand}
           onOpenRef={p.onOpenRef}
           onOpenMemory={p.onOpenMemory}
-          onOpenSubWorkstream={p.onOpenSubWorkstream}
         />
       </div>
     </div>

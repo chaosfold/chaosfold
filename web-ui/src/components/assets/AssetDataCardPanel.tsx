@@ -5,35 +5,46 @@ import type { DataCardDraft } from './useAssetDataCard';
 function DataCardConflictBanner({
   cardError,
   cardSaving,
+  cardReloading,
+  canReloadConflict,
   canOverwriteConflict,
   onReloadConflict,
   onForceOverwrite,
 }: {
   cardError: string | null;
   cardSaving: boolean;
+  cardReloading?: boolean;
+  canReloadConflict?: boolean;
   canOverwriteConflict?: boolean;
   onReloadConflict?: () => void;
   onForceOverwrite?: () => void;
 }) {
   if (!cardError) return null;
+  const showActions = Boolean(canReloadConflict || canOverwriteConflict);
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300">
+    <div
+      role="alert"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300"
+    >
       <span>{cardError}</span>
-      {canOverwriteConflict && (
+      {showActions && (
         <div className="flex items-center gap-1.5">
           {onReloadConflict && (
             <button
+              type="button"
+              disabled={cardSaving || cardReloading}
               onClick={onReloadConflict}
-              className="rounded border border-rose-500/40 px-2 py-0.5 text-[11px] hover:bg-rose-500/15"
+              className="rounded border border-rose-500/40 px-2 py-0.5 text-[11px] hover:bg-rose-500/15 disabled:opacity-50"
             >
-              Reload latest
+              {cardReloading ? 'Reloading…' : 'Reload latest'}
             </button>
           )}
           {onForceOverwrite && (
             <button
-              disabled={cardSaving}
+              type="button"
+              disabled={cardSaving || cardReloading || !canOverwriteConflict}
               onClick={onForceOverwrite}
-              className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+              className="rounded bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Overwrite
             </button>
@@ -108,7 +119,9 @@ function DataCardMetadataInputs({
 function DataCardEditorForm({
   draft,
   cardSaving,
+  cardReloading,
   cardError,
+  canReloadConflict,
   canOverwriteConflict,
   onChange,
   onCancel,
@@ -118,7 +131,9 @@ function DataCardEditorForm({
 }: {
   draft: DataCardDraft;
   cardSaving: boolean;
+  cardReloading?: boolean;
   cardError: string | null;
+  canReloadConflict?: boolean;
   canOverwriteConflict?: boolean;
   onChange: (patch: Partial<DataCardDraft>) => void;
   onCancel: () => void;
@@ -175,6 +190,8 @@ function DataCardEditorForm({
       <DataCardConflictBanner
         cardError={cardError}
         cardSaving={cardSaving}
+        cardReloading={cardReloading}
+        canReloadConflict={canReloadConflict}
         canOverwriteConflict={canOverwriteConflict}
         onReloadConflict={onReloadConflict}
         onForceOverwrite={onForceOverwrite}
@@ -187,9 +204,9 @@ function DataCardEditorForm({
           Cancel
         </button>
         <button
-          disabled={cardSaving}
+          disabled={cardSaving || cardReloading || Boolean(canReloadConflict || canOverwriteConflict)}
           onClick={onSave}
-          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Save className="h-3.5 w-3.5" /> {cardSaving ? 'Saving…' : 'Save Data Card'}
         </button>
@@ -264,7 +281,9 @@ export interface AssetDataCardPanelProps {
   editingCard: boolean;
   draft: DataCardDraft;
   cardSaving: boolean;
+  cardReloading?: boolean;
   cardError: string | null;
+  canReloadConflict?: boolean;
   canOverwriteConflict?: boolean;
   onOpenEditor: () => void;
   onDraftChange: (patch: Partial<DataCardDraft>) => void;
@@ -279,7 +298,9 @@ export function AssetDataCardPanel({
   editingCard,
   draft,
   cardSaving,
+  cardReloading,
   cardError,
+  canReloadConflict,
   canOverwriteConflict,
   onOpenEditor,
   onDraftChange,
@@ -294,6 +315,7 @@ export function AssetDataCardPanel({
       asset.descriptor.aliases.length > 0 ||
       asset.descriptor.entities.length > 0 ||
       asset.descriptor.access_recipe ||
+      asset.tags.length > 0 ||
       (asset.descriptor.catalog_status === 'described' && asset.description)
   );
 
@@ -314,7 +336,9 @@ export function AssetDataCardPanel({
         <DataCardEditorForm
           draft={draft}
           cardSaving={cardSaving}
+          cardReloading={cardReloading}
           cardError={cardError}
+          canReloadConflict={canReloadConflict}
           canOverwriteConflict={canOverwriteConflict}
           onChange={onDraftChange}
           onCancel={onCancelEdit}

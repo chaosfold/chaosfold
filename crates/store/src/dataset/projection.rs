@@ -106,18 +106,11 @@ pub(crate) fn encode_conflict_branch_summary(f: &PublicationFacts) -> Value {
     Value::Object(m)
 }
 
-/// Borrowed non-SQLite slice of a row's metadata/fallback columns used during total projection.
+/// Borrowed immutable metadata slice of a row used during total projection.
+/// Excludes every column overwritten by [`apply_canonical_projection`] so repeated merges
+/// (`decode -> join -> project -> encode -> decode -> join`) remain strictly associative.
 pub(crate) struct RowMetaSlice<'a> {
-    pub kind: &'a str,
-    pub mime_type: &'a str,
-    pub current_version: &'a str,
-    pub local_blob_sha256: &'a str,
-    pub byte_size: i64,
-    pub etag: &'a str,
-    pub remote_prefix: &'a str,
-    pub source_url: &'a str,
-    pub mount_name: &'a str,
-    pub schema_json: &'a str,
+    pub uri: &'a str,
     pub verification_status: &'a str,
     pub provenance_json: &'a str,
 }
@@ -127,6 +120,7 @@ pub(crate) struct RowMetaSlice<'a> {
 /// as well as the row-application adapter in `apply::asset_row`.
 pub(crate) struct HeadProjection {
     pub kind: String,
+    pub storage_mode: String,
     pub mime_type: String,
     pub current_version: String,
     pub local_blob_sha256: String,
@@ -167,53 +161,22 @@ fn parse_prov_map(raw: &str) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn non_empty_str_key(map: &Map<String, Value>, key: &str) -> Option<String> {
-    map.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn resolve_head_storage_fields(
-    meta_win: &RowMetaSlice<'_>,
-    meta_lose: &RowMetaSlice<'_>,
-    head: &PublicationFacts,
-) -> (String, String, String) {
+fn resolve_head_storage_fields(head: &PublicationFacts) -> (String, String, String) {
     let head_obj_key = head.location().object_key();
     if head_obj_key.is_empty() {
         return (String::new(), String::new(), "managed_local".into());
     }
-    let src_url = head.location().source_url();
-    let source_url = if !src_url.is_empty() {
-        src_url.to_string()
-    } else if meta_win.remote_prefix == head_obj_key {
-        meta_win.source_url.to_string()
-    } else if meta_lose.remote_prefix == head_obj_key {
-        meta_lose.source_url.to_string()
-    } else {
-        String::new()
-    };
+    let source_url = head.location().source_url().to_string();
     let mnt = head.location().mount_name();
-    let mount_name = if !mnt.is_empty() {
-        mnt.to_string()
-    } else if meta_win.remote_prefix == head_obj_key {
-        meta_win.mount_name.to_string()
-    } else if meta_lose.remote_prefix == head_obj_key {
-        meta_lose.mount_name.to_string()
+    let mount_name = if mnt.is_empty() {
+        "managed_local".to_string()
     } else {
-        "managed_local".into()
+        mnt.to_string()
     };
     (head_obj_key.to_string(), source_url, mount_name)
 }
 
-fn resolve_head_schema_json(
-    meta_win: &RowMetaSlice<'_>,
-    meta_lose: &RowMetaSlice<'_>,
-    win_prov: &Map<String, Value>,
-    lose_prov: &Map<String, Value>,
-    head: &PublicationFacts,
-) -> String {
+fn resolve_head_schema_json(head: &PublicationFacts) -> String {
     if let Some(sch) = head
         .schema()
         .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
@@ -222,14 +185,7 @@ fn resolve_head_schema_json(
             return s;
         }
     }
-    let head_pid = head.id().as_str();
-    let win_has_head = non_empty_str_key(win_prov, "head_publication_id").as_deref() == Some(head_pid);
-    let lose_has_head = non_empty_str_key(lose_prov, "head_publication_id").as_deref() == Some(head_pid);
-    if lose_has_head && !win_has_head {
-        meta_lose.schema_json.to_string()
-    } else {
-        meta_win.schema_json.to_string()
-    }
+    "{}".to_string()
 }
 
 fn write_resolved_acks(
@@ -247,9 +203,17 @@ fn write_resolved_acks(
             .collect();
         prov_map.insert("resolved_conflict_ids".into(), Value::Array(arr));
         let mut wm_map = Map::new();
-        for (id, (h, op)) in watermarks {
-            if resolved.contains(id) && !h.is_empty() {
-                wm_map.insert(id.as_str().to_string(), Value::String(format!("{h}|{op}")));
+        for id in resolved {
+            match watermarks.get(id) {
+                Some((h, op)) if !h.is_empty() => {
+                    wm_map.insert(id.as_str().to_string(), Value::String(format!("{h}|{op}")));
+                }
+                _ => {
+                    wm_map.insert(
+                        id.as_str().to_string(),
+                        Value::String(super::codec::UNWATERMARKED_ACK_INFINITY_MARKER.to_string()),
+                    );
+                }
             }
         }
         if wm_map.is_empty() {
@@ -265,6 +229,9 @@ fn project_head_prov_keys(
     head: &PublicationFacts,
     prov_map: &mut Map<String, Value>,
 ) {
+    for key in EMPTY_CLEARED_PROV_KEYS {
+        prov_map.remove(*key);
+    }
     prov_map.insert(
         "head_publication_id".into(),
         Value::String(head.id().as_str().to_string()),
@@ -272,61 +239,31 @@ fn project_head_prov_keys(
     let head_b3 = head.content_hash_str();
     if !head_b3.is_empty() {
         prov_map.insert("latest_blake3".into(), json!(head_b3));
-        if eff_kind == "parquet_dataset" || prov_map.contains_key("blake3_hash") {
+        if eff_kind == "parquet_dataset" {
             prov_map.insert("blake3_hash".into(), json!(head_b3));
         }
-    } else {
-        prov_map.remove("latest_blake3");
-        prov_map.remove("blake3_hash");
     }
-    match head.row_count() {
-        Some(rc) => {
-            prov_map.insert("row_count".into(), rc.clone());
-        }
-        None => {
-            prov_map.remove("row_count");
-        }
+    if let Some(rc) = head.row_count() {
+        prov_map.insert("row_count".into(), rc.clone());
     }
-    match head.columns() {
-        Some(cols) => {
-            prov_map.insert("columns".into(), cols.clone());
-        }
-        None => {
-            prov_map.remove("columns");
-        }
+    if let Some(cols) = head.columns() {
+        prov_map.insert("columns".into(), cols.clone());
     }
-    match head.verification().assertions() {
-        Some(v) => {
-            prov_map.insert("assertions".into(), v.clone());
-        }
-        None => {
-            prov_map.remove("assertions");
-        }
+    if let Some(v) = head.verification().assertions() {
+        prov_map.insert("assertions".into(), v.clone());
     }
     if eff_kind == "parquet_dataset" {
-        match head.lineage().sql() {
-            Some(s) => {
-                prov_map.insert("sql".into(), Value::String(s.to_string()));
-            }
-            None => {
-                prov_map.remove("sql");
-            }
+        if let Some(s) = head.lineage().sql() {
+            prov_map.insert("sql".into(), Value::String(s.to_string()));
         }
-        match head.lineage().recipe_uri() {
-            Some(r) => {
-                prov_map.insert("recipe_uri".into(), Value::String(r.to_string()));
-            }
-            None => {
-                prov_map.remove("recipe_uri");
-            }
+        if let Some(r) = head.lineage().recipe_uri() {
+            prov_map.insert("recipe_uri".into(), Value::String(r.to_string()));
         }
     }
     if eff_kind == "structured_json" {
         prov_map.insert("sql_table".into(), Value::Null);
     } else if let Some(tbl) = head.catalog_sql_table() {
         prov_map.insert("sql_table".into(), Value::String(tbl.to_string()));
-    } else {
-        prov_map.remove("sql_table");
     }
     prov_map.insert("encrypted".into(), json!(head.location().effective_encrypted()));
 }
@@ -334,43 +271,29 @@ fn project_head_prov_keys(
 fn build_published_head_columns(
     head: &PublicationFacts,
     meta_win: &RowMetaSlice<'_>,
-    meta_lose: &RowMetaSlice<'_>,
-    win_prov: &Map<String, Value>,
-    lose_prov: &Map<String, Value>,
 ) -> HeadProjection {
     let kind = head
         .kind()
         .map(|k| k.as_str())
-        .unwrap_or(meta_win.kind)
+        .unwrap_or("structured_dataset")
         .to_string();
-    let mime_type = if !head.mime_type().is_empty() {
-        head.mime_type().to_string()
-    } else {
-        meta_win.mime_type.to_string()
-    };
-    let current_version = if !head.version_str().is_empty() {
-        head.version_str().to_string()
-    } else {
-        meta_win.current_version.to_string()
-    };
-    let head_blob = head.effective_local_blob_str();
-    let local_blob_sha256 = if !head_blob.is_empty() {
-        head_blob.to_string()
-    } else {
-        meta_win.local_blob_sha256.to_string()
-    };
-    let byte_size = head.byte_size().filter(|&n| n > 0).unwrap_or(meta_win.byte_size);
+    let mime_type = head.mime_type().to_string();
+    let current_version = head.version_str().to_string();
+    let local_blob_sha256 = head.effective_local_blob_str().to_string();
+    let byte_size = head.byte_size().filter(|&n| n > 0).unwrap_or(0);
     let etag = head
         .content_hash()
         .and_then(|h| h.etag_prefix().map(str::to_string))
-        .unwrap_or_else(|| meta_win.etag.to_string());
-    let (remote_prefix, source_url, mount_name) =
-        resolve_head_storage_fields(meta_win, meta_lose, head);
-    let schema_json = resolve_head_schema_json(meta_win, meta_lose, win_prov, lose_prov, head);
+        .unwrap_or_default();
+    let (remote_prefix, source_url, mount_name) = resolve_head_storage_fields(head);
+    let schema_json = resolve_head_schema_json(head);
+    let head_ver_status = head.verification().status();
     let verification_status = if matches!(meta_win.verification_status, "disabled" | "deprecated") {
         meta_win.verification_status.to_string()
-    } else if !head.verification().status().is_empty() {
-        head.verification().status().to_string()
+    } else if !head_ver_status.is_empty()
+        && !matches!(head_ver_status, "disabled" | "deprecated")
+    {
+        head_ver_status.to_string()
     } else if kind == "parquet_dataset" {
         "unverified".to_string()
     } else {
@@ -378,6 +301,7 @@ fn build_published_head_columns(
     };
     HeadProjection {
         kind,
+        storage_mode: "managed".to_string(),
         mime_type,
         current_version,
         local_blob_sha256,
@@ -394,14 +318,11 @@ fn build_published_head_columns(
 fn project_published(
     set: &PublicationSet,
     meta_win: &RowMetaSlice<'_>,
-    meta_lose: &RowMetaSlice<'_>,
 ) -> Result<CanonicalAssetProjection> {
-    let win_prov = parse_prov_map(meta_win.provenance_json);
-    let lose_prov = parse_prov_map(meta_lose.provenance_json);
+    let mut prov_map = parse_prov_map(meta_win.provenance_json);
     let (head, conflicts) = set.head_and_conflicts();
-    let columns = build_published_head_columns(head, meta_win, meta_lose, &win_prov, &lose_prov);
+    let columns = build_published_head_columns(head, meta_win);
 
-    let mut prov_map = win_prov;
     project_head_prov_keys(&columns.kind, head, &mut prov_map);
     if conflicts.is_empty() {
         prov_map.remove("conflict_branches");
@@ -431,10 +352,10 @@ fn project_empty(
     ack_watermarks: &BTreeMap<PublicationId, (String, String)>,
     meta_win: &RowMetaSlice<'_>,
 ) -> Result<CanonicalAssetProjection> {
-    let kind = if meta_win.kind == "structured_json" {
-        "structured_dataset".to_string()
+    let kind = if meta_win.uri.starts_with("dataset://crystallized/") {
+        "parquet_dataset".to_string()
     } else {
-        meta_win.kind.to_string()
+        "structured_dataset".to_string()
     };
     let verification_status = if matches!(meta_win.verification_status, "disabled" | "deprecated") {
         meta_win.verification_status.to_string()
@@ -453,6 +374,7 @@ fn project_empty(
     Ok(CanonicalAssetProjection {
         columns: HeadProjection {
             kind,
+            storage_mode: "managed".to_string(),
             mime_type: String::new(),
             current_version: String::new(),
             local_blob_sha256: String::new(),
@@ -473,7 +395,6 @@ fn project_empty(
 pub(crate) fn project_content_state(
     state: &AssetContentState,
     meta_win: &RowMetaSlice<'_>,
-    meta_lose: &RowMetaSlice<'_>,
 ) -> Result<Option<CanonicalAssetProjection>> {
     match state {
         AssetContentState::Other => Ok(None),
@@ -481,8 +402,6 @@ pub(crate) fn project_content_state(
             resolved_acks,
             ack_watermarks,
         } => Ok(Some(project_empty(resolved_acks, ack_watermarks, meta_win)?)),
-        AssetContentState::Published(set) => {
-            Ok(Some(project_published(set, meta_win, meta_lose)?))
-        }
+        AssetContentState::Published(set) => Ok(Some(project_published(set, meta_win)?)),
     }
 }

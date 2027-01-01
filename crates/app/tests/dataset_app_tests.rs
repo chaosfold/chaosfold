@@ -163,12 +163,16 @@ impl DatasetRuntimePort for MockRuntime<'_> {
         })
     }
 
-    fn stage_temp_parquet(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf, DatasetError> {
+    fn stage_temp_parquet(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<StagedTempFile, DatasetError> {
         let dir = self.store_home.join("staged_test");
         std::fs::create_dir_all(&dir).map_err(|e| DatasetError::Internal(e.to_string()))?;
         let p = dir.join(filename);
         std::fs::write(&p, bytes).map_err(|e| DatasetError::Internal(e.to_string()))?;
-        Ok(p)
+        Ok(StagedTempFile::new(p))
     }
 
     fn resolve_complete_sql_sources<'a>(
@@ -233,8 +237,25 @@ impl DatasetRuntimePort for MockRuntime<'_> {
         None
     }
 
-    fn has_active_views_referencing_dataset(&self, _uri: &str) -> bool {
-        self.has_active_views
+    fn check_active_head_views_for_dataset(
+        &self,
+        _uri: &str,
+    ) -> Result<(bool, RevisionCheck), DatasetError> {
+        let views = self
+            .store
+            .list_views(&kernel_core::scope::ScopeFilter::All, false)
+            .map_err(DatasetError::internal)?;
+        let pairs: Vec<(&str, &str)> = views
+            .iter()
+            .map(|v| (v.id.as_str(), v.revision.as_str()))
+            .collect();
+        Ok((
+            self.has_active_views,
+            RevisionCheck {
+                target: RevisionTarget::ActiveViewsSet,
+                expected_revision: kernel_store::compute_active_views_set_token(&pairs),
+            },
+        ))
     }
 
     fn format_put_view_hint(
@@ -914,6 +935,29 @@ async fn headless_materialize_and_verify_use_cases() {
     assert!(!mat_fail.ok);
     assert_eq!(mat_fail.verification_status, "failed");
     assert!(mat_fail.failure_alert.is_some());
+
+    // 2b. S6_01: materialize_query enforces SecretGuard pre-execution before writing local blobs or uploading.
+    let mut secret_req = mk_mat_input(
+        "secret_leaker",
+        Some("Secret Leak Check"),
+        None,
+        json!([]),
+        WritePrecondition::CreateOnly,
+    );
+    secret_req.sql =
+        "SELECT 'sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456' AS tok FROM raw_metrics"
+            .into();
+    let sec_err = materialize_query(&store, &runtime, actor.clone(), scope, &secret_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(sec_err, DatasetError::SecretDetected(_)),
+        "expected SecretDetected before SQL execution/upload, got {sec_err:?}"
+    );
+    assert!(store
+        .get_asset_by_uri("dataset://crystallized/secret_leaker")
+        .unwrap()
+        .is_none());
 
     // 3. Stale precondition on materialize_query yields structured DatasetConflict
     let err = materialize_query(

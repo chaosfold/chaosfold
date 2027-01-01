@@ -177,6 +177,46 @@ fn guard_asset_upsert(
     )
 }
 
+pub fn validate_trace_token(
+    label: &str,
+    raw: &str,
+    max_len: usize,
+    allow_empty: bool,
+) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if !allow_empty && trimmed.is_empty() {
+        return Err(CoreError::Validation(format!("{label} must not be empty")));
+    }
+    if trimmed.len() > max_len {
+        return Err(CoreError::Validation(format!(
+            "{label} exceeds maximum length of {max_len} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(CoreError::Validation(format!(
+            "{label} contains disallowed control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn sanitize_recall_trace_str(text: &str, guard: &SecretGuard) -> Result<String, CoreError> {
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    guard.apply(text, &RedactMode::Mask)
+}
+
+pub fn sanitize_recall_trace_fields(
+    question: &mut String,
+    step: &mut Option<Value>,
+    notes: &mut Option<String>,
+    missing_target: &mut Option<String>,
+    guard: &SecretGuard,
+) -> Result<(), CoreError> {
+    guard_recall_trace(question, step, notes, missing_target, guard)
+}
+
 fn guard_recall_trace(
     question: &mut String,
     step: &mut Option<Value>,
@@ -203,6 +243,9 @@ pub fn sanitize_op_payload(
 ) -> Result<(), CoreError> {
     strip_local_only_op_fields(payload);
     if matches!(mode, RedactMode::Off) {
+        if let OpPayload::RecallTraceUpsert { trace_id: _, session_id: _, question, step, outcome: _, notes, missing_target, timestamp: _ } = payload {
+            return guard_recall_trace(question, step, notes, missing_target, guard);
+        }
         return Ok(());
     }
     match payload {

@@ -1,13 +1,12 @@
 use super::args::Commands;
 use super::args_ops::DreamAction;
 use super::context::{
-    cli_user_actor, current_cwd_string, encode_uri_path_segment, ensure_http_ok, print_pretty_json,
-    resolve_cli_fs_path, CliCtx,
+    cli_user_actor, current_cwd_string, encode_uri_path_segment, print_pretty_json,
+    resolve_cli_fs_path, resolve_offline_scope_filter, CliCtx,
 };
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds::{self, try_print_stdout_line};
 use anyhow::Result;
 use http::Method;
-use kernel_core::scope::build_scope_filter;
 use kernel_core::space::ResolvedSpace;
 use kernel_daemon::dream::{abort_dream, dream_status, prepare_dream};
 use kernel_daemon::state::AppState;
@@ -112,10 +111,12 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
 
 async fn run_navigate(ctx: &CliCtx, args: NavigateArgs) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
-    let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
-        let sid = agent_cmds::resolve_cli_session_id(ctx.sid_ref());
-        let cwd = current_cwd_string();
+    let (client, sid, active_scope, cwd) =
+        ctx.context_client(&resolved_ns.space, args.scope.as_deref());
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let body = json!({
             "start_ids": args.start_ids,
             "depth": args.depth,
@@ -124,21 +125,15 @@ async fn run_navigate(ctx: &CliCtx, args: NavigateArgs) -> Result<()> {
             "scope": args.scope.as_deref().unwrap_or("all"),
             "session_id": sid,
         });
-        let req_client = client.with_cwd(&cwd);
-        let (status, val) = req_client
-            .request(Method::POST, "/api/v1/memories/navigate", Some(body), sid.as_deref(), None)
-            .await?;
-        ensure_http_ok(status, &val, "navigate failed")?;
-        val
+        client
+            .request_ok(Method::POST, "/api/v1/memories/navigate", Some(body), sid.as_deref(), None)
+            .await?
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
-        let scope_filter = args.scope.as_deref().map(|s| {
-            store.resolve_scope_filter(build_scope_filter(
-                s,
-                store.config().scope_mode,
-                Some(s),
-            ))
-        });
+        let scope_filter = args
+            .scope
+            .as_deref()
+            .map(|s| resolve_offline_scope_filter(&store, Some(s), false));
         let ret = WhiteBoxRetriever::new(&store);
         let nav_req = NavigateRequest {
             start_ids: args.start_ids,
@@ -146,46 +141,60 @@ async fn run_navigate(ctx: &CliCtx, args: NavigateArgs) -> Result<()> {
             include_inactive: args.include_inactive,
             include_all_children: args.include_all_children,
             scope: scope_filter,
+            session_id: sid.clone(),
             ..Default::default()
         };
-        serde_json::to_value(ret.navigate(nav_req)?)?
+        let nav_out = ret.navigate(nav_req)?;
+        let read_keys: Vec<String> = nav_out.nodes.iter().map(|n| n.key.clone()).collect();
+        let router_keys: Vec<String> = nav_out
+            .nodes
+            .iter()
+            .filter(|n| n.is_init || n.layer == "abstract")
+            .map(|n| n.key.clone())
+            .collect();
+        let _ = store.record_session_graph_reads(
+            sid.as_deref(),
+            (!cwd.is_empty()).then_some(cwd.as_str()),
+            &read_keys,
+            &router_keys,
+        );
+        serde_json::to_value(nav_out)?
     };
     if args.full {
         print_pretty_json(&out)?;
     } else {
-        let active_scope = std::env::current_dir()
-            .ok()
-            .map(|cwd| kernel_core::scope::resolve_project_scope(&cwd, None).scope_id);
-        let compact = agent_cmds::compact_navigate_value(out, active_scope.as_deref());
-        print_stdout_line(&serde_json::to_string(&compact)?);
+        let compact = agent_cmds::compact_navigate_value(out, Some(&active_scope));
+        try_print_stdout_line(&serde_json::to_string(&compact)?)?;
     }
     Ok(())
 }
 
 async fn run_locate(ctx: &CliCtx, args: LocateArgs) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
-    let client = ctx.uds_client(&resolved_ns.space);
+    let (client, sid, _, _) =
+        ctx.context_client(&resolved_ns.space, args.project_scope.as_deref());
     let full = args.full;
-    let out = if client.healthz().await {
-        locate_via_daemon(ctx, &client, &args).await?
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
+        locate_via_daemon(&client, sid.as_deref(), &args).await?
     } else {
         locate_offline(ctx, &resolved_ns, args)?
     };
     if full {
         print_pretty_json(&out)?;
     } else {
-        print_stdout_line(&serde_json::to_string(&agent_cmds::compact_locate_value(out))?);
+        try_print_stdout_line(&serde_json::to_string(&agent_cmds::compact_locate_value(out))?)?;
     }
     Ok(())
 }
 
 async fn locate_via_daemon(
-    ctx: &CliCtx,
     client: &UdsClient,
+    sid: Option<&str>,
     args: &LocateArgs,
 ) -> Result<serde_json::Value> {
-    let sid = agent_cmds::resolve_cli_session_id(ctx.sid_ref());
-    let cwd = current_cwd_string();
     let body = json!({
         "query": args.query,
         "file": args.file,
@@ -200,12 +209,9 @@ async fn locate_via_daemon(
         "tz_offset": args.tz_offset,
         "session_id": sid,
     });
-    let req_client = client.clone().with_cwd(&cwd);
-    let (status, val) = req_client
-        .request(Method::POST, "/api/v1/memories/locate", Some(body), sid.as_deref(), None)
-        .await?;
-    ensure_http_ok(status, &val, "locate failed")?;
-    Ok(val)
+    client
+        .request_ok(Method::POST, "/api/v1/memories/locate", Some(body), sid, None)
+        .await
 }
 
 fn parse_locate_date_bounds(
@@ -270,15 +276,13 @@ fn locate_offline(
     args: LocateArgs,
 ) -> Result<serde_json::Value> {
     let store = agent_cmds::open_cli_store(&ctx.home, resolved_ns)?;
-    let scope_filter = args.project_scope.as_deref().map(|s| {
-        store.resolve_scope_filter(build_scope_filter(
-            s,
-            store.config().scope_mode,
-            Some(s),
-        ))
-    });
+    let scope_filter = args
+        .project_scope
+        .as_deref()
+        .map(|s| resolve_offline_scope_filter(&store, Some(s), false));
     let (from_ts, to_ts) =
         parse_locate_date_bounds(args.from.as_deref(), args.to.as_deref(), args.tz_offset)?;
+    let sid_owned = agent_cmds::resolve_cli_session_id(ctx.sid_ref());
     let ret = WhiteBoxRetriever::new(&store);
     let loc_req = LocateRequest {
         query: args.query,
@@ -291,11 +295,34 @@ fn locate_offline(
         scope: scope_filter,
         from_ts,
         to_ts,
-        session_id: ctx.session_id.clone(),
+        session_id: sid_owned.clone(),
         ..Default::default()
     };
     let resp = ret.locate(loc_req)?;
     record_recalled_conceptual_hits(&store, ctx.sid_ref(), &resp);
+    let read_keys: Vec<String> = resp.hits.iter().map(|h| h.key.clone()).collect();
+    if !read_keys.is_empty() {
+        let raw_cwd = current_cwd_string();
+        let canonical_cwd = (!raw_cwd.trim().is_empty()).then(|| {
+            std::fs::canonicalize(&raw_cwd)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| raw_cwd.trim().to_string())
+        });
+        let mut router_keys: Vec<String> = Vec::new();
+        for h in &resp.hits {
+            for p in &h.parents {
+                if !router_keys.contains(p) {
+                    router_keys.push(p.clone());
+                }
+            }
+        }
+        let _ = store.record_session_graph_reads(
+            sid_owned.as_deref(),
+            canonical_cwd.as_deref(),
+            &read_keys,
+            &router_keys,
+        );
+    }
     Ok(serde_json::to_value(resp)?)
 }
 
@@ -310,9 +337,12 @@ async fn run_ingest_transcript(
     let resolved_path = resolve_cli_fs_path(path)?;
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
-        let (status, val) = client
-            .request(
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
+        client
+            .request_ok(
                 Method::POST,
                 "/api/v1/transcripts/ingest",
                 Some(json!({
@@ -326,9 +356,7 @@ async fn run_ingest_transcript(
                 None,
                 None,
             )
-            .await?;
-        ensure_http_ok(status, &val, "ingest-transcript failed")?;
-        val
+            .await?
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
         let actor = cli_user_actor(session_id.clone());
@@ -341,19 +369,20 @@ async fn run_ingest_transcript(
 async fn run_purge_transcript(ctx: &CliCtx, session_id: String) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let encoded_sid = encode_uri_path_segment(&session_id);
-        let (status, val) = client
-            .request(
+        client
+            .request_ok(
                 Method::DELETE,
                 &format!("/api/v1/transcripts/{}", encoded_sid),
                 None,
                 None,
                 None,
             )
-            .await?;
-        ensure_http_ok(status, &val, "purge-transcript failed")?;
-        val
+            .await?
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, &resolved_ns)?;
         let report = kernel_daemon::data_plane::purge_transcript_session_with_remote(
@@ -369,16 +398,23 @@ async fn run_purge_transcript(ctx: &CliCtx, session_id: String) -> Result<()> {
 
 async fn run_dream(ctx: &CliCtx, action: DreamAction) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
-    let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
+    let (client, sid, _, _) = ctx.context_client(&resolved_ns.space, None);
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let body = build_dream_daemon_body(ctx, action)?;
-        let (status, val) = client
-            .request(Method::POST, "/api/v1/dream/manage", Some(body), None, None)
-            .await?;
-        ensure_http_ok(status, &val, "dream operation failed")?;
-        val
+        client
+            .request_ok(
+                Method::POST,
+                "/api/v1/dream/manage",
+                Some(body),
+                sid.as_deref(),
+                None,
+            )
+            .await?
     } else {
-        run_dream_offline(ctx, &resolved_ns, action)?
+        run_dream_offline(ctx, &resolved_ns, sid, action)?
     };
     print_pretty_json(&out)
 }
@@ -441,11 +477,12 @@ fn build_dream_daemon_body(ctx: &CliCtx, action: DreamAction) -> Result<serde_js
 fn run_dream_offline(
     ctx: &CliCtx,
     resolved_ns: &ResolvedSpace,
+    sid: Option<String>,
     action: DreamAction,
 ) -> Result<serde_json::Value> {
     let store = Arc::new(agent_cmds::open_cli_store(&ctx.home, resolved_ns)?);
     let state = AppState::new(store, 0)?;
-    let actor = cli_user_actor(None);
+    let actor = cli_user_actor(sid);
     match action {
         DreamAction::Status => Ok(serde_json::to_value(dream_status(&state)?)?),
         DreamAction::Probe => Ok(json!({

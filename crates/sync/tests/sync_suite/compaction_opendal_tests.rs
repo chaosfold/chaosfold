@@ -28,13 +28,13 @@ fn opendal_encrypted_chunked_snapshot_compaction_bootstrap_and_diff_upload() -> 
         backend: "opendal".into(),
         interval_secs: 60,
         encryption: SyncEncryptionMode::XChaCha20Poly1305,
-        key_file: shared_key.to_string_lossy().to_string(),
+        key_file: shared_key.to_string_lossy().to_string().into(),
         compact_min_segments: 0,
         compact_gc_grace_secs: 3600,
         pull_concurrency: 16,
         opendal: OpenDalSyncConfig {
             provider: "fs".into(),
-            root: bucket_dir.to_string_lossy().to_string(),
+            root: bucket_dir.to_string_lossy().to_string().into(),
             single_writer: true,
             ..Default::default()
         },

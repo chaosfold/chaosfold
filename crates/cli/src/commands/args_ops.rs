@@ -71,14 +71,11 @@ pub enum SyncAction {
         #[arg(long)]
         prune_now: bool,
     },
-    /// Generate a 32-byte XChaCha20-Poly1305 sync key file (chmod 600)
+    /// Generate a random 256-bit XChaCha20-Poly1305 sync key file (chmod 600)
     Keygen {
         /// Overwrite an existing sync key file
         #[arg(long)]
         force: bool,
-        /// Derive deterministic 32-byte key from a user-chosen passphrase instead of random bytes
-        #[arg(long)]
-        passphrase: Option<String>,
     },
     /// Disable automatic Control Plane sync while preserving local data
     Disable,
@@ -86,23 +83,23 @@ pub enum SyncAction {
 
 #[derive(Subcommand)]
 pub enum ConfigAction {
-    /// Export config.toml, credentials.toml, and sync.key(s) as a single URL-safe Base64 string ('cfg1_...' or 'cfge1_...')
+    /// Export config.toml, credentials.toml, and sync.key(s) as a single URL-safe Base64 string ('cfg1_...' or 'cfge2_...')
     Export {
-        /// Optional passphrase to XChaCha20-Poly1305 encrypt the exported string ('cfge1_...')
+        /// Optional passphrase to Argon2id + XChaCha20-Poly1305 encrypt the exported string ('cfge2_...')
         #[arg(long)]
         passphrase: Option<String>,
         /// Output JSON summary instead of bare single-line Base64 token
         #[arg(long)]
         json: bool,
     },
-    /// Import a Base64 config bundle string ('cfg1_...' or 'cfge1_...') into --home / ~/.chaosfold
+    /// Import a Base64 config bundle string ('cfg1_...' or 'cfge2_...') into --home / ~/.chaosfold
     Import {
         /// Base64 string output by `chaosfold config export`
         bundle: Option<String>,
         /// Read bundle string from file or '-' for stdin
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Passphrase when importing an encrypted 'cfge1_...' bundle
+        /// Passphrase when importing an encrypted 'cfge2_...' bundle
         #[arg(long)]
         passphrase: Option<String>,
         /// Allow overwriting existing config.toml, credentials.toml, or sync.key files
@@ -111,6 +108,9 @@ pub enum ConfigAction {
         /// Optional device_label override for the target machine
         #[arg(long)]
         device_label: Option<String>,
+        /// Allow writing bundled key or credential slots outside target --home
+        #[arg(long)]
+        allow_external_paths: bool,
     },
 }
 
@@ -302,8 +302,14 @@ pub enum EvalAction {
         retire_claims: Vec<String>,
         #[arg(long = "source-memory")]
         source_memory_ids: Vec<String>,
+        /// Explicitly clear all linked source memories on this eval case
+        #[arg(long = "clear-source-memories")]
+        clear_source_memories: bool,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Explicitly clear all tags on this eval case
+        #[arg(long = "clear-tags")]
+        clear_tags: bool,
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]

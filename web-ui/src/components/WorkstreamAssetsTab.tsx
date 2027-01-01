@@ -68,6 +68,7 @@ export function WorkstreamAssetsTab({
         pickerQuery={picker.pickerQuery}
         onPickerQueryChange={picker.setPickerQuery}
         pickerBusy={picker.pickerBusy}
+        pickerError={picker.pickerError}
         pickerCandidates={picker.pickerCandidates}
         actionBusy={picker.actionBusy}
         actionError={picker.actionError}

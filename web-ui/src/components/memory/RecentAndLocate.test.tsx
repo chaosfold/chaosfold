@@ -122,7 +122,7 @@ describe('MemoryStudioView Recent Updates & White-Box Search Lab', () => {
         'Guardrail (alpha-service.root): Always use p99 rollup and mode="rollup" for latency telemetry.'
       )
     ).toBeInTheDocument();
-    fireEvent.click(screen.getAllByRole('button', { name: 'Inspect & Add Alias' })[0]);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Inspect Memory' })[0]);
     expect(onOpenMemory).toHaveBeenCalledWith('ops.svc1001.rollup');
 
     fireEvent.click(screen.getByRole('button', { name: 'ops.metricsapi.auth' }));
@@ -239,7 +239,9 @@ describe('MemoryStudioView Recent Updates & White-Box Search Lab', () => {
     expect(screen.getByText('checkout_api BatchFetch parallel read')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Copy ID' }));
     expect(writeText).toHaveBeenCalledWith('tod_01DEMO00000000000000000001');
-    expect(screen.getByRole('button', { name: 'Copied ID' })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Copied ID' })).toBeInTheDocument();
+    });
     vi.unstubAllGlobals();
 
     locateSpy.mockResolvedValueOnce(makeLocateResponse({ hits: [], related_evidence: [] }));
@@ -584,4 +586,42 @@ describe('MemoryStudioView Recent Updates & White-Box Search Lab', () => {
     );
     expect(screen.getByTitle('Reset view')).toBeInTheDocument();
   }, 15000);
+
+  it('S7_06: background SSE refresh re-runs committed locate query (not unsaved draft) and drops stale graphOverview', async () => {
+    vi.spyOn(api, 'navigate').mockResolvedValue(makeNavigateResponse());
+    let resolveOv1!: (v: GraphOverviewResponse) => void;
+    let resolveOv2!: (v: GraphOverviewResponse) => void;
+    vi.spyOn(api, 'graphOverview')
+      .mockImplementationOnce(() => new Promise((r) => { resolveOv1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveOv2 = r; }));
+    const locateSpy = vi.spyOn(api, 'locate').mockResolvedValue(
+      makeLocateResponse({ hits: [makeLocateHit({ key: 'ops.committed', title: 'Committed Hit' })] })
+    );
+
+    const { rerender } = render(
+      <MemoryStudioView initialMode="locate" initialQuery="committed-term" refreshTick={0} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText('Committed Hit')).toBeInTheDocument());
+
+    // User types an unsaved draft query without submitting
+    const input = screen.getByDisplayValue('committed-term');
+    fireEvent.change(input, { target: { value: 'half-typed-unsaved' } });
+
+    // Background SSE refreshTick arrives -> MUST re-run 'committed-term', NOT 'half-typed-unsaved'
+    rerender(
+      <MemoryStudioView initialMode="locate" initialQuery="committed-term" refreshTick={1} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(locateSpy).toHaveBeenCalledTimes(2));
+    expect(locateSpy).toHaveBeenLastCalledWith(expect.objectContaining({ query: 'committed-term' }));
+
+    // Newer overview (tick 1) resolves first, stale tick 0 resolves after -> stale MUST be ignored
+    resolveOv2(makeOverview([makeOverviewNode({ key: 'fresh.node', title: 'Fresh Node' })]));
+    await Promise.resolve();
+    resolveOv1(makeOverview([makeOverviewNode({ key: 'stale.node', title: 'Stale Node' })]));
+    rerender(
+      <MemoryStudioView initialMode="recent" initialQuery="committed-term" refreshTick={1} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText('Fresh Node')).toBeInTheDocument());
+    expect(screen.queryByText('Stale Node')).not.toBeInTheDocument();
+  });
 });

@@ -45,14 +45,14 @@ async fn contract_multi_namespace_strict_isolation_routing_transcripts_and_split
 
     let mut corp = kernel_core::config::SpaceConfig::default();
     corp.label = "Platform Eng".into();
-    corp.root_dir = corp_root.to_string_lossy().to_string();
+    corp.root_dir = corp_root.to_string_lossy().to_string().into();
     corp.git_remotes = vec!["git.example.com/platform-eng".into()];
     cfg.spaces.insert("corp".into(), corp);
 
     let mut analytics = kernel_core::config::SpaceConfig::default();
     analytics.label = "Analytics Split".into();
-    analytics.memory_dir = analytics_mem.to_string_lossy().to_string();
-    analytics.data_dir = analytics_data.to_string_lossy().to_string();
+    analytics.memory_dir = analytics_mem.to_string_lossy().to_string().into();
+    analytics.data_dir = analytics_data.to_string_lossy().to_string().into();
     analytics.paths = vec![format!("{}/**", analytics_dir.display())];
     cfg.spaces.insert("analytics".into(), analytics);
     cfg.save(&global_home).unwrap();
@@ -309,7 +309,7 @@ async fn contract_multi_namespace_strict_isolation_routing_transcripts_and_split
     // R12-P0-01: Mutating `root_dir` / `memory_dir` / `data_dir` on an already-loaded space MUST
     // fail closed with HTTP 409 Conflict instead of opening a second concurrent `Store` writer.
     let corp_root_v2 = tmp.path().join("corp-vault-v2");
-    cfg.spaces.get_mut("corp").unwrap().root_dir = corp_root_v2.to_string_lossy().to_string();
+    cfg.spaces.get_mut("corp").unwrap().root_dir = corp_root_v2.to_string_lossy().to_string().into();
     cfg.save(&global_home).unwrap();
     let (conflict_status, conflict_msg) = state
         .registry
@@ -320,7 +320,7 @@ async fn contract_multi_namespace_strict_isolation_routing_transcripts_and_split
     assert!(conflict_msg.contains("restart daemon"));
 
     // Overlapping layout in config.toml returns HTTP 400
-    cfg.spaces.get_mut("corp").unwrap().root_dir = analytics_mem.to_string_lossy().to_string();
+    cfg.spaces.get_mut("corp").unwrap().root_dir = analytics_mem.to_string_lossy().to_string().into();
     cfg.save(&global_home).unwrap();
     let (st, _) = call_json(
         &app,

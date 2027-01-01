@@ -1,4 +1,3 @@
-import { useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,13 +13,8 @@ import {
 import { formatUpdatedMeta } from '../../lib/api';
 import { todoPriorityBadgeClass, type TodoSortMode } from '../../lib/todoSort';
 import { isClosedWsStatus, resolveTodoUnassignedInfo, type TodoHandlerWorkstream } from '../../lib/workstreamDag';
-import type { Todo, TodoAttachment, Workstream } from '../../types';
-import {
-  handlePasteTodoImages,
-  TodoAttachmentGallery,
-  TodoImageUploadButton,
-  TodoPendingAttachments,
-} from '../TodoAttachments';
+import type { Todo, Workstream } from '../../types';
+import { TodoAttachmentGallery } from '../TodoAttachments';
 import { TodoDescriptionPreview, TodoWorkstreamBadges } from '../TodoDetailModal';
 
 function WorkstreamBlockersBanner({
@@ -260,17 +254,9 @@ interface WorkstreamTodosCardProps {
   hasSubWorkstreams: boolean;
   todoHandlersById: Map<string, TodoHandlerWorkstream[]>;
   expandedIds: Record<string, boolean>;
-  quickTodo: string;
-  quickTodoAttachments: TodoAttachment[];
-  quickTodoErr: string | null;
   wsTodoFilter: 'open' | 'blocked' | 'done' | 'all';
   wsTodoSort: TodoSortMode;
   wsTodoSearch: string;
-  onQuickTodoChange: (v: string) => void;
-  onAppendAttachments: (added: TodoAttachment[]) => void;
-  onRemoveAttachment: (blobFile: string) => void;
-  onQuickTodoErr: (err: string | null) => void;
-  onAddTodo: () => void;
   onFilterChange: (f: 'open' | 'blocked' | 'done' | 'all') => void;
   onSortChange: (s: TodoSortMode) => void;
   onSearchChange: (q: string) => void;
@@ -285,21 +271,6 @@ interface WorkstreamTodosCardProps {
 
 export function WorkstreamTodosCard(p: WorkstreamTodosCardProps) {
   const todoPct = p.todos.length > 0 ? Math.round((p.doneCount / p.todos.length) * 100) : 0;
-  const mountedRef = useRef(true);
-  const wsIdRef = useRef(p.detail.id);
-  wsIdRef.current = p.detail.id;
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const captureUploadGuard = () => {
-    const originWsId = p.detail.id;
-    return () => !mountedRef.current || wsIdRef.current !== originWsId;
-  };
 
   return (
     <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 lg:col-span-5">
@@ -328,71 +299,44 @@ export function WorkstreamTodosCard(p: WorkstreamTodosCardProps) {
 
       <WorkstreamBlockersBanner detail={p.detail} onClearBlockers={p.onClearBlockers} />
 
-      <div className="mt-2.5 space-y-1.5">
-        <div className="flex gap-1.5">
-          <input
-            value={p.quickTodo}
-            onChange={(e) => p.onQuickTodoChange(e.target.value)}
-            onPaste={(e) =>
-              void handlePasteTodoImages(e, p.onAppendAttachments, p.onQuickTodoErr, {
-                isCancelled: captureUploadGuard(),
-              })
-            }
-            placeholder="Add todo for this workstream…"
-            className="flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs"
+      {p.todos.length === 0 ? (
+        <p className="mt-3 text-xs text-[var(--ink-muted)]">
+          No todos linked yet — connected agents capture milestones and blockers automatically as
+          work progresses.
+        </p>
+      ) : (
+        <>
+          <WorkstreamTodosFilters
+            wsTodoSearch={p.wsTodoSearch}
+            wsTodoFilter={p.wsTodoFilter}
+            wsTodoSort={p.wsTodoSort}
+            onSearchChange={p.onSearchChange}
+            onFilterChange={p.onFilterChange}
+            onSortChange={p.onSortChange}
           />
-          <TodoImageUploadButton
-            compact
-            inputAriaLabel="Upload workstream todo image"
-            captureIsCancelled={captureUploadGuard}
-            onUploaded={p.onAppendAttachments}
-            onError={p.onQuickTodoErr}
-          />
-          <button
-            onClick={p.onAddTodo}
-            className="rounded-lg bg-[var(--ink-primary)] px-2.5 py-1 text-xs font-medium text-[var(--bg-surface)]"
-          >
-            Add
-          </button>
-        </div>
-        <TodoPendingAttachments
-          attachments={p.quickTodoAttachments}
-          error={p.quickTodoErr}
-          onRemove={p.onRemoveAttachment}
-        />
-      </div>
 
-      <WorkstreamTodosFilters
-        wsTodoSearch={p.wsTodoSearch}
-        wsTodoFilter={p.wsTodoFilter}
-        wsTodoSort={p.wsTodoSort}
-        onSearchChange={p.onSearchChange}
-        onFilterChange={p.onFilterChange}
-        onSortChange={p.onSortChange}
-      />
-
-      <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
-        {p.visibleTodos.map((t) => (
-          <WorkstreamTodoRow
-            key={t.id}
-            todo={t}
-            expanded={Boolean(p.expandedIds[`todo:${t.id}`])}
-            handlers={p.todoHandlersById.get(t.id) ?? []}
-            hasSubWorkstreams={p.hasSubWorkstreams}
-            onToggleStatus={p.onToggleTodoStatus}
-            onToggleExpand={p.onToggleExpand}
-            onViewTodo={p.onViewTodo}
-            onEditTodo={p.onEditTodo}
-            onDeleteTodo={p.onDeleteTodo}
-            onOpenWorkstream={p.onOpenWorkstream}
-          />
-        ))}
-        {p.visibleTodos.length === 0 && (
-          <p className="text-xs text-[var(--ink-muted)]">
-            {p.todos.length === 0 ? 'No todos linked yet.' : 'No todos in this filter.'}
-          </p>
-        )}
-      </div>
+          <div className="mt-2.5 max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+            {p.visibleTodos.map((t) => (
+              <WorkstreamTodoRow
+                key={t.id}
+                todo={t}
+                expanded={Boolean(p.expandedIds[`todo:${t.id}`])}
+                handlers={p.todoHandlersById.get(t.id) ?? []}
+                hasSubWorkstreams={p.hasSubWorkstreams}
+                onToggleStatus={p.onToggleTodoStatus}
+                onToggleExpand={p.onToggleExpand}
+                onViewTodo={p.onViewTodo}
+                onEditTodo={p.onEditTodo}
+                onDeleteTodo={p.onDeleteTodo}
+                onOpenWorkstream={p.onOpenWorkstream}
+              />
+            ))}
+            {p.visibleTodos.length === 0 && (
+              <p className="text-xs text-[var(--ink-muted)]">No todos in this filter.</p>
+            )}
+          </div>
+        </>
+      )}
     </section>
   );
 }

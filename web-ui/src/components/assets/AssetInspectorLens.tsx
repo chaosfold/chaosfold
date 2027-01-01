@@ -17,14 +17,20 @@ export interface AssetInspectorLensProps {
   selectedAsset: AssetRecord | null;
   selectedHealth?: AssetHealth;
   refreshingAsset: boolean;
+  lifecycleBusy?: boolean;
+  moveBusy?: boolean;
+  actionError?: string | null;
   movingFolder: boolean;
   moveTargetPath: string;
   editingCard: boolean;
   cardDraft: DataCardDraft;
   cardSaving: boolean;
+  cardReloading?: boolean;
   cardError: string | null;
+  canReloadCardConflict?: boolean;
   canOverwriteCardConflict?: boolean;
   linkedMemories: LinkedMemorySummary[];
+  accessError?: string | null;
   objectsOpen: boolean;
   objectsBusy: boolean;
   objectsList: AssetObjectEntry[];
@@ -42,7 +48,7 @@ export interface AssetInspectorLensProps {
   onCancelCardEdit: () => void;
   onSaveCard: (a: AssetRecord) => void;
   onForceOverwriteCard?: (a: AssetRecord) => void;
-  onReloadConflictingCard?: () => void;
+  onReloadConflictingCard?: (a: AssetRecord) => void;
   onOpenMemory: (key: string) => void;
   onBrowseObjects: (a: AssetRecord, prefix?: string) => void;
   onPreviewSubpath: (a: AssetRecord, subpath: string) => void;
@@ -58,6 +64,9 @@ export function AssetInspectorLens(props: AssetInspectorLensProps) {
             asset={selectedAsset}
             health={props.selectedHealth}
             refreshingAsset={props.refreshingAsset}
+            lifecycleBusy={props.lifecycleBusy}
+            moveBusy={props.moveBusy}
+            actionError={props.actionError}
             movingFolder={props.movingFolder}
             moveTargetPath={props.moveTargetPath}
             onRefresh={() => props.onRefreshAsset(selectedAsset)}
@@ -73,7 +82,9 @@ export function AssetInspectorLens(props: AssetInspectorLensProps) {
             editingCard={props.editingCard}
             draft={props.cardDraft}
             cardSaving={props.cardSaving}
+            cardReloading={props.cardReloading}
             cardError={props.cardError}
+            canReloadConflict={props.canReloadCardConflict}
             canOverwriteConflict={props.canOverwriteCardConflict}
             onOpenEditor={() => props.onOpenCardEditor(selectedAsset)}
             onDraftChange={props.onCardDraftChange}
@@ -84,10 +95,15 @@ export function AssetInspectorLens(props: AssetInspectorLensProps) {
                 ? () => props.onForceOverwriteCard?.(selectedAsset)
                 : undefined
             }
-            onReloadConflictingCard={props.onReloadConflictingCard}
+            onReloadConflictingCard={
+              props.onReloadConflictingCard
+                ? () => props.onReloadConflictingCard?.(selectedAsset)
+                : undefined
+            }
           />
           <AssetLinkedMemoriesCard
             linkedMemories={props.linkedMemories}
+            accessError={props.accessError}
             onOpenMemory={props.onOpenMemory}
           />
           <AssetObjectBrowser
@@ -103,6 +119,7 @@ export function AssetInspectorLens(props: AssetInspectorLensProps) {
             asset={selectedAsset}
             contentPreview={props.contentPreview}
             contentError={props.contentError}
+            onPreviewSubpath={(subpath) => props.onPreviewSubpath(selectedAsset, subpath)}
           />
         </div>
       ) : (

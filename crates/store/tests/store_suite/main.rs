@@ -13,6 +13,7 @@ mod convergence_permutation_tests;
 mod daily_tests;
 mod graph_tests;
 mod model_based_convergence_fuzz_tests;
+mod open_rebuild_recovery_fault_tests;
 mod oplog_tests;
 mod perf_and_replay_contracts;
 mod replica_convergence_tests;
@@ -37,6 +38,7 @@ mod store_graph_daily_tests;
 mod store_queries_tests;
 mod store_tables_guards_tests;
 mod store_tests;
+mod telemetry_store_tests;
 mod tokenizer_tests;
 mod transcript_delta_tests;
 mod transcript_ingest_tests;
@@ -51,6 +53,12 @@ mod dataset_conflict_convergence_tests;
 mod entity_tombstone_convergence_tests;
 mod dataset_crdt_oracle_fuzz_tests;
 mod dataset_command_contract_tests;
+mod w1_convergence_and_aliases_tests;
+mod w5_vault_graph_transcript_tests;
+mod warm_cache_upgrade_migration_tests;
+mod wave_a_upgrade_compat_tests;
+mod wave_b_commit_outcomes_tests;
+mod wave_d_golden_baseline_and_failure_tests;
 
 pub(crate) fn open_ro_index(store: &kernel_store::Store) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_with_flags(

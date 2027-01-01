@@ -160,8 +160,12 @@ interface GraphWalkPanelProps {
   navNodes: NavigateNodeView[];
   navWarnings: string[];
   navHint: string;
+  foldedColdCount?: number;
   navLoading: boolean;
+  navError?: string | null;
   feedbackToast: string | null;
+  feedbackError?: string | null;
+  feedbackBusy?: boolean;
   onReset: () => void;
   onJumpBreadcrumb: (index: number, startIds: string[]) => void;
   onSendFeedback: (outcome: 'helpful' | 'missed' | 'stale') => void;
@@ -176,8 +180,12 @@ export function GraphWalkPanel({
   navNodes,
   navWarnings,
   navHint,
+  foldedColdCount = 0,
   navLoading,
+  navError = null,
   feedbackToast,
+  feedbackError = null,
+  feedbackBusy = false,
   onReset,
   onJumpBreadcrumb,
   onSendFeedback,
@@ -185,6 +193,7 @@ export function GraphWalkPanel({
   onDrillDown,
   onOpenMemory,
 }: GraphWalkPanelProps) {
+  const feedbackDisabled = !traceId || feedbackBusy;
   return (
     <div className="flex-1 overflow-y-auto p-6">
       <div className="mx-auto max-w-6xl space-y-4">
@@ -220,25 +229,38 @@ export function GraphWalkPanel({
               </span>
             )}
             <button
+              disabled={feedbackDisabled}
               onClick={() => onSendFeedback('helpful')}
-              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-emerald-300"
             >
               <ThumbsUp className="h-3 w-3" /> Helpful
             </button>
             <button
+              disabled={feedbackDisabled}
               onClick={() => onSendFeedback('missed')}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 font-medium text-rose-700 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-300"
             >
               <ThumbsDown className="h-3 w-3" /> Missed
             </button>
             <button
+              disabled={feedbackDisabled}
               onClick={() => onSendFeedback('stale')}
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 font-medium text-amber-700 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-amber-300"
             >
               <Clock className="h-3 w-3" /> Stale
             </button>
           </div>
         </div>
+
+        {(navError || feedbackError) && (
+          <div
+            role="alert"
+            className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>{navError || feedbackError}</span>
+          </div>
+        )}
 
         {feedbackToast && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-800 dark:text-emerald-200">
@@ -259,7 +281,16 @@ export function GraphWalkPanel({
           </div>
         )}
 
-        {navHint && <div className="text-xs text-[var(--ink-muted)]">{navHint}</div>}
+        {(navHint || foldedColdCount > 0) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-muted)]">
+            {navHint && <span>{navHint}</span>}
+            {foldedColdCount > 0 && (
+              <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                +{foldedColdCount} cold folded
+              </span>
+            )}
+          </div>
+        )}
 
         {navLoading ? (
           <div className="py-12 text-center text-sm text-[var(--ink-muted)]">

@@ -536,8 +536,8 @@ async fn daemon_rlib_namespace_routing_registry_assets_and_transcript_edge_cases
     fs::write(&blocker, b"file").unwrap();
     let mut cfg = Config::default();
     let mut ns = SpaceConfig {
-        memory_dir: blocker.to_string_lossy().to_string(),
-        data_dir: tmp.path().join("broken_data").to_string_lossy().to_string(),
+        memory_dir: blocker.to_string_lossy().to_string().into(),
+        data_dir: tmp.path().join("broken_data").to_string_lossy().to_string().into(),
         ..Default::default()
     };
     ns.sync.enabled = true;

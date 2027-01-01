@@ -46,13 +46,14 @@ export async function handlePasteTodoImages(
   e: ClipboardEvent<HTMLElement>,
   onUploaded: (added: TodoAttachment[]) => void,
   onError: (msg: string | null) => void,
-  opts?: { isCancelled?: () => boolean }
+  opts?: { isCancelled?: () => boolean; beginUpload?: () => () => void }
 ): Promise<void> {
   const files = extractPastedImageFiles(e);
   if (files.length === 0) return;
   e.preventDefault();
   const targetSpace = getActiveSpace();
   const isStale = () => Boolean(opts?.isCancelled?.()) || getActiveSpace() !== targetSpace;
+  const endUpload = opts?.beginUpload?.();
   onError(null);
   try {
     const added = await uploadTodoImageFiles(files, {
@@ -66,6 +67,8 @@ export async function handlePasteTodoImages(
     if (!isStale()) {
       onError(err instanceof Error ? err.message : 'Image upload failed');
     }
+  } finally {
+    endUpload?.();
   }
 }
 

@@ -35,6 +35,9 @@ pub enum DataAction {
         note: Option<String>,
         #[arg(long = "derived-from")]
         derived_from: Vec<String>,
+        /// Explicitly clear all upstream `derived_from` lineage edges (cannot be combined with `--derived-from`)
+        #[arg(long = "clear-derived-from")]
+        clear_derived_from: bool,
         #[arg(long)]
         workstream: Option<String>,
         #[arg(long)]

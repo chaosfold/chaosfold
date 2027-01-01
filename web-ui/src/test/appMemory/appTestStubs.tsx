@@ -71,6 +71,7 @@ export function StubNowDashboard({
       <span data-testid="now-tick">{refreshTick}</span>
       <span data-testid="now-home">{status?.home ?? 'no-status'}</span>
       <button onClick={() => onNavigateTab('inbox')}>now-go-inbox</button>
+      <button onClick={() => onNavigateTab('memory')}>now-go-memory</button>
       <button onClick={() => onNavigateTab('workstreams')}>now-view-all-ws</button>
       <button onClick={() => onOpenDailyDate?.('2026-01-29')}>now-open-daily-date</button>
       <button onClick={() => onOpenWorkstream('ws-default')}>now-open-ws-default</button>

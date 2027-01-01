@@ -232,9 +232,23 @@ fn build_downstream_dependents(
 }
 
 pub fn build_roadmap_context(store: &Store, ws: &Workstream) -> WorkstreamRoadmapContext {
-    let all_ws = load_normalized_workstreams(store);
+    build_roadmap_context_scoped(store, ws, &ScopeFilter::All)
+}
+
+pub fn build_roadmap_context_scoped(
+    store: &Store,
+    ws: &Workstream,
+    scope_filter: &ScopeFilter,
+) -> WorkstreamRoadmapContext {
+    let mut all_ws = load_normalized_workstreams(store);
+    if !matches!(scope_filter, ScopeFilter::All) {
+        all_ws.retain(|other| {
+            other.id == ws.id
+                || scope_filter.matches(&store.resolve_canonical_scope(&other.scope_id))
+        });
+    }
     let all_summaries = store
-        .list_workstream_summaries(None, &ScopeFilter::All)
+        .list_workstream_summaries(None, scope_filter)
         .unwrap_or_default();
     let by_id: HashMap<&str, &Workstream> = all_ws.iter().map(|w| (w.id.as_str(), w)).collect();
     let effective_ws = by_id.get(ws.id.as_str()).copied().unwrap_or(ws);

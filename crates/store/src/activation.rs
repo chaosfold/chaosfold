@@ -349,7 +349,9 @@ pub fn merge_activation_rows(a: ActivationRow, b: ActivationRow) -> ActivationRo
         if (mask & (1u64 << bit_idx)) == 0 {
             continue;
         }
-        let day = other_day - chrono::Duration::days(i64::from(bit_idx));
+        let Some(day) = kernel_core::models::checked_sub_days_date(other_day, i64::from(bit_idx)) else {
+            continue;
+        };
         if let Some(base_day) = parse_utc_day(&base.last_cited_day) {
             if (base_day - day).num_days() >= 64 {
                 continue;

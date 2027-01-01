@@ -6,12 +6,22 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{File, ItemFn, ItemImpl, ItemMod, ItemUse, Macro, Path as SynPath, UseTree};
 
+const MAX_SITES_PER_EDGE: usize = 5;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EdgeSite {
+    pub file: String,
+    pub line: usize,
+    pub raw_path: String,
+}
+
 #[derive(Serialize)]
 pub struct ModuleGraphReport {
     pub package: String,
     pub top_modules: Vec<String>,
     pub edges: Vec<String>,
     pub cyclic_edges: Vec<String>,
+    pub edge_sites: BTreeMap<String, Vec<EdgeSite>>,
     pub sccs: Vec<Vec<String>>,
     pub unresolved_refs: Vec<UnresolvedRef>,
 }
@@ -30,6 +40,7 @@ pub struct PackageModuleCollector {
     root_exports: BTreeSet<String>,
     root_reexport_origin: BTreeMap<String, String>,
     edges: BTreeSet<(String, String)>,
+    edge_sites: BTreeMap<(String, String), BTreeSet<EdgeSite>>,
     unresolved: BTreeSet<UnresolvedRef>,
 }
 
@@ -41,6 +52,7 @@ impl PackageModuleCollector {
             root_exports: BTreeSet::new(),
             root_reexport_origin: BTreeMap::new(),
             edges: BTreeSet::new(),
+            edge_sites: BTreeMap::new(),
             unresolved: BTreeSet::new(),
         }
     }
@@ -104,6 +116,7 @@ impl PackageModuleCollector {
             root_exports: &self.root_exports,
             root_reexport_origin: &self.root_reexport_origin,
             edges: &mut self.edges,
+            edge_sites: &mut self.edge_sites,
             unresolved: &mut self.unresolved,
         };
         visitor.visit_file(ast);
@@ -130,11 +143,34 @@ impl PackageModuleCollector {
             .iter()
             .map(|(u, v)| format!("{u} -> {v}"))
             .collect();
+        let edge_sites = self
+            .edge_sites
+            .into_iter()
+            .map(|((u, v), sites)| {
+                // Keep earliest site for EVERY participating file so file-level `inspect`
+                // never drops files on multi-file edges, then cap extra same-file samples.
+                let mut per_file: Vec<EdgeSite> = Vec::new();
+                let mut seen_files: BTreeSet<String> = BTreeSet::new();
+                let mut extras: Vec<EdgeSite> = Vec::new();
+                for s in sites {
+                    if seen_files.insert(s.file.clone()) {
+                        per_file.push(s);
+                    } else if extras.len() < MAX_SITES_PER_EDGE {
+                        extras.push(s);
+                    }
+                }
+                let remaining = MAX_SITES_PER_EDGE.saturating_sub(per_file.len());
+                per_file.extend(extras.into_iter().take(remaining));
+                per_file.sort();
+                (format!("{}::{u} -> {v}", self.package), per_file)
+            })
+            .collect();
         ModuleGraphReport {
             package: self.package,
             top_modules: self.top_mods.into_iter().collect(),
             edges,
             cyclic_edges,
+            edge_sites,
             sccs,
             unresolved_refs: self.unresolved.into_iter().collect(),
         }
@@ -158,10 +194,21 @@ struct RefVisitor<'a> {
     root_exports: &'a BTreeSet<String>,
     root_reexport_origin: &'a BTreeMap<String, String>,
     edges: &'a mut BTreeSet<(String, String)>,
+    edge_sites: &'a mut BTreeMap<(String, String), BTreeSet<EdgeSite>>,
     unresolved: &'a mut BTreeSet<UnresolvedRef>,
 }
 
 impl<'a> RefVisitor<'a> {
+    fn record_edge(&mut self, to_mod: String, full_segs: &[String], line: usize) {
+        let key = (self.from_mod.to_string(), to_mod);
+        self.edges.insert(key.clone());
+        self.edge_sites.entry(key).or_default().insert(EdgeSite {
+            file: self.file.to_string(),
+            line,
+            raw_path: full_segs.join("::"),
+        });
+    }
+
     fn handle_path_segments(&mut self, segs: &[String], line: usize) {
         if segs.len() < 2 {
             return;
@@ -183,10 +230,10 @@ impl<'a> RefVisitor<'a> {
             return;
         }
         if self.top_mods.contains(target) {
-            self.edges.insert((self.from_mod.to_string(), target.to_string()));
-        } else if let Some(origin) = self.root_reexport_origin.get(target) {
+            self.record_edge(target.to_string(), full_segs, line);
+        } else if let Some(origin) = self.root_reexport_origin.get(target).cloned() {
             if origin != self.from_mod {
-                self.edges.insert((self.from_mod.to_string(), origin.clone()));
+                self.record_edge(origin, full_segs, line);
             }
         } else if !self.root_exports.contains(target) {
             self.unresolved.insert(UnresolvedRef {

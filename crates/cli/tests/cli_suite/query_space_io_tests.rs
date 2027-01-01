@@ -407,10 +407,7 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
             space: Some("corp".into()),
             session_id: None,
             command: Commands::Sync {
-                action: kernel_cli::SyncAction::Keygen {
-                    force: false,
-                    passphrase: None,
-                },
+                action: kernel_cli::SyncAction::Keygen { force: false },
             },
         })
         .await
@@ -476,22 +473,8 @@ async fn cli_namespace_init_list_resolve_sync_and_isolation_lifecycle() {
     );
 
     // 3. Online daemon: verify ns list, ui --ns corp, and memory upsert isolated to corp
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let h_srv = home.clone();
-    let srv = tokio::spawn(async move {
-        let _ = kernel_daemon::run_daemon_with_shutdown(&h_srv, Some(0), None, async move {
-            let _ = rx.await;
-        })
-        .await;
-    });
-    let uds = kernel_uds::UdsClient::new(&home);
-    for _ in 0..40 {
-        if uds.healthz().await {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert!(uds.healthz().await);
+    let (_http_port, tx, srv) =
+        crate::cli_harness::spawn_inprocess_daemon_with_ephemeral_port(&home).await;
 
     assert_eq!(
         run_cli(Cli {

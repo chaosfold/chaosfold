@@ -36,8 +36,8 @@ async fn contract_cross_replica_zero_local_blobs_full_ui_parity_and_edge_branche
             cfg.data_plane = DataPlaneConfig {
                 mode: "opendal".into(),
                 mount_name: "personal_storage".into(),
-                root: remote_dp.path().to_string_lossy().to_string(),
-                mount_sentinel: String::new(),
+                root: remote_dp.path().to_string_lossy().to_string().into(),
+                mount_sentinel: String::new().into(),
                 share_sync_opendal: false,
                 sync_transcripts: true,
                 transcript_encryption: tx_enc,
@@ -52,7 +52,7 @@ async fn contract_cross_replica_zero_local_blobs_full_ui_parity_and_edge_branche
     };
 
     let key_bytes = generate_key_bytes();
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key_bytes, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key_bytes, true).unwrap();
     make_dp_cfg(TranscriptEncryptionMode::XChaCha20Poly1305, false, true)
         .save(home_a.path())
         .unwrap();
@@ -420,7 +420,8 @@ async fn contract_cross_replica_zero_local_blobs_full_ui_parity_and_edge_branche
                             "kind": "parquet_dataset",
                             "object_key": "extra/raw.dat",
                             "source_url": "fs://dp/extra/raw.dat",
-                            "mount_name": "personal_storage"
+                            "mount_name": "personal_storage",
+                            "blake3": blake3::hash(&[0xff, 0x00, 0xfe, 0x01]).to_hex().to_string()
                         }]
                     }),
                     verification_status: "verified".into(),

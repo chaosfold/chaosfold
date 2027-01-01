@@ -1,6 +1,7 @@
 use crate::analytical::{hydrate_cloud_asset_for_sql, infer_asset_format};
 use crate::data_handlers::{
-    existing_local_artifact_path, is_artifact_locally_available, materialize_data_artifact_version,
+    existing_local_artifact_path, is_artifact_locally_available, is_managed_versioned_dataset,
+    materialize_data_artifact_version,
 };
 use crate::external_assets::resolve_confined_local_path;
 use crate::state::AppState;
@@ -53,7 +54,7 @@ fn resolve_existing_local_asset_path(
     asset: &AssetRecord,
     clean_sub: &str,
 ) -> Result<Option<MaterializedAccessPath>> {
-    if kernel_core::models::is_structured_data_uri(&asset.uri) {
+    if is_managed_versioned_dataset(asset) {
         let ver_opt = (!clean_sub.is_empty()).then_some(clean_sub);
         return Ok(
             existing_local_artifact_path(&state.store, asset, ver_opt)?.map(|staged| {
@@ -76,7 +77,7 @@ async fn materialize_asset_access_path(
     asset: &AssetRecord,
     clean_sub: &str,
 ) -> Result<Option<MaterializedAccessPath>> {
-    if kernel_core::models::is_structured_data_uri(&asset.uri) {
+    if is_managed_versioned_dataset(asset) {
         let ver_opt = (!clean_sub.is_empty()).then_some(clean_sub);
         let was_cached = is_artifact_locally_available(&state.store, asset, ver_opt);
         let staged = materialize_data_artifact_version(state, asset, ver_opt).await?;

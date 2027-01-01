@@ -167,7 +167,106 @@ export function loadWorkspaceInventory(rootDir = DEFAULT_ROOT_DIR, options = {})
   };
 }
 
-export function mapFilesToPackages(inventory, changedFiles) {
+export function validateBehavioralMatchPath(rawPath, rootDir = null) {
+  if (typeof rawPath !== 'string') {
+    return { ok: false, error: 'match_path must be a non-empty string' };
+  }
+  const s = rawPath.trim();
+  if (!s || s !== rawPath) {
+    return { ok: false, error: `match_path '${rawPath}' must not be empty or have surrounding whitespace` };
+  }
+  if (s.includes('\\') || s.startsWith('/') || s.includes('//')) {
+    return { ok: false, error: `match_path '${s}' must be a canonical repo-relative POSIX path without leading '/' or '//'` };
+  }
+  const isDir = s.endsWith('/');
+  const core = isDir ? s.slice(0, -1) : s;
+  if (!core) {
+    return { ok: false, error: `match_path '${s}' must target a specific file or subdirectory` };
+  }
+  const segs = core.split('/');
+  if (segs.some((seg) => !seg || seg === '.' || seg === '..')) {
+    return { ok: false, error: `match_path '${s}' must not contain empty, '.', or '..' path segments` };
+  }
+  if (rootDir) {
+    const absRoot = path.resolve(rootDir);
+    const abs = path.resolve(absRoot, core);
+    const relCheck = path.relative(absRoot, abs);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+      return { ok: false, error: `match_path '${s}' escapes repository root` };
+    }
+    if (!fs.existsSync(abs)) {
+      return { ok: false, error: `match_path '${s}' matches 0 files on disk` };
+    }
+    const st = fs.statSync(abs);
+    if (isDir) {
+      if (!st.isDirectory() || fs.readdirSync(abs).length === 0) {
+        return { ok: false, error: `match_path '${s}' must reference a non-empty directory` };
+      }
+    } else if (!st.isFile()) {
+      return {
+        ok: false,
+        error: `match_path '${s}' is a directory; append a single trailing '/' to match descendant files`,
+      };
+    }
+  }
+  return { ok: true, normalized: s, isDir };
+}
+
+export function matchBehavioralBindingPath(relFile, matchPath) {
+  const normFile = toPosix(String(relFile || '').trim()).replace(/^\.\//, '');
+  const normPat = toPosix(String(matchPath || '').trim()).replace(/^\.\//, '');
+  if (!normFile || !normPat) return false;
+  if (normPat.endsWith('/')) {
+    return normFile.startsWith(normPat) || normFile === normPat.slice(0, -1);
+  }
+  return normFile === normPat;
+}
+
+export function resolveBehavioralBindings(contract, changedFiles) {
+  const bindings = Array.isArray(contract?.behavioral_test_bindings)
+    ? contract.behavioral_test_bindings
+    : [];
+  const matchedIds = new Set();
+  const packages = new Set();
+  const filterKeySeen = new Set();
+  const testFilters = [];
+
+  for (const rawFile of changedFiles || []) {
+    const rel = toPosix(String(rawFile || '').trim()).replace(/^\.\//, '');
+    if (!rel) continue;
+    for (const b of bindings) {
+      const pats = Array.isArray(b.match_paths) ? b.match_paths : [];
+      if (!pats.some((p) => matchBehavioralBindingPath(rel, p))) continue;
+      matchedIds.add(b.id);
+      for (const tf of b.test_filters || []) {
+        if (!tf?.package || !tf?.filter) continue;
+        packages.add(tf.package);
+        const key = `${tf.package}|${tf.filter}`;
+        if (!filterKeySeen.has(key)) {
+          filterKeySeen.add(key);
+          testFilters.push({ package: tf.package, filter: tf.filter, binding_id: b.id });
+        }
+      }
+    }
+  }
+
+  testFilters.sort(
+    (a, b) => a.package.localeCompare(b.package) || a.filter.localeCompare(b.filter)
+  );
+  return {
+    matched_binding_ids: [...matchedIds].sort(),
+    packages: [...packages].sort(),
+    test_filters: testFilters,
+  };
+}
+
+export function loadContractIfPresent(rootDir = DEFAULT_ROOT_DIR) {
+  const p = path.join(rootDir, 'architecture', 'contract.json');
+  if (!fs.existsSync(p)) return null;
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+export function mapFilesToPackages(inventory, changedFiles, contract = null) {
   const matched = new Set();
   for (const rawFile of changedFiles) {
     const rel = toPosix(rawFile.trim());
@@ -177,6 +276,10 @@ export function mapFilesToPackages(inventory, changedFiles) {
         matched.add(pkg.name);
       }
     }
+  }
+  if (contract) {
+    const bound = resolveBehavioralBindings(contract, changedFiles);
+    for (const pkg of bound.packages) matched.add(pkg);
   }
   return [...matched].sort();
 }
@@ -197,6 +300,8 @@ function runCli() {
       mode = 'src-roots';
     } else if (a === '--packages-for-files') {
       mode = 'packages-for-files';
+    } else if (a === '--bindings-for-files') {
+      mode = 'bindings-for-files';
     } else if (a === '--json') {
       mode = 'json';
     } else {
@@ -214,8 +319,27 @@ function runCli() {
     for (const r of [...roots].sort()) console.log(r);
   } else if (mode === 'packages-for-files') {
     const stdin = fs.readFileSync(0, 'utf8');
-    const pkgs = mapFilesToPackages(inv, stdin.split(/\r?\n/));
+    const contract = loadContractIfPresent(rootDir);
+    const pkgs = mapFilesToPackages(inv, stdin.split(/\r?\n/), contract);
     for (const p of pkgs) console.log(p);
+  } else if (mode === 'bindings-for-files') {
+    const stdin = fs.readFileSync(0, 'utf8');
+    const files = stdin.split(/\r?\n/);
+    const contract = loadContractIfPresent(rootDir);
+    const directPackages = mapFilesToPackages(inv, files, null);
+    const bound = resolveBehavioralBindings(contract, files);
+    console.log(
+      JSON.stringify(
+        {
+          direct_packages: directPackages,
+          bound_packages: bound.packages,
+          matched_binding_ids: bound.matched_binding_ids,
+          test_filters: bound.test_filters,
+        },
+        null,
+        2
+      )
+    );
   } else {
     console.log(JSON.stringify(inv, null, 2));
   }

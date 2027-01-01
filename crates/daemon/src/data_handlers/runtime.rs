@@ -2,28 +2,31 @@
 //! Captures a single `(Config, CredentialsFile)` generation at construction so preparation,
 //! encryption policy, and remote upload never drift mid-operation (`P1-01`).
 
-use super::materialize::read_materialized_artifact_bytes;
+use super::materialize::{
+    read_materialized_artifact_bytes_with_snapshot, DatasetReadSnapshot,
+};
 use crate::analytical::{
-    catalog_table_name_for_asset, collect_catalog_sql_tables, persist_crystallized_storage,
-    resolve_complete_sources_for_sql, stage_materialized_parquet, CrystallizedUploadInput,
+    catalog_table_name_for_asset_scoped, collect_catalog_sql_tables_scoped,
+    persist_crystallized_storage, resolve_complete_sources_for_sql, stage_materialized_parquet,
+    CrystallizedUploadInput, SqlSourceError,
 };
 use crate::data_plane::{resolve_table_upload_data_plane, TableUploadDataPlane};
 use crate::state::AppState;
 use crate::view_handlers::{
-    build_data_put_view_hint, has_active_views_referencing_dataset,
+    build_data_put_view_hint, check_active_head_views_for_dataset,
     pre_commit_data_put_batch_gate_err, InMemoryDatasetCandidate,
 };
+use kernel_app::common::{CallerReadCap, ControlPlaneError};
 use kernel_app::dataset::{
-    AppFuture, CrystallizedUploadOutcome, DatasetError, DatasetRuntimePort, StructuredUploadPlan,
-    UploadedLocation, ViewGateCandidate, ViewGateOutcome,
+    AppFuture, CrystallizedUploadOutcome, DatasetError, DatasetRuntimePort, StagedTempFile,
+    StructuredUploadPlan, UploadedLocation, ViewGateCandidate, ViewGateOutcome,
 };
 use kernel_core::config::{Config, CredentialsFile};
 use kernel_core::models::{new_ulid, strip_structured_data_scheme, AssetRecord};
 use kernel_data::AnalyticalTableSource;
-use kernel_sync::crypto::{encrypt_segment, load_key};
+use kernel_sync::crypto::encrypt_segment;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 async fn reuse_live_remote_if_unchanged(
     dp: &TableUploadDataPlane,
@@ -72,6 +75,7 @@ async fn upload_structured_bytes(
     state: &AppState,
     live_cfg: &Config,
     live_creds: &CredentialsFile,
+    pinned_sync_key: &std::result::Result<[u8; 32], String>,
     plan: StructuredUploadPlan<'_>,
 ) -> Result<UploadedLocation, DatasetError> {
     let Some(dp) = resolve_table_upload_data_plane(live_cfg, live_creds) else {
@@ -99,7 +103,7 @@ async fn upload_structured_bytes(
     );
     let remote_key = format!("{}{}", dp.key_prefix(), rel_art_key);
     let wire_bytes = if plan.want_encrypt {
-        let key = load_key(state.store.home(), &live_cfg.sync).map_err(|_| {
+        let key = pinned_sync_key.as_ref().map_err(|_| {
             DatasetError::BadRequest(format!(
                 "encrypted {} data put requires ~/{}/sync.key or {}",
                 kernel_core::branding::CLI_BIN,
@@ -107,7 +111,7 @@ async fn upload_structured_bytes(
                 kernel_core::branding::ENV_SYNC_KEY
             ))
         })?;
-        encrypt_segment(&key, &remote_key, plan.plain_bytes).expect("encrypt artifact")
+        encrypt_segment(key, &remote_key, plan.plain_bytes).expect("encrypt artifact")
     } else {
         plan.plain_bytes.to_vec()
     };
@@ -174,9 +178,7 @@ fn build_promoted_remote_key(
 }
 
 async fn upload_promoted_bytes(
-    state: &AppState,
-    live_cfg: &Config,
-    live_creds: &CredentialsFile,
+    rt: &DaemonDatasetRuntime<'_>,
     asset: &AssetRecord,
     target_kind: &str,
     next_ver: &str,
@@ -184,8 +186,8 @@ async fn upload_promoted_bytes(
     branch_encrypted: bool,
 ) -> Result<UploadedLocation, DatasetError> {
     let blake3_hash = blake3::hash(plain_bytes).to_hex().to_string();
-    let want_enc = branch_encrypted || live_cfg.data_plane.encrypt_tables;
-    let Some(dp) = resolve_table_upload_data_plane(live_cfg, live_creds) else {
+    let want_enc = branch_encrypted || rt.snap.cfg.data_plane.encrypt_tables;
+    let Some(dp) = resolve_table_upload_data_plane(&rt.snap.cfg, &rt.snap.creds) else {
         return Ok(UploadedLocation {
             source_url: String::new(),
             mount_name: "managed_local".into(),
@@ -196,17 +198,17 @@ async fn upload_promoted_bytes(
     let remote_key =
         build_promoted_remote_key(&dp, asset, target_kind, next_ver, &blake3_hash, want_enc);
     let wire = if want_enc {
-        let key = load_key(state.store.home(), &live_cfg.sync).map_err(|_| {
+        let key = rt.snap.sync_key.as_ref().map_err(|_| {
             DatasetError::BadRequest("encrypted conflict resolution requires sync.key".into())
         })?;
-        encrypt_segment(&key, &remote_key, plain_bytes).expect("encrypt promoted branch")
+        encrypt_segment(key, &remote_key, plain_bytes).expect("encrypt promoted branch")
     } else {
         plain_bytes.to_vec()
     };
     dp.write(&remote_key, wire.clone())
         .await
         .map_err(|e| DatasetError::BadGateway(format!("Data Plane upload failed: {}", e)))?;
-    let _ = state.store.record_data_plane_upload(
+    let _ = rt.state.store.record_data_plane_upload(
         &dp.upload_marker("data_artifact", &format!("{}:{}", asset.uri, remote_key)),
         &remote_key,
         target_kind,
@@ -222,27 +224,49 @@ async fn upload_promoted_bytes(
     })
 }
 
-/// Live daemon collaborator satisfying [`DatasetRuntimePort`] bound to ONE config+creds generation.
+/// Live daemon collaborator satisfying [`DatasetRuntimePort`] bound to ONE atomic
+/// `(config, creds, sync_key)` generation and an explicit monotonic [`CallerReadCap`].
 pub(crate) struct DaemonDatasetRuntime<'a> {
     state: &'a AppState,
-    live_cfg: Config,
-    live_creds: CredentialsFile,
+    snap: DatasetReadSnapshot,
+    snap_lock_err: Option<String>,
+    read_cap: CallerReadCap,
 }
 
 impl<'a> DaemonDatasetRuntime<'a> {
-    pub(crate) fn new(state: &'a AppState) -> Self {
-        let (live_cfg, live_creds) = state.store.live_config_and_credentials();
-        Self {
-            state,
-            live_cfg,
-            live_creds,
+    pub(crate) fn with_read_cap(state: &'a AppState, read_cap: CallerReadCap) -> Self {
+        match DatasetReadSnapshot::capture(&state.store) {
+            Ok(snap) => Self {
+                state,
+                snap,
+                snap_lock_err: None,
+                read_cap,
+            },
+            Err(err) => {
+                let err_msg = err.to_string();
+                let (cfg, creds) = state.store.live_config_and_credentials();
+                Self {
+                    state,
+                    snap: DatasetReadSnapshot {
+                        cfg,
+                        creds,
+                        sync_key: Err(err_msg.clone()),
+                    },
+                    snap_lock_err: Some(err_msg),
+                    read_cap,
+                }
+            }
         }
     }
 }
 
 impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
     fn live_config(&self) -> Config {
-        self.live_cfg.clone()
+        self.snap.cfg.clone()
+    }
+
+    fn caller_read_cap(&self) -> Option<&CallerReadCap> {
+        Some(&self.read_cap)
     }
 
     fn read_publication_bytes<'a>(
@@ -250,23 +274,36 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
         asset: &'a AssetRecord,
         selector: Option<&'a str>,
     ) -> AppFuture<'a, Result<Vec<u8>, DatasetError>> {
-        Box::pin(read_materialized_artifact_bytes(self.state, asset, selector))
+        Box::pin(async move {
+            if let Some(ref err) = self.snap_lock_err {
+                return Err(DatasetError::Internal(err.clone()));
+            }
+            read_materialized_artifact_bytes_with_snapshot(self.state, asset, selector, &self.snap)
+                .await
+        })
     }
 
     fn can_upload_data_plane(&self) -> bool {
-        resolve_table_upload_data_plane(&self.live_cfg, &self.live_creds).is_some()
+        resolve_table_upload_data_plane(&self.snap.cfg, &self.snap.creds).is_some()
     }
 
     fn upload_structured_publication<'a>(
         &'a self,
         plan: StructuredUploadPlan<'a>,
     ) -> AppFuture<'a, Result<UploadedLocation, DatasetError>> {
-        Box::pin(upload_structured_bytes(
-            self.state,
-            &self.live_cfg,
-            &self.live_creds,
-            plan,
-        ))
+        Box::pin(async move {
+            if let Some(ref err) = self.snap_lock_err {
+                return Err(DatasetError::Internal(err.clone()));
+            }
+            upload_structured_bytes(
+                self.state,
+                &self.snap.cfg,
+                &self.snap.creds,
+                &self.snap.sync_key,
+                plan,
+            )
+            .await
+        })
     }
 
     fn upload_promoted_publication<'a>(
@@ -277,16 +314,13 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
         plain_bytes: &'a [u8],
         branch_encrypted: bool,
     ) -> AppFuture<'a, Result<UploadedLocation, DatasetError>> {
-        Box::pin(upload_promoted_bytes(
-            self.state,
-            &self.live_cfg,
-            &self.live_creds,
-            asset,
-            target_kind,
-            next_ver,
-            plain_bytes,
-            branch_encrypted,
-        ))
+        Box::pin(async move {
+            if let Some(ref err) = self.snap_lock_err {
+                return Err(DatasetError::Internal(err.clone()));
+            }
+            upload_promoted_bytes(self, asset, target_kind, next_ver, plain_bytes, branch_encrypted)
+                .await
+        })
     }
 
     fn upload_crystallized_publication<'a>(
@@ -298,22 +332,33 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
         parquet_bytes: &'a [u8],
         local_blob_sha256: &'a str,
     ) -> AppFuture<'a, Result<CrystallizedUploadOutcome, DatasetError>> {
-        Box::pin(persist_crystallized_storage(
-            self.state,
-            &self.live_cfg,
-            &self.live_creds,
-            CrystallizedUploadInput {
-                uri,
-                slug,
-                current_version: version,
-                blake3_hash,
-                parquet_bytes,
-                local_blob_sha256,
-            },
-        ))
+        Box::pin(async move {
+            if let Some(ref err) = self.snap_lock_err {
+                return Err(DatasetError::Internal(err.clone()));
+            }
+            persist_crystallized_storage(
+                self.state,
+                &self.snap.cfg,
+                &self.snap.creds,
+                &self.snap.sync_key,
+                CrystallizedUploadInput {
+                    uri,
+                    slug,
+                    current_version: version,
+                    blake3_hash,
+                    parquet_bytes,
+                    local_blob_sha256,
+                },
+            )
+            .await
+        })
     }
 
-    fn stage_temp_parquet(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf, DatasetError> {
+    fn stage_temp_parquet(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<StagedTempFile, DatasetError> {
         stage_materialized_parquet(self.state, filename, bytes)
             .map_err(|e| DatasetError::Internal(e.to_string()))
     }
@@ -324,10 +369,39 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
         explicit_assets: &'a [String],
         max_cloud_files: Option<usize>,
     ) -> AppFuture<'a, Result<Vec<AnalyticalTableSource>, DatasetError>> {
+        self.resolve_complete_sql_sources_scoped(sql, explicit_assets, max_cloud_files, None)
+    }
+
+    fn resolve_complete_sql_sources_scoped<'a>(
+        &'a self,
+        sql: &'a str,
+        explicit_assets: &'a [String],
+        max_cloud_files: Option<usize>,
+        scope_override: Option<&'a kernel_core::scope::ScopeFilter>,
+    ) -> AppFuture<'a, Result<Vec<AnalyticalTableSource>, DatasetError>> {
         Box::pin(async move {
-            resolve_complete_sources_for_sql(self.state, sql, explicit_assets, max_cloud_files)
-                .await
-                .map_err(|e| DatasetError::BadRequest(e.to_string()))
+            let eff_cap = match scope_override {
+                Some(over) => self
+                    .read_cap
+                    .require_subset(&self.state.store, over)
+                    .map_err(|e| match e {
+                        ControlPlaneError::Forbidden(msg) => DatasetError::Forbidden(msg),
+                        other => DatasetError::Internal(other.to_string()),
+                    })?,
+                None => self.read_cap.clone(),
+            };
+            resolve_complete_sources_for_sql(
+                self.state,
+                sql,
+                explicit_assets,
+                max_cloud_files,
+                eff_cap.filter(),
+            )
+            .await
+            .map_err(|e| match e {
+                SqlSourceError::BadRequest(err) => DatasetError::BadRequest(err.to_string()),
+                SqlSourceError::Internal(err) => DatasetError::Internal(err.to_string()),
+            })
         })
     }
 
@@ -340,6 +414,7 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
                 .iter()
                 .map(|c| InMemoryDatasetCandidate {
                     base_uri: c.base_uri,
+                    scope_id: c.scope_id,
                     existing_asset: c.existing_asset,
                     plain_bytes: c.plain_bytes,
                     next_version: c.next_version,
@@ -358,15 +433,18 @@ impl DatasetRuntimePort for DaemonDatasetRuntime<'_> {
     }
 
     fn collect_catalog_sql_tables(&self) -> HashSet<String> {
-        collect_catalog_sql_tables(&self.state.store)
+        collect_catalog_sql_tables_scoped(&self.state.store, self.read_cap.filter())
     }
 
     fn catalog_table_name_for_asset(&self, asset_id: &str) -> Option<String> {
-        catalog_table_name_for_asset(&self.state.store, asset_id)
+        catalog_table_name_for_asset_scoped(&self.state.store, asset_id, self.read_cap.filter())
     }
 
-    fn has_active_views_referencing_dataset(&self, uri: &str) -> bool {
-        has_active_views_referencing_dataset(&self.state.store, uri)
+    fn check_active_head_views_for_dataset(
+        &self,
+        uri: &str,
+    ) -> Result<(bool, kernel_store::RevisionCheck), DatasetError> {
+        check_active_head_views_for_dataset(&self.state.store, uri)
     }
 
     fn format_put_view_hint(

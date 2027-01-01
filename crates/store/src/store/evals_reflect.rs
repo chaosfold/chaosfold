@@ -298,13 +298,136 @@ impl Store {
         Ok((page, total))
     }
 
+    /// Authoritative Control Plane recall trace list (reads exclusively from `cache/index.db`).
+    /// Used by decision-making and verification consumers (`reflection`, `dream`, `compaction`,
+    /// `doctor_verify`) so unpromoted local diagnostic searches never crowd or drive replicated state.
     pub fn list_recall_traces(&self, limit: usize) -> Result<Vec<RecallTraceRecord>> {
         let conn = self.open_read_conn()?;
         let mut stmt = conn.prepare(
             "SELECT trace_id, session_id, question, steps_json, outcome, notes, missing_target, created_at, updated_at
-             FROM recall_traces ORDER BY updated_at DESC LIMIT ?1")?;
+             FROM recall_traces ORDER BY updated_at DESC, trace_id DESC LIMIT ?1")?;
         let rows = stmt.query_map([limit.clamp(1, 200) as i64], map_recall_trace_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Inspect Control Plane durable trace state for `trace_id` under a single read snapshot,
+    /// returning `Some((provenance, eligible_targets))` when the trace exists in the Control Plane.
+    /// Excludes explicit `feedback_target` steps recorded for a different outcome so mixed
+    /// explicit-`helpful` followed by keyless-`stale` never short-circuits local promotion.
+    pub fn resolve_control_plane_recall_targets(
+        &self,
+        trace_id: &str,
+        outcome: &str,
+    ) -> Result<Option<(crate::telemetry::TraceProvenance, Vec<String>)>> {
+        let trimmed = trace_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let redirects = self.shared().scope_redirects.load_full();
+        let resolve = |raw: &str| resolve_scope_from_redirects(&redirects, raw);
+        self.with_read_snapshot(|conn| {
+            let steps_json: Option<String> = conn
+                .query_row(
+                    "SELECT steps_json FROM recall_traces WHERE trace_id = ?1",
+                    [trimmed],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut stmt = conn.prepare(
+                "SELECT raw_target FROM activation_trace_targets WHERE trace_id = ?1 ORDER BY raw_target ASC",
+            )?;
+            let durable_targets: Vec<String> = stmt
+                .query_map([trimmed], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if steps_json.is_none() && durable_targets.is_empty() {
+                return Ok(None);
+            }
+            let steps: Vec<serde_json::Value> = steps_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let provenance = crate::telemetry::TraceProvenance::from_control_plane_steps(&steps, &resolve);
+            let eligible = collect_cp_eligible_targets(&steps, &durable_targets, outcome);
+            Ok(Some((provenance, eligible)))
+        })
+    }
+
+    pub fn has_control_plane_recall_targets(&self, trace_id: &str) -> Result<bool> {
+        Ok(self
+            .resolve_control_plane_recall_targets(trace_id, "helpful")?
+            .is_some_and(|(_, targets)| !targets.is_empty()))
+    }
+
+    pub fn record_local_recall_trace(
+        &self,
+        input: crate::telemetry::LocalRecallTraceInput<'_>,
+    ) -> Result<()> {
+        let guard = self.secret_guard();
+        let redirects = self.shared().scope_redirects.load_full();
+        let resolve = |raw: &str| resolve_scope_from_redirects(&redirects, raw);
+        self.shared().telemetry.record_trace(input, &guard, &resolve)
+    }
+
+    pub fn get_local_recall_trace(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<crate::telemetry::LocalRecallTraceRecord>> {
+        let now = now_utc_rfc3339();
+        self.shared().telemetry.get_trace(trace_id, &now)
+    }
+
+    pub fn local_telemetry_stats(&self) -> Result<crate::telemetry::TelemetryStats> {
+        let now = now_utc_rfc3339();
+        self.shared().telemetry.stats(&now)
+    }
+
+    pub fn local_telemetry_db_path(&self) -> PathBuf {
+        self.shared().telemetry.db_path().to_path_buf()
+    }
+
+    /// Merged diagnostic recall trace view combining Control Plane `recall_traces` and local
+    /// `cache/telemetry.db` with non-overlapping lock phases, tombstone suppression, authoritative
+    /// outcome overlay, and conservative capture-time scope provenance filtering.
+    pub fn list_diagnostic_recall_traces(
+        &self,
+        limit: usize,
+        scope: &ScopeFilter,
+    ) -> Result<Vec<RecallTraceRecord>> {
+        let capped = limit.clamp(1, 200);
+        let now = now_utc_rfc3339();
+        let resolved_filter = self.resolve_scope_filter(scope.clone());
+        let redirects = self.shared().scope_redirects.load_full();
+        let local_rows = self
+            .shared()
+            .telemetry
+            .list_traces(crate::telemetry::MAX_LOCAL_TELEMETRY_ROWS, &now)?;
+        let local_ids: Vec<String> = local_rows.iter().map(|r| r.trace_id.clone()).collect();
+
+        let mut cp_window = (capped * 4).clamp(256, 2_048);
+        loop {
+            let (cp_rows, cp_window_full, last_cp_key, pruned_tombstones) =
+                load_cp_traces_and_tombstones(self, cp_window, &local_ids)?;
+            let merged = crate::telemetry::merge::merge_diagnostic_recall_traces(
+                cp_rows,
+                local_rows.clone(),
+                &pruned_tombstones,
+                &resolved_filter,
+                &redirects,
+                capped,
+            );
+            let worst_returned_beats_unseen_cp = merged.len() >= capped
+                && match (&last_cp_key, merged.last()) {
+                    (Some((lu, lt)), Some(last_vis)) => {
+                        (last_vis.updated_at.as_str(), last_vis.trace_id.as_str())
+                            >= (lu.as_str(), lt.as_str())
+                    }
+                    _ => true,
+                };
+            if worst_returned_beats_unseen_cp || !cp_window_full || cp_window >= 2_048 {
+                return Ok(merged);
+            }
+            cp_window = (cp_window * 2).min(2_048);
+        }
     }
 
     /// Unified chronological activity stream combining explicit timeline_events,
@@ -349,6 +472,123 @@ impl Store {
         .optional()
         .map_err(Into::into)
     }
+}
+
+fn resolve_scope_from_redirects(redirects: &BTreeMap<String, String>, raw: &str) -> String {
+    let mut cur = raw.trim().to_string();
+    for _ in 0..16 {
+        let Some(next) = redirects.get(&cur) else {
+            break;
+        };
+        if next == &cur {
+            break;
+        }
+        cur = next.clone();
+    }
+    cur
+}
+
+fn collect_cp_eligible_targets(
+    steps: &[serde_json::Value],
+    durable_targets: &[String],
+    outcome: &str,
+) -> Vec<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let mut has_retrieval_or_promoted_step = false;
+    let mut has_matching_explicit_step = false;
+    for st in steps {
+        let kind = st.get("kind").and_then(serde_json::Value::as_str);
+        if kind == Some("feedback_target") {
+            let fb_out = st.get("feedback_outcome").and_then(serde_json::Value::as_str);
+            if fb_out.is_none() || fb_out == Some(outcome) {
+                has_matching_explicit_step = true;
+                for k in st
+                    .get("target_keys")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    keys.insert(k.to_string());
+                }
+            }
+        } else {
+            has_retrieval_or_promoted_step = true;
+        }
+    }
+    let step_targets = crate::activation::resolve_feedback_target_keys(steps, None);
+    keys.extend(step_targets);
+    if steps.is_empty() || has_retrieval_or_promoted_step || has_matching_explicit_step {
+        for k in durable_targets {
+            let t = k.trim();
+            if !t.is_empty() {
+                keys.insert(t.to_string());
+            }
+        }
+    }
+    keys.into_iter().collect()
+}
+
+type LoadedCpTraceWindow = (
+    Vec<RecallTraceRecord>,
+    bool,
+    Option<(String, String)>,
+    std::collections::HashSet<String>,
+);
+
+fn load_cp_traces_and_tombstones(
+    store: &Store,
+    cp_window: usize,
+    local_trace_ids: &[String],
+) -> Result<LoadedCpTraceWindow> {
+    store.with_read_snapshot(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT trace_id, session_id, question, steps_json, outcome, notes, missing_target, created_at, updated_at
+             FROM recall_traces ORDER BY updated_at DESC, trace_id DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt
+            .query_map([cp_window as i64], map_recall_trace_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cp_window_full = rows.len() >= cp_window;
+        let last_cp_key = rows
+            .last()
+            .map(|r| (r.updated_at.clone(), r.trace_id.clone()));
+        let mut seen: std::collections::HashSet<String> =
+            rows.iter().map(|r| r.trace_id.clone()).collect();
+        let missing_local_ids: Vec<&String> = local_trace_ids
+            .iter()
+            .filter(|id| !seen.contains(id.as_str()))
+            .collect();
+        for chunk in missing_local_ids.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT trace_id, session_id, question, steps_json, outcome, notes, missing_target, created_at, updated_at
+                 FROM recall_traces WHERE trace_id IN ({placeholders})"
+            );
+            let mut extra_stmt = conn.prepare(&sql)?;
+            let params_iter = chunk.iter().map(|s| s.as_str());
+            let extra_rows = extra_stmt
+                .query_map(rusqlite::params_from_iter(params_iter), map_recall_trace_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for row in extra_rows {
+                if seen.insert(row.trace_id.clone()) {
+                    rows.push(row);
+                }
+            }
+        }
+        let mut t_stmt = conn.prepare(
+            "SELECT entity_id FROM entity_tombstones
+             WHERE entity_kind = 'recall_trace' AND pruned_through_hlc != ''",
+        )?;
+        let tombstones = t_stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        Ok((rows, cp_window_full, last_cp_key, tombstones))
+    })
 }
 
 pub fn eval_case_matches_memory_refs(c: &EvalCaseRecord, targets: &[String]) -> bool {

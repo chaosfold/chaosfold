@@ -128,7 +128,7 @@ export interface DynamicViewBlockListProps {
   targetUri: string;
   snapshot: ViewSnapshot;
   filterValues: Record<string, string>;
-  sortOverride: SortOverride | null;
+  sortOverrides: Record<string, SortOverride>;
   selectedRowState: SelectedRowState | null;
   collapsedTables: Record<string, boolean>;
   onFilterChange: (key: string, value: string) => void;
@@ -141,7 +141,7 @@ export function DynamicViewBlockList({
   targetUri,
   snapshot,
   filterValues,
-  sortOverride,
+  sortOverrides,
   selectedRowState,
   collapsedTables,
   onFilterChange,
@@ -171,14 +171,18 @@ export function DynamicViewBlockList({
           const qsnap = snapshot.queries[block.query];
           if (!qsnap) return null;
           const isCollapsed = collapsedTables[block.id] ?? Boolean(block.default_collapsed);
+          const drawerQuery = snapshot.spec.detail_drawer?.query;
+          const selectable =
+            Boolean(snapshot.spec.detail_drawer) && (!drawerQuery || drawerQuery === block.query);
           return (
             <div key={block.id} className={spanCls}>
               <DynamicViewTableBlock
                 block={block}
                 qsnap={qsnap}
                 filterValues={filterValues}
-                sortOverride={sortOverride}
+                sortOverride={sortOverrides[block.id] ?? null}
                 selectedRowState={selectedRowState}
+                selectable={selectable}
                 isCollapsed={isCollapsed}
                 onFilterChange={onFilterChange}
                 onSortChange={onSortChange}

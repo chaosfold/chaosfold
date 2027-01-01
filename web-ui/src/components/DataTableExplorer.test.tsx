@@ -233,7 +233,7 @@ describe('DataTableExplorer', () => {
     expect(screen.getByText('only_one')).toBeInTheDocument();
   });
 
-  it('matches whitespace-padded categorical cell values consistently with trimmed dropdown options', () => {
+  it('preserves raw untrimmed categorical cell values identically to DynamicView filters', () => {
     render(
       <DataTableExplorer
         datasetKey="padded:v1"
@@ -242,15 +242,17 @@ describe('DataTableExplorer', () => {
         rows={[
           { id: 'r1', region: '  EU  ' },
           { id: 'r2', region: 'US' },
-          { id: 'r3', region: 'EU ' },
+          { id: 'r3', region: 'EU' },
+          { id: 'r4', region: 'EU' },
         ]}
       />
     );
     fireEvent.change(screen.getByRole('combobox', { name: 'Filter region' }), {
       target: { value: 'EU' },
     });
-    expect(screen.getByText('r1')).toBeInTheDocument();
     expect(screen.getByText('r3')).toBeInTheDocument();
+    expect(screen.getByText('r4')).toBeInTheDocument();
+    expect(screen.queryByText('r1')).not.toBeInTheDocument();
     expect(screen.queryByText('r2')).not.toBeInTheDocument();
   });
 });

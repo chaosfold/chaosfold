@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Cpu, X } from 'lucide-react';
 import type { SpaceSummary, StatusResponse } from '../types';
 import {
@@ -30,13 +31,28 @@ export function SystemStatusModal({
   onClose,
 }: SystemStatusModalProps) {
   const activeSpace = activeSpaceProp ?? status?.space ?? 'default';
-  const actionsDisabled = Boolean(status?.space && status.space !== activeSpace);
+  const actionsDisabled = status === null || Boolean(status.space && status.space !== activeSpace);
   const state = useSystemStatusActions(open, activeSpace);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Replica Identity and System Health"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
       onClick={onClose}
     >
@@ -49,10 +65,25 @@ export function SystemStatusModal({
             <Cpu className="h-4 w-4 text-indigo-500" />
             <h3 className="text-sm font-semibold">Replica Identity &amp; System Health</h3>
           </div>
-          <button onClick={onClose} className="rounded p-1 hover:bg-[var(--bg-subtle)]">
+          <button
+            type="button"
+            aria-label="Close system health dialog"
+            onClick={onClose}
+            className="rounded p-1 hover:bg-[var(--bg-subtle)]"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {actionsDisabled && (
+          <div
+            role="status"
+            className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
+          >
+            Syncing space <span className="font-mono-code font-semibold">{activeSpace}</span>…
+            System actions will unlock once status finishes loading.
+          </div>
+        )}
 
         <ReplicaIdentitySection
           activeSpace={activeSpace}
@@ -70,6 +101,8 @@ export function SystemStatusModal({
 
         <ControlPlaneSyncSection
           sync={state.sync}
+          syncLoadState={state.syncLoadState}
+          syncLoadErr={state.syncLoadErr}
           syncing={state.syncing}
           disabled={actionsDisabled}
           syncNotice={state.syncNotice}
@@ -77,29 +110,33 @@ export function SystemStatusModal({
           onSyncNow={() => void state.handleSyncNow()}
         />
 
-        {state.dataPlane && (
+        {(state.dataPlane || state.dpErr || state.dpLoadErr) && (
           <DataPlaneSection
             dataPlane={state.dataPlane}
             dpSyncing={state.dpSyncing}
             disabled={actionsDisabled}
             dpNotice={state.dpNotice}
-            dpErr={state.dpErr}
+            dpErr={state.dpErr || state.dpLoadErr}
             onSyncDataPlane={() => void state.handleDataPlaneSync()}
+            onRetryLoad={state.dpLoadErr ? state.retryLoadReports : undefined}
           />
         )}
 
-        {state.cache && (
+        {(state.cache || state.cacheErr || state.cacheLoadErr) && (
           <HydrationCacheSection
             cache={state.cache}
             pruning={state.pruning}
             disabled={actionsDisabled}
             cacheNotice={state.cacheNotice}
+            cacheErr={state.cacheErr || state.cacheLoadErr}
             onPruneCache={() => void state.handlePruneCache()}
+            onRetryLoad={state.cacheLoadErr ? state.retryLoadReports : undefined}
           />
         )}
 
         <DoctorVerifierSection
           doctor={state.doctor}
+          doctorErr={state.doctorErr}
           running={state.running}
           disabled={actionsDisabled}
           onRunDoctor={() => void state.runDoctor()}

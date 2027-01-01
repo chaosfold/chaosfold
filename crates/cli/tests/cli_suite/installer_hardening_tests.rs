@@ -1,9 +1,8 @@
 use kernel_cli::installer::{
     install_antigravity_plugin, install_claude_global, install_claude_global_with,
-    install_claude_project, install_codex_global, install_codex_global_with,
-    install_codex_project, install_cursor_global, install_cursor_global_with,
-    install_cursor_project, uninstall_claude_global, uninstall_claude_project,
-    uninstall_codex_global, uninstall_cursor_global, write_codex_bundle, ProjectInstallOptions, ANTIGRAVITY_INSTALL_NOTICE,
+    install_codex_global, install_codex_global_with, install_cursor_global,
+    install_cursor_global_with, uninstall_claude_global, uninstall_codex_global,
+    uninstall_cursor_global, write_codex_bundle, ANTIGRAVITY_INSTALL_NOTICE,
     CODEX_DESKTOP_HOOKS_NOTICE,
 };
 use kernel_core::branding::{DOCTOR_SKILL_NAME, DREAM_SKILL_NAME, PLUGIN_NAME};
@@ -281,29 +280,21 @@ fn installer_error_paths_when_target_is_regular_file() {
     let blocker = tmp.path().join("blocker");
     fs::write(&blocker, "not a dir").unwrap();
 
-    let default_opts = ProjectInstallOptions::default();
-    let agents_opts = ProjectInstallOptions {
-        write_agents_md: true,
-        ..Default::default()
-    };
     assert!(install_antigravity_plugin(Some(&blocker)).is_err());
     assert!(install_claude_global(Some(&blocker)).is_err());
     assert!(write_codex_bundle(&blocker).is_err());
     assert!(install_codex_global(Some(&blocker)).is_err());
     assert!(install_cursor_global(Some(&blocker)).is_err());
-    assert!(install_codex_project(&blocker, &default_opts).is_err());
-    assert!(install_claude_project(&blocker, &default_opts).is_err());
-    assert!(install_cursor_project(&blocker, &default_opts).is_err());
 
     // write_pretty_json failure when a JSON file path is an existing directory
     let agy_bad = tmp.path().join("agy-dir-conflict");
     fs::create_dir_all(agy_bad.join("plugin.json")).unwrap();
     assert!(install_antigravity_plugin(Some(&agy_bad)).is_err());
 
-    // upsert_marked_file read_to_string failure when AGENTS.md is an existing directory (with opt-in write_agents_md)
+    // upsert_marked_file read_to_string failure when AGENTS.md is an existing directory
     let codex_bad = tmp.path().join("codex-dir-conflict");
     fs::create_dir_all(codex_bad.join("AGENTS.md")).unwrap();
-    assert!(install_codex_project(&codex_bad, &agents_opts).is_err());
+    assert!(install_codex_global(Some(&codex_bad)).is_err());
 }
 
 #[test]
@@ -312,10 +303,9 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
 
     // 1. Mixed matcher entry containing BOTH a third-party command AND a Chaosfold command
     //    must preserve the third-party command and matcher fields across reinstall AND uninstall!
-    let proj = tmp.path().join("mixed-hooks-proj");
-    let claude_dir = proj.join(".claude");
+    let claude_dir = tmp.path().join("mixed-hooks-claude");
     fs::create_dir_all(&claude_dir).unwrap();
-    let settings_path = claude_dir.join("settings.local.json");
+    let settings_path = claude_dir.join("settings.json");
     fs::write(
         &settings_path,
         serde_json::to_string_pretty(&serde_json::json!({
@@ -336,8 +326,7 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
     )
     .unwrap();
 
-    let opts = ProjectInstallOptions::default();
-    install_claude_project(&proj, &opts).unwrap();
+    install_claude_global(Some(&claude_dir)).unwrap();
     let after_install: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
     let post_arr = after_install["hooks"]["PostToolUse"].as_array().unwrap();
@@ -355,7 +344,7 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
     assert_eq!(bash_cmds, vec!["my-custom-linter --check"]);
 
     // Uninstall removes only Chaosfold entries and keeps the third-party Bash entry intact
-    uninstall_claude_project(&proj).unwrap();
+    uninstall_claude_global(Some(&claude_dir)).unwrap();
     let after_uninstall: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
     let rem_arr = after_uninstall["hooks"]["PostToolUse"].as_array().unwrap();
@@ -365,14 +354,14 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
 
     // 2. Codex config.toml with dotted key `features.hooks = false` -> valid TOML with hooks = true!
     let codex_dotted = tmp.path().join("codex-dotted");
-    fs::create_dir_all(codex_dotted.join(".codex")).unwrap();
+    fs::create_dir_all(&codex_dotted).unwrap();
     fs::write(
-        codex_dotted.join(".codex/config.toml"),
+        codex_dotted.join("config.toml"),
         "model = \"o3\"\nfeatures.hooks = false\nfeatures.other_flag = true\n",
     )
     .unwrap();
-    install_codex_project(&codex_dotted, &opts).unwrap();
-    let dotted_raw = fs::read_to_string(codex_dotted.join(".codex/config.toml")).unwrap();
+    install_codex_global(Some(&codex_dotted)).unwrap();
+    let dotted_raw = fs::read_to_string(codex_dotted.join("config.toml")).unwrap();
     let dotted_parsed: toml::Value = toml::from_str(&dotted_raw)
         .expect("updated dotted-key config.toml must be valid TOML");
     assert_eq!(dotted_parsed["model"].as_str(), Some("o3"));
@@ -381,14 +370,14 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
 
     // Inline table `features = { hooks = false, custom = 1 }` -> valid TOML with hooks = true!
     let codex_inline = tmp.path().join("codex-inline");
-    fs::create_dir_all(codex_inline.join(".codex")).unwrap();
+    fs::create_dir_all(&codex_inline).unwrap();
     fs::write(
-        codex_inline.join(".codex/config.toml"),
+        codex_inline.join("config.toml"),
         "features = { hooks = false, custom = 1 }\n",
     )
     .unwrap();
-    install_codex_project(&codex_inline, &opts).unwrap();
-    let inline_raw = fs::read_to_string(codex_inline.join(".codex/config.toml")).unwrap();
+    install_codex_global(Some(&codex_inline)).unwrap();
+    let inline_raw = fs::read_to_string(codex_inline.join("config.toml")).unwrap();
     let inline_parsed: toml::Value = toml::from_str(&inline_raw)
         .expect("updated inline-table config.toml must be valid TOML");
     assert_eq!(inline_parsed["features"]["hooks"].as_bool(), Some(true));
@@ -396,12 +385,12 @@ fn installer_preserves_mixed_matcher_hooks_and_handles_dotted_or_inline_codex_fe
 
     // Non-table `features = "invalid"` -> cleanly fails closed without corrupting file!
     let codex_nontbl = tmp.path().join("codex-nontbl");
-    fs::create_dir_all(codex_nontbl.join(".codex")).unwrap();
+    fs::create_dir_all(&codex_nontbl).unwrap();
     let bad_toml = "features = \"not-a-table\"\n";
-    fs::write(codex_nontbl.join(".codex/config.toml"), bad_toml).unwrap();
-    assert!(install_codex_project(&codex_nontbl, &opts).is_err());
+    fs::write(codex_nontbl.join("config.toml"), bad_toml).unwrap();
+    assert!(install_codex_global(Some(&codex_nontbl)).is_err());
     assert_eq!(
-        fs::read_to_string(codex_nontbl.join(".codex/config.toml")).unwrap(),
+        fs::read_to_string(codex_nontbl.join("config.toml")).unwrap(),
         bad_toml
     );
 }
@@ -461,7 +450,7 @@ fn install_summary_formatting_and_ansi_color_resolution() {
 fn homebrew_stable_bin_resolution_and_noop_unchanged_hook_writes() {
     use kernel_cli::installer::{
         install_antigravity_global_with, install_codex_global_with, resolve_cli_command_path_for,
-        resolve_homebrew_stable_bin, InstallBinMode,
+        resolve_homebrew_stable_bin,
     };
 
     let tmp = TempDir::new().unwrap();
@@ -507,7 +496,6 @@ fn homebrew_stable_bin_resolution_and_noop_unchanged_hook_writes() {
         assert!(resolved_direct.to_string_lossy().ends_with("brew/bin/chaosfold"));
 
         let resolved_via_cli = resolve_cli_command_path_for(
-            InstallBinMode::Global,
             Ok(cellar_exe.clone()),
             None,
             Some(tmp.path()),
@@ -924,32 +912,57 @@ trust_level = \"trusted\"
         .unwrap()
         .contains("[mcp_servers.chaosfold]"));
 
-    // 5. dispatch_install.rs: reject global-only --cursor-ssh-probe with --project
+    // 5. dispatch_install.rs: reject global-only --cursor-ssh-probe with --out-dir AND reject removed project-local flags (exit code 2)
     let cf_home = tmp.path().join("cf-home-probe-reject");
-    let proj_dir = tmp.path().join("proj-probe-reject");
-    fs::create_dir_all(&proj_dir).unwrap();
+    let out_dir = tmp.path().join("out-dir-probe-reject");
+    fs::create_dir_all(&out_dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_chaosfold"))
         .args([
             "--home",
             cf_home.to_str().unwrap(),
             "install",
             "--cursor",
-            "--project",
-            proj_dir.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
             "--cursor-ssh-probe=true",
         ])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "--cursor-ssh-probe + --project must fail");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("--cursor-ssh-probe"),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(!out.status.success(), "--cursor-ssh-probe + --out-dir must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--cursor-ssh-probe") && stderr.contains("--out-dir"), "stderr: {stderr}");
     assert!(
         !cf_home.join("config.toml").exists(),
         "rejected flags must not mutate global config.toml"
     );
+
+    let neg_home = tmp.path().join("removed-flags-user-home");
+    let neg_cwd = tmp.path().join("removed-flags-cwd");
+    fs::create_dir_all(&neg_home).unwrap();
+    fs::create_dir_all(&neg_cwd).unwrap();
+    for removed_args in [
+        vec!["install", "--project", "."],
+        vec!["install", "--write-agents-md"],
+        vec!["uninstall", "--project", "."],
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_chaosfold"))
+            .args(["--home", cf_home.to_str().unwrap()])
+            .args(&removed_args)
+            .current_dir(&neg_cwd)
+            .env("HOME", &neg_home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CURSOR_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "removed CLI invocation {:?} must fail clap parsing with exit code 2 (stderr: {})",
+            removed_args,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
 
     // 6. Codex TOML 1.0 4/5-quote multiline closers, quoted keys, and full-AST preservation
     let codex_ml = tmp.path().join("codex-multiline-quotes");

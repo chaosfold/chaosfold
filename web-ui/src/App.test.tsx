@@ -684,4 +684,238 @@ describe('App', () => {
       });
     }
   });
+
+  it('S7_07: preserves ?pair= across offline boot and re-runs URL bootstrap on Retry Connection', async () => {
+    window.history.replaceState({}, '', '/?pair=pair_offline_retry&tab=now');
+    vi.mocked(bootstrapAuthFromUrl)
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async () => {
+        window.history.replaceState({}, '', '/?tab=now');
+        return true;
+      });
+    vi.mocked(api.status)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(sampleStatus);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Retry Connection/i })).toBeInTheDocument();
+    });
+    // ?pair= MUST remain intact in window.location.search while offline
+    expect(new URLSearchParams(window.location.search).get('pair')).toBe('pair_offline_retry');
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry Connection/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+    });
+    expect(bootstrapAuthFromUrl).toHaveBeenCalledTimes(2);
+    expect(new URLSearchParams(window.location.search).has('pair')).toBe(false);
+  });
+
+  it('S7_07 R1: retries URL bootstrap once when /auth/exchange was offline and /api/v1/status returns 401', async () => {
+    const apiMod = await import('./lib/api');
+    window.history.replaceState({}, '', '/?pair=pair_flapped&tab=now');
+    const outcomeSpy = vi
+      .spyOn(apiMod, 'getLastUrlBootstrapOutcome')
+      .mockReturnValueOnce('offline')
+      .mockReturnValueOnce('ok');
+    vi.mocked(bootstrapAuthFromUrl)
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async () => {
+        window.history.replaceState({}, '', '/?tab=now');
+        return true;
+      });
+    vi.mocked(api.status)
+      .mockRejectedValueOnce(new ApiError(401, 'Unauthorized'))
+      .mockResolvedValueOnce(sampleStatus);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+    });
+    expect(bootstrapAuthFromUrl).toHaveBeenCalledTimes(2);
+    expect(new URLSearchParams(window.location.search).has('pair')).toBe(false);
+    outcomeSpy.mockRestore();
+  });
+
+  it('S7_07 R2: strips ?token= immediately after /api/v1/status succeeds even while listSpaces is still pending', async () => {
+    const apiMod = await import('./lib/api');
+    window.history.replaceState({}, '', '/?token=secret_tok_r2&tab=now');
+    const outcomeSpy = vi.spyOn(apiMod, 'getLastUrlBootstrapOutcome').mockReturnValue('offline');
+    vi.mocked(bootstrapAuthFromUrl).mockResolvedValueOnce(false);
+    vi.mocked(api.status).mockResolvedValueOnce(sampleStatus);
+    let resolveSpaces!: (v: { active_space: string; spaces: [] }) => void;
+    vi.mocked(api.listSpaces).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveSpaces = res;
+        })
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+    });
+    // ?token= MUST ALREADY be stripped BEFORE optional listSpaces() settles!
+    expect(new URLSearchParams(window.location.search).has('token')).toBe(false);
+    resolveSpaces({ active_space: 'default', spaces: [] });
+    outcomeSpy.mockRestore();
+  });
+
+  it('inactive-space system_status_changed refreshes banner without bumping refreshTick, ignores stale revisions, resets revision after daemon restart, and preserves spaces on local 409 upgrade_required', async () => {
+    let sseOnEvent: ((ev: ServerEvent) => void) | undefined;
+    let sseOnConn: ((ok: boolean) => void) | undefined;
+    vi.mocked(subscribeEvents).mockImplementation((onEvent, onConn) => {
+      sseOnEvent = onEvent;
+      sseOnConn = onConn;
+      return vi.fn();
+    });
+
+    vi.mocked(api.listSpaces).mockResolvedValue({
+      active_space: 'broken-local',
+      spaces: [
+        {
+          id: 'default',
+          label: 'Default',
+          memory_dir: '/tmp/default',
+          data_dir: '/tmp/default/data',
+          git_remotes: [],
+          paths: [],
+          sync_enabled: false,
+          data_plane_mode: 'local',
+          loaded: true,
+        },
+        {
+          id: 'broken-local',
+          label: 'Broken Local',
+          memory_dir: '/tmp/broken',
+          data_dir: '/tmp/broken/data',
+          git_remotes: [],
+          paths: [],
+          sync_enabled: false,
+          data_plane_mode: 'local',
+          loaded: false,
+        },
+      ],
+    });
+
+    vi.mocked(api.status)
+      .mockResolvedValueOnce({ ...sampleStatus, status_revision: 5 })
+      .mockResolvedValueOnce({
+        ...sampleStatus,
+        status_revision: 6,
+        upgrade_required_spaces: [
+          {
+            layer: 'snapshot',
+            source: 'remote',
+            observed_v: 5,
+            supported_versions: [4],
+            min_cli_version: '0.3.0',
+            space_id: 'team-inactive',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ ...sampleStatus, status_revision: 1 })
+      .mockResolvedValueOnce({
+        ...sampleStatus,
+        status_revision: 2,
+        upgrade_required_spaces: [
+          {
+            layer: 'sync_protocol',
+            source: 'remote',
+            observed_v: 6,
+            supported_versions: [5],
+            min_cli_version: '0.3.0',
+            space_id: 'restarted-space',
+          },
+        ],
+      })
+      .mockRejectedValueOnce(
+        new ApiError(409, 'local sqlite projection newer', {
+          code: 'upgrade_required',
+          error: 'local space newer',
+          upgrade_required: {
+            layer: 'sqlite_projection',
+            source: 'local',
+            observed_v: 32,
+            supported_versions: [31],
+            space_id: 'broken-local',
+          },
+        })
+      );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('now-dashboard')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('now-tick')).toHaveTextContent('0');
+    expect(screen.queryByRole('alert', { name: 'Upgrade required notice' })).not.toBeInTheDocument();
+
+    // Stale/equal status revision (<= 5) MUST NOT trigger a redundant status fetch
+    await act(async () => {
+      sseOnEvent?.({
+        event_type: 'system_status_changed',
+        entity_id: 'default',
+        revision: '5',
+        timestamp: '2026-01-17T00:00:00Z',
+      });
+    });
+    expect(api.status).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('now-tick')).toHaveTextContent('0');
+
+    // Newer status revision (6) from an inactive space refreshes status banner WITHOUT bumping refreshTick
+    await act(async () => {
+      sseOnEvent?.({
+        event_type: 'system_status_changed',
+        entity_id: 'team-inactive',
+        revision: '6',
+        timestamp: '2026-01-17T00:00:01Z',
+      });
+    });
+    await waitFor(() => {
+      const alert = screen.getByRole('alert', { name: 'Upgrade required notice' });
+      expect(alert.textContent).toContain('team-inactive');
+      expect(alert.textContent).toContain('Local offline reads/writes continue working');
+    });
+    expect(screen.getByTestId('now-tick')).toHaveTextContent('0');
+
+    // Daemon restart resets status_revision back to 1 on SSE reconnect -> revision 2 MUST NOT be dropped
+    await act(async () => {
+      sseOnConn?.(false);
+      sseOnConn?.(true);
+    });
+    await waitFor(() => {
+      expect(api.status).toHaveBeenCalledTimes(3);
+    });
+    await act(async () => {
+      sseOnEvent?.({
+        event_type: 'system_status_changed',
+        entity_id: 'restarted-space',
+        revision: '2',
+        timestamp: '2026-01-17T00:00:02Z',
+      });
+    });
+    await waitFor(() => {
+      const alert = screen.getByRole('alert', { name: 'Upgrade required notice' });
+      expect(alert.textContent).toContain('restarted-space');
+    });
+
+    // Local 409 upgrade_required renders local notice AND still fetches listSpaces() for Space Switcher
+    const listSpacesBefore = vi.mocked(api.listSpaces).mock.calls.length;
+    await act(async () => {
+      sseOnEvent?.({
+        event_type: 'system_status_changed',
+        entity_id: 'broken-local',
+        revision: '3',
+        timestamp: '2026-01-17T00:00:03Z',
+      });
+    });
+    await waitFor(() => {
+      const alert = screen.getByRole('alert', { name: 'Upgrade required notice' });
+      expect(alert.textContent).toContain('broken-local');
+      expect(alert.textContent).toContain('Newer local storage cannot be opened safely');
+      expect(alert.textContent).not.toContain('Local offline reads/writes continue working');
+      expect(vi.mocked(api.listSpaces).mock.calls.length).toBeGreaterThan(listSpacesBefore);
+    });
+  });
 });

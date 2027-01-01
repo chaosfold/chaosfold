@@ -36,6 +36,13 @@ pub enum RevisionTarget {
     /// Verify the exact sorted `(id, revision)` set of all active saved views evaluated at the
     /// SQLite `BEGIN IMMEDIATE` transaction linearization point (`P1-04`).
     ActiveViewsSet,
+    /// Verify the exact sorted `(id, revision)` membership of non-deleted assets under
+    /// `from_folder` within `scope_filter` at the SQLite `BEGIN IMMEDIATE` linearization point
+    /// so concurrent folder renames or phantom inserts retry cleanly instead of swapping state.
+    AssetFolderScope {
+        scope_filter: kernel_core::scope::ScopeFilter,
+        from_folder: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +73,9 @@ fn revision_target_label(target: &RevisionTarget) -> String {
         RevisionTarget::DreamRunStatus { run_id, .. } => run_id.clone(),
         RevisionTarget::ActiveDreamLeaseSet => "active_dream_lease_set".into(),
         RevisionTarget::ActiveViewsSet => "active_views_set".into(),
+        RevisionTarget::AssetFolderScope { from_folder, .. } => {
+            format!("asset_folder:{from_folder}")
+        }
     }
 }
 
@@ -96,6 +106,24 @@ pub fn compute_active_views_set_token(items: &[(&str, &str)]) -> String {
     encoded.sort_unstable();
     let refs: Vec<&str> = encoded.iter().map(String::as_str).collect();
     kernel_core::models::compute_revision(&refs)
+}
+
+pub fn compute_folder_assets_state_token(items: &[(&str, &str)]) -> String {
+    compute_active_views_set_token(items)
+}
+
+fn query_folder_assets_state_token_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+    from_folder: &str,
+) -> Result<Option<String>> {
+    let pairs =
+        super::assets_recipes::list_folder_asset_revisions_in_tx(tx, scope_filter, from_folder)?;
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(id, rev)| (id.as_str(), rev.as_str()))
+        .collect();
+    Ok(Some(compute_folder_assets_state_token(&refs)))
 }
 
 fn query_active_views_set_token_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>> {
@@ -193,11 +221,12 @@ fn query_dream_or_proposal_target_in_tx(
             Ok(Some(ids.join(",")))
         }
         RevisionTarget::WorkstreamLinkedTodos(ws_id) => {
+            let canon_ws_id = crate::apply::resolve_workstream_canonical_id(tx, ws_id)?;
             let mut stmt = tx.prepare(
                 "SELECT id, status, revision FROM todos WHERE deleted = 0 AND workstream_id = ?1 ORDER BY id ASC",
             )?;
             let rows: Vec<(String, String, String)> = stmt
-                .query_map([ws_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([&canon_ws_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let refs: Vec<(&str, &str, &str)> = rows
                 .iter()
@@ -209,6 +238,10 @@ fn query_dream_or_proposal_target_in_tx(
             query_learning_state_token_in_tx(tx, id_or_dl_id)
         }
         RevisionTarget::ActiveViewsSet => query_active_views_set_token_in_tx(tx),
+        RevisionTarget::AssetFolderScope {
+            scope_filter,
+            from_folder,
+        } => query_folder_assets_state_token_in_tx(tx, scope_filter, from_folder),
         _ => unreachable!(),
     }
 }
@@ -281,13 +314,15 @@ pub(super) fn verify_revision_in_tx(
 ) -> Result<()> {
     let actual: Option<String> = match &chk.target {
         RevisionTarget::Memory(id_or_key) => query_memory_revision_in_tx(tx, id_or_key)?,
-        RevisionTarget::Workstream(id_or_slug) => tx
-            .query_row(
-                "SELECT revision FROM workstreams WHERE (id = ?1 OR slug = ?1) AND deleted = 0 LIMIT 1",
-                [id_or_slug],
+        RevisionTarget::Workstream(id_or_slug) => {
+            let resolved_id = crate::apply::resolve_workstream_canonical_id(tx, id_or_slug)?;
+            tx.query_row(
+                "SELECT revision FROM workstreams WHERE (id = ?1 OR slug = ?2) AND deleted = 0 LIMIT 1",
+                params![resolved_id, id_or_slug],
                 map_string_col0,
             )
-            .optional()?,
+            .optional()?
+        }
         RevisionTarget::Todo(id) => tx
             .query_row(
                 "SELECT revision FROM todos WHERE id = ?1 AND deleted = 0 LIMIT 1",
@@ -327,7 +362,8 @@ pub(super) fn verify_revision_in_tx(
         | RevisionTarget::ActiveDreamLeaseSet
         | RevisionTarget::WorkstreamLinkedTodos(_)
         | RevisionTarget::LearningState(_)
-        | RevisionTarget::ActiveViewsSet => {
+        | RevisionTarget::ActiveViewsSet
+        | RevisionTarget::AssetFolderScope { .. } => {
             query_dream_or_proposal_target_in_tx(tx, &chk.target)?
         }
     };

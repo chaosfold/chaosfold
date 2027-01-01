@@ -11,9 +11,9 @@ use serde_json::Value;
 
 pub(crate) use assertions::run_recipe_assertions_app;
 pub use assertions::run_recipe_assertions;
-pub(crate) use catalog::{catalog_table_name_for_asset, collect_catalog_sql_tables};
+pub(crate) use catalog::{catalog_table_name_for_asset_scoped, collect_catalog_sql_tables_scoped};
 pub use catalog::{
-    format_extension, infer_asset_format, list_analytical_catalog, sql_mentions_identifier,
+    format_extension, infer_asset_format, list_analytical_catalog, list_analytical_catalog_scoped,
     unique_table_name,
 };
 pub use hydrate::{hydrate_cloud_asset_for_sql, stage_cached_file_or_bytes};
@@ -22,8 +22,10 @@ pub(crate) use materialize::{
     CrystallizedUploadInput,
 };
 pub use materialize::materialize_and_verify;
-pub(crate) use sources::resolve_complete_sources_for_sql;
-pub use sources::run_unified_sql;
+pub(crate) use sources::{
+    resolve_complete_sources_for_sql, run_unified_sql_scoped_typed, SqlSourceError,
+};
+pub use sources::{run_unified_sql, run_unified_sql_scoped};
 
 pub(super) const DEFAULT_SQL_TIMEOUT_MS: u64 = 15_000;
 pub(super) const DEFAULT_MAX_CLOUD_FILES: usize = 16;

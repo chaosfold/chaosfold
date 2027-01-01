@@ -44,6 +44,7 @@ export function OfflineScreen({ authErr, onRetry }: OfflineScreenProps) {
 
 interface LockedScreenProps {
   tokenInput: string;
+  unlocking?: boolean;
   authErr: string | null;
   onTokenChange: (val: string) => void;
   onUnlock: () => void;
@@ -51,6 +52,7 @@ interface LockedScreenProps {
 
 export function LockedScreen({
   tokenInput,
+  unlocking = false,
   authErr,
   onTokenChange,
   onUnlock,
@@ -87,17 +89,22 @@ export function LockedScreen({
         <input
           type="password"
           value={tokenInput}
+          disabled={unlocking}
           onChange={(e) => onTokenChange(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && onUnlock()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !unlocking) onUnlock();
+          }}
           placeholder="Paste 64-char local auth token…"
-          className="font-mono-code w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs"
+          className="font-mono-code w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2 text-xs disabled:opacity-60"
         />
         {authErr && <p className="text-xs text-rose-600 dark:text-rose-400">{authErr}</p>}
         <button
+          type="button"
+          disabled={unlocking}
           onClick={onUnlock}
-          className="w-full rounded-xl bg-indigo-600 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+          className="w-full rounded-xl bg-indigo-600 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
         >
-          Unlock Workbench
+          {unlocking ? 'Unlocking…' : 'Unlock Workbench'}
         </button>
       </div>
     </div>

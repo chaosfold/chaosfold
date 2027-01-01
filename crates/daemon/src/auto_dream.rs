@@ -189,23 +189,42 @@ pub fn resolve_configured_headless_runners(
     out
 }
 
-/// Spawn a silent detached headless consolidation process (`claude -p` / `codex exec`)
-/// bound to the target daemon home directory.
-pub fn spawn_background_auto_dream(home: PathBuf, runner: ProbedRunner) {
+/// Build the silent detached headless consolidation command (`claude -p` / `codex exec`)
+/// explicitly scoped to both the target daemon home and space (`S4_06`).
+pub fn build_background_auto_dream_command(
+    home: &Path,
+    space: &str,
+    runner: &ProbedRunner,
+) -> std::process::Command {
+    let eff_space = if space.trim().is_empty() {
+        kernel_core::branding::DEFAULT_SPACE_ID
+    } else {
+        space.trim()
+    };
+    let cli = kernel_core::branding::CLI_BIN;
     let prompt = format!(
-        "Run {0} background consolidation: call `{1} dream prepare --executor auto-bg`, group any overloaded_routers via `{1} memory rebalance --plan-stdin`, organize uncategorized or fragmented Dynamic Views in `view_taxonomy` via `{1} view classify --plan-stdin`, curate workstream_correction_candidates via `update_ws_cautions` (give new/repeated user corrections a standalone `cautions[0]` top slot; when 5/5 slots are full, evict resolved or low-frequency items rather than tacking onto unrelated tails), and commit proposals via `{1} dream complete --json-stdin`.",
+        "Run {0} background consolidation for space `{2}`: call `{1} --space {2} dream prepare --executor auto-bg`, group any overloaded_routers via `{1} --space {2} memory rebalance --plan-stdin`, organize uncategorized or fragmented Dynamic Views in `view_taxonomy` via `{1} --space {2} view classify --plan-stdin`, curate workstream_correction_candidates via `update_ws_cautions` (give new/repeated user corrections a standalone `cautions[0]` top slot; when 5/5 slots are full, evict resolved or low-frequency items rather than tacking onto unrelated tails), and commit proposals via `{1} --space {2} dream complete --json-stdin`.",
         kernel_core::branding::APP_NAME,
-        kernel_core::branding::CLI_BIN
+        cli,
+        eff_space
     );
+    let mut cmd = std::process::Command::new(&runner.binary_path);
+    cmd.args(&runner.args_prefix)
+        .arg(prompt)
+        .env(kernel_core::branding::ENV_HOME, home)
+        .env(kernel_core::branding::ENV_SPACE, eff_space)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// Spawn a silent detached headless consolidation process (`claude -p` / `codex exec`)
+/// bound to the target daemon home directory and active space (`S4_06`).
+pub fn spawn_background_auto_dream(home: PathBuf, space: String, runner: ProbedRunner) {
+    let mut cmd = build_background_auto_dream_command(&home, &space, &runner);
     std::thread::spawn(move || {
-        let _ = std::process::Command::new(&runner.binary_path)
-            .args(&runner.args_prefix)
-            .arg(prompt)
-            .env(kernel_core::branding::ENV_HOME, &home)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = cmd.status();
     });
 }
 

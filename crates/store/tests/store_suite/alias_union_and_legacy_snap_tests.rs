@@ -43,9 +43,10 @@ fn build_synthetic_snapshot(
     let manifest = SnapshotManifest {
         snapshot_id: snapshot_id.into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-10T12:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: covered,
+        covered_frontier: covered.into(),
         covered_segment_names: [format!("rep_{snapshot_id}/000001-0000000000000000.seg.zst")]
             .into_iter()
             .collect(),

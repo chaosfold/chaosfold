@@ -518,7 +518,7 @@ describe('WorkstreamsView tabs & artifacts', () => {
     // Archive callback refreshes detail
     fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
     await waitFor(() => {
-      expect(archiveSpy).toHaveBeenCalledWith('view://ws/alpha/bench_board');
+      expect(archiveSpy).toHaveBeenCalledWith('view://ws/alpha/bench_board', undefined, 'r1');
       expect(detailSpy).toHaveBeenCalledTimes(2);
     });
 
@@ -532,6 +532,113 @@ describe('WorkstreamsView tabs & artifacts', () => {
     fireEvent.click(screen.getByText('Beta Stream').closest('button')!);
     await waitFor(() => {
       expect(screen.getByText(/No active views bound to this workstream yet/)).toBeInTheDocument();
+    });
+  });
+
+  it('S7_11: archiving the selected view when 1 active view remains immediately switches to the surviving view', async () => {
+    const ws = makeWorkstream({ id: 'ws-v', slug: 'alpha', title: 'Alpha Stream' });
+    const v1 = {
+      id: 'rcp_v1',
+      uri: 'view://ws/alpha/surviving',
+      shorthand: '@ws/surviving',
+      name: 'surviving',
+      title: 'Surviving View',
+      description: '',
+      mount: 'ws' as const,
+      version: 1,
+      verification_status: 'verified',
+      health_status: 'passed',
+      fingerprint: 'fp1',
+      last_run_at: null,
+      last_run_status: 'passed#fp1',
+      input_assets: [],
+      scope_id: 'personal',
+      revision: 'rev-v1',
+      updated_at: '2026-01-23T00:00:00Z',
+    };
+    const v2 = {
+      ...v1,
+      id: 'rcp_v2',
+      uri: 'view://ws/alpha/broken_second',
+      shorthand: '@ws/broken_second',
+      name: 'broken_second',
+      title: 'Broken Second View',
+      health_status: 'failed',
+      revision: 'rev-v2',
+    };
+    let activeViews = [v1, v2];
+    vi.spyOn(api, 'listWorkstreams').mockResolvedValue({
+      workstreams: [makeSummary({ id: 'ws-v', slug: 'alpha', title: 'Alpha Stream' })],
+    });
+    vi.spyOn(api, 'getWorkstreamDetail').mockImplementation(async () => ({
+      workstream: ws,
+      active_views: activeViews,
+      refs_total: 0,
+      refs_preview: [],
+      todos: [],
+      learnings: [],
+      learnings_total: 0,
+      timeline: [],
+    }));
+    const runSpy = vi.spyOn(api, 'runView').mockImplementation(async (target) => ({
+      uri: target,
+      title: target.endsWith('surviving') ? 'Surviving View' : 'Broken Second View',
+      description: '',
+      version: 1,
+      revision: target.endsWith('surviving') ? 'rev-v1' : 'rev-v2',
+      fingerprint: 'fp',
+      passed: target.endsWith('surviving'),
+      error_failures: target.endsWith('surviving') ? 0 : 1,
+      warn_failures: 0,
+      input_versions: {},
+      generated_at: '2026-01-23T00:00:00Z',
+      spec: {
+        schema_v: 1,
+        mount: 'ws',
+        inputs: {},
+        blocks: [{ id: 'b', type: 'assertion_banner', query: 'main' }],
+      },
+      queries: {
+        main: {
+          columns: [],
+          rows: [],
+          total_rows: 0,
+          row_count: 0,
+          truncated: false,
+          assertions: [],
+          passed: target.endsWith('surviving'),
+          error_failures: target.endsWith('surviving') ? 0 : 1,
+          warn_failures: 0,
+        },
+      },
+      block_kpis: {},
+    }));
+    vi.spyOn(api, 'archiveBrokenView').mockImplementation(async () => {
+      activeViews = [v1];
+      return {
+        status: 'ok',
+        id: 'rcp_v2',
+        uri: v2.uri,
+        verification_status: 'archived',
+      };
+    });
+
+    render(<WorkstreamsView initialSlug="alpha" refreshTick={0} onOpenMemory={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: /Views \(2\)/ })).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Views \(2\)/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Broken Second View' })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Broken Second View' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Archive Broken View' })).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Archive Broken View' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Surviving View' })).toBeInTheDocument();
+      expect(runSpy).toHaveBeenLastCalledWith(
+        'view://ws/alpha/surviving',
+        'alpha',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
     });
   });
 

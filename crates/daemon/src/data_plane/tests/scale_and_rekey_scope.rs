@@ -10,8 +10,8 @@ async fn sync_data_plane_enumerates_beyond_500_active_assets() {
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_big".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -103,8 +103,8 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_fs".into(),
-        root: dp_dir_1.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir_1.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: true,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -117,7 +117,7 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
     };
     write_config(home.path(), &cfg);
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store = Store::open(home.path()).unwrap();
     let tx_file = home.path().join("tx.jsonl");
@@ -207,7 +207,7 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
 
     // Switch to fresh fs target dp_dir_2 -> ORDINARY sync (rekey=false)
     // MUST upload everything to dp_dir_2 (destination-scoped markers) instead of silently skipping!
-    cfg.data_plane.root = dp_dir_2.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir_2.path().to_string_lossy().to_string().into();
     cfg.data_plane.encrypt_tables = true;
     write_config(home.path(), &cfg);
     let r_switch = sync_data_plane(&store, DataPlaneSyncRequest::default())
@@ -259,31 +259,31 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
             }],
         )
         .unwrap();
-    cfg.data_plane.root = dp_dir_3.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir_3.path().to_string_lossy().to_string().into();
     cfg.data_plane.encrypt_tables = false;
     write_config(home.path(), &cfg);
     // First verify missing sync.key fails closed (never panics or downgrades!)
-    fs::remove_file(resolve_key_path(home.path(), "sync.key")).unwrap();
+    fs::remove_file(resolve_key_path(home.path(), &"sync.key".into()).unwrap()).unwrap();
     assert!(sync_data_plane(
         &store,
         DataPlaneSyncRequest {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
     .is_err());
 
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
     let r_rekey = sync_data_plane(
         &store,
         DataPlaneSyncRequest {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -323,7 +323,7 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -362,7 +362,7 @@ async fn sync_data_plane_rekey_preserves_per_version_encryption_and_destination_
             sync_transcripts: Some(true),
             sync_tables: Some(false),
             sync_todo_images: None,
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -387,8 +387,8 @@ async fn sync_data_plane_hydrates_todo_images_beyond_500_todos() {
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "m_img".into(),
-            root: dp_dir.path().to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: dp_dir.path().to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: false,
             transcript_encryption: TranscriptEncryptionMode::None,
@@ -495,7 +495,7 @@ async fn sync_data_plane_hydrates_todo_images_beyond_500_todos() {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(true),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -520,8 +520,8 @@ async fn wave1b2_concurrent_plaintext_branch_triggers_rekey_incomplete() {
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_plain".into(),
-        root: dp_old.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_old.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -582,10 +582,10 @@ async fn wave1b2_concurrent_plaintext_branch_triggers_rekey_incomplete() {
         .unwrap();
 
     // Switch destination to dp_new with encrypt_tables=false, run Phase 1 of --rekey (enumerates A)
-    cfg.data_plane.root = dp_new.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_new.path().to_string_lossy().to_string().into();
     write_config(home.path(), &cfg);
-    let (live_cfg, live_creds) = store.live_config_and_credentials();
-    let ResolveOutcome::Ready(dp) = resolve_data_plane(&live_cfg, &live_creds) else {
+    let run_snap = crate::data_plane::crypto::DataPlaneRunSnapshot::capture(&store, None).unwrap();
+    let ResolveOutcome::Ready(dp) = resolve_data_plane(&run_snap.cfg, &run_snap.creds) else {
         panic!("expected Ready data plane");
     };
     let targets = SyncTargets {
@@ -600,7 +600,7 @@ async fn wave1b2_concurrent_plaintext_branch_triggers_rekey_incomplete() {
         synced_at: now_utc_rfc3339(),
         ..Default::default()
     };
-    sync_data_plane_work(&store, &live_cfg, &dp, &targets, &mut work, &mut report)
+    sync_data_plane_work(&store, &run_snap, &dp, &targets, &mut work, &mut report)
         .await
         .unwrap();
 
@@ -672,13 +672,14 @@ async fn p1_03_p1_05_p2_01_rekey_covers_disabled_datasets_key_scoped_todo_images
         "m_rk".into(),
         MountConfig {
             backend: "fs".into(),
+            access_mode: "read_write".into(),
             ..Default::default()
         },
     );
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_rk".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
         sync_transcripts: false,
         sync_tables: true,
         encrypt_tables: true,
@@ -690,7 +691,7 @@ async fn p1_03_p1_05_p2_01_rekey_covers_disabled_datasets_key_scoped_todo_images
     write_config(home.path(), &cfg);
     let key1 = generate_key_bytes();
     let fp1 = kernel_sync::crypto::key_fingerprint(&key1);
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key1, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key1, true).unwrap();
 
     let store = Store::open(home.path()).unwrap();
     let p_dis = b"PAR1disabled_v1_payload";
@@ -811,14 +812,14 @@ async fn p1_03_p1_05_p2_01_rekey_covers_disabled_datasets_key_scoped_todo_images
     let key2 = generate_key_bytes();
     let fp2 = kernel_sync::crypto::key_fingerprint(&key2);
     assert_ne!(fp1, fp2);
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key2, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key2, true).unwrap();
     let r2 = sync_data_plane(
         &store,
         DataPlaneSyncRequest {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(true),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -840,9 +841,9 @@ async fn p1_03_p1_05_p2_01_rekey_covers_disabled_datasets_key_scoped_todo_images
     let legacy_home = tempdir().unwrap();
     let legacy_dp = tempdir().unwrap();
     let mut legacy_cfg = cfg.clone();
-    legacy_cfg.data_plane.root = legacy_dp.path().to_string_lossy().to_string();
+    legacy_cfg.data_plane.root = legacy_dp.path().to_string_lossy().to_string().into();
     write_config(legacy_home.path(), &legacy_cfg);
-    write_key_file(&resolve_key_path(legacy_home.path(), "sync.key"), &key2, true).unwrap();
+    write_key_file(&resolve_key_path(legacy_home.path(), &"sync.key".into()).unwrap(), &key2, true).unwrap();
     let legacy_store = Store::open(legacy_home.path()).unwrap();
     let legacy_key = format!("todo_images/{}.enc", img_bf);
     let legacy_wire = kernel_sync::crypto::encrypt_segment(&key2, &legacy_key, png_bytes).unwrap();

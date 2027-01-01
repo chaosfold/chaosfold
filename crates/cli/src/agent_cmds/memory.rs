@@ -179,10 +179,7 @@ pub async fn run_memory_action(
             scope,
             plan_stdin,
         } => {
-            let mut m = Map::new();
-            m.insert("dry_run".into(), Value::Bool(dry_run));
-            insert_opt_str(&mut m, "scope", scope.clone());
-            let payload = merge_json_reader(Value::Object(m), plan_stdin, &mut stdin)?;
+            let payload = build_rebalance_payload(dry_run, scope.clone(), plan_stdin, &mut stdin)?;
             ctx.call(
                 scope.as_deref(),
                 None,
@@ -193,4 +190,34 @@ pub async fn run_memory_action(
             .await
         }
     }
+}
+
+fn build_rebalance_payload(
+    dry_run: bool,
+    scope: Option<String>,
+    plan_stdin: bool,
+    stdin: &mut dyn Read,
+) -> Result<Value> {
+    let mut m = Map::new();
+    m.insert("dry_run".into(), Value::Bool(dry_run));
+    insert_opt_str(&mut m, "scope", scope);
+    let mut payload = merge_json_reader(Value::Object(m), plan_stdin, stdin)?;
+    if plan_stdin {
+        let has_groups = payload
+            .get("groups")
+            .and_then(Value::as_array)
+            .is_some_and(|g| !g.is_empty());
+        if !has_groups {
+            anyhow::bail!(
+                "--plan-stdin requires a non-empty \"groups\" array (omit --plan-stdin to run automatic flatten)"
+            );
+        }
+    }
+    // Explicit CLI `--dry-run` MUST take precedence over `"dry_run": false` in stdin (`S6_10`).
+    if dry_run {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("dry_run".into(), Value::Bool(true));
+        }
+    }
+    Ok(payload)
 }

@@ -1,14 +1,44 @@
 use crate::config::{
-    build_hardened_fs_operator, build_s3_operator, is_tmp_entry_path, non_empty,
-    normalize_key_prefix, resolve_secret_with_creds, resolve_sync_opendal_mount,
-    ResolvedSyncOpenDalMount, S3OperatorParams,
+    build_hardened_fs_operator, build_s3_operator, is_tmp_entry_path, normalize_key_prefix,
+    resolve_secret_with_creds, resolve_sync_opendal_mount, S3OperatorParams,
 };
 use crate::types::{
     map_metadata, CasWriteOutcome, RemoteCapabilities, RemoteListEntry, RemoteObjectMeta,
 };
 use anyhow::{anyhow, Context, Result};
-use kernel_core::config::{Config, CredentialsFile, MountCredentials, SyncConfig};
+use kernel_core::config::{
+    Config, ConfigPath, CredentialsFile, MountCredentials, ResolvedOpenDalSyncTarget, SyncConfig,
+};
 use opendal::{ErrorKind, Operator};
+use std::path::{Path, PathBuf};
+
+fn validate_fs_rel_key(key: &str) -> Result<PathBuf> {
+    let mut rel = PathBuf::new();
+    for seg in key.split('/') {
+        let mut comps = Path::new(seg).components();
+        let is_single_normal = matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !is_single_normal || seg.contains('\\') || seg.contains('\0') {
+            return Err(anyhow!("invalid relative fs key '{}'", key));
+        }
+        rel.push(seg);
+    }
+    Ok(rel)
+}
+
+/// Atomic create-if-absent for local `fs` control-plane backends delegating to the sole atomic FS
+/// owner (`kernel_core::atomic_fs::atomic_write_bytes_create_new_with_mode`).
+fn create_fs_if_absent(fs_root: &Path, key: &str, bytes: &[u8]) -> Result<CasWriteOutcome> {
+    let rel = validate_fs_rel_key(key)?;
+    let target = fs_root.join(&rel);
+    match kernel_core::atomic_fs::atomic_write_bytes_create_new_with_mode(&target, bytes, false) {
+        Ok(()) => Ok(CasWriteOutcome::SwitchedWithCas),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(CasWriteOutcome::Conflict),
+        Err(e) => Err(e).context("atomic create remote meta/manifest.json"),
+    }
+}
 
 /// Capability-gated object-storage handle for Control Plane synchronization.
 #[derive(Clone)]
@@ -17,21 +47,17 @@ pub struct ControlPlaneObjectStore {
     provider: String,
     bucket: String,
     key_prefix: String,
+    fs_root: Option<PathBuf>,
 }
 
 fn build_control_plane_s3(
-    resolved: &ResolvedSyncOpenDalMount,
+    resolved: &ResolvedOpenDalSyncTarget,
     root: &str,
+    creds: &CredentialsFile,
     cred: &MountCredentials,
     cred_lookup_key: &str,
 ) -> Result<(Operator, String)> {
-    let region = non_empty(&[
-        resolved.region.as_str(),
-        cred.region.as_str(),
-        &std::env::var("AWS_REGION").unwrap_or_default(),
-        "us-east-1",
-    ]);
-    let endpoint = non_empty(&[resolved.endpoint.as_str(), cred.endpoint.as_str()]);
+    let (region, endpoint) = resolved.effective_non_secret_s3_params(creds);
     let ak = resolve_secret_with_creds(
         Some(resolved.ak_env.as_str()),
         Some(cred.access_key_id.as_str()),
@@ -68,22 +94,27 @@ impl ControlPlaneObjectStore {
     ) -> Result<Self> {
         let od = &sync_cfg.opendal;
         let resolved = resolve_sync_opendal_mount(full_cfg, od)?;
-        let cred_lookup_key = if !resolved.mount_name.is_empty() {
-            resolved.mount_name.as_str()
-        } else {
-            resolved.provider.as_str()
-        };
+        let cred_lookup_key = resolved.cred_lookup_key();
         let default_cred = MountCredentials::default();
         let cred = creds
             .find_mount(cred_lookup_key, &resolved.bucket)
             .unwrap_or(&default_cred);
 
-        let (op, key_prefix) = match resolved.provider.as_str() {
-            "fs" => (
-                build_hardened_fs_operator(&od.root, &od.mount_sentinel)?.0,
-                String::new(),
-            ),
-            "s3" | "r2" => build_control_plane_s3(&resolved, &od.root, cred, cred_lookup_key)?,
+        let eff_root = resolved.validate_control_plane()?;
+        let (op, key_prefix, fs_root) = match resolved.provider.as_str() {
+            "fs" => {
+                let (op, canonical_root) = build_hardened_fs_operator(
+                    &ConfigPath::from(eff_root),
+                    &resolved.mount_sentinel,
+                    true,
+                )?;
+                (op, String::new(), Some(PathBuf::from(canonical_root)))
+            }
+            "s3" | "r2" => {
+                let (op, prefix) =
+                    build_control_plane_s3(&resolved, &eff_root, creds, cred, cred_lookup_key)?;
+                (op, prefix, None)
+            }
             other => {
                 return Err(anyhow!(
                     "unsupported sync.opendal provider '{}' (expected s3 | r2 | fs)",
@@ -97,6 +128,7 @@ impl ControlPlaneObjectStore {
             provider: resolved.provider,
             bucket: resolved.bucket,
             key_prefix,
+            fs_root,
         })
     }
 
@@ -141,7 +173,17 @@ impl ControlPlaneObjectStore {
         Ok(())
     }
 
-    /// Switches or initializes a manifest key using atomic conditional writes when supported.
+    /// Explicitly performs a non-CAS manifest write for single-writer or non-CAS create paths.
+    pub async fn write_unconditional(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        self.op
+            .write(key, bytes)
+            .await
+            .context("write remote meta/manifest.json unconditionally")?;
+        Ok(())
+    }
+
+    /// Switches or initializes a manifest key strictly via atomic conditional writes (`S1_06`).
+    /// Never downgrades to an unconditional write when preconditions or backend CAS support are missing.
     pub async fn write_cas(
         &self,
         key: &str,
@@ -150,18 +192,41 @@ impl ControlPlaneObjectStore {
         expected_etag: Option<&str>,
     ) -> Result<CasWriteOutcome> {
         let cap = self.op.info().full_capability();
-        let (used_cas, res) = match (expected_exists, expected_etag) {
+        let norm_etag = expected_etag.map(str::trim).filter(|s| !s.is_empty());
+        let res = match (expected_exists, norm_etag) {
             (false, _) if cap.write_with_if_not_exists => {
-                (true, self.op.write_with(key, bytes).if_not_exists(true).await)
+                self.op.write_with(key, bytes).if_not_exists(true).await
+            }
+            (false, _) => {
+                if let Some(root) = self.fs_root.as_deref() {
+                    return create_fs_if_absent(root, key, &bytes);
+                }
+                return Err(anyhow!(
+                    "refusing conditional create of '{}' on provider '{}': backend lacks If-None-Match support",
+                    key,
+                    self.provider
+                ));
             }
             (true, Some(etag)) if cap.write_with_if_match => {
-                (true, self.op.write_with(key, bytes).if_match(etag).await)
+                self.op.write_with(key, bytes).if_match(etag).await
             }
-            _ => (false, self.op.write(key, bytes).await),
+            (true, None) => {
+                return Err(anyhow!(
+                    "refusing conditional overwrite of '{}' on provider '{}': remote object ETag is missing",
+                    key,
+                    self.provider
+                ));
+            }
+            (true, Some(_)) => {
+                return Err(anyhow!(
+                    "refusing conditional overwrite of '{}' on provider '{}': backend lacks If-Match support",
+                    key,
+                    self.provider
+                ));
+            }
         };
         match res {
-            Ok(_) if used_cas => Ok(CasWriteOutcome::SwitchedWithCas),
-            Ok(_) => Ok(CasWriteOutcome::SwitchedWithoutCas),
+            Ok(_) => Ok(CasWriteOutcome::SwitchedWithCas),
             Err(e) if e.kind() == ErrorKind::ConditionNotMatch => Ok(CasWriteOutcome::Conflict),
             Err(e) => Err(e).context("write remote meta/manifest.json"),
         }

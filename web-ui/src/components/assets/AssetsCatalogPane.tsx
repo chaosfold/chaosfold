@@ -1,5 +1,5 @@
 import { FileCode, GitBranch, LayoutGrid, X } from 'lucide-react';
-import type { AssetRecord } from '../../types';
+import type { AssetRecord, RecipeRecord } from '../../types';
 import { AssetGalleryLens } from './AssetGalleryLens';
 import { AssetInspectorLens } from './AssetInspectorLens';
 import { AssetLineageLens } from './AssetLineageLens';
@@ -91,7 +91,104 @@ export interface AssetsCatalogPaneProps {
   onSelectLens: (lens: CatalogLens) => void;
   onGalleryFormatChange: (fmt: 'cards' | 'table') => void;
   onOpenMemory: (key: string) => void;
-  onOpenRecipeSql: (sql: string) => void;
+  onOpenRecipe: (recipe: RecipeRecord) => void;
+}
+
+function CatalogLensContent({
+  lens,
+  catalog,
+  actions,
+  card,
+  visibleAssets,
+  upstreamSources,
+  galleryFormat,
+  onGalleryFormatChange,
+  onOpenMemory,
+  onOpenRecipe,
+  onInspectAsset,
+}: {
+  lens: CatalogLens;
+  catalog: ReturnType<typeof useAssetCatalog>;
+  actions: ReturnType<typeof useAssetActions>;
+  card: ReturnType<typeof useAssetDataCard>;
+  visibleAssets: AssetRecord[];
+  upstreamSources: string[];
+  galleryFormat: 'cards' | 'table';
+  onGalleryFormatChange: (fmt: 'cards' | 'table') => void;
+  onOpenMemory: (key: string) => void;
+  onOpenRecipe: (recipe: RecipeRecord) => void;
+  onInspectAsset: (a: AssetRecord) => void;
+}) {
+  if (lens === 'gallery') {
+    return (
+      <AssetGalleryLens
+        visibleAssets={visibleAssets}
+        galleryFormat={galleryFormat}
+        linkedMemoriesByUri={catalog.linkedMemoriesByUri}
+        onFormatChange={onGalleryFormatChange}
+        onOpenMemory={onOpenMemory}
+        onInspectAsset={onInspectAsset}
+      />
+    );
+  }
+  if (lens === 'lineage') {
+    return (
+      <AssetLineageLens
+        upstreamSources={upstreamSources}
+        visibleAssets={visibleAssets}
+        linkedMemoriesByUri={catalog.linkedMemoriesByUri}
+        recipes={catalog.recipes}
+        onInspectAsset={onInspectAsset}
+        onOpenMemory={onOpenMemory}
+        onOpenRecipe={onOpenRecipe}
+      />
+    );
+  }
+  return (
+    <AssetInspectorLens
+      selectedAsset={catalog.selectedAsset}
+      selectedHealth={catalog.selectedAsset ? catalog.healthById[catalog.selectedAsset.id] : undefined}
+      refreshingAsset={actions.refreshingAsset}
+      lifecycleBusy={actions.lifecycleBusy}
+      moveBusy={actions.moveBusy}
+      actionError={actions.actionError}
+      movingFolder={actions.movingFolder}
+      moveTargetPath={actions.moveTargetPath}
+      editingCard={card.editingCard}
+      cardDraft={card.draft}
+      cardSaving={card.cardSaving}
+      cardReloading={card.cardReloading}
+      cardError={card.cardError}
+      canReloadCardConflict={card.canReloadConflict}
+      canOverwriteCardConflict={card.canOverwriteConflict}
+      linkedMemories={catalog.linkedMemories}
+      accessError={catalog.accessError}
+      objectsOpen={catalog.objectsOpen}
+      objectsBusy={catalog.objectsBusy}
+      objectsList={catalog.objectsList}
+      objectsError={catalog.objectsError}
+      contentPreview={catalog.contentPreview}
+      contentError={catalog.contentError}
+      onRefreshAsset={(a) => void actions.handleRefreshAsset(a)}
+      onOpenCardEditor={card.openCardEditor}
+      onLifecycle={(a, act) => void actions.handleAssetLifecycle(a, act)}
+      onStartMove={(p) => {
+        actions.setMoveTargetPath(p);
+        actions.setMovingFolder(true);
+      }}
+      onMoveTargetChange={actions.setMoveTargetPath}
+      onSaveMove={(a) => void actions.handleMoveVirtualFolder(a)}
+      onCancelMove={() => actions.setMovingFolder(false)}
+      onCardDraftChange={card.updateDraft}
+      onCancelCardEdit={card.closeCardEditor}
+      onSaveCard={(a) => void card.handleSaveDataCard(a, false)}
+      onForceOverwriteCard={(a) => void card.handleSaveDataCard(a, true)}
+      onReloadConflictingCard={(a) => void card.reloadConflictingCard(a)}
+      onOpenMemory={onOpenMemory}
+      onBrowseObjects={(a, prefix) => void catalog.handleBrowseObjects(a, prefix)}
+      onPreviewSubpath={(a, sub) => void catalog.handlePreviewSubpath(a, sub)}
+    />
+  );
 }
 
 export function AssetsCatalogPane({
@@ -110,7 +207,7 @@ export function AssetsCatalogPane({
   onSelectLens,
   onGalleryFormatChange,
   onOpenMemory,
-  onOpenRecipeSql,
+  onOpenRecipe,
 }: AssetsCatalogPaneProps) {
   const { root: smartTreeRoot } = buildSmartVirtualTree(catalog.assets);
   const flatGroups = groupBy === 'tree' ? [] : groupAssetsFlat(catalog.assets, groupBy);
@@ -143,6 +240,9 @@ export function AssetsCatalogPane({
         activeGroupFilter={activeGroupFilter}
         renameFrom={actions.renameFrom}
         renameTo={actions.renameTo}
+        renameBusy={actions.renameBusy}
+        renameError={actions.renameError}
+        loadError={catalog.loadError}
         smartTreeRoot={smartTreeRoot}
         flatGroups={flatGroups}
         selectedAssetId={catalog.selectedAsset?.id}
@@ -161,6 +261,7 @@ export function AssetsCatalogPane({
         onCancelRename={() => actions.setRenameFrom(null)}
         onRenameToChange={actions.setRenameTo}
         onSubmitRename={() => void actions.handleRenameFolder()}
+        onRetryLoad={() => void catalog.reloadAssets()}
         onSelectAsset={inspectAsset}
       />
 
@@ -173,71 +274,19 @@ export function AssetsCatalogPane({
           onSelectLens={onSelectLens}
           onClearGroupFilter={onClearGroupFilter}
         />
-
-        {lens === 'inspector' && (
-          <AssetInspectorLens
-            selectedAsset={catalog.selectedAsset}
-            selectedHealth={
-              catalog.selectedAsset ? catalog.healthById[catalog.selectedAsset.id] : undefined
-            }
-            refreshingAsset={actions.refreshingAsset}
-            movingFolder={actions.movingFolder}
-            moveTargetPath={actions.moveTargetPath}
-            editingCard={card.editingCard}
-            cardDraft={card.draft}
-            cardSaving={card.cardSaving}
-            cardError={card.cardError}
-            canOverwriteCardConflict={card.canOverwriteConflict}
-            linkedMemories={catalog.linkedMemories}
-            objectsOpen={catalog.objectsOpen}
-            objectsBusy={catalog.objectsBusy}
-            objectsList={catalog.objectsList}
-            objectsError={catalog.objectsError}
-            contentPreview={catalog.contentPreview}
-            contentError={catalog.contentError}
-            onRefreshAsset={(a) => void actions.handleRefreshAsset(a)}
-            onOpenCardEditor={card.openCardEditor}
-            onLifecycle={(a, act) => void actions.handleAssetLifecycle(a, act)}
-            onStartMove={(p) => {
-              actions.setMoveTargetPath(p);
-              actions.setMovingFolder(true);
-            }}
-            onMoveTargetChange={actions.setMoveTargetPath}
-            onSaveMove={(a) => void actions.handleMoveVirtualFolder(a)}
-            onCancelMove={() => actions.setMovingFolder(false)}
-            onCardDraftChange={card.updateDraft}
-            onCancelCardEdit={card.closeCardEditor}
-            onSaveCard={(a) => void card.handleSaveDataCard(a, false)}
-            onForceOverwriteCard={(a) => void card.handleSaveDataCard(a, true)}
-            onReloadConflictingCard={card.reloadConflictingCard}
-            onOpenMemory={onOpenMemory}
-            onBrowseObjects={(a, prefix) => void catalog.handleBrowseObjects(a, prefix)}
-            onPreviewSubpath={(a, sub) => void catalog.handlePreviewSubpath(a, sub)}
-          />
-        )}
-
-        {lens === 'gallery' && (
-          <AssetGalleryLens
-            visibleAssets={visibleAssets}
-            galleryFormat={galleryFormat}
-            linkedMemoriesByUri={catalog.linkedMemoriesByUri}
-            onFormatChange={onGalleryFormatChange}
-            onOpenMemory={onOpenMemory}
-            onInspectAsset={inspectAsset}
-          />
-        )}
-
-        {lens === 'lineage' && (
-          <AssetLineageLens
-            upstreamSources={upstreamSources}
-            visibleAssets={visibleAssets}
-            linkedMemoriesByUri={catalog.linkedMemoriesByUri}
-            recipes={catalog.recipes}
-            onInspectAsset={inspectAsset}
-            onOpenMemory={onOpenMemory}
-            onOpenRecipeSql={onOpenRecipeSql}
-          />
-        )}
+        <CatalogLensContent
+          lens={lens}
+          catalog={catalog}
+          actions={actions}
+          card={card}
+          visibleAssets={visibleAssets}
+          upstreamSources={upstreamSources}
+          galleryFormat={galleryFormat}
+          onGalleryFormatChange={onGalleryFormatChange}
+          onOpenMemory={onOpenMemory}
+          onOpenRecipe={onOpenRecipe}
+          onInspectAsset={inspectAsset}
+        />
       </div>
     </div>
   );

@@ -17,10 +17,12 @@ fn plain_err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
 pub(crate) fn dataset_error_to_response(err: DatasetError) -> Response {
     match err {
         DatasetError::BadRequest(msg) => plain_err_resp(StatusCode::BAD_REQUEST, msg),
+        DatasetError::Forbidden(msg) => plain_err_resp(StatusCode::FORBIDDEN, msg),
         DatasetError::NotFound(msg) => plain_err_resp(StatusCode::NOT_FOUND, msg),
         DatasetError::Conflict(conflict) => {
             (StatusCode::CONFLICT, Json(conflict.to_wire_json())).into_response()
         }
+        DatasetError::ConflictMessage(msg) => plain_err_resp(StatusCode::CONFLICT, msg),
         DatasetError::SecretDetected(patterns) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({
@@ -70,7 +72,9 @@ pub(crate) fn dataset_error_to_anyhow(err: DatasetError) -> anyhow::Error {
             anyhow!("{}", c.detail)
         }
         DatasetError::BadRequest(m)
+        | DatasetError::Forbidden(m)
         | DatasetError::NotFound(m)
+        | DatasetError::ConflictMessage(m)
         | DatasetError::Unprocessable(m)
         | DatasetError::BadGateway(m)
         | DatasetError::Internal(m) => anyhow!("{}", m),
@@ -78,5 +82,18 @@ pub(crate) fn dataset_error_to_anyhow(err: DatasetError) -> anyhow::Error {
             anyhow!("secret detected: {}", pats.join(", "))
         }
         DatasetError::UnprocessableJson(v) | DatasetError::InternalJson(v) => anyhow!("{}", v),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_conflict_message_maps_to_http_409_and_anyhow() {
+        let resp = dataset_error_to_response(DatasetError::ConflictMessage("lease held".into()));
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let err = dataset_error_to_anyhow(DatasetError::ConflictMessage("lease held".into()));
+        assert_eq!(err.to_string(), "lease held");
     }
 }

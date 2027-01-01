@@ -68,19 +68,24 @@ function beginScopedGuard(
 }
 
 async function runPickerCatalogLoad(
+  query: string,
   isCurrent: () => boolean,
   setCatalogAssets: (assets: AssetRecord[]) => void,
-  setActionError: (err: string | null) => void,
+  setPickerError: (err: string | null) => void,
   setPickerBusy: (busy: boolean) => void
 ) {
-  setActionError(null);
+  setPickerError(null);
   setPickerBusy(true);
   try {
-    const res = await api.listAssets({ exclude_skills: true, limit: 100 });
+    const trimmed = query.trim();
+    const res = await api.listAssets(
+      trimmed ? { exclude_skills: true, limit: 100, q: trimmed } : { exclude_skills: true, limit: 100 }
+    );
     if (isCurrent()) setCatalogAssets(res.assets);
   } catch (e: unknown) {
     if (isCurrent()) {
-      setActionError(e instanceof Error ? e.message : 'Failed to load asset catalog');
+      setCatalogAssets([]);
+      setPickerError(e instanceof Error ? e.message : 'Failed to load asset catalog');
     }
   } finally {
     if (isCurrent()) setPickerBusy(false);
@@ -154,9 +159,11 @@ export function useAssetLinkPicker(
   onSelectAsset: (assetId: string) => void
 ) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerLoadSeq, setPickerLoadSeq] = useState(0);
   const [pickerQuery, setPickerQuery] = useState('');
   const [catalogAssets, setCatalogAssets] = useState<AssetRecord[]>([]);
   const [pickerBusy, setPickerBusy] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -166,6 +173,11 @@ export function useAssetLinkPicker(
   const mutationReq = useLatestRequest();
 
   useEffect(() => () => { pickerReq.invalidate(); mutationReq.invalidate(); }, [pickerReq, mutationReq]);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const { isCurrent } = beginScopedGuard(pickerReq, activeSlugRef);
+    void runPickerCatalogLoad(pickerQuery, isCurrent, setCatalogAssets, setPickerError, setPickerBusy);
+  }, [pickerOpen, pickerLoadSeq, pickerQuery, pickerReq]);
 
   const explicitUris = useMemo(
     () => new Set(linkedAssets.filter((item) => item.explicit).map((item) => item.asset.uri)),
@@ -176,36 +188,33 @@ export function useAssetLinkPicker(
     [catalogAssets, explicitUris, pickerQuery]
   );
 
-  const openLinkPicker = useCallback(async () => {
-    const { isCurrent } = beginScopedGuard(pickerReq, activeSlugRef);
+  const openLinkPicker = useCallback(() => {
+    setActionError(null);
+    setPickerError(null);
     setPickerOpen(true);
-    await runPickerCatalogLoad(isCurrent, setCatalogAssets, setActionError, setPickerBusy);
-  }, [pickerReq]);
+    setPickerLoadSeq((n) => n + 1);
+  }, []);
 
   const closePicker = useCallback(() => {
     pickerReq.invalidate();
     setPickerOpen(false);
     setPickerBusy(false);
+    setPickerError(null);
   }, [pickerReq]);
 
   const { handleLinkAsset, handleUnlinkAsset } = useScopedAssetMutations(
     activeSlugRef, mutationReq, pickerReq, setActionBusy, setActionError, onSelectAsset,
-    () => { setPickerOpen(false); setPickerQuery(''); }, onChanged
+    () => { setPickerOpen(false); setPickerQuery(''); setPickerError(null); }, onChanged
   );
 
   const resetPicker = useCallback(() => {
-    pickerReq.invalidate();
-    mutationReq.invalidate();
-    setPickerOpen(false);
-    setPickerQuery('');
-    setCatalogAssets([]);
-    setPickerBusy(false);
-    setActionBusy(false);
-    setActionError(null);
+    pickerReq.invalidate(); mutationReq.invalidate();
+    setPickerOpen(false); setPickerQuery(''); setCatalogAssets([]);
+    setPickerBusy(false); setPickerError(null); setActionBusy(false); setActionError(null);
   }, [pickerReq, mutationReq]);
 
   return {
-    pickerOpen, setPickerOpen, pickerQuery, setPickerQuery, pickerBusy, pickerCandidates,
+    pickerOpen, setPickerOpen, pickerQuery, setPickerQuery, pickerBusy, pickerError, pickerCandidates,
     actionBusy, actionError, openLinkPicker, closePicker, handleLinkAsset, handleUnlinkAsset, resetPicker,
   };
 }

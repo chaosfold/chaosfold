@@ -11,20 +11,55 @@ pub fn extract_stale_trace_target_keys(
     graph: &MemoryGraph,
     tr: &RecallTraceRecord,
 ) -> Vec<String> {
-    let mut last_fb_step: Option<&Value> = None;
+    let mut explicit_stale = std::collections::BTreeSet::new();
     for st in &tr.steps {
-        if st.get("kind").and_then(Value::as_str) == Some("feedback_target") {
-            last_fb_step = Some(st);
+        if st.get("kind").and_then(Value::as_str) != Some("feedback_target") {
+            continue;
+        }
+        let fb_out = st.get("feedback_outcome").and_then(Value::as_str);
+        if fb_out.is_some() && fb_out != Some("stale") {
+            continue;
+        }
+        for k in st
+            .get("target_keys")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            explicit_stale.insert(k.to_string());
         }
     }
-    let raw_keys = kernel_store::activation::resolve_feedback_target_keys(&tr.steps, last_fb_step);
+    let raw_keys = if explicit_stale.is_empty() {
+        let eligible_steps: Vec<Value> = tr
+            .steps
+            .iter()
+            .filter(|st| {
+                let is_fb = st.get("kind").and_then(Value::as_str) == Some("feedback_target");
+                let non_stale = st
+                    .get("feedback_outcome")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| o != "stale");
+                !(is_fb && non_stale)
+            })
+            .cloned()
+            .collect();
+        kernel_store::activation::resolve_feedback_target_keys(&eligible_steps, None)
+    } else {
+        explicit_stale
+    };
     let mut resolved = Vec::new();
     for raw_k in raw_keys {
         if let Some(canon) = graph.resolve_key(&raw_k) {
             let node = &graph.nodes_by_key[canon];
             if node.status == "active"
                 && node.superseded_by.is_empty()
-                && node.last_updated_at.as_str() <= tr.updated_at.as_str()
+                && kernel_store::graph::is_timestamp_not_after(
+                    node.effective_freshness_ts(),
+                    &tr.updated_at,
+                )
                 && !resolved.contains(&node.key)
             {
                 resolved.push(node.key.clone());
@@ -81,6 +116,61 @@ pub fn enqueue_stale_feedback_proposals(
     let Some(tr) = state.store.get_recall_trace(trace_id).ok().flatten() else {
         return 0;
     };
+    let graph = state.store.graph();
+    let targets = extract_stale_trace_target_keys(&graph, &tr);
+    enqueue_stale_proposals_for_resolved_keys(state, actor, trace_id, &targets, &tr.notes, &graph)
+}
+
+/// Event-scoped stale proposal enqueueing used directly by `memory_feedback` so current-event
+/// target keys and notes never inherit unrelated historical feedback targets or lose targets to
+/// diagnostic step truncation.
+pub fn enqueue_stale_feedback_proposals_for_event(
+    state: &AppState,
+    actor: ActorRef,
+    trace_id: &str,
+    event_targets: Option<&[String]>,
+    event_ts: &str,
+    notes: &str,
+) -> usize {
+    let Some(raw_targets) = event_targets else {
+        return enqueue_stale_feedback_proposals(state, actor, trace_id);
+    };
+    if raw_targets.is_empty() {
+        return 0;
+    }
+    let graph = state.store.graph();
+    let trace_ts = if !event_ts.trim().is_empty() {
+        event_ts.to_string()
+    } else {
+        now_utc_rfc3339()
+    };
+    let mut resolved = Vec::new();
+    for raw_k in raw_targets {
+        if let Some(canon) = graph.resolve_key(raw_k) {
+            let node = &graph.nodes_by_key[canon];
+            if node.status == "active"
+                && node.superseded_by.is_empty()
+                && kernel_store::graph::is_timestamp_not_after(
+                    node.effective_freshness_ts(),
+                    &trace_ts,
+                )
+                && !resolved.contains(&node.key)
+            {
+                resolved.push(node.key.clone());
+            }
+        }
+    }
+    enqueue_stale_proposals_for_resolved_keys(state, actor, trace_id, &resolved, notes, &graph)
+}
+
+fn enqueue_stale_proposals_for_resolved_keys(
+    state: &AppState,
+    actor: ActorRef,
+    trace_id: &str,
+    target_keys: &[String],
+    notes: &str,
+    graph: &MemoryGraph,
+) -> usize {
     let existing = state
         .store
         .list_reflection_proposals(Some("pending"), 200, &ScopeFilter::All)
@@ -90,14 +180,13 @@ pub fn enqueue_stale_feedback_proposals(
         .filter(|p| p.kind == "fix_stale")
         .map(|p| p.target_memory_key)
         .collect();
-    let graph = state.store.graph();
     let now = now_utc_rfc3339();
     let mut ops_by_scope: BTreeMap<String, Vec<(String, MonotonicOp)>> = BTreeMap::new();
-    for target_key in extract_stale_trace_target_keys(&graph, &tr) {
+    for target_key in target_keys {
         if pending_keys.insert(target_key.clone()) {
-            let scope_id = graph.nodes_by_key[&target_key].scope_id.clone();
+            let scope_id = graph.nodes_by_key[target_key].scope_id.clone();
             let (id, _, op) =
-                build_stale_feedback_proposal_op(&target_key, &tr.trace_id, &tr.notes, &now);
+                build_stale_feedback_proposal_op(target_key, trace_id, notes, &now);
             ops_by_scope.entry(scope_id).or_default().push((id, op));
         }
     }

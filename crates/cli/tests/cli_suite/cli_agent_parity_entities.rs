@@ -44,7 +44,7 @@ pub(crate) async fn run_agent_parity_entities(
         0
     );
     let (_, todos_v) = client
-        .request(
+        .request_raw(
             http::Method::POST,
             "/api/v1/todos/manage",
             Some(json!({ "action": "list", "scope": "all" })),
@@ -79,7 +79,7 @@ pub(crate) async fn run_agent_parity_entities(
                 blocker_reason: None,
                 due_at: None,
                 tags: vec!["shipped".into()],
-                scope: Some("project:github.com/example/demo-app".into()),
+                scope: Some("personal".into()),
                 expected_revision: None,
             },
         },
@@ -110,7 +110,6 @@ pub(crate) async fn run_agent_parity_entities(
                 details: None,
                 details_file: Some(details_file.clone()),
                 kind: "milestone".into(),
-                stage: Some("Verification".into()),
                 commit_sha: Some("abc1234".into()),
                 workstream: Some("cli-first-ws".into()),
                 todo_id: Some(todo_id),
@@ -177,7 +176,9 @@ pub(crate) async fn run_agent_parity_entities(
                 forbidden_facts: vec![],
                 retire_claims: vec![],
                 source_memory_ids: vec!["cli.first-rule".into()],
+                clear_source_memories: false,
                 tags: vec!["cli".into()],
+                clear_tags: false,
                 status: Some("active".into()),
                 json_stdin: false,
             },
@@ -315,7 +316,7 @@ pub(crate) async fn run_agent_parity_entities(
     }
 
     let (_, lrns_v) = client
-        .request(http::Method::GET, "/api/v1/learnings?limit=5", None, None, None)
+        .request_raw(http::Method::GET, "/api/v1/learnings?limit=5", None, None, None)
         .await
         .unwrap();
     let lrn_id = lrns_v["learnings"][0]["id"].as_str().unwrap().to_string();

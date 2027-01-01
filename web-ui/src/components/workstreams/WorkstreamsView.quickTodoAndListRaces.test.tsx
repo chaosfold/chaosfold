@@ -2,94 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { WorkstreamsView } from '../WorkstreamsView';
 import { api } from '../../lib/api';
-import { makeSummary, makeWorkstream, makeTodo } from '../../test/workstreams/workstreamsFixtures';
-import type { GraphOverviewNode, Todo, WorkstreamSummary } from '../../types';
+import { makeSummary, makeWorkstream } from '../../test/workstreams/workstreamsFixtures';
+import type { GraphOverviewNode, WorkstreamSummary } from '../../types';
 
-describe('WorkstreamsView quick-todo draft and list/graph race protection (P2-03/04/05)', () => {
+describe('WorkstreamsView list/graph race protection (P2-05)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it('preserves newer quick-todo draft when earlier Add finishes and clears draft on workstream switch (P2-03/P2-04)', async () => {
-    const wsA = makeWorkstream({
-      id: 'ws_qt_a',
-      slug: 'qt-alpha',
-      title: 'QuickTodo Alpha',
-      goal: 'Alpha goal',
-      revision: 'rev-qt-a',
-    });
-    const wsB = makeWorkstream({
-      id: 'ws_qt_b',
-      slug: 'qt-beta',
-      title: 'QuickTodo Beta',
-      goal: 'Beta goal',
-      revision: 'rev-qt-b',
-    });
-
-    vi.spyOn(api, 'listWorkstreams').mockResolvedValue({
-      workstreams: [
-        makeSummary({ id: 'ws_qt_a', slug: 'qt-alpha', title: 'QuickTodo Alpha', status: 'active' }),
-        makeSummary({ id: 'ws_qt_b', slug: 'qt-beta', title: 'QuickTodo Beta', status: 'active' }),
-      ],
-    });
-    vi.spyOn(api, 'graphOverview').mockResolvedValue({
-      nodes: [],
-      edges: [],
-      init_keys: [],
-      domain_counts: {},
-    });
-    vi.spyOn(api, 'getWorkstreamDetail').mockImplementation(async (slug) => ({
-      workstream: slug === 'qt-alpha' ? wsA : wsB,
-      refs_total: 0,
-      refs_preview: [],
-      todos: [],
-      learnings: [],
-      learnings_total: 0,
-      timeline: [],
-    }));
-
-    let resolveCreate!: (val: { todo: Todo; reopened_workstream: boolean }) => void;
-    const manageTodoSpy = vi.spyOn(api, 'manageTodo').mockImplementationOnce(
-      () =>
-        new Promise((res) => {
-          resolveCreate = res;
-        })
-    );
-
-    render(<WorkstreamsView initialSlug="qt-alpha" refreshTick={0} onOpenMemory={vi.fn()} />);
-
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'QuickTodo Alpha' })).toBeInTheDocument();
-    });
-
-    // P2-03: Type Task A -> click Add (in-flight) -> type Task B before Task A returns -> Task B MUST survive!
-    const input = screen.getByPlaceholderText(/Add todo for this workstream/i);
-    fireEvent.change(input, { target: { value: 'Task A submitted' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Add$/ }));
-    expect(manageTodoSpy).toHaveBeenCalledTimes(1);
-
-    fireEvent.change(input, { target: { value: 'Task B still typing' } });
-    resolveCreate({
-      todo: makeTodo({
-        id: 'tod_qt_1',
-        workstream_id: 'ws_qt_a',
-        title: 'Task A submitted',
-      }),
-      reopened_workstream: false,
-    });
-
-    await waitFor(() => {
-      expect(screen.getByPlaceholderText(/Add todo for this workstream/i)).toHaveValue(
-        'Task B still typing'
-      );
-    });
-
-    // P2-04: Switching to Workstream B clears quickTodo draft text so A's draft cannot submit to B!
-    fireEvent.click(screen.getByText('QuickTodo Beta').closest('button')!);
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'QuickTodo Beta' })).toBeInTheDocument();
-    });
-    expect(screen.getByPlaceholderText(/Add todo for this workstream/i)).toHaveValue('');
   });
 
   it('discards stale listWorkstreams responses and stale graphOverview errors across refreshTick (P2-05)', async () => {

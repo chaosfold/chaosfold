@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 pub struct ViewPutCommitInput {
     pub existing: Option<RecipeRecord>,
     pub resetting_inactive: bool,
+    pub expected_revision: Option<String>,
     pub uri: String,
     pub title: String,
     pub description: String,
@@ -96,15 +97,24 @@ pub fn commit_view_put(
     actor: ActorRef,
     input: ViewPutCommitInput,
 ) -> Result<ViewPutCommitOutcome, ControlPlaneError> {
-    let expected_revision = input
+    let snapshot_revision = input
         .existing
         .as_ref()
         .map(|e| e.revision.clone())
         .unwrap_or_default();
+    if let Some(exp) = input.expected_revision.as_deref() {
+        if exp != snapshot_revision {
+            return Err(ControlPlaneError::RevisionConflict {
+                expected: exp.to_string(),
+                actual: snapshot_revision,
+                current: json!(store.get_recipe_by_id_or_uri(&input.uri).ok().flatten()),
+            });
+        }
+    }
     let (candidate_id, op) = build_view_put_op(&input);
     let mut checks = vec![RevisionCheck {
         target: RevisionTarget::Recipe(input.uri.clone()),
-        expected_revision,
+        expected_revision: snapshot_revision,
     }];
     for chk in input.input_rev_checks {
         if !checks.iter().any(|existing| existing.target == chk.target) {
@@ -145,6 +155,10 @@ pub enum ViewClassifyMode {
         to: String,
     },
     BatchItems(Vec<(String, String)>),
+    Plan {
+        rename_category: Option<(String, String)>,
+        items: Vec<(String, String)>,
+    },
     Single {
         target: Option<String>,
         category: Option<String>,
@@ -172,13 +186,14 @@ fn plan_rename_category(
     store: &Store,
     from_raw: &str,
     to_raw: &str,
+    caller_scope: &ScopeFilter,
 ) -> Result<Vec<PlannedClassify>, ControlPlaneError> {
     let from = normalize_view_category(from_raw).map_err(ControlPlaneError::BadRequest)?;
     let to = normalize_view_category(to_raw).map_err(ControlPlaneError::BadRequest)?;
     let prefix = format!("{}/", from);
     let mut planned = Vec::new();
     for v in store
-        .list_views(&ScopeFilter::All, false)
+        .list_views(caller_scope, false)
         .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
     {
         let (_, eff) = effective_view_category(&v);
@@ -197,12 +212,30 @@ fn plan_rename_category(
     Ok(planned)
 }
 
+fn ensure_view_within_scope(
+    store: &Store,
+    view: &RecipeRecord,
+    caller_scope: &ScopeFilter,
+) -> Result<(), ControlPlaneError> {
+    let canon = store
+        .try_resolve_canonical_scope(&view.scope_id)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+    if !caller_scope.matches(&canon) {
+        return Err(ControlPlaneError::Forbidden(format!(
+            "view '{}' owned by scope '{}' is outside caller scope",
+            view.uri, canon
+        )));
+    }
+    Ok(())
+}
+
 fn plan_single_classify(
     store: &Store,
     target: Option<&str>,
     category: Option<&str>,
     workstream: Option<&str>,
     bound_slug: Option<&str>,
+    caller_scope: &ScopeFilter,
 ) -> Result<Vec<PlannedClassify>, ControlPlaneError> {
     let raw_target = target.map(str::trim).filter(|s| !s.is_empty());
     let raw_cat = category.map(str::trim).filter(|s| !s.is_empty());
@@ -214,13 +247,26 @@ fn plan_single_classify(
         ));
     }
     let view = resolve_existing_view(store, raw_target, bound_slug)?;
+    ensure_view_within_scope(store, &view, caller_scope)?;
     let cat_opt = match raw_cat {
         Some(c) => Some(normalize_view_category(c).map_err(ControlPlaneError::BadRequest)?),
         None => None,
     };
     let ws_opt = if let Some(ws_str) = raw_ws {
         if view.uri.starts_with("view://shared/") {
-            Some(resolve_shared_view_workstream(store, Some(ws_str), None, None)?)
+            let ws_opt_resolved = resolve_shared_view_workstream(store, Some(ws_str), None, None)?;
+            if let Some(ref ws) = ws_opt_resolved {
+                let canon_ws = store
+                    .try_resolve_canonical_scope(&ws.scope_id)
+                    .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+                if !caller_scope.matches(&canon_ws) {
+                    return Err(ControlPlaneError::Forbidden(format!(
+                        "workstream '{}' owned by scope '{}' is outside caller scope",
+                        ws.slug, canon_ws
+                    )));
+                }
+            }
+            Some(ws_opt_resolved)
         } else if cat_opt.is_none() {
             return Err(ControlPlaneError::BadRequest(
                 "`@ws/*` views are already owned by their URI workstream; pass `--category` to reclassify, or target a `@shared/*` view to attach/detach `--workstream`"
@@ -235,22 +281,66 @@ fn plan_single_classify(
     Ok(vec![(view, cat_opt, ws_opt)])
 }
 
+fn plan_batch_items(
+    store: &Store,
+    items: &[(String, String)],
+    bound_slug: Option<&str>,
+    caller_scope: &ScopeFilter,
+) -> Result<Vec<PlannedClassify>, ControlPlaneError> {
+    let mut planned = Vec::with_capacity(items.len());
+    for (target, category) in items {
+        let norm_cat = normalize_view_category(category).map_err(ControlPlaneError::BadRequest)?;
+        let view = resolve_existing_view(store, Some(target), bound_slug)?;
+        ensure_view_within_scope(store, &view, caller_scope)?;
+        planned.push((view, Some(norm_cat), None));
+    }
+    Ok(planned)
+}
+
+fn dedupe_planned_classify(entries: Vec<PlannedClassify>) -> Vec<PlannedClassify> {
+    let mut order: Vec<String> = Vec::with_capacity(entries.len());
+    let mut by_id: BTreeMap<String, PlannedClassify> = BTreeMap::new();
+    for entry in entries {
+        let id = entry.0.id.clone();
+        if !by_id.contains_key(&id) {
+            order.push(id.clone());
+        }
+        by_id.insert(id, entry);
+    }
+    order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
+
 fn plan_classify_items(
     store: &Store,
     mode: &ViewClassifyMode,
     bound_slug: Option<&str>,
+    caller_scope: &ScopeFilter,
 ) -> Result<Vec<PlannedClassify>, ControlPlaneError> {
     match mode {
-        ViewClassifyMode::RenameCategory { from, to } => plan_rename_category(store, from, to),
-        ViewClassifyMode::BatchItems(items) => {
-            let mut planned = Vec::with_capacity(items.len());
-            for (target, category) in items {
-                let norm_cat =
-                    normalize_view_category(category).map_err(ControlPlaneError::BadRequest)?;
-                let view = resolve_existing_view(store, Some(target), bound_slug)?;
-                planned.push((view, Some(norm_cat), None));
+        ViewClassifyMode::RenameCategory { from, to } => {
+            plan_rename_category(store, from, to, caller_scope)
+        }
+        ViewClassifyMode::BatchItems(items) => Ok(dedupe_planned_classify(plan_batch_items(
+            store,
+            items,
+            bound_slug,
+            caller_scope,
+        )?)),
+        ViewClassifyMode::Plan {
+            rename_category,
+            items,
+        } => {
+            let mut combined = Vec::new();
+            if let Some((from, to)) = rename_category {
+                combined.extend(plan_rename_category(store, from, to, caller_scope)?);
             }
-            Ok(planned)
+            if !items.is_empty() {
+                combined.extend(plan_batch_items(store, items, bound_slug, caller_scope)?);
+            }
+            Ok(dedupe_planned_classify(combined))
         }
         ViewClassifyMode::Single {
             target,
@@ -262,8 +352,50 @@ fn plan_classify_items(
             category.as_deref(),
             workstream.as_deref(),
             bound_slug,
+            caller_scope,
         ),
     }
+}
+
+fn canonicalize_legacy_view_inputs_before_relink(
+    view: &RecipeRecord,
+    prov_map: &serde_json::Map<String, Value>,
+    body_obj: &mut serde_json::Map<String, Value>,
+) -> Result<Vec<String>, ControlPlaneError> {
+    let orig_ws_slug = prov_map
+        .get("workstream_slug")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            view.uri
+                .strip_prefix("view://ws/")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(inputs_obj) = body_obj.get_mut("inputs").and_then(Value::as_object_mut) else {
+        return Ok(view.input_assets.clone());
+    };
+    let mut next_input_assets = Vec::new();
+    for (alias, val) in inputs_obj.iter_mut() {
+        let Some(raw) = val.as_str() else {
+            continue;
+        };
+        let parsed = crate::common::parse_data_uri(raw, orig_ws_slug).map_err(|e| {
+            ControlPlaneError::BadRequest(format!(
+                "cannot re-link view '{}': legacy input '{}' ('{}') cannot be unambiguously canonicalized against original workstream {:?}: {}",
+                view.uri, alias, raw, orig_ws_slug, e
+            ))
+        })?;
+        let canonical = match parsed.version {
+            Some(v) => format!("{}@{}", parsed.base_uri, v),
+            None => parsed.base_uri.clone(),
+        };
+        *val = Value::String(canonical);
+        if !next_input_assets.iter().any(|u| u == &parsed.base_uri) {
+            next_input_assets.push(parsed.base_uri);
+        }
+    }
+    Ok(next_input_assets)
 }
 
 fn build_classify_entry(
@@ -283,6 +415,14 @@ fn build_classify_entry(
         prov_map.insert("category".into(), json!(c));
         body_obj.insert("category".into(), json!(c));
     }
+    let next_input_assets = if new_ws.is_some() {
+        // Canonicalize any legacy `@ws/*` / `@shared/*` shorthand in `body.inputs`
+        // against the view's ORIGINAL workstream before modifying `workstream_slug`, preventing
+        // silent input retargeting on legacy saved views.
+        canonicalize_legacy_view_inputs_before_relink(&view, &prov_map, &mut body_obj)?
+    } else {
+        view.input_assets
+    };
     if let Some(ref ws_change) = new_ws {
         match ws_change {
             Some(w) => {
@@ -317,7 +457,7 @@ fn build_classify_entry(
         tier: VIEW_TIER_V1.into(),
         version: view.version + 1,
         body: next_body,
-        input_assets: view.input_assets,
+        input_assets: next_input_assets,
         output_asset: view.output_asset,
         assertions: view.assertions,
         provenance: Value::Object(prov_map),
@@ -339,9 +479,13 @@ pub fn classify_views(
     actor: ActorRef,
     mode: &ViewClassifyMode,
     bound_slug: Option<&str>,
+    caller_scope: &ScopeFilter,
 ) -> Result<ViewClassifyOutcome, ControlPlaneError> {
+    let resolved_scope = store
+        .try_resolve_scope_filter(caller_scope.clone())
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
     let items = commit_with_implicit_cas(None, |_| {
-        let planned = match plan_classify_items(store, mode, bound_slug) {
+        let planned = match plan_classify_items(store, mode, bound_slug, &resolved_scope) {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
         };
@@ -363,7 +507,7 @@ pub fn classify_views(
         }
         Ok(Ok(out_items))
     })
-    .map_err(|e| ControlPlaneError::ConflictMessage(e.to_string()))??;
+    .map_err(|e| ControlPlaneError::from_commit_error(e, serde_json::Value::Null))??;
     Ok(ViewClassifyOutcome { items })
 }
 
@@ -399,6 +543,9 @@ pub struct ViewLifecycleInput {
     pub action: ViewLifecycleAction,
     pub reason: Option<String>,
     pub replaced_by: Option<String>,
+    /// Optional explicit CAS revision bound by the caller (e.g. Workbench's observed broken view
+    /// revision on `archive_broken`, `SEAM_01`).
+    pub expected_revision: Option<String>,
     /// Input dataset asset revision checks captured when verifying the view prior to
     /// `disable`, `deprecate`, or `enable` (`P1-05`, `P2-04`).
     pub input_rev_checks: Vec<RevisionCheck>,
@@ -496,6 +643,15 @@ pub fn commit_view_lifecycle(
     validated_view: &RecipeRecord,
     mut input: ViewLifecycleInput,
 ) -> Result<ViewLifecycleOutcome, ControlPlaneError> {
+    if let Some(exp) = input.expected_revision.as_deref() {
+        if exp != validated_view.revision {
+            return Err(ControlPlaneError::RevisionConflict {
+                expected: exp.to_string(),
+                actual: validated_view.revision.clone(),
+                current: json!(validated_view),
+            });
+        }
+    }
     guard_opt_mut(store, &mut input.reason)?;
     guard_opt_mut(store, &mut input.replaced_by)?;
     let (ops, archived_snapshot_uri) = build_lifecycle_ops(

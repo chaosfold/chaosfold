@@ -1,10 +1,11 @@
-use super::taxonomy::is_inactive_status;
+use super::taxonomy::{is_inactive_status, view_workstream_slug};
+use crate::data_handlers::parse_data_uri;
 use crate::state::AppState;
-use kernel_app::dataset::LocalViewRunStatusUpdate;
+use kernel_app::dataset::{DatasetError, LocalViewRunStatusUpdate};
 use kernel_core::branding::APP_NAME;
 use kernel_core::scope::ScopeFilter;
-use kernel_core::view::ViewMount;
-use kernel_store::Store;
+use kernel_core::view::{validate_view_spec_str, ViewMount};
+use kernel_store::{compute_active_views_set_token, RevisionCheck, RevisionTarget, Store};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -90,17 +91,51 @@ pub fn build_data_put_view_hint(
     }
 }
 
-/// Return `true` when at least one active (non-disabled/non-deprecated) Dynamic View
-/// references `dataset_uri` in its `input_assets` (`P1-A`).
-pub fn has_active_views_referencing_dataset(store: &Store, dataset_uri: &str) -> bool {
-    store
+/// Fail-closed check for active head-dependent Dynamic Views referencing `dataset_uri`, paired
+/// with an `ActiveViewsSet` CAS token (`S4_02`). Matches `gate.rs` semantics: excludes views
+/// pinned strictly to immutable version/publication selectors (`@v1`/`@pub_*`), and treats
+/// unparseable specs mentioning `dataset_uri` conservatively as dependent.
+pub fn check_active_head_views_for_dataset(
+    store: &Store,
+    dataset_uri: &str,
+) -> Result<(bool, RevisionCheck), DatasetError> {
+    let active_views = store
         .list_views(&ScopeFilter::All, false)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|v| {
-            !is_inactive_status(&v.verification_status)
-                && v.input_assets.iter().any(|u| u == dataset_uri)
-        })
+        .map_err(|e| DatasetError::Internal(format!("failed to enumerate active views: {e}")))?;
+    let pairs: Vec<(&str, &str)> = active_views
+        .iter()
+        .map(|v| (v.id.as_str(), v.revision.as_str()))
+        .collect();
+    let rev_check = RevisionCheck {
+        target: RevisionTarget::ActiveViewsSet,
+        expected_revision: compute_active_views_set_token(&pairs),
+    };
+    let has_head_dep = active_views.iter().any(|v| {
+        if is_inactive_status(&v.verification_status) {
+            return false;
+        }
+        let view_ws_slug = view_workstream_slug(v);
+        let default_mount = if v.uri.starts_with("view://ws/") {
+            ViewMount::Ws
+        } else {
+            ViewMount::Nav
+        };
+        match validate_view_spec_str(&v.body, default_mount) {
+            Ok((spec, _)) => spec.inputs.values().any(|raw| {
+                parse_data_uri(raw, view_ws_slug)
+                    .ok()
+                    .is_some_and(|p| p.version.is_none() && p.base_uri == dataset_uri)
+            }),
+            Err(_) => {
+                v.input_assets.iter().any(|u| {
+                    parse_data_uri(u, view_ws_slug)
+                        .ok()
+                        .is_some_and(|p| p.version.is_none() && p.base_uri == dataset_uri)
+                }) || v.body.contains(dataset_uri)
+            }
+        }
+    });
+    Ok((has_head_dep, rev_check))
 }
 
 /// Filter tracked session dataset URIs down to active `structured_dataset` assets explicitly

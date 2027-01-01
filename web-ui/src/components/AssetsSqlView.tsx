@@ -19,6 +19,7 @@ export { effectiveVirtualPath, normalizeVirtualPath } from './assets/assetTree';
 interface AssetsSqlViewProps {
   initialAssetId?: string | null;
   refreshTick: number;
+  scopeGen?: number;
   onSelectAsset?: (assetId: string) => void;
   onOpenMemory: (key: string) => void;
 }
@@ -34,12 +35,16 @@ function AssetsSqlStudioTab({
     <SqlStudioView
       catalog={sqlStudio.catalog}
       recipes={recipes}
+      studioError={sqlStudio.studioError}
       sql={sqlStudio.sql}
       recipeTitle={sqlStudio.recipeTitle}
       editingRecipe={sqlStudio.editingRecipe}
       saveConflict={sqlStudio.saveConflict}
       saveRefreshWarn={sqlStudio.saveRefreshWarn}
       savingRecipe={sqlStudio.savingRecipe}
+      reloadingConflict={sqlStudio.reloadingConflict}
+      runningSql={sqlStudio.runningSql}
+      canReloadConflict={sqlStudio.canReloadConflict}
       canOverwriteConflict={sqlStudio.canOverwriteConflict}
       matBusy={sqlStudio.matBusy}
       matReport={sqlStudio.matReport}
@@ -56,9 +61,10 @@ function AssetsSqlStudioTab({
       onClearEditingRecipe={sqlStudio.clearEditingRecipe}
       onSaveRecipe={() => void sqlStudio.handleSaveRecipe(false)}
       onForceOverwriteRecipe={() => void sqlStudio.handleSaveRecipe(true)}
-      onReloadConflictingRecipe={sqlStudio.reloadConflictingRecipe}
+      onReloadConflictingRecipe={() => void sqlStudio.reloadConflictingRecipe()}
       onMaterialize={() => void sqlStudio.handleMaterialize()}
       onRunSql={() => void sqlStudio.handleRunSql()}
+      onRetryStudioLoad={() => void sqlStudio.loadSqlStudio().catch(() => {})}
     />
   );
 }
@@ -66,6 +72,7 @@ function AssetsSqlStudioTab({
 export function AssetsSqlView({
   initialAssetId = null,
   refreshTick,
+  scopeGen = 0,
   onSelectAsset,
   onOpenMemory,
 }: AssetsSqlViewProps) {
@@ -77,12 +84,17 @@ export function AssetsSqlView({
   const [galleryFormat, setGalleryFormat] = useState<'cards' | 'table'>('cards');
 
   const beforeSelectRef = useRef<() => void>(() => {});
+  const recipesSeqRef = useRef(0);
+  const prevScopeGenRef = useRef(scopeGen);
   const catalog = useAssetCatalog({
     initialAssetId,
+    scopeGen,
+    recipesSeqRef,
     onSelectAsset,
     onBeforeSelectAsset: () => beforeSelectRef.current(),
   });
   const actions = useAssetActions({
+    scopeGen,
     captureSelectionContext: catalog.captureSelectionContext,
     isSelectionOriginCurrent: catalog.isSelectionOriginCurrent,
     applyMutatedAsset: catalog.applyMutatedAsset,
@@ -94,6 +106,8 @@ export function AssetsSqlView({
       ),
   });
   const card = useAssetDataCard({
+    scopeGen,
+    selectedAssetRevision: catalog.selectedAsset?.revision ?? null,
     captureSelectionContext: catalog.captureSelectionContext,
     onSaved: async (savedAsset, origin, linked) => {
       catalog.applyMutatedAsset(savedAsset, origin, linked);
@@ -105,14 +119,20 @@ export function AssetsSqlView({
     actions.resetSelectionScopedActions();
   };
 
-  const sqlStudio = useSqlStudio(catalog.setRecipes);
-  const regModal = useRegisterExternalModal(catalog.reloadAssets);
-  const cands = useCandidatesDrawer(catalog.reloadAssets);
+  const sqlStudio = useSqlStudio(catalog.setRecipes, recipesSeqRef, scopeGen, catalog.recipes);
+  const regModal = useRegisterExternalModal(catalog.reloadAssets, scopeGen);
+  const cands = useCandidatesDrawer(catalog.reloadAssets, scopeGen);
+
+  useEffect(() => {
+    if (prevScopeGenRef.current === scopeGen) return;
+    prevScopeGenRef.current = scopeGen;
+    setActiveGroupFilter(null);
+  }, [scopeGen]);
 
   useEffect(() => {
     if (subTab === 'assets') void catalog.loadAssets({ allowDeepLink: true });
-    if (subTab === 'sql') void sqlStudio.loadSqlStudio();
-  }, [subTab, catalog.aQuery, catalog.aKind, catalog.includeInactive, refreshTick]);
+    if (subTab === 'sql') void sqlStudio.loadSqlStudio().catch(() => {});
+  }, [subTab, catalog.aQuery, catalog.aKind, catalog.includeInactive, refreshTick, scopeGen]);
 
   const { folders: smartFolders } = buildSmartVirtualTree(catalog.assets);
 
@@ -154,8 +174,8 @@ export function AssetsSqlView({
           onSelectLens={setLens}
           onGalleryFormatChange={setGalleryFormat}
           onOpenMemory={onOpenMemory}
-          onOpenRecipeSql={(body) => {
-            sqlStudio.handleOpenRecipeSql(body);
+          onOpenRecipe={(recipe) => {
+            void sqlStudio.handleSelectRecipe(recipe);
             setSubTab('sql');
           }}
         />
@@ -168,9 +188,12 @@ export function AssetsSqlView({
       <CandidatesModal
         open={cands.candsOpen}
         busy={cands.candsBusy}
+        error={cands.candsError}
+        busyPaths={cands.busyPaths}
         candidates={cands.candidates}
         candPaths={cands.candPaths}
         onClose={cands.closeCandidatesDrawer}
+        onRetry={() => void cands.openCandidatesDrawer()}
         onPathChange={(path, val) => cands.setCandPaths((prev) => ({ ...prev, [path]: val }))}
         onIndex={(cand) => void cands.handleIndexCandidate(cand)}
         onDismiss={(path) => void cands.handleDismissCandidate(path)}

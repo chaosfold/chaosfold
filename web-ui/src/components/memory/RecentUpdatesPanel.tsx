@@ -2,20 +2,20 @@ import { AlertTriangle, Clock, Eye, GitBranch, Search, Sparkles } from 'lucide-r
 import { formatShortDate } from '../../lib/api';
 import { domainColor } from '../../lib/searchSuggestions';
 import type { GraphOverviewNode, GraphOverviewResponse } from '../../types';
-import { RECENT_PAGE_SIZE, type RecentBucketLabel } from './studioGraph';
+import { RECENT_PAGE_SIZE, type RecentBucketLabel, type RecentLayerFilter } from './studioGraph';
 
 interface RecentToolbarProps {
   overview: GraphOverviewResponse | null;
   recentSort: 'updated' | 'recalled';
   recentDomain: string;
-  recentLayer: 'all' | 'abstract' | 'summary' | 'detailed';
+  recentLayer: RecentLayerFilter;
   recentStatus: 'active' | 'superseded' | 'all';
   recentSearch: string;
   recentShowAll: boolean;
   filteredCount: number;
   onSortChange: (sort: 'updated' | 'recalled') => void;
   onDomainChange: (dom: string) => void;
-  onLayerChange: (layer: 'all' | 'abstract' | 'summary' | 'detailed') => void;
+  onLayerChange: (layer: RecentLayerFilter) => void;
   onStatusChange: (status: 'active' | 'superseded' | 'all') => void;
   onSearchChange: (q: string) => void;
 }
@@ -70,8 +70,9 @@ function RecentToolbar({
           >
             <option value="all">Layer: All</option>
             <option value="abstract">Layer: abstract</option>
-            <option value="summary">Layer: summary</option>
             <option value="detailed">Layer: detailed</option>
+            <option value="procedural">Layer: procedural</option>
+            <option value="summary">Layer: summary</option>
           </select>
 
           <select
@@ -235,9 +236,11 @@ function RecentNodeCard({
 
 interface RecentUpdatesPanelProps {
   overview: GraphOverviewResponse | null;
+  overviewError?: string | null;
+  onRetryOverview?: () => void;
   recentSort: 'updated' | 'recalled';
   recentDomain: string;
-  recentLayer: 'all' | 'abstract' | 'summary' | 'detailed';
+  recentLayer: RecentLayerFilter;
   recentStatus: 'active' | 'superseded' | 'all';
   recentSearch: string;
   recentShowAll: boolean;
@@ -245,7 +248,7 @@ interface RecentUpdatesPanelProps {
   recentBuckets: { label: RecentBucketLabel; items: GraphOverviewNode[] }[];
   onSortChange: (sort: 'updated' | 'recalled') => void;
   onDomainChange: (dom: string) => void;
-  onLayerChange: (layer: 'all' | 'abstract' | 'summary' | 'detailed') => void;
+  onLayerChange: (layer: RecentLayerFilter) => void;
   onStatusChange: (status: 'active' | 'superseded' | 'all') => void;
   onSearchChange: (q: string) => void;
   onShowAll: () => void;
@@ -273,7 +276,23 @@ export function RecentUpdatesPanel(props: RecentUpdatesPanelProps) {
           onSearchChange={props.onSearchChange}
         />
 
-        {!props.overview ? (
+        {!props.overview && props.overviewError ? (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>{props.overviewError}</span>
+            {props.onRetryOverview && (
+              <button
+                type="button"
+                onClick={props.onRetryOverview}
+                className="rounded-md border border-rose-500/40 bg-[var(--bg-surface)] px-2.5 py-1 font-medium hover:bg-rose-500/15"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        ) : !props.overview ? (
           <div className="py-12 text-center text-sm text-[var(--ink-muted)]">
             Loading memory timeline…
           </div>

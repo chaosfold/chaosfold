@@ -196,6 +196,7 @@ fn build_snapshot_upload_bundle(
     };
     let next_manifest = SyncManifest {
         protocol_v: SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().to_string(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: Some(snap_manifest.snapshot_id.clone()),
@@ -329,6 +330,7 @@ impl SyncEngine {
             remote_head: final_head,
             compacted_at: now_utc_rfc3339(),
             warnings: local_rep.warnings,
+            publication_receipt: None,
         })
     }
 
@@ -340,7 +342,7 @@ impl SyncEngine {
         mut expected_head: Option<String>,
         prune_now: bool,
         pull_acc: &mut PullStats,
-    ) -> Result<CompactReport> {
+    ) -> Result<(CompactReport, SnapshotManifest)> {
         let concurrency = self.cfg.pull_concurrency.max(1);
         let mut push_retries = 0usize;
 
@@ -369,13 +371,14 @@ impl SyncEngine {
             match out {
                 CompactionPushOutcome::Pushed { .. } | CompactionPushOutcome::NothingToPush => {
                     *current_manifest = next_manifest;
-                    return self.finalize_committed_compaction(
+                    let rep = self.finalize_committed_compaction(
                         &staged,
                         out,
                         expected_head,
                         chunks_uploaded,
                         push_retries,
-                    );
+                    )?;
+                    return Ok((rep, staged.manifest));
                 }
                 CompactionPushOutcome::NonFastForward if attempt + 1 < MAX_PUSH_RETRIES => {
                     self.store.abort_staged_snapshot(&staged.manifest.snapshot_id);

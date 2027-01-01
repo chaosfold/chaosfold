@@ -1,11 +1,13 @@
-import { ArrowUpRight, CheckCircle2, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, CheckCircle2, Loader2, ShieldAlert } from 'lucide-react';
 import type { AssetRecord, Todo, WorkstreamSummary } from '../../types';
 
 function BlockedTodoAlertCard({
   todo,
+  busy = false,
   onUnblock,
 }: {
   todo: Todo;
+  busy?: boolean;
   onUnblock: (todo: Todo) => void;
 }) {
   return (
@@ -22,8 +24,11 @@ function BlockedTodoAlertCard({
         </div>
       </div>
       <button
+        type="button"
+        disabled={busy}
+        title={`Unblock ${todo.title}`}
         onClick={() => onUnblock(todo)}
-        className="shrink-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium hover:border-emerald-500 hover:text-emerald-600"
+        className="shrink-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-45"
       >
         Unblock
       </button>
@@ -79,10 +84,56 @@ function BlockedWorkstreamAlertCard({
   );
 }
 
+function AttentionEmptyStrip({ loaded, failed }: { loaded: boolean; failed: boolean }) {
+  if (failed) {
+    return (
+      <div
+        role="status"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs"
+      >
+        <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+          Unable to verify all execution health signals — some dashboard data failed to load.
+        </div>
+        <span className="text-[11px] text-amber-800/85 dark:text-amber-300/85">
+          Use Retry in the affected section to refresh workstreams, todos, or asset checks
+        </span>
+      </div>
+    );
+  }
+  if (!loaded) {
+    return (
+      <div
+        role="status"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-3 text-xs"
+      >
+        <div className="flex items-center gap-2 font-medium text-[var(--ink-secondary)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--ink-muted)]" />
+          Checking workstreams, todos, and data asset health…
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/8 px-4 py-3 text-xs">
+      <div className="flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-300">
+        <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+        All clear — no blocked workstreams, blocked todos, or assertion failures.
+      </div>
+      <span className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
+        Memory curation &amp; reflection handled autonomously by agents
+      </span>
+    </div>
+  );
+}
+
 export function AttentionStrip({
+  loaded = true,
+  failed = false,
   blockedTodos,
   blockedWorkstreams,
   failedAssets,
+  busyTodoIds,
   onSelectBlockedTodos,
   onSelectBlockedWorkstreams,
   onNavigateAssets,
@@ -90,9 +141,12 @@ export function AttentionStrip({
   onOpenWorkstream,
   onClearWorkstreamBlockers,
 }: {
+  loaded?: boolean;
+  failed?: boolean;
   blockedTodos: Todo[];
   blockedWorkstreams: WorkstreamSummary[];
   failedAssets: AssetRecord[];
+  busyTodoIds?: Set<string>;
   onSelectBlockedTodos: () => void;
   onSelectBlockedWorkstreams: () => void;
   onNavigateAssets: () => void;
@@ -102,17 +156,7 @@ export function AttentionStrip({
 }) {
   const attentionCount = blockedTodos.length + blockedWorkstreams.length + failedAssets.length;
   if (attentionCount === 0) {
-    return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/8 px-4 py-3 text-xs">
-        <div className="flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-300">
-          <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-          All clear — no blocked workstreams, blocked todos, or assertion failures.
-        </div>
-        <span className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
-          Memory curation &amp; reflection handled autonomously by agents
-        </span>
-      </div>
-    );
+    return <AttentionEmptyStrip loaded={loaded} failed={failed} />;
   }
 
   return (
@@ -155,7 +199,12 @@ export function AttentionStrip({
 
       <div className="mt-3 grid gap-2 md:grid-cols-2">
         {blockedTodos.slice(0, 2).map((t) => (
-          <BlockedTodoAlertCard key={t.id} todo={t} onUnblock={onUnblockTodo} />
+          <BlockedTodoAlertCard
+            key={t.id}
+            todo={t}
+            busy={busyTodoIds?.has(t.id) ?? false}
+            onUnblock={onUnblockTodo}
+          />
         ))}
         {blockedWorkstreams.slice(0, 2).map((ws) => (
           <BlockedWorkstreamAlertCard

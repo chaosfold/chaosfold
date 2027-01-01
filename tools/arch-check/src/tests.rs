@@ -570,3 +570,280 @@ fn module_graph_detects_struct_literal_reverse_cycle() {
     assert_eq!(rep.sccs, vec![vec!["alpha".to_string(), "beta".to_string()]]);
     assert!(rep.unresolved_refs.is_empty(), "{:?}", rep.unresolved_refs);
 }
+
+#[test]
+fn commit_guard_catches_multiline_nested_empty_slice_and_ufcs_bypasses() {
+    let src = r#"
+        pub fn ok_checked() {
+            store.commit_ops_checked(actor(headers, "api"), Some(&scope), ops, &chk);
+            store.commit_scoped_ops_checked_with_outcome(actor(), ops, &chk);
+            store.commit_ops_checked_many(actor(), Some(&scope), ops, &[chk]);
+            store.commit_scoped_ops_checked_many_with_outcome(actor(), ops, &checks);
+            store.append_monotonic_ops(actor(), Some(&scope), mono_ops);
+            helper_commit_ops(actor(), ops);
+            edits::commit_ops(&store, change, &chk);
+        }
+
+        pub fn bad_macro_wrapped() {
+            tokio::select! {
+                Some(ops) = rx.recv() => {
+                    let _ = store.commit_ops(actor, scope, ops);
+                    let _ = Store::commit_scoped_ops_checked_many(&store, actor, ops, &[]);
+                }
+                _ = shutdown => {}
+            }
+        }
+
+        pub fn bad_unchecked() {
+            store.commit_ops(a, b, ops);
+            store.commit_ops_with_outcome(a, b, ops);
+            store.commit_scoped_ops(a, ops);
+            store.commit_scoped_ops_with_outcome(a, ops);
+            kernel_store::Store::commit_ops(&store, a, b, ops);
+        }
+
+        pub fn bad_checked_empty_many() {
+            store.commit_ops_checked_many(
+                actor(headers),
+                Some(&scope),
+                ops,
+                &[],
+            );
+            store.commit_ops_checked_many_with_outcome(a, b, ops, &mut []);
+            store.commit_scoped_ops_checked_many(a, ops, &vec![]);
+            store.commit_scoped_ops_checked_many_with_outcome(a, ops, Vec::new().as_slice());
+            store.commit_scoped_ops_checked_many(a, ops, &[chk; 0]);
+            store.commit_scoped_ops_checked_many(a, ops, &[][..]);
+            Store::commit_scoped_ops_checked_many(&store, a, ops, &std::vec::Vec::new());
+        }
+
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_tests() {
+                store.commit_ops(a, b, ops);
+                store.commit_scoped_ops_checked_many(a, ops, &[]);
+            }
+        }
+    "#;
+    let ast = syn::parse_file(src).unwrap();
+    let idx = index_parsed_file(
+        "kernel-daemon",
+        "src",
+        "crates/daemon/src/handlers/example.rs",
+        &["handlers".into(), "example".into()],
+        src,
+        &ast,
+    );
+    let hits: Vec<(&str, &str)> = idx
+        .unchecked_commit_calls
+        .iter()
+        .map(|c| (c.item_path.as_str(), c.method.as_str()))
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("kernel_daemon::handlers::example::bad_macro_wrapped", "commit_ops"),
+            ("kernel_daemon::handlers::example::bad_macro_wrapped", "commit_scoped_ops_checked_many"),
+            ("kernel_daemon::handlers::example::bad_unchecked", "commit_ops"),
+            ("kernel_daemon::handlers::example::bad_unchecked", "commit_ops_with_outcome"),
+            ("kernel_daemon::handlers::example::bad_unchecked", "commit_scoped_ops"),
+            ("kernel_daemon::handlers::example::bad_unchecked", "commit_scoped_ops_with_outcome"),
+            ("kernel_daemon::handlers::example::bad_unchecked", "commit_ops"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_ops_checked_many"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_ops_checked_many_with_outcome"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_scoped_ops_checked_many"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_scoped_ops_checked_many_with_outcome"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_scoped_ops_checked_many"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_scoped_ops_checked_many"),
+            ("kernel_daemon::handlers::example::bad_checked_empty_many", "commit_scoped_ops_checked_many"),
+        ]
+    );
+}
+
+#[test]
+fn detects_raw_covered_frontier_field_destructure_and_macro_sites() {
+    let src = r#"
+        pub fn bad_field(m: &SnapshotManifest) {
+            let _ = &m.covered_frontier;
+            let _ = &m.r#covered_frontier;
+        }
+
+        pub fn bad_destructure(m: SnapshotManifest) {
+            let SnapshotManifest { covered_frontier: cf, .. } = m;
+            let _ = cf;
+        }
+
+        pub fn bad_macro(m: &SnapshotManifest) {
+            let _ = format!("{:?}", m.covered_frontier);
+            let _ = matches!(m, SnapshotManifest { covered_frontier, .. } if !covered_frontier.is_empty());
+        }
+
+        pub fn ok_struct_literal() -> CompactionInputs {
+            CompactionInputs { verified_frontier: BTreeMap::new() }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_tests(m: &SnapshotManifest) {
+                let _ = &m.covered_frontier;
+                let SnapshotManifest { covered_frontier, .. } = m.clone();
+                let _ = covered_frontier;
+            }
+        }
+    "#;
+    let ast = syn::parse_file(src).unwrap();
+    let idx = index_parsed_file(
+        "kernel-sync",
+        "src",
+        "crates/sync/src/pull.rs",
+        &["pull".into()],
+        src,
+        &ast,
+    );
+    let kinds: Vec<(&str, &str)> = idx
+        .raw_covered_frontier_sites
+        .iter()
+        .map(|s| (s.item_path.as_str(), s.kind.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("kernel_sync::pull::bad_field", "field_access"),
+            ("kernel_sync::pull::bad_field", "field_access"),
+            ("kernel_sync::pull::bad_destructure", "destructure"),
+            ("kernel_sync::pull::bad_macro", "macro"),
+            ("kernel_sync::pull::bad_macro", "macro"),
+        ]
+    );
+}
+
+#[test]
+fn detects_raw_fs_rename_across_uncompiled_cfg_aliases_and_macros() {
+    let src = r#"
+        use std::fs as sfs;
+        use sfs::rename as mv_file;
+
+        #[cfg(windows)]
+        pub fn win_only_rename() {
+            let _ = std::fs::rename("a", "b");
+        }
+
+        pub fn aliased_and_macro() {
+            let _ = mv_file("a", "b");
+            let _ = (mv_file)("a", "b");
+            let _alias_fn_ptr = mv_file;
+            let _ = self::mv_file("a", "b");
+            let _ = tokio::fs::rename("c", "d");
+            let _fn_ptr = std::fs::rename;
+            let _ = dbg!(sfs::rename("e", "f"), mv_file("g", "h"));
+            let _ = dbg!(std::fs::rename::<&str, &str>("i", "j"));
+            let _ = my_macro!({ let f = std::fs::rename; f("k", "l") });
+        }
+
+        pub fn block_local_import() {
+            use std::fs::rename;
+            let _ = rename("x", "y");
+        }
+
+        pub fn ok_unrelated() {
+            let _ = my_obj.rename("a", "b");
+            let _ = atomic_fs::atomic_write_bytes("a", b"ok");
+        }
+
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_tests() {
+                let _ = std::fs::rename("a", "b");
+            }
+        }
+    "#;
+    let ast = syn::parse_file(src).unwrap();
+    let idx = index_parsed_file(
+        "kernel-store",
+        "src",
+        "crates/store/src/rogue.rs",
+        &["rogue".into()],
+        src,
+        &ast,
+    );
+    assert_eq!(idx.raw_fs_rename_sites.len(), 12, "got: {:?}", idx.raw_fs_rename_sites);
+    assert!(idx.raw_fs_rename_sites.iter().any(|s| s.item_path.ends_with("win_only_rename")));
+    assert!(idx.raw_fs_rename_sites.iter().any(|s| s.callee.contains("mv_file")));
+    assert!(idx.raw_fs_rename_sites.iter().any(|s| s.callee == "tokio::fs::rename"));
+    assert!(idx.raw_fs_rename_sites.iter().any(|s| s.item_path.ends_with("block_local_import")));
+}
+
+#[test]
+fn records_read_dir_errors_fail_closed_extracts_op_payload_variants_and_edge_sites() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cf-arch-check-source-guards-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_path);
+    std::fs::create_dir_all(&tmp_path).unwrap();
+    let core_ops = tmp_path.join("crates/core/src/ops.rs");
+    std::fs::create_dir_all(core_ops.parent().unwrap()).unwrap();
+    std::fs::write(
+        &core_ops,
+        r#"
+            pub enum OpPayload {
+                WorkstreamUpsert { id: String },
+                TimelineAppend { id: String },
+                #[cfg(test)]
+                TestOnlyOp,
+            }
+        "#,
+    )
+    .unwrap();
+    let mod_a = tmp_path.join("crates/core/src/alpha.rs");
+    let mod_b = tmp_path.join("crates/core/src/beta.rs");
+    std::fs::write(&mod_a, "use crate::beta::B;\npub struct A(pub B);\n").unwrap();
+    std::fs::write(&mod_b, "use crate::alpha::A;\npub struct B(pub A);\n").unwrap();
+
+    let inv = WorkspaceInventoryInput {
+        packages: vec![
+            PackageInput {
+                name: "kernel-core".into(),
+                dir_rel: "crates/core".into(),
+                src_rel: Some("crates/core/src".into()),
+                targets: vec![],
+            },
+            PackageInput {
+                name: "kernel-missing".into(),
+                dir_rel: "crates/missing".into(),
+                src_rel: Some("crates/missing/src".into()),
+                targets: vec![],
+            },
+        ],
+    };
+    let rep = analyze_workspace(&tmp_path, &inv);
+    let _ = std::fs::remove_dir_all(&tmp_path);
+    assert_eq!(rep.schema_version, 3);
+    assert_eq!(
+        rep.all_op_payload_variants,
+        vec![
+            "OpPayload::TimelineAppend".to_string(),
+            "OpPayload::WorkstreamUpsert".to_string(),
+        ]
+    );
+    assert!(
+        rep.parse_errors
+            .iter()
+            .any(|e| e.contains("crates/missing/src") && e.contains("read_dir failed")),
+        "missing src_rel must fail closed via parse_errors, got: {:?}",
+        rep.parse_errors
+    );
+    let core_mg = rep
+        .module_graphs
+        .iter()
+        .find(|m| m.package == "kernel-core")
+        .unwrap();
+    let ab_sites = core_mg
+        .edge_sites
+        .get("kernel-core::alpha -> beta")
+        .expect("edge_sites must record alpha -> beta");
+    assert_eq!(ab_sites[0].file, "crates/core/src/alpha.rs");
+    assert_eq!(ab_sites[0].line, 1);
+    assert_eq!(ab_sites[0].raw_path, "crate::beta::B");
+}
+

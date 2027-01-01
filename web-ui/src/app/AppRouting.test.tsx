@@ -201,6 +201,45 @@ describe('App routing, scopes, spaces, and URL history', () => {
     expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
     expect(screen.getByTestId('mem-mode')).toHaveTextContent('locate');
     expect(screen.getByTestId('mem-query')).toHaveTextContent('raft consensus');
+    expect(window.location.search).toBe('?tab=memory&memMode=locate&q=raft+consensus');
+
+    // Navigate away then click top-nav Memory -> resets to Full Constellation (map) with cleared search
+    fireEvent.click(screen.getByRole('button', { name: 'Daily' }));
+    expect(screen.getByTestId('daily-view')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
+    expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
+    expect(screen.getByTestId('mem-mode')).toHaveTextContent('map');
+    expect(screen.getByTestId('mem-query')).toHaveTextContent('');
+    expect(searchInput).toHaveValue('');
+    expect(window.location.search).toBe('?tab=memory');
+
+    // Browser Back via popstate still restores ?tab=memory&memMode=locate&q=raft+consensus
+    act(() => {
+      window.history.pushState({ navDepth: 1 }, '', '/?tab=memory&memMode=locate&q=raft+consensus');
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { navDepth: 1 } }));
+    });
+    expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
+    expect(screen.getByTestId('mem-mode')).toHaveTextContent('locate');
+    expect(screen.getByTestId('mem-query')).toHaveTextContent('raft consensus');
+
+    // Clicking top-nav Memory while already in locate mode ALSO resets back to map & clears search
+    fireEvent.click(screen.getByRole('button', { name: 'Memory' }));
+    expect(screen.getByTestId('mem-mode')).toHaveTextContent('map');
+    expect(screen.getByTestId('mem-query')).toHaveTextContent('');
+    expect(searchInput).toHaveValue('');
+    expect(window.location.search).toBe('?tab=memory');
+
+    // Navigating via NowDashboard footer (`onNavigateTab('memory')`) also resets sticky locate query
+    fireEvent.change(searchInput, { target: { value: 'wal checkpoint' } });
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    expect(window.location.search).toBe('?tab=memory&memMode=locate&q=wal+checkpoint');
+    fireEvent.click(screen.getByRole('button', { name: 'Now' }));
+    fireEvent.click(screen.getByText('now-go-memory'));
+    expect(screen.getByTestId('memory-studio-view')).toBeInTheDocument();
+    expect(screen.getByTestId('mem-mode')).toHaveTextContent('map');
+    expect(screen.getByTestId('mem-query')).toHaveTextContent('');
+    expect(searchInput).toHaveValue('');
+    expect(window.location.search).toBe('?tab=memory');
   });
 
   it('renders project Scope Switcher, updates active scope filter, and ignores listScopes failure', async () => {
@@ -238,6 +277,17 @@ describe('App routing, scopes, spaces, and URL history', () => {
     expect(screen.getByTestId('now-tick')).toHaveTextContent('1');
     first.unmount();
 
+    // With ?scope=project:alpha/repo still active when listScopes fails, keep a synthetic option visible so the user can clear it.
+    vi.mocked(api.listSpaces).mockRejectedValueOnce(new Error('older daemon'));
+    vi.mocked(api.listScopes).mockRejectedValueOnce(new Error('older daemon'));
+    const scopedFallback = render(<App />);
+    const syntheticSwitcher = await screen.findByLabelText('Active scope');
+    expect(syntheticSwitcher).toHaveValue('project:alpha/repo');
+    scopedFallback.unmount();
+
+    // On default all-scopes URL when listScopes fails, hide the Scope Switcher cleanly.
+    window.history.replaceState({}, '', '/');
+    vi.mocked(subscribeEvents).mockClear();
     vi.mocked(api.listSpaces).mockRejectedValueOnce(new Error('older daemon'));
     vi.mocked(api.listScopes).mockRejectedValueOnce(new Error('older daemon'));
     render(<App />);
@@ -451,5 +501,54 @@ describe('App routing, scopes, spaces, and URL history', () => {
     fireEvent.click(screen.getByText('view-open-mem'));
     expect(screen.getByTestId('inspector-key')).toHaveTextContent('mem.from.view');
     rViews.unmount();
+  });
+
+  it('clears retained workstream/asset/view/skill selections when switching scope from another tab', async () => {
+    vi.mocked(api.listScopes).mockResolvedValue({
+      scope_mode: 'layered',
+      scopes: [
+        { scope_id: 'project:alpha/repo', memory_count: 2, workstream_count: 1, todo_count: 0, learning_count: 0, eval_count: 0 },
+        { scope_id: 'project:beta/repo', memory_count: 1, workstream_count: 1, todo_count: 0, learning_count: 0, eval_count: 0 },
+      ],
+    });
+    window.history.replaceState(
+      {},
+      '',
+      '/?tab=now&scope=project%3Aalpha%2Frepo&ws=ws-alpha&wsStatus=done&asset=ast_alpha&view=view%3A%2F%2Fshared%2Fops%2Falpha&skill=alpha-skill&file=SKILL.md&inspect=alpha.mem'
+    );
+    render(<App />);
+    const switcher = await screen.findByLabelText('Active scope');
+    expect(switcher).toHaveValue('project:alpha/repo');
+    expect(screen.getByTestId('inspector-key')).toHaveTextContent('alpha.mem');
+
+    // Switch scope while on Now -> must clear all retained scope-bound entity selections and wsStatus
+    fireEvent.change(switcher, { target: { value: 'project:beta/repo' } });
+    expect(switcher).toHaveValue('project:beta/repo');
+    expect(screen.getByTestId('inspector-key')).toHaveTextContent('closed');
+    expect(window.location.search).not.toContain('ws=');
+    expect(window.location.search).not.toContain('wsStatus=');
+    expect(window.location.search).not.toContain('asset=');
+    expect(window.location.search).not.toContain('view=');
+    expect(window.location.search).not.toContain('skill=');
+
+    // Reopening Workstreams, Assets, Views & Skills in project:beta/repo must NOT carry over alpha's retained IDs or wsStatus
+    fireEvent.click(screen.getByRole('button', { name: 'Workstreams' }));
+    expect(screen.getByTestId('ws-slug')).toHaveTextContent('none');
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('active');
+    fireEvent.click(screen.getByRole('button', { name: 'Assets' }));
+    expect(screen.getByTestId('assets-init-id')).toHaveTextContent('none');
+    fireEvent.click(screen.getByRole('button', { name: 'Views' }));
+    expect(screen.getByTestId('view-uri')).toHaveTextContent('none');
+    fireEvent.click(screen.getByRole('button', { name: 'Skills' }));
+    expect(screen.getByTestId('skill-slug')).toHaveTextContent('none');
+
+    // Switching scope directly while on Workstreams tab with wsStatus=done resets route wsStatus to active immediately
+    fireEvent.click(screen.getByRole('button', { name: 'Workstreams' }));
+    fireEvent.click(screen.getByText('ws-status-done'));
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('done');
+    expect(window.location.search).toContain('wsStatus=done');
+    fireEvent.change(switcher, { target: { value: 'project:alpha/repo' } });
+    expect(screen.getByTestId('ws-status')).toHaveTextContent('active');
+    expect(window.location.search).not.toContain('wsStatus=');
   });
 });

@@ -2,10 +2,10 @@ use super::args::Commands;
 use super::args_data::DataAction;
 use super::args_ops::QueryAction;
 use super::context::{
-    build_data_put_batch_items, cli_user_actor, ensure_http_ok, print_pretty_json,
+    build_data_put_batch_items, cli_user_actor, mark_offline_session_persisted, print_pretty_json,
     read_data_put_input, CliCtx,
 };
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds::{self, try_print_stdout_line};
 use anyhow::Result;
 use http::Method;
 use kernel_core::space::ResolvedSpace;
@@ -25,6 +25,7 @@ struct DataPutFields {
     description: Option<String>,
     note: Option<String>,
     derived_from: Vec<String>,
+    clear_derived_from: bool,
     workstream: Option<String>,
     encrypt: bool,
     scope: Option<String>,
@@ -78,7 +79,7 @@ async fn run_data(ctx: &CliCtx, action: DataAction) -> Result<()> {
     .await?;
     if raw_path_only {
         let lp = val.get("local_path").and_then(|v| v.as_str()).unwrap_or_default();
-        print_stdout_line(lp);
+        try_print_stdout_line(lp)?;
     } else {
         print_pretty_json(&val)?;
     }
@@ -89,9 +90,19 @@ fn build_data_put_body(
     fields: DataPutFields,
     stdin: &mut dyn Read,
 ) -> Result<(serde_json::Value, Option<String>, bool)> {
+    if fields.clear_derived_from && !fields.derived_from.is_empty() {
+        anyhow::bail!("--clear-derived-from cannot be combined with --derived-from");
+    }
+    let derived_from_opt: Option<Vec<String>> = if fields.clear_derived_from {
+        Some(Vec::new())
+    } else if !fields.derived_from.is_empty() {
+        Some(fields.derived_from)
+    } else {
+        None
+    };
     let (path_str, content_str, content_b64) =
         read_data_put_input(fields.sql.is_some(), fields.file, stdin)?;
-    let body = json!({
+    let mut body = json!({
         "action": "put",
         "target": fields.target,
         "path": path_str,
@@ -103,7 +114,6 @@ fn build_data_put_body(
         "title": fields.title,
         "description": fields.description,
         "note": fields.note,
-        "derived_from": fields.derived_from,
         "workstream": fields.workstream,
         "encrypt": fields.encrypt,
         "scope": fields.scope,
@@ -112,6 +122,9 @@ fn build_data_put_body(
         "expected_version": fields.expected_version,
         "resolve_conflicts": fields.resolve_conflicts,
     });
+    if let Some(derived) = derived_from_opt {
+        body["derived_from"] = json!(derived);
+    }
     Ok((body, fields.scope, false))
 }
 
@@ -133,12 +146,14 @@ fn build_data_write_request(
 ) -> Result<(serde_json::Value, Option<String>, bool)> {
     match action {
         DataAction::Put {
-            target, file, sql, format, pk, title, description, note, derived_from, workstream,
-            encrypt, scope, role, expected_revision, expected_version, resolve_conflicts,
+            target, file, sql, format, pk, title, description, note, derived_from,
+            clear_derived_from, workstream, encrypt, scope, role, expected_revision,
+            expected_version, resolve_conflicts,
         } => build_data_put_body(
             DataPutFields {
-                target, file, sql, format, pk, title, description, note, derived_from, workstream,
-                encrypt, scope, role, expected_revision, expected_version, resolve_conflicts,
+                target, file, sql, format, pk, title, description, note, derived_from,
+                clear_derived_from, workstream, encrypt, scope, role, expected_revision,
+                expected_version, resolve_conflicts,
             },
             stdin,
         ),
@@ -235,7 +250,10 @@ fn build_data_read_request(action: DataAction) -> (serde_json::Value, Option<Str
 async fn run_query(ctx: &CliCtx, action: QueryAction) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
     let client = ctx.uds_client(&resolved_ns.space);
-    let online = client.healthz().await;
+    let online = matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    );
     let out = match action {
         QueryAction::Catalog => run_query_catalog(ctx, &client, online, &resolved_ns).await?,
         QueryAction::Sql {
@@ -295,11 +313,9 @@ async fn run_query_catalog(
     resolved_ns: &ResolvedSpace,
 ) -> Result<serde_json::Value> {
     if online {
-        let (status, v) = client
-            .request(Method::GET, "/api/v1/query/catalog", None, None, None)
-            .await?;
-        ensure_http_ok(status, &v, "query catalog failed")?;
-        Ok(v)
+        client
+            .request_ok(Method::GET, "/api/v1/query/catalog", None, None, None)
+            .await
     } else {
         let store = agent_cmds::open_cli_store(&ctx.home, resolved_ns)?;
         let cat = kernel_daemon::analytical::list_analytical_catalog(&store)?;
@@ -315,8 +331,8 @@ async fn run_query_sql(
     args: QuerySqlFields,
 ) -> Result<serde_json::Value> {
     if online {
-        let (status, v) = client
-            .request(
+        client
+            .request_ok(
                 Method::POST,
                 "/api/v1/query",
                 Some(json!({
@@ -329,9 +345,7 @@ async fn run_query_sql(
                 None,
                 None,
             )
-            .await?;
-        ensure_http_ok(status, &v, "query failed")?;
-        Ok(v)
+            .await
     } else {
         let store = Arc::new(agent_cmds::open_cli_store(&ctx.home, resolved_ns)?);
         let state = kernel_daemon::state::AppState::new(store, 0)?;
@@ -349,7 +363,7 @@ async fn run_query_sql(
 
 async fn run_query_materialize(
     ctx: &CliCtx,
-    client: &UdsClient,
+    _client: &UdsClient,
     online: bool,
     resolved_ns: &ResolvedSpace,
     args: QueryMaterializeFields,
@@ -358,9 +372,10 @@ async fn run_query_materialize(
         Some(n) => json!([{ "type": "min_rows", "value": n }]),
         None => json!([]),
     };
+    let (scoped_client, sid, active_scope, cwd) = ctx.context_client(&resolved_ns.space, None);
     if online {
-        let (status, v) = client
-            .request(
+        scoped_client
+            .request_ok(
                 Method::POST,
                 "/api/v1/query",
                 Some(json!({
@@ -373,15 +388,14 @@ async fn run_query_materialize(
                     "expected_revision": args.expected_revision,
                     "resolve_conflicts": args.resolve_conflicts,
                 })),
-                None,
+                sid.as_deref(),
                 None,
             )
-            .await?;
-        ensure_http_ok(status, &v, "materialize failed")?;
-        Ok(v)
+            .await
     } else {
         let store = Arc::new(agent_cmds::open_cli_store(&ctx.home, resolved_ns)?);
-        let state = kernel_daemon::state::AppState::new(store, 0)?;
+        let canonical_scope = store.resolve_canonical_scope(&active_scope);
+        let state = kernel_daemon::state::AppState::new(store.clone(), 0)?;
         let req = kernel_daemon::analytical::MaterializeRequest {
             sql: args.sql,
             slug: args.slug,
@@ -394,11 +408,62 @@ async fn run_query_materialize(
         };
         let rep = kernel_daemon::analytical::materialize_and_verify(
             &state,
-            cli_user_actor(None),
-            kernel_core::branding::DEFAULT_SCOPE_ID,
+            cli_user_actor(sid.clone()),
+            &canonical_scope,
             &req,
         )
         .await?;
+        mark_offline_session_persisted(&store, sid.as_deref(), &cwd);
         Ok(serde_json::to_value(rep)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_fields(derived_from: Vec<String>, clear_derived_from: bool) -> DataPutFields {
+        DataPutFields {
+            target: "@ws/metrics".into(),
+            file: None,
+            sql: Some("SELECT 1".into()),
+            format: None,
+            pk: vec![],
+            title: None,
+            description: None,
+            note: None,
+            derived_from,
+            clear_derived_from,
+            workstream: None,
+            encrypt: false,
+            scope: None,
+            role: None,
+            expected_revision: None,
+            expected_version: None,
+            resolve_conflicts: vec![],
+        }
+    }
+
+    #[test]
+    fn data_put_body_omits_derived_from_by_default_and_clears_explicitly() {
+        let mut empty = std::io::empty();
+        let (omit_body, _, _) = build_data_put_body(mk_fields(vec![], false), &mut empty).unwrap();
+        assert!(omit_body.get("derived_from").is_none());
+
+        let (set_body, _, _) =
+            build_data_put_body(mk_fields(vec!["data://shared/a/b@v1".into()], false), &mut empty)
+                .unwrap();
+        assert_eq!(set_body["derived_from"], json!(["data://shared/a/b@v1"]));
+
+        let (clear_body, _, _) = build_data_put_body(mk_fields(vec![], true), &mut empty).unwrap();
+        assert_eq!(clear_body["derived_from"], json!([]));
+
+        let err = build_data_put_body(
+            mk_fields(vec!["data://shared/a/b@v1".into()], true),
+            &mut empty,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--clear-derived-from"));
     }
 }

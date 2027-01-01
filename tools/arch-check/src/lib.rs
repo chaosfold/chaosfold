@@ -1,6 +1,8 @@
 pub mod cfg_eval;
+pub mod commit_guard;
 pub mod exhaustiveness;
 pub mod module_graph;
+pub mod source_guards;
 pub mod span_index;
 mod variant_guard;
 
@@ -8,9 +10,11 @@ mod variant_guard;
 mod tests;
 
 use cfg_eval::LintEscape;
+use commit_guard::UncheckedCommitSite;
 use exhaustiveness::{check_exhaustive_functions, ExhaustivenessViolation};
 use module_graph::{ModuleGraphReport, PackageModuleCollector};
 use serde::{Deserialize, Serialize};
+use source_guards::{extract_op_payload_variants, SourceFieldSite, SourceRenameSite};
 use span_index::{
     index_parsed_file, is_excluded_test_filename, IncludeSite, ItemSpan, ProdTestFileRef,
     PublicExport, VariantConstructSite,
@@ -48,7 +52,12 @@ pub struct WorkspaceAstReport {
     pub public_exports: Vec<PublicExport>,
     pub include_macros: Vec<IncludeSite>,
     pub prod_test_file_refs: Vec<ProdTestFileRef>,
+    pub governed_variants: Vec<String>,
+    pub all_op_payload_variants: Vec<String>,
     pub variant_constructions: Vec<VariantConstructSite>,
+    pub unchecked_commit_calls: Vec<UncheckedCommitSite>,
+    pub raw_covered_frontier_sites: Vec<SourceFieldSite>,
+    pub raw_fs_rename_sites: Vec<SourceRenameSite>,
     pub files_with_prod_fn: Vec<String>,
     pub module_graphs: Vec<ModuleGraphReport>,
     pub exhaustiveness_violations: Vec<ExhaustivenessViolation>,
@@ -86,14 +95,19 @@ pub fn analyze_workspace(
     inventory: &WorkspaceInventoryInput,
 ) -> WorkspaceAstReport {
     let mut report = WorkspaceAstReport {
-        schema_version: 2,
+        schema_version: 3,
         files_scanned: 0,
         items: Vec::new(),
         lint_escapes: Vec::new(),
         public_exports: Vec::new(),
         include_macros: Vec::new(),
         prod_test_file_refs: Vec::new(),
+        governed_variants: variant_guard::declared_governed_variants(),
+        all_op_payload_variants: Vec::new(),
         variant_constructions: Vec::new(),
+        unchecked_commit_calls: Vec::new(),
+        raw_covered_frontier_sites: Vec::new(),
+        raw_fs_rename_sites: Vec::new(),
         files_with_prod_fn: Vec::new(),
         module_graphs: Vec::new(),
         exhaustiveness_violations: Vec::new(),
@@ -144,7 +158,7 @@ fn scan_package(
 
     if let Some(src_rel) = &pkg.src_rel {
         let src_abs = root_dir.join(src_rel);
-        for rel in walk_prod_rust_files(&src_abs, root_dir) {
+        for rel in walk_prod_rust_files(&src_abs, root_dir, &mut report.parse_errors) {
             if seen_files.insert(rel.clone()) {
                 let mod_segs = derive_mod_segments(src_rel, &rel);
                 if let Some(first) = mod_segs.first() {
@@ -188,6 +202,14 @@ fn scan_package(
         report.include_macros.extend(idx.includes);
         report.prod_test_file_refs.extend(idx.prod_test_refs);
         report.variant_constructions.extend(idx.variant_constructions);
+        report.unchecked_commit_calls.extend(idx.unchecked_commit_calls);
+        report
+            .raw_covered_frontier_sites
+            .extend(idx.raw_covered_frontier_sites);
+        report.raw_fs_rename_sites.extend(idx.raw_fs_rename_sites);
+        if pkg.name == "kernel-core" && rel == "crates/core/src/ops.rs" {
+            report.all_op_payload_variants = extract_op_payload_variants(ast);
+        }
         if target_kind == "src" {
             graph.scan_file(rel, mod_segs, ast);
         }
@@ -220,12 +242,32 @@ fn parse_and_collect(
     }
 }
 
-fn walk_prod_rust_files(src_dir: &Path, root_dir: &Path) -> Vec<String> {
+fn walk_prod_rust_files(
+    src_dir: &Path,
+    root_dir: &Path,
+    parse_errors: &mut Vec<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![src_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let dir_label = dir
+            .strip_prefix(root_dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| dir.display().to_string());
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(err) => {
+                parse_errors.push(format!("{dir_label}: read_dir failed: {err}"));
+                continue;
+            }
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => children.push(e.path()),
+                Err(err) => parse_errors.push(format!("{dir_label}: dir entry failed: {err}")),
+            }
+        }
         children.sort();
         for p in children {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -234,8 +276,9 @@ fn walk_prod_rust_files(src_dir: &Path, root_dir: &Path) -> Vec<String> {
                     stack.push(p);
                 }
             } else if name.ends_with(".rs") && !is_excluded_test_filename(name) {
-                if let Ok(rel) = p.strip_prefix(root_dir) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                match p.strip_prefix(root_dir) {
+                    Ok(rel) => out.push(rel.to_string_lossy().replace('\\', "/")),
+                    Err(err) => parse_errors.push(format!("{}: strip_prefix failed: {err}", p.display())),
                 }
             }
         }
@@ -301,7 +344,12 @@ pub fn run_cli_args(args: &[String]) -> Result<String, String> {
         out.insert("items", serde_json::to_value(&idx.items).expect("serialize items"));
         out.insert("includes", serde_json::to_value(&idx.includes).expect("serialize includes"));
         out.insert("prod_test_file_refs", serde_json::to_value(&idx.prod_test_refs).expect("serialize prod_test_refs"));
+        out.insert("governed_variants", serde_json::to_value(variant_guard::declared_governed_variants()).expect("serialize governed_variants"));
+        out.insert("all_op_payload_variants", serde_json::to_value(extract_op_payload_variants(&ast)).expect("serialize all_op_payload_variants"));
         out.insert("variant_constructions", serde_json::to_value(&idx.variant_constructions).expect("serialize variant_constructions"));
+        out.insert("unchecked_commit_calls", serde_json::to_value(&idx.unchecked_commit_calls).expect("serialize unchecked_commit_calls"));
+        out.insert("raw_covered_frontier_sites", serde_json::to_value(&idx.raw_covered_frontier_sites).expect("serialize raw_covered_frontier_sites"));
+        out.insert("raw_fs_rename_sites", serde_json::to_value(&idx.raw_fs_rename_sites).expect("serialize raw_fs_rename_sites"));
         return Ok(serde_json::to_string_pretty(&out).expect("serialize check-snippet"));
     }
     let label = if cmd.is_empty() { "<none>" } else { cmd };

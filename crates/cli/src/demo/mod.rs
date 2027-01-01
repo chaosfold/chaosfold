@@ -99,20 +99,17 @@ async fn seed_demo_workspace_with_clock(home: &Path, clock: DemoClock) -> Result
 }
 
 async fn fetch_verified_demo_http_port(client: &UdsClient) -> Option<u16> {
-    let (status, val) = client
-        .request(http::Method::GET, "/api/v1/status", None, None, None)
+    let val = client
+        .request_ok(http::Method::GET, "/api/v1/status", None, None, None)
         .await
         .ok()?;
-    if !status.is_success() {
-        return None;
-    }
     let port = val.get("http_port").and_then(|v| v.as_u64())?;
     u16::try_from(port).ok().filter(|&p| p > 0)
 }
 
 async fn mint_demo_pair_code(client: &UdsClient) -> Option<String> {
     client
-        .request(
+        .request_ok(
             http::Method::POST,
             "/api/v1/auth/pair",
             Some(serde_json::json!({ "reusable": true })),
@@ -121,8 +118,7 @@ async fn mint_demo_pair_code(client: &UdsClient) -> Option<String> {
         )
         .await
         .ok()
-        .filter(|(st, _)| st.is_success())
-        .and_then(|(_, v)| v.get("code").and_then(|c| c.as_str()).map(String::from))
+        .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(String::from))
 }
 
 /// Poll the disposable daemon UDS health endpoint, verify the daemon's bound HTTP listener port,
@@ -183,12 +179,12 @@ fn announce_demo_ready_with_pair_code(
     no_open: bool,
 ) {
     let url = resolve_demo_url(home, bind_port, pair_code);
-    crate::agent_cmds::print_stdout_line(&format!(
+    let _ = crate::agent_cmds::try_print_stdout_line(&format!(
         "{} demo ready (disposable workspace, zero changes to your system):",
         APP_NAME
     ));
-    crate::agent_cmds::print_stdout_line(&url);
-    crate::agent_cmds::print_stdout_line("Press Ctrl-C to stop and clean up.");
+    let _ = crate::agent_cmds::try_print_stdout_line(&url);
+    let _ = crate::agent_cmds::try_print_stdout_line("Press Ctrl-C to stop and clean up.");
     if !no_open {
         crate::open_browser_url(&url);
     }
@@ -200,7 +196,7 @@ pub async fn run_demo_command(port: u16, no_open: bool, seed_only: bool) -> Resu
     let summary = seed_demo_workspace(tmp.path()).await?;
 
     if seed_only {
-        crate::agent_cmds::print_stdout_line(&serde_json::to_string_pretty(&summary)?);
+        crate::agent_cmds::try_print_stdout_line(&serde_json::to_string_pretty(&summary)?)?;
         return Ok(());
     }
 

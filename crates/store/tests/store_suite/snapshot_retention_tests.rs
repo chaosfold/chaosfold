@@ -278,9 +278,10 @@ fn ttl_retention_pruning_chunk_dedup_and_error_guards() {
     let empty_hlc_manifest = kernel_store::SnapshotManifest {
         snapshot_id: "snap-no-hlc".into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-01-21T10:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: Default::default(),
         covered_segment_names: std::collections::BTreeSet::new(),
         chunks: Vec::new(),
         table_counts: BTreeMap::new(),
@@ -358,9 +359,10 @@ fn ttl_retention_pruning_chunk_dedup_and_error_guards() {
     let bad_zst_manifest = kernel_store::SnapshotManifest {
         snapshot_id: "snap-bad-zst".into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-01-21T10:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: Default::default(),
         covered_segment_names: std::collections::BTreeSet::new(),
         chunks: vec![kernel_store::SnapshotChunkMeta {
             kind: "core".into(),
@@ -757,9 +759,10 @@ fn local_compact_error_handling_atomicity_gc_guards_and_staged_lifecycle() {
     let empty_snap = kernel_store::SnapshotManifest {
         snapshot_id: "snap-no-chunks".into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-04T00:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: Default::default(),
         covered_segment_names: std::collections::BTreeSet::new(),
         chunks: Vec::new(),
         table_counts: BTreeMap::new(),

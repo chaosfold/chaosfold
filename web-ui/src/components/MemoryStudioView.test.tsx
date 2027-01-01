@@ -553,4 +553,163 @@ describe('MemoryStudioView', () => {
     );
     await waitFor(() => expect(screen.getByText('Child Target Node')).toBeInTheDocument());
   });
+
+  it('clears local locate query, secondary filters, and hits on map or empty-locate Back transitions and restores on Forward', async () => {
+    vi.spyOn(api, 'navigate').mockResolvedValue(makeNavigateResponse());
+    vi.spyOn(api, 'graphOverview').mockResolvedValue(makeOverview([]));
+    vi.spyOn(api, 'listLearnings').mockResolvedValue({
+      learnings: [],
+      total: 0,
+      status_counts: {},
+    });
+    const locateSpy = vi.spyOn(api, 'locate').mockResolvedValue(
+      makeLocateResponse({
+        trace_id: 'tr_reset_1',
+        hits: [makeLocateHit({ title: 'Raft Consensus Hit' })],
+      })
+    );
+    const onQueryChange = vi.fn();
+
+    const { rerender } = render(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery="raft"
+        searchNonce={1}
+        refreshTick={0}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Raft Consensus Hit')).toBeInTheDocument());
+    expect(locateSpy).toHaveBeenCalledTimes(1);
+
+    // Enter a secondary related_file filter before resetting
+    fireEvent.change(screen.getByPlaceholderText('Exact related_file filter…'), {
+      target: { value: 'crates/store/src/wal.rs' },
+    });
+
+    // Browser Back from ?tab=memory&memMode=locate&q=raft -> ?tab=memory&memMode=locate (empty q) MUST clear hits & secondary filters!
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery=""
+        searchNonce={1}
+        refreshTick={0}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.queryByText('Raft Consensus Hit')).not.toBeInTheDocument());
+    const locateInput = screen.getByPlaceholderText(/Search memories, todos/i) as HTMLInputElement;
+    expect(locateInput.value).toBe('');
+    expect(
+      (screen.getByPlaceholderText('Exact related_file filter…') as HTMLInputElement).value
+    ).toBe('');
+
+    // SSE refreshTick after empty-locate Back MUST NOT replay stale 'raft' search
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery=""
+        searchNonce={1}
+        refreshTick={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    expect(locateSpy).toHaveBeenCalledTimes(1);
+
+    // Browser Forward restores initialMode -> 'locate', initialQuery -> 'raft' without stale file filter
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery="raft"
+        searchNonce={1}
+        refreshTick={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Raft Consensus Hit')).toBeInTheDocument());
+    expect(locateInput.value).toBe('raft');
+    expect(locateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: 'raft', file: undefined })
+    );
+
+    // Simultaneous scopeGen + initialQuery transition while secondary filter is populated MUST NOT leak Scope 0's file filter into Scope 1
+    fireEvent.change(screen.getByPlaceholderText('Exact related_file filter…'), {
+      target: { value: 'crates/store/src/scope0.rs' },
+    });
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery="wal"
+        searchNonce={1}
+        refreshTick={1}
+        scopeGen={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() =>
+      expect(locateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ query: 'wal', file: undefined, scopes: ['all'] })
+      )
+    );
+    // Subsequent SSE refreshTick in Scope 1 replays clean params (no hidden Scope 0 file filter)
+    const callsBeforeSse = locateSpy.mock.calls.length;
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery="wal"
+        searchNonce={1}
+        refreshTick={2}
+        scopeGen={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(locateSpy.mock.calls.length).toBeGreaterThan(callsBeforeSse));
+    expect(locateSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: 'wal', file: undefined, scopes: ['all'] })
+    );
+
+    // Top-nav Memory click resets initialMode -> 'map' and initialQuery -> ''; Back through map('wal') -> locate('wal') restores query
+    rerender(
+      <MemoryStudioView
+        initialMode="map"
+        initialQuery=""
+        searchNonce={1}
+        refreshTick={2}
+        scopeGen={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.queryByText('Raft Consensus Hit')).not.toBeInTheDocument());
+    rerender(
+      <MemoryStudioView
+        initialMode="map"
+        initialQuery="wal"
+        searchNonce={1}
+        refreshTick={2}
+        scopeGen={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    rerender(
+      <MemoryStudioView
+        initialMode="locate"
+        initialQuery="wal"
+        searchNonce={1}
+        refreshTick={2}
+        scopeGen={1}
+        onQueryChange={onQueryChange}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Raft Consensus Hit')).toBeInTheDocument());
+    expect((screen.getByPlaceholderText(/Search memories, todos/i) as HTMLInputElement).value).toBe('wal');
+  });
 });

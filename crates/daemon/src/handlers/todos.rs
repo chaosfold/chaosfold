@@ -1,15 +1,14 @@
 use super::request_ctx::{
-    control_plane_err_resp, cwd_from_headers, err_resp, extract_request_facts,
-    mark_persisted_from_headers, resolve_effective_session_id, resolve_read_scope,
-    session_bound_workstream_id,
+    control_plane_err_resp, err_resp, session_bound_workstream_id, DaemonRequestContext,
 };
 use crate::state::{AppState, SpaceState};
 use axum::extract::{Path, Query};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::{CallerReadCap, ScopePreset};
 pub use kernel_app::todo::TodoManageBody;
-use kernel_app::todo::{delete_todo, upsert_todo};
+use kernel_app::todo::{delete_todo_with_cap, upsert_todo_with_cap};
 use kernel_app::workstream::WorkstreamWritePermit;
 pub use kernel_core::limits::MAX_TODO_IMAGE_BYTES;
 use kernel_core::models::{detect_image_mime, TodoAttachment};
@@ -20,14 +19,24 @@ use std::collections::HashMap;
 
 pub async fn list_todos(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let ws = q.get("workstream_id").map(|s| s.as_str());
     let status = q.get("status").map(|s| s.as_str());
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
-    let (_, scope_filter) =
-        resolve_read_scope(&state, &headers, q.get("scope").map(|s| s.as_str()), true);
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::CollectionRead,
+            q.get("scope").map(|s| s.as_str()),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let scope_filter = cap.read_filter();
     match state.store.list_todos(ws, status, limit, &scope_filter) {
         Ok(todos) => Json(json!({ "todos": todos })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -39,38 +48,44 @@ fn todo_action_list(
     req: &TodoManageBody,
     scope_filter: &ScopeFilter,
 ) -> Response {
-    let resolved_ws = req.workstream_id.as_deref().map(|raw| {
-        state
-            .store
-            .get_workstream_by_id_or_slug(raw)
-            .ok()
-            .flatten()
-            .map(|w| w.id)
-            .unwrap_or_else(|| raw.to_string())
-    });
-    let list = state
+    let resolved_ws = match req.workstream_id.as_deref() {
+        Some(raw) => match state.store.get_workstream_by_id_or_slug(raw) {
+            Ok(Some(w)) => Some(w.id),
+            Ok(None) => Some(raw.to_string()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        None => None,
+    };
+    match state
         .store
-        .list_todos(
-            resolved_ws.as_deref(),
-            req.status.as_deref(),
-            100,
-            scope_filter,
-        )
-        .unwrap_or_default();
-    Json(json!({ "todos": list })).into_response()
+        .list_todos(resolved_ws.as_deref(), req.status.as_deref(), 100, scope_filter)
+    {
+        Ok(list) => Json(json!({ "todos": list })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
-fn todo_action_get(state: &AppState, req: &TodoManageBody) -> Response {
+fn todo_action_get(
+    state: &AppState,
+    req: &TodoManageBody,
+    eff_cap: &CallerReadCap,
+) -> Response {
     let Some(id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return err_resp(StatusCode::BAD_REQUEST, "id is required for get");
     };
-    let Some(todo) = state.store.get_todo(id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, format!("todo not found: {}", id));
+    let todo = match state.store.get_todo(id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("todo not found: {}", id)),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    if let Err(err) = eff_cap.ensure_entity_in_scope(&state.store, "todo", &todo.id, &todo.scope_id) {
+        return control_plane_err_resp(err);
+    }
     let workstream_slug = todo
         .workstream_id
         .as_deref()
         .and_then(|wid| state.store.get_workstream_by_id_or_slug(wid).ok().flatten())
+        .filter(|w| eff_cap.matches(&state.store.resolve_canonical_scope(&w.scope_id)))
         .map(|w| w.slug);
     Json(json!({ "todo": todo, "workstream_slug": workstream_slug })).into_response()
 }
@@ -99,22 +114,23 @@ async fn push_committed_todo_attachments(
 
 async fn todo_action_upsert(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     req: TodoManageBody,
     sess_ws: Option<String>,
     active_scope: &str,
+    auth_cap: &CallerReadCap,
 ) -> Response {
-    let facts = extract_request_facts(headers, "api");
+    let facts = req_ctx.request_facts("api");
     // Serialize Todo writes with Workstream cascade/reopen writes AND drop ws_write_lock
     // before pushing committed attachment blobs over the network.
     let result = {
         let ws_write_guard = state.lock_ws_write().await;
         let permit = WorkstreamWritePermit::from_guard(&ws_write_guard);
-        upsert_todo(&state.store, permit, &facts, req, sess_ws, active_scope)
+        upsert_todo_with_cap(&state.store, permit, &facts, req, sess_ws, active_scope, auth_cap)
     };
     match result {
         Ok(res) => {
-            mark_persisted_from_headers(state, headers);
+            req_ctx.mark_persisted(state);
             state.emit(
                 "todo_updated",
                 &res.id,
@@ -139,19 +155,22 @@ async fn todo_action_upsert(
 
 async fn todo_action_delete(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     req: TodoManageBody,
+    auth_cap: &CallerReadCap,
 ) -> Response {
-    let facts = extract_request_facts(headers, "api");
+    let facts = req_ctx.request_facts("api");
     let result = {
         let ws_write_guard = state.lock_ws_write().await;
         let permit = WorkstreamWritePermit::from_guard(&ws_write_guard);
-        delete_todo(&state.store, permit, &facts, req)
+        delete_todo_with_cap(&state.store, permit, &facts, req, auth_cap)
     };
     match result {
         Ok(res) => {
-            mark_persisted_from_headers(state, headers);
-            state.emit("todo_deleted", &res.id, res.workstream_id, None);
+            if res.deleted {
+                req_ctx.mark_persisted(state);
+                state.emit("todo_deleted", &res.id, res.workstream_id, None);
+            }
             Json(json!({ "ok": true, "deleted": res.id })).into_response()
         }
         Err(err) => control_plane_err_resp(err),
@@ -160,23 +179,40 @@ async fn todo_action_delete(
 
 pub async fn todo_manage(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<TodoManageBody>,
 ) -> Response {
-    let (active_scope, scope_filter) =
-        resolve_read_scope(&state, &headers, req.scope.as_deref(), false);
-    let cwd = cwd_from_headers(&headers);
-    let (sid, explicit_sid) =
-        resolve_effective_session_id(&state, &headers, cwd.as_deref(), &active_scope);
-    let sess_ws = session_bound_workstream_id(&state, &sid, explicit_sid, cwd.as_deref());
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::ScopedAction, req.scope.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let sess_ambient = match cap.ambient_read_cap(&state.store, false) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
+    let eff_cap = match cap.effective_authority_cap(&state.store) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
+    let write_ambient = match cap.ambient_read_cap(&state.store, true) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
+    let active_scope = cap.active_scope();
+    let cwd = req_ctx.cwd();
+    let (sid, explicit_sid) = req_ctx.resolve_effective_session_id(&state, cwd, active_scope);
+    let sess_ws = session_bound_workstream_id(&state, &sid, explicit_sid, cwd, &sess_ambient);
 
     match req.action.as_str() {
-        "list" => todo_action_list(&state, &req, &scope_filter),
-        "get" => todo_action_get(&state, &req),
+        "list" => todo_action_list(&state, &req, eff_cap.filter()),
+        "get" => todo_action_get(&state, &req, &eff_cap),
         "create" | "update" => {
-            todo_action_upsert(&state, &headers, req, sess_ws, &active_scope).await
+            todo_action_upsert(&state, &req_ctx, req, sess_ws, active_scope, &write_ambient).await
         }
-        "delete" => todo_action_delete(&state, &headers, req).await,
+        "delete" => todo_action_delete(&state, &req_ctx, req, &eff_cap).await,
         other => err_resp(
             StatusCode::BAD_REQUEST,
             format!("unknown todo action: {}", other),

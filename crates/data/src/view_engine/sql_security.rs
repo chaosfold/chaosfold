@@ -1,129 +1,20 @@
 use super::{ViewInputSource, ViewSourceData};
 use crate::AnalyticalFormat;
 use anyhow::Result;
-use datafusion::catalog::MemTable;
-use datafusion::execution::context::SessionConfig;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionContext};
-use datafusion::sql::sqlparser::ast::{
-    Query, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins,
-};
-use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::sqlparser::parser::Parser;
-use std::path::Path;
+use bytes::Bytes;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::object_store::memory::InMemory;
+use datafusion::object_store::path::Path as ObjectPath;
+use datafusion::object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use datafusion::prelude::{CsvReadOptions, ParquetReadOptions, SessionContext};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Strictly allow only a single `SELECT` / `WITH` query, blocking DDL/DML, `EXPLAIN`,
-/// external file-path table names, and external file reader table functions.
+/// non-SELECT set expressions, UDTFs, external file-path table names, system catalogs, and
+/// external file reader functions across all nested subqueries (`S3_01`).
 pub fn validate_strict_view_query_sql(sql: &str) -> Result<(), String> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
-        return Err("SQL query is empty.".into());
-    }
-    let stmts = Parser::parse_sql(&GenericDialect {}, trimmed)
-        .map_err(|e| format!("Invalid SQL syntax: {}", e))?;
-    if stmts.len() != 1 {
-        return Err(format!(
-            "Only a single SELECT query is permitted (got {} statements).",
-            stmts.len()
-        ));
-    }
-    let Statement::Query(q) = &stmts[0] else {
-        return Err("Only read-only SELECT / WITH queries are permitted in `chaosfold view` (EXPLAIN and DDL/DML are blocked).".into());
-    };
-    inspect_query_ast_security(q)
-}
-
-fn inspect_query_ast_security(q: &Query) -> Result<(), String> {
-    if let Some(with) = &q.with {
-        for cte in &with.cte_tables {
-            inspect_query_ast_security(&cte.query)?;
-        }
-    }
-    inspect_set_expr_security(&q.body)
-}
-
-fn inspect_set_expr_security(expr: &SetExpr) -> Result<(), String> {
-    match expr {
-        SetExpr::Select(sel) => {
-            for twj in &sel.from {
-                inspect_table_with_joins_security(twj)?;
-            }
-            for item in &sel.projection {
-                if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item
-                {
-                    if expr_contains_forbidden_fn(&e.to_string()) {
-                        return Err("External file reader functions (`read_parquet`, `read_csv`, `read_json`) are forbidden in `chaosfold view`.".into());
-                    }
-                }
-            }
-            for clause in [sel.selection.as_ref(), sel.having.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                if expr_contains_forbidden_fn(&clause.to_string()) {
-                    return Err("External file reader functions (`read_parquet`, `read_csv`, `read_json`) are forbidden in `chaosfold view`.".into());
-                }
-            }
-            Ok(())
-        }
-        SetExpr::Query(sub) => inspect_query_ast_security(sub),
-        SetExpr::SetOperation { left, right, .. } => {
-            inspect_set_expr_security(left)?;
-            inspect_set_expr_security(right)
-        }
-        _ => Err("Unsupported SQL set expression in `chaosfold view`; use standard SELECT.".into()),
-    }
-}
-
-fn expr_contains_forbidden_fn(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("read_parquet(") || lower.contains("read_csv(") || lower.contains("read_json(")
-}
-
-fn inspect_table_with_joins_security(twj: &TableWithJoins) -> Result<(), String> {
-    inspect_table_factor_security(&twj.relation)?;
-    for j in &twj.joins {
-        inspect_table_factor_security(&j.relation)?;
-    }
-    Ok(())
-}
-
-fn inspect_table_factor_security(tf: &TableFactor) -> Result<(), String> {
-    match tf {
-        TableFactor::Table { name, args, .. } => {
-            let full = name.to_string();
-            if args.is_some() || expr_contains_forbidden_fn(&format!("{}(", full)) {
-                return Err(format!(
-                    "Table functions ('{}') are forbidden in `chaosfold view`; query declared `inputs` aliases only.",
-                    full
-                ));
-            }
-            let lower = full.to_ascii_lowercase();
-            if full.contains('/')
-                || full.contains('\\')
-                || lower.contains("information_schema")
-                || lower.ends_with(".parquet'")
-                || lower.ends_with(".parquet\"")
-                || lower.ends_with(".csv'")
-            {
-                return Err(format!(
-                    "Direct file path or system catalog reference '{}' is forbidden; bind datasets via `inputs`.",
-                    full
-                ));
-            }
-            Ok(())
-        }
-        TableFactor::Derived { subquery, .. } => inspect_query_ast_security(subquery),
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => inspect_table_with_joins_security(table_with_joins),
-        _ => Err(
-            "Unsupported SQL FROM clause factor; reference declared `inputs` aliases or subqueries."
-                .into(),
-        ),
-    }
+    crate::sql_guard::validate_strict_select_sql(sql)
 }
 
 async fn register_view_file_source(
@@ -163,50 +54,112 @@ async fn register_view_file_source(
             ctx.register_csv(alias, &reg_path, opts).await?;
         }
         AnalyticalFormat::Jsonl => {
-            let ext = file_ext.as_deref().unwrap_or(".jsonl");
-            let opts = JsonReadOptions::default().file_extension(ext);
-            ctx.register_json(alias, &reg_path, opts).await?;
+            crate::query::register_local_jsonl_source(ctx, alias, path).await?;
         }
     }
     Ok(())
 }
 
-pub(super) async fn build_restricted_view_context(
-    sources: &[ViewInputSource],
-) -> Result<SessionContext> {
-    build_restricted_view_context_with_memory_limit(sources, crate::DEFAULT_QUERY_MEMORY_LIMIT_BYTES)
-        .await
+const MEMORY_VIEW_STORE_URL: &str = "memory://view-inputs";
+
+enum PreparedSourceEntry {
+    MemoryParquet {
+        alias: String,
+        url: String,
+    },
+    File {
+        alias: String,
+        path: PathBuf,
+        format: AnalyticalFormat,
+    },
 }
 
-pub(super) async fn build_restricted_view_context_with_memory_limit(
-    sources: &[ViewInputSource],
+/// Shared, zero-disk-staging backing store for `ViewInputSource`s across schema check and
+/// per-query execution (`S3_07`). In-memory Parquet inputs are stored once as shared `Bytes`
+/// inside an `InMemory` object store so DataFusion streams row groups lazily under its
+/// bounded `MemoryPool` instead of eagerly decoding everything into an unbounded `MemTable`.
+pub(super) struct PreparedViewSources {
+    mem_store: Option<Arc<InMemory>>,
+    entries: Vec<PreparedSourceEntry>,
+}
+
+impl PreparedViewSources {
+    pub(super) async fn prepare(sources: &[ViewInputSource]) -> Result<Self> {
+        let mut mem_store: Option<Arc<InMemory>> = None;
+        let mut entries = Vec::with_capacity(sources.len());
+        for (idx, src) in sources.iter().enumerate() {
+            match &src.data {
+                ViewSourceData::ParquetBytes(raw) => {
+                    let store = mem_store.get_or_insert_with(|| Arc::new(InMemory::new()));
+                    let file_name = format!("src_{}.parquet", idx);
+                    let obj_path = ObjectPath::from(file_name.as_str());
+                    store
+                        .put(&obj_path, PutPayload::from_bytes(Bytes::copy_from_slice(raw)))
+                        .await?;
+                    entries.push(PreparedSourceEntry::MemoryParquet {
+                        alias: src.alias.clone(),
+                        url: format!("{}/{}", MEMORY_VIEW_STORE_URL, file_name),
+                    });
+                }
+                ViewSourceData::File { path, format } => {
+                    entries.push(PreparedSourceEntry::File {
+                        alias: src.alias.clone(),
+                        path: path.clone(),
+                        format: format.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Self { mem_store, entries })
+    }
+}
+
+pub(super) async fn build_restricted_view_context_prepared(
+    prepared: &PreparedViewSources,
+) -> Result<SessionContext> {
+    build_restricted_view_context_prepared_with_memory_limit(
+        prepared,
+        crate::DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
+    )
+    .await
+}
+
+pub(super) async fn build_restricted_view_context_prepared_with_memory_limit(
+    prepared: &PreparedViewSources,
     memory_limit_bytes: usize,
 ) -> Result<SessionContext> {
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_limit(memory_limit_bytes.max(1024), 1.0)
-        .build_arc()?;
-    let cfg = SessionConfig::new().with_information_schema(false);
-    let ctx = SessionContext::new_with_config_rt(cfg, runtime);
-    for src in sources {
-        match &src.data {
-            ViewSourceData::ParquetBytes(bytes) => {
-                let builder =
-                    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))?;
-                let schema = builder.schema().clone();
-                let reader = builder.with_batch_size(4096).build()?;
-                let mut batches = Vec::new();
-                for b in reader {
-                    batches.push(b?);
-                }
-                let mem = MemTable::try_new(schema, vec![batches])?;
-                ctx.register_table(&src.alias, Arc::new(mem))?;
+    let ctx = crate::query::build_sandboxed_session_context(memory_limit_bytes)?;
+    if let Some(ref store) = prepared.mem_store {
+        let store_url = ObjectStoreUrl::parse(MEMORY_VIEW_STORE_URL)?;
+        let cloned: Arc<InMemory> = Arc::clone(store);
+        let dyn_store: Arc<dyn ObjectStore> = cloned;
+        ctx.register_object_store(store_url.as_ref(), dyn_store);
+    }
+    for entry in &prepared.entries {
+        match entry {
+            PreparedSourceEntry::MemoryParquet { alias, url } => {
+                ctx.register_parquet(alias, url, ParquetReadOptions::default())
+                    .await?;
             }
-            ViewSourceData::File { path, format } => {
-                register_view_file_source(&ctx, &src.alias, path, format).await?;
+            PreparedSourceEntry::File {
+                alias,
+                path,
+                format,
+            } => {
+                register_view_file_source(&ctx, alias, path, format).await?;
             }
         }
     }
     Ok(ctx)
+}
+
+#[cfg(test)]
+async fn build_restricted_view_context_with_memory_limit(
+    sources: &[ViewInputSource],
+    memory_limit_bytes: usize,
+) -> Result<SessionContext> {
+    let prepared = PreparedViewSources::prepare(sources).await?;
+    build_restricted_view_context_prepared_with_memory_limit(&prepared, memory_limit_bytes).await
 }
 
 #[cfg(test)]
@@ -268,5 +221,41 @@ mod tests {
             "expected DataFusion memory-pool error, got: {}",
             err
         );
+    }
+
+    #[tokio::test]
+    async fn restricted_view_context_supports_ndjson_and_mixed_jsonl_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("events");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("a.jsonl"), "{\"id\":1}\n").unwrap();
+        std::fs::write(mixed.join("b[2].NDJSON"), "{\"id\":2,\"tag\":\"ok\"}\n").unwrap();
+
+        let sources = vec![ViewInputSource {
+            alias: "events".into(),
+            asset_uri: "file:///events".into(),
+            version: "local".into(),
+            blake3_hash: "0123456789abcdef".into(),
+            data: ViewSourceData::File {
+                path: mixed,
+                format: AnalyticalFormat::Jsonl,
+            },
+        }];
+        let ctx = build_restricted_view_context_with_memory_limit(
+            &sources,
+            crate::DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
+        )
+        .await
+        .unwrap();
+        let df = ctx
+            .sql_with_options(
+                "SELECT id, tag FROM events ORDER BY id",
+                crate::readonly_sql_options(),
+            )
+            .await
+            .unwrap();
+        let batches = df.collect().await.unwrap();
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 2);
     }
 }

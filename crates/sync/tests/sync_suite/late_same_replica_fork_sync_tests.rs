@@ -183,7 +183,7 @@ fn r12_v2_fail_closed_legacy_snapshot_and_verified_fork_rescue() -> Result<()> {
     let (mut bad_snap, _) = store_d.compact_local(30, false)?;
 
     // 1. Corrupt local snapshot to missing covered_segment_names -> load_latest_local_manifest fails closed.
-    bad_snap.covered_frontier = BTreeMap::from([(rep_r.clone(), 1)]);
+    bad_snap.covered_frontier = BTreeMap::from([(rep_r.clone(), 1)]).into();
     bad_snap.covered_segment_names = BTreeSet::new();
     let manifest_path = SnapshotManager::manifest_path(store_d.store_dir(), &bad_snap.snapshot_id);
     fs::write(&manifest_path, serde_json::to_vec(&bad_snap)?)?;

@@ -7,122 +7,44 @@ use std::fs;
 use std::process::Command;
 use crate::cli_harness::{cli_bin, short_tempdir, spawn_mock_uds_server};
 
+fn isolated_host_cmd(home_str: &str, user_home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(cli_bin());
+    cmd.args(["--home", home_str])
+        .env("HOME", user_home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CURSOR_CONFIG_DIR");
+    cmd
+}
+
 #[test]
-fn install_subcommand_covers_all_project_and_out_dir_combinations() {
+fn install_subcommand_covers_global_and_out_dir_combinations() {
     let home = short_tempdir();
     let home_str = home.path().to_str().unwrap();
     let fake_user_home = short_tempdir();
 
-    // 1. --project with all (default)
-    let proj_all = short_tempdir();
-    let r1 = Command::new(cli_bin())
+    // 1. Explicit --bin override on staged --out-dir install
+    let out_custom_bin = short_tempdir();
+    let out_pbin = isolated_host_cmd(home_str, fake_user_home.path())
         .args([
-            "--home",
-            home_str,
             "install",
             "--json",
-            "--project",
-            proj_all.path().to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(r1.status.success());
-    let v1: Value = serde_json::from_slice(&r1.stdout).unwrap();
-    assert!(v1.get("claude_project").is_some());
-    assert!(v1.get("antigravity_project").is_some());
-    assert!(v1.get("codex_project").is_some());
-    assert!(v1.get("cursor_project").is_some());
-    assert!(!proj_all.path().join("AGENTS.md").exists());
-
-    // 1b. --project --codex --write-agents-md opts in to writing AGENTS.md
-    let proj_optin = short_tempdir();
-    let r1b = Command::new(cli_bin())
-        .args([
-            "--home",
-            home_str,
-            "install",
-            "--project",
-            proj_optin.path().to_str().unwrap(),
-            "--codex",
-            "--write-agents-md",
-        ])
-        .output()
-        .unwrap();
-    assert!(r1b.status.success());
-    assert!(proj_optin.path().join("AGENTS.md").exists());
-
-    // 2. --project with individual flags
-    for (flag, expected_key) in [
-        ("--claude", "claude_project"),
-        ("--antigravity", "antigravity_project"),
-        ("--codex", "codex_project"),
-        ("--cursor", "cursor_project"),
-    ] {
-        let proj = short_tempdir();
-        let out = Command::new(cli_bin())
-            .args([
-                "--home",
-                home_str,
-                "install",
-                "--json",
-                "--project",
-                proj.path().to_str().unwrap(),
-                flag,
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v.as_object().unwrap().len(), 1);
-        assert!(v.get(expected_key).is_some());
-        assert_eq!(v[expected_key]["bin"].as_str(), Some("chaosfold"));
-        let proj_err = String::from_utf8_lossy(&out.stderr);
-        if flag == "--codex" {
-            assert_eq!(
-                v["codex_project"]["notice"].as_str(),
-                Some(kernel_cli::installer::CODEX_DESKTOP_HOOKS_NOTICE)
-            );
-            assert!(proj_err.contains("restart Codex Desktop"));
-            assert!(proj_err.contains("Settings -> Hooks"));
-            assert!(proj_err.contains("Codex CLI"));
-        } else if flag == "--antigravity" {
-            assert_eq!(
-                v["antigravity_project"]["notice"].as_str(),
-                Some(kernel_cli::installer::ANTIGRAVITY_INSTALL_NOTICE)
-            );
-            assert!(proj_err.contains("start a new conversation"));
-        } else {
-            assert!(v[expected_key].get("notice").is_none());
-            assert!(proj_err.trim().is_empty());
-        }
-    }
-
-    // 2b. Explicit --bin override on both --project and global installs
-    let proj_custom_bin = short_tempdir();
-    let out_pbin = Command::new(cli_bin())
-        .args([
-            "--home",
-            home_str,
-            "install",
-            "--json",
-            "--project",
-            proj_custom_bin.path().to_str().unwrap(),
+            "--out-dir",
+            out_custom_bin.path().to_str().unwrap(),
             "--antigravity",
             "--bin",
-            "/custom/project/chaosfold",
+            "/custom/global/chaosfold",
         ])
         .output()
         .unwrap();
     assert!(out_pbin.status.success());
     let vpbin: Value = serde_json::from_slice(&out_pbin.stdout).unwrap();
-    assert_eq!(vpbin["antigravity_project"]["bin"].as_str(), Some("/custom/project/chaosfold"));
+    assert_eq!(vpbin["antigravity"]["bin"].as_str(), Some("/custom/global/chaosfold"));
 
-    // 3. --out-dir with all
+    // 2. --out-dir with all
     let out_all = short_tempdir();
-    let r2 = Command::new(cli_bin())
+    let r2 = isolated_host_cmd(home_str, fake_user_home.path())
         .args([
-            "--home",
-            home_str,
             "install",
             "--json",
             "--out-dir",
@@ -147,17 +69,20 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     assert!(r2_err.contains("start a new conversation"));
     assert!(r2_err.contains("Settings -> Hooks"));
     assert!(v2.get("cursor").is_some());
+    assert!(
+        v2["cursor"].get("cursor_ssh_probe").is_none(),
+        "staged --out-dir bundle metadata must not leak ambient global config"
+    );
 
-    // 4. Individual global install & uninstall flags with isolated temp HOME
+    // 4. Individual global install & uninstall flags with isolated temp HOME and cleared host env overrides
     for (flag, expected_key) in [
         ("--claude", "claude"),
         ("--antigravity", "antigravity"),
         ("--codex", "codex"),
         ("--cursor", "cursor"),
     ] {
-        let out = Command::new(cli_bin())
-            .args(["--home", home_str, "install", "--json", flag])
-            .env("HOME", fake_user_home.path())
+        let out = isolated_host_cmd(home_str, fake_user_home.path())
+            .args(["install", "--json", flag])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -190,9 +115,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
             assert!(err_s.trim().is_empty());
         }
 
-        let un_out = Command::new(cli_bin())
-            .args(["--home", home_str, "uninstall", flag])
-            .env("HOME", fake_user_home.path())
+        let un_out = isolated_host_cmd(home_str, fake_user_home.path())
+            .args(["uninstall", flag])
             .output()
             .unwrap();
         assert!(un_out.status.success());
@@ -205,9 +129,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     let all_home = short_tempdir();
     fs::create_dir_all(home.path().join("integrations/codex")).unwrap();
     fs::write(home.path().join("integrations/codex/hooks.json"), "{}").unwrap();
-    let inst_all = Command::new(cli_bin())
-        .args(["--home", home_str, "install", "--json"])
-        .env("HOME", all_home.path())
+    let inst_all = isolated_host_cmd(home_str, all_home.path())
+        .args(["install", "--json"])
         .output()
         .unwrap();
     assert!(inst_all.status.success());
@@ -216,17 +139,14 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
 
     // 5b. Default human-readable summary (no --json): plain when piped, ANSI green/yellow under CLICOLOR_FORCE,
     //     suppressed under NO_COLOR, and no Next steps block for hosts without notices
-    let inst_human = Command::new(cli_bin())
+    let inst_human = isolated_host_cmd(home_str, all_home.path())
         .args([
-            "--home",
-            home_str,
             "install",
             "--claude",
             "--codex",
             "--cursor",
             "--antigravity",
         ])
-        .env("HOME", all_home.path())
         .env_remove("CLICOLOR_FORCE")
         .env_remove("FORCE_COLOR")
         .env_remove("NO_COLOR")
@@ -247,9 +167,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     assert!(!human_out.contains("\x1b["));
     assert!(human_err.trim().is_empty());
 
-    let inst_color = Command::new(cli_bin())
-        .args(["--home", home_str, "install", "--codex"])
-        .env("HOME", all_home.path())
+    let inst_color = isolated_host_cmd(home_str, all_home.path())
+        .args(["install", "--codex"])
         .env("CLICOLOR_FORCE", "1")
         .env_remove("NO_COLOR")
         .env("TERM", "xterm-256color")
@@ -261,9 +180,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     assert!(color_out.contains("\x1b[1;33m! Next steps:\x1b[0m"));
     assert!(color_out.contains("\x1b[33m"));
 
-    let inst_nocolor = Command::new(cli_bin())
-        .args(["--home", home_str, "install", "--claude"])
-        .env("HOME", all_home.path())
+    let inst_nocolor = isolated_host_cmd(home_str, all_home.path())
+        .args(["install", "--claude"])
         .env("CLICOLOR_FORCE", "1")
         .env("NO_COLOR", "1")
         .output()
@@ -277,16 +195,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     let v_all: Value = serde_json::from_slice(&inst_all.stdout).unwrap();
     assert_eq!(v_all["cursor"]["cursor_ssh_probe"], false);
 
-    let inst_probe_on = Command::new(cli_bin())
-        .args([
-            "--home",
-            home_str,
-            "install",
-            "--json",
-            "--cursor",
-            "--cursor-ssh-probe",
-        ])
-        .env("HOME", all_home.path())
+    let inst_probe_on = isolated_host_cmd(home_str, all_home.path())
+        .args(["install", "--json", "--cursor", "--cursor-ssh-probe"])
         .output()
         .unwrap();
     assert!(inst_probe_on.status.success());
@@ -296,16 +206,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
         .transcripts
         .cursor_ssh_probe);
 
-    let inst_probe_off = Command::new(cli_bin())
-        .args([
-            "--home",
-            home_str,
-            "install",
-            "--json",
-            "--cursor",
-            "--cursor-ssh-probe=false",
-        ])
-        .env("HOME", all_home.path())
+    let inst_probe_off = isolated_host_cmd(home_str, all_home.path())
+        .args(["install", "--json", "--cursor", "--cursor-ssh-probe=false"])
         .output()
         .unwrap();
     assert!(inst_probe_off.status.success());
@@ -321,9 +223,8 @@ fn install_subcommand_covers_all_project_and_out_dir_combinations() {
     assert!(all_home.path().join(".claude/settings.json").exists());
     assert!(all_home.path().join(".claude/CLAUDE.md").exists());
 
-    let uninst_all = Command::new(cli_bin())
-        .args(["--home", home_str, "uninstall"])
-        .env("HOME", all_home.path())
+    let uninst_all = isolated_host_cmd(home_str, all_home.path())
+        .args(["uninstall"])
         .output()
         .unwrap();
     assert!(uninst_all.status.success());
@@ -513,7 +414,7 @@ async fn run_cli_in_process_smoke_and_error_paths() {
     .await
     .is_err());
 
-    // Install error paths: --project, --out-dir, and --cursor-ssh-probe config.save pointing to a regular file
+    // Install error paths: --out-dir and --cursor-ssh-probe config.save pointing to a regular file
     assert!(run_cli(Cli {
         home: Some(file_home.clone()),
         space: None,
@@ -524,29 +425,6 @@ async fn run_cli_in_process_smoke_and_error_paths() {
             antigravity: false,
             cursor: true,
             cursor_ssh_probe: Some(true),
-            project: None,
-            write_agents_md: false,
-            scope: None,
-            bin: None,
-            out_dir: None,
-            json: false,
-        },
-    })
-    .await
-    .is_err());
-
-    assert!(run_cli(Cli {
-        home: Some(home.path().to_path_buf()),
-        space: None,
-            session_id: None,
-        command: Commands::Install {
-            claude: true,
-            codex: false,
-            antigravity: false,
-            cursor: false,
-            cursor_ssh_probe: None,
-            project: Some(file_home.clone()),
-            write_agents_md: false,
             scope: None,
             bin: None,
             out_dir: None,
@@ -572,8 +450,6 @@ async fn run_cli_in_process_smoke_and_error_paths() {
                 antigravity,
                 cursor,
                 cursor_ssh_probe: None,
-                project: None,
-                write_agents_md: false,
                 scope: None,
                 bin: None,
                 out_dir: Some(file_home.clone()),
@@ -583,99 +459,6 @@ async fn run_cli_in_process_smoke_and_error_paths() {
         .await
         .is_err());
     }
-
-    // Install --project errors when child installers fail (e.g., .claude / .agents / .codex / .cursor conflict)
-    let bad_proj_claude = short_tempdir();
-    fs::write(bad_proj_claude.path().join(".claude"), "file").unwrap();
-    assert!(run_cli(Cli {
-        home: Some(home.path().to_path_buf()),
-        space: None,
-            session_id: None,
-        command: Commands::Install {
-            claude: true,
-            codex: false,
-            antigravity: false,
-            cursor: false,
-            cursor_ssh_probe: None,
-            project: Some(bad_proj_claude.path().to_path_buf()),
-            write_agents_md: false,
-            scope: None,
-            bin: None,
-            out_dir: None,
-            json: false,
-        },
-    })
-    .await
-    .is_err());
-
-    let bad_proj_agy = short_tempdir();
-    fs::write(bad_proj_agy.path().join(".agents"), "file").unwrap();
-    assert!(run_cli(Cli {
-        home: Some(home.path().to_path_buf()),
-        space: None,
-            session_id: None,
-        command: Commands::Install {
-            claude: false,
-            codex: false,
-            antigravity: true,
-            cursor: false,
-            cursor_ssh_probe: None,
-            project: Some(bad_proj_agy.path().to_path_buf()),
-            write_agents_md: false,
-            scope: None,
-            bin: None,
-            out_dir: None,
-            json: false,
-        },
-    })
-    .await
-    .is_err());
-
-    let bad_proj_codex = short_tempdir();
-    fs::write(bad_proj_codex.path().join(".codex"), "file").unwrap();
-    assert!(run_cli(Cli {
-        home: Some(home.path().to_path_buf()),
-        space: None,
-            session_id: None,
-        command: Commands::Install {
-            claude: false,
-            codex: true,
-            antigravity: false,
-            cursor: false,
-            cursor_ssh_probe: None,
-            project: Some(bad_proj_codex.path().to_path_buf()),
-            write_agents_md: false,
-            scope: None,
-            bin: None,
-            out_dir: None,
-            json: false,
-        },
-    })
-    .await
-    .is_err());
-
-    let bad_proj_cursor = short_tempdir();
-    fs::write(bad_proj_cursor.path().join(".cursor"), "file").unwrap();
-    assert!(run_cli(Cli {
-        home: Some(home.path().to_path_buf()),
-        space: None,
-        session_id: None,
-        command: Commands::Install {
-            claude: false,
-            codex: false,
-            antigravity: false,
-            cursor: true,
-            cursor_ssh_probe: None,
-            project: Some(bad_proj_cursor.path().to_path_buf()),
-            write_agents_md: false,
-            scope: None,
-            bin: None,
-            out_dir: None,
-            json: false,
-        },
-    })
-    .await
-    .is_err());
 
     // Mock UDS server dropping /api/v1/* requests covers UDS request error propagation in Ui, Status, AssetRegister
     let drop_dir = short_tempdir();

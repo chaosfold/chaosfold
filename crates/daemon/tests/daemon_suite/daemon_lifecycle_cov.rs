@@ -139,7 +139,8 @@ async fn daemon_run_uds_tcp_bind_conflict_disabled_and_clean_shutdown() {
         .to_string();
     let ex_resp = raw_http_get(port, &format!("/auth/exchange?token={}", token), &[]).await;
     assert!(ex_resp.contains("200 OK"));
-    assert!(ex_resp.contains("wb_auth="));
+    let expected_cookie = kernel_core::protocol::auth_cookie_name_for_home(dir.path(), false);
+    assert!(ex_resp.contains(&format!("{}={}", expected_cookie, token)));
 
     let auth_hdr = format!("Bearer {}", token);
     let status_resp = raw_http_get(port, "/api/v1/status", &[("Authorization", &auth_hdr)]).await;
@@ -487,7 +488,7 @@ async fn shutdown_drains_in_flight_background_transcript_ingest_before_releasing
 
     // Trigger hook-spawned background transcript ingestion right before shutting down via UDS.
     let (status, _) = client
-        .request(
+        .request_raw(
             http::Method::POST,
             "/api/v1/hooks",
             Some(serde_json::json!({

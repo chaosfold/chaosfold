@@ -596,3 +596,315 @@ fn l1_streaming_snapshot_writer_bounds_buffered_records_and_bytes() {
     );
     assert!(store.doctor_verify().unwrap().ok);
 }
+
+#[test]
+fn l1_transcript_remote_objects_and_workstream_detail_indexes_avoid_fullscans_and_bulk_matches_single() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let actor = ActorRef::default();
+    let mut ops = Vec::new();
+    for i in 0..40 {
+        let cid = format!("tchk_{:04}", i);
+        let sid = format!("ses_idx_{:02}", i % 10);
+        let ts = format!("2026-02-15T10:{:02}:00Z", i);
+        ops.push(OpPayload::TranscriptChunkRecorded {
+            chunk_id: cid.clone(),
+            session_id: sid.clone(),
+            host: "codex".into(),
+            workstream_id: Some(format!("ws_idx_{}", i % 4)),
+            cwd: String::new(),
+            repo_root: String::new(),
+            blob_rel_path: format!("blobs/transcripts/{sid}/{cid}.jsonl.zst"),
+            blake3_hash: format!("{:064x}", i + 1),
+            start_turn_index: i as i64,
+            end_turn_index: i as i64,
+            turn_count: 1,
+            user_turn_count: 1,
+            signal_count: 0,
+            user_turn_bitmap: String::new(),
+            signal_turn_bitmap: String::new(),
+            first_ts: ts.clone(),
+            last_ts: ts.clone(),
+            timestamp: ts.clone(),
+        });
+        ops.push(OpPayload::TranscriptRemoteObjectRecorded {
+            session_id: sid.clone(),
+            chunk_id: cid.clone(),
+            destination_id: "dest_primary".into(),
+            remote_key: format!("transcripts/{sid}/{cid}-a.jsonl.zst.enc"),
+            blake3_hash: format!("{:064x}", i + 1),
+            encrypted: true,
+            state: Some("uploaded".into()),
+            key_fingerprint: Some("kid2_0123456789abcdef".into()),
+            timestamp: ts.clone(),
+        });
+        if i % 5 == 0 {
+            ops.push(OpPayload::TranscriptRemoteObjectRecorded {
+                session_id: sid.clone(),
+                chunk_id: cid.clone(),
+                destination_id: "dest_legacy".into(),
+                remote_key: format!("transcripts/{sid}/{cid}-b.jsonl.zst"),
+                blake3_hash: format!("{:064x}", i + 1),
+                encrypted: false,
+                state: Some("uploaded".into()),
+                key_fingerprint: None,
+                timestamp: format!("2026-02-15T11:{:02}:00Z", i),
+            });
+            ops.push(OpPayload::TranscriptRemoteObjectDeleted {
+                destination_id: "dest_primary".into(),
+                remote_key: format!("transcripts/{sid}/{cid}-gone.jsonl.zst"),
+                state: Some("delete_confirmed".into()),
+                timestamp: format!("2026-02-15T12:{:02}:00Z", i),
+            });
+        }
+        if i < 20 {
+            ops.push(OpPayload::LearningCapture {
+                id: format!("lrn_idx_{:02}", i),
+                external_dl_id: None,
+                timestamp: ts,
+                source_workstream_id: Some(format!("ws_idx_{}", i % 4)),
+                source_slug: format!("ws-slug-{}", i % 4),
+                source_sections: String::new(),
+                learning_type: "correction".into(),
+                pattern_key: String::new(),
+                summary: format!("Learning {i}"),
+                details: String::new(),
+                why_reusable: String::new(),
+                suggested_targets: vec![],
+                related_files: vec![],
+                see_also: String::new(),
+                status: "inbox".into(),
+                promoted_memory_ids: vec![],
+            });
+        }
+    }
+    store
+        .commit_ops(actor, Some("project:demo-lab"), ops)
+        .unwrap();
+    store.record_session_exploration("ses_idx_ephemeral").unwrap();
+    let gen_after_seed = store.transcript_remote_objects_gen();
+    assert!(gen_after_seed > 0 && gen_after_seed % 2 == 0);
+    drop(store);
+
+    // Warm-cache reopen after dropping all 4 additive indexes must reinstall them in-place
+    // without wiping ephemeral runtime tables and preserving 100% doctor_verify() parity.
+    {
+        let raw_conn = rusqlite::Connection::open(dir.path().join("cache/index.db")).unwrap();
+        raw_conn
+            .execute_batch(
+                "DROP INDEX IF EXISTS idx_transcript_remote_objects_dest_chunk;
+                 DROP INDEX IF EXISTS idx_learnings_source_slug;
+                 DROP INDEX IF EXISTS idx_learnings_source_ws;
+                 DROP INDEX IF EXISTS idx_transcript_sessions_ws;",
+            )
+            .unwrap();
+    }
+    let store = Store::open(dir.path()).unwrap();
+    assert!(store.doctor_verify().unwrap().ok);
+
+    // 1. Verify exact index usage: zero FullscanStep and zero Sort on all hot lookups
+    let conn = crate::open_ro_index(&store);
+    let preserved: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = 'ses_idx_ephemeral'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved, 1, "additive indexes must preserve ephemeral tables");
+
+    let mut s_rem = conn
+        .prepare(
+            "SELECT destination_id, remote_key, session_id, chunk_id, blake3_hash, encrypted,
+                    state, key_fingerprint, updated_at
+             FROM transcript_remote_objects
+             WHERE destination_id = ?1 AND chunk_id = ?2 AND state != 'delete_confirmed'
+             ORDER BY updated_at DESC, remote_key DESC",
+        )
+        .unwrap();
+    let rem_keys: Vec<String> = s_rem
+        .query_map(["dest_primary", "tchk_0005"], |r| r.get(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rem_keys, vec!["transcripts/ses_idx_05/tchk_0005-a.jsonl.zst.enc"]);
+    assert_eq!(s_rem.get_status(StatementStatus::FullscanStep), 0);
+    assert_eq!(s_rem.get_status(StatementStatus::Sort), 0);
+
+    let mut s_bulk = conn
+        .prepare(
+            "SELECT destination_id, remote_key, session_id, chunk_id, blake3_hash, encrypted,
+                    state, key_fingerprint, updated_at
+             FROM transcript_remote_objects
+             WHERE destination_id = ?1 AND state != 'delete_confirmed'
+             ORDER BY chunk_id ASC, updated_at DESC, remote_key DESC",
+        )
+        .unwrap();
+    let bulk_keys: Vec<String> = s_bulk
+        .query_map(["dest_primary"], |r| r.get(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(bulk_keys.len(), 40);
+    assert_eq!(s_bulk.get_status(StatementStatus::FullscanStep), 0);
+    assert_eq!(s_bulk.get_status(StatementStatus::Sort), 0);
+
+    for (sql, param, expected) in [
+        (
+            "SELECT id FROM learnings WHERE source_slug = ?1 ORDER BY timestamp DESC",
+            "ws-slug-1",
+            5usize,
+        ),
+        (
+            "SELECT id FROM learnings WHERE source_workstream_id = ?1 ORDER BY timestamp DESC",
+            "ws_idx_1",
+            5usize,
+        ),
+        (
+            "SELECT session_id FROM transcript_sessions WHERE purged = 0 AND workstream_id = ?1 ORDER BY last_ts DESC, session_id DESC LIMIT 20 OFFSET 0",
+            "ws_idx_1",
+            5usize,
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let got: Vec<String> = stmt
+            .query_map([param], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(got.len(), expected, "unexpected count for {sql}");
+        assert_eq!(
+            stmt.get_status(StatementStatus::FullscanStep),
+            0,
+            "unexpected FullscanStep for {sql}"
+        );
+        assert_eq!(
+            stmt.get_status(StatementStatus::Sort),
+            0,
+            "unexpected Sort for {sql}"
+        );
+    }
+    drop(s_rem);
+    drop(s_bulk);
+    drop(conn);
+
+    // 2. Bulk destination prefetch matches single-chunk queries across 0, 1, and multi-dest inputs
+    let (empty_gen, empty_map) = store
+        .list_remote_objects_for_destinations_with_gen(&[])
+        .unwrap();
+    assert_eq!(empty_gen, Some(store.transcript_remote_objects_gen()));
+    assert!(empty_map.is_empty());
+    let single = store
+        .list_remote_objects_for_destinations(&["dest_primary".into()])
+        .unwrap();
+    assert_eq!(single.len(), 40);
+    for i in 0..40 {
+        let cid = format!("tchk_{:04}", i);
+        assert_eq!(
+            single.get(&cid).cloned().unwrap_or_default(),
+            store
+                .list_remote_objects_for_chunk("dest_primary", &cid)
+                .unwrap()
+        );
+    }
+    let multi = store
+        .list_remote_objects_for_destinations(&[
+            "dest_primary".into(),
+            "dest_legacy".into(),
+            "dest_primary".into(),
+        ])
+        .unwrap();
+    let chunk0 = multi.get("tchk_0000").unwrap();
+    assert_eq!(chunk0.len(), 2, "must merge primary+legacy and dedup repeated destination");
+    assert_eq!(chunk0[0].destination_id, "dest_legacy", "newer updated_at must sort first");
+    assert_eq!(chunk0[1].destination_id, "dest_primary");
+
+    // 3. Monotonic even generation token advances on remote-object commits, remote ingests,
+    //    and shadow-DB snapshot restores, while remaining unchanged for unrelated commits.
+    let g0 = store.transcript_remote_objects_gen();
+    assert_eq!(g0 % 2, 0);
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("project:demo-lab"),
+            vec![OpPayload::TimelineAppend {
+                id: "tml_gen_noop".into(),
+                workstream_id: None,
+                todo_id: None,
+                kind: "note".into(),
+                summary: "unrelated commit".into(),
+                details: String::new(),
+                files: vec![],
+                commit_sha: String::new(),
+                metadata: json!({}),
+                timestamp: "2026-02-15T13:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        store.transcript_remote_objects_gen(),
+        g0,
+        "unrelated commits must not invalidate transcript remote object generation"
+    );
+
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("project:demo-lab"),
+            vec![OpPayload::TranscriptRemoteObjectRecorded {
+                session_id: "ses_idx_00".into(),
+                chunk_id: "tchk_0000".into(),
+                destination_id: "dest_primary".into(),
+                remote_key: "transcripts/ses_idx_00/tchk_0000-gen.jsonl.zst.enc".into(),
+                blake3_hash: format!("{:064x}", 1),
+                encrypted: true,
+                state: Some("uploaded".into()),
+                key_fingerprint: Some("kid2_0123456789abcdef".into()),
+                timestamp: "2026-02-15T13:01:00Z".into(),
+            }],
+        )
+        .unwrap();
+    let g1 = store.transcript_remote_objects_gen();
+    assert!(g1 > g0 && g1 % 2 == 0);
+
+    // Remote segment ingest with TranscriptRemoteObjectDeleted must also advance generation.
+    let peer_dir = tempdir().unwrap();
+    let peer = Store::open(peer_dir.path()).unwrap();
+    peer.commit_ops(
+        ActorRef::default(),
+        Some("project:demo-lab"),
+        vec![OpPayload::TranscriptRemoteObjectDeleted {
+            destination_id: "dest_primary".into(),
+            remote_key: "transcripts/ses_idx_00/tchk_0000-gen.jsonl.zst.enc".into(),
+            state: Some("delete_confirmed".into()),
+            timestamp: "2026-02-15T13:02:00Z".into(),
+        }],
+    )
+    .unwrap();
+    let seg_path = peer.seal_wal().unwrap().unwrap();
+    store.ingest_remote_segments(&[seg_path]).unwrap();
+    let g2 = store.transcript_remote_objects_gen();
+    assert!(g2 > g1 && g2 % 2 == 0);
+
+    // Snapshot restore (shadow-DB swap) must unconditionally advance generation.
+    let (manifest, _) = peer.compact_local(30, false).unwrap();
+    let chunks: Vec<(String, Vec<u8>)> = manifest
+        .chunks
+        .iter()
+        .map(|ch| {
+            (
+                ch.blake3_hash.clone(),
+                std::fs::read(kernel_store::SnapshotManager::chunk_path(
+                    peer.store_dir(),
+                    &ch.blake3_hash,
+                ))
+                .unwrap(),
+            )
+        })
+        .collect();
+    store
+        .restore_from_remote_snapshot(&manifest, &chunks, false)
+        .unwrap();
+    let g3 = store.transcript_remote_objects_gen();
+    assert!(g3 > g2 && g3 % 2 == 0);
+}

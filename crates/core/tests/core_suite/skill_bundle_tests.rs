@@ -806,6 +806,13 @@ fn verified_host_detach_preserves_unbundled_and_divergent_files_and_cache_protec
             Err(CoreError::Conflict(_))
         ));
         assert!(real_user_dir.join("SKILL.md").is_file());
+
+        // S1_05: lexical `..` traversal or symlink inside cache/skills pointing outside must return false.
+        let outside = root.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        let traversal = cache_dir.join("skills").join("..").join("..").join("outside-target");
+        assert!(!is_within_skills_cache(&cache_dir, &traversal));
+        assert!(!is_within_skills_cache(&cache_dir, &sym_cache_dir));
     }
 
     let _ = fs::remove_dir_all(&root);

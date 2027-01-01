@@ -26,8 +26,17 @@ function ArtifactCardsList({
   return (
     <div className="space-y-2">
       {structuredArtifacts.map((art) => {
-        const selectedVer = artifactState.uri === art.uri ? artifactState.version : art.version;
-        const isOpen = artifactState.uri === art.uri && artifactState.preview !== null;
+        const isTargeted = artifactState.uri === art.uri;
+        const selectedVer = isTargeted ? artifactState.version : art.version;
+        const isOpen = isTargeted && artifactState.preview !== null;
+        const isLoading = isTargeted && artifactState.loading;
+        const artError = isTargeted ? artifactState.error : null;
+        const previewTotalRows = artifactState.preview?.total_rows ?? art.row_count;
+        const previewTruncated =
+          artifactState.preview?.truncated ??
+          (artifactState.preview?.rows
+            ? previewTotalRows > artifactState.preview.rows.length
+            : false);
         return (
           <div
             key={art.asset_id}
@@ -58,8 +67,9 @@ function ArtifactCardsList({
                   <select
                     aria-label={`Select version for ${art.shorthand}`}
                     value={selectedVer}
+                    disabled={isLoading}
                     onChange={(e) => onTogglePreview(art.uri, e.target.value)}
-                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono-code text-[11px]"
+                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono-code text-[11px] disabled:opacity-50"
                   >
                     {art.versions.map((v) => (
                       <option key={v.version} value={v.version}>
@@ -70,16 +80,26 @@ function ArtifactCardsList({
                 )}
                 <button
                   type="button"
+                  disabled={isLoading}
                   onClick={() => onTogglePreview(art.uri, selectedVer)}
-                  className="rounded-lg border border-teal-500/30 bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-500/10 dark:text-teal-300"
+                  className="rounded-lg border border-teal-500/30 bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-500/10 disabled:opacity-50 dark:text-teal-300"
                 >
-                  {isOpen ? 'Hide Preview' : 'Preview'}
+                  {isLoading ? 'Loading…' : isOpen ? 'Hide Preview' : 'Preview'}
                 </button>
               </div>
             </div>
 
             {art.description && (
               <p className="mt-1 text-[11px] text-[var(--ink-secondary)]">{art.description}</p>
+            )}
+
+            {artError && (
+              <div
+                role="alert"
+                className="mt-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+              >
+                {artError}
+              </div>
             )}
 
             {isOpen && artifactState.preview && (
@@ -91,8 +111,8 @@ function ArtifactCardsList({
                     formatLabel="PARQUET"
                     columns={artifactState.preview.columns}
                     rows={artifactState.preview.rows}
-                    totalRows={art.row_count}
-                    truncated={art.row_count > artifactState.preview.rows.length}
+                    totalRows={previewTotalRows}
+                    truncated={previewTruncated}
                     sqlTable={art.sql_table}
                     compact
                   />

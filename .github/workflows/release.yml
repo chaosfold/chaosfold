@@ -128,7 +128,7 @@ jobs:
             os: ubuntu-22.04-arm
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Verify Release Tag & Package Version Parity
         shell: bash
@@ -162,10 +162,10 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: web-ui/package-lock.json
 
@@ -318,7 +318,7 @@ jobs:
           AUTH_TOK="$(tr -d '[:space:]' < "${CHAOSFOLD_HOME}/run/auth.token")"
           curl -fsS -H "Authorization: Bearer ${AUTH_TOK}" http://127.0.0.1:23653/api/v1/status | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("http_port")==23653, d'
 
-          # Gracefully stop smoke daemon before testing install.sh
+          # Gracefully stop smoke daemon before isolated embedded-UI check and install.sh verification
           if [ -f "${CHAOSFOLD_HOME}/run/daemon.pid" ]; then
             DPID="$(cat "${CHAOSFOLD_HOME}/run/daemon.pid")"
             kill -TERM "$DPID" 2>/dev/null || true
@@ -327,6 +327,9 @@ jobs:
               sleep 0.3
             done
           fi
+
+          # 3b. Verify packaged binary serves embedded Web UI from an isolated cwd (no workspace web-ui/dist)
+          CHAOSFOLD_BIN="$SMOKE_BIN" node scripts/verify-embedded-ui.mjs
 
           # 4. Verify scripts/install.sh under real system /bin/sh (dash on Ubuntu, sh on macOS)
           sh -n scripts/install.sh
@@ -347,7 +350,7 @@ jobs:
           echo "All packaged binary & installer smoke checks passed for ${TARGET}!"
 
       - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.target }}
           path: dist-out/*
@@ -363,7 +366,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Verify Release Tag & Package Version Parity
         shell: bash
@@ -388,7 +391,7 @@ jobs:
           PY
 
       - name: Download All Target Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true

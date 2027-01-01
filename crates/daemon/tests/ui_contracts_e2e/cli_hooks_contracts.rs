@@ -249,7 +249,7 @@ async fn pure_cli_hooks_integration_contracts() {
         Method::POST,
         "/api/v1/learnings",
         Some(json!({ "summary": "Inbox rule to promote", "workstream_id": "ws-repo-a" })),
-        &[("X-Kernel-Cwd", &repo_a_str)],
+        &[("X-Kernel-Cwd", &repo_a_str), ("X-Kernel-Scope", "project:repo_a")],
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -287,7 +287,8 @@ async fn pure_cli_hooks_integration_contracts() {
             "host": "antigravity",
             "event": "session_start",
             "session_id": "ses_inbox_check",
-            "cwd": repo_a_str
+            "cwd": repo_a_str,
+            "scope_id": "project:repo_a"
         })),
         &[],
     )
@@ -298,7 +299,7 @@ async fn pure_cli_hooks_integration_contracts() {
     assert!(ss_ctx.contains("Pending Inbox learnings:"));
     assert!(ss_ctx.contains("- CLI workflow:"));
 
-    // Workstream without repo_refs matches any cwd (workstream_matches_cwd empty-refs branch)
+    // Repo-agnostic (`personal`, empty `repo_refs`) workstream matches any cwd via Layered scope
     let (st, ws_norepos) = call_json(
         &app,
         Method::POST,
@@ -308,7 +309,7 @@ async fn pure_cli_hooks_integration_contracts() {
             "slug": "ws-no-repos",
             "title": "Repo-agnostic WS"
         })),
-        &[("X-Kernel-Scope", "project:repo_agnostic")],
+        &[("X-Kernel-Scope", "personal"), ("X-Session-Id", "ses_norepos_clean")],
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -341,7 +342,7 @@ async fn pure_cli_hooks_integration_contracts() {
             "workstream_id": "ws-no-repos",
             "priority": 1
         })),
-        &[("X-Kernel-Scope", "project:repo_agnostic")],
+        &[("X-Kernel-Scope", "personal"), ("X-Session-Id", "ses_norepos_clean")],
     )
     .await;
     assert_eq!(st, StatusCode::OK);

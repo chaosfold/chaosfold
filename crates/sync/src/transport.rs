@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const SYNC_PROTOCOL_VERSION: u32 = 5;
+pub const SUPPORTED_SYNC_PROTOCOLS: &[u32] = &[SYNC_PROTOCOL_VERSION];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncRemoteError {
@@ -30,6 +31,8 @@ pub fn is_remote_not_found(err: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncManifest {
     pub protocol_v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cli_version: Option<String>,
     pub cipher: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
@@ -38,6 +41,59 @@ pub struct SyncManifest {
     #[serde(default)]
     pub manifest_epoch: u64,
     pub created_at: String,
+}
+
+pub fn check_sync_protocol_version(
+    protocol_v: u64,
+    min_cli_version: Option<String>,
+) -> Result<()> {
+    let max_supported = SUPPORTED_SYNC_PROTOCOLS.iter().copied().max().unwrap_or(0) as u64;
+    if let Ok(v32) = u32::try_from(protocol_v) {
+        if SUPPORTED_SYNC_PROTOCOLS.contains(&v32) {
+            return Ok(());
+        }
+    }
+    if protocol_v > max_supported {
+        let info = kernel_core::upgrade::UpgradeRequiredInfo::new(
+            kernel_core::upgrade::UpgradeLayer::SyncProtocol,
+            kernel_core::upgrade::UpgradeSource::Remote,
+            kernel_core::upgrade::saturating_version_u32(protocol_v),
+            SUPPORTED_SYNC_PROTOCOLS.to_vec(),
+            min_cli_version,
+        );
+        return Err(anyhow::Error::new(
+            kernel_core::upgrade::UpgradeRequiredError::new(
+                info,
+                format!(
+                    "unsupported remote sync protocol_v {} (supported: {:?})",
+                    protocol_v, SUPPORTED_SYNC_PROTOCOLS
+                ),
+            ),
+        ));
+    }
+    Err(anyhow!(
+        "unsupported remote sync protocol_v {} (expected exact protocol_v {})",
+        protocol_v,
+        SYNC_PROTOCOL_VERSION
+    ))
+}
+
+/// Minimal-discriminator two-stage parser for remote `meta/manifest.json` bytes.
+/// Probes `protocol_v` (and best-effort sanitized `min_cli_version`) BEFORE decoding the full
+/// `SyncManifest` struct so future incompatible shapes still yield typed `UpgradeRequiredError`.
+pub fn parse_sync_manifest_checked(raw: &[u8]) -> Result<SyncManifest> {
+    let val: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| anyhow!("parse remote meta/manifest.json: {}", e))?;
+    if let Some(obj) = val.as_object() {
+        if let Some(proto_v) = kernel_core::upgrade::probe_u64_version_field(obj, "protocol_v") {
+            let hint = kernel_core::upgrade::extract_sanitized_min_cli_version(obj);
+            check_sync_protocol_version(proto_v, hint)?;
+        }
+    }
+    let manifest: SyncManifest = serde_json::from_value(val)
+        .map_err(|e| anyhow!("parse remote meta/manifest.json: {}", e))?;
+    check_sync_protocol_version(u64::from(manifest.protocol_v), manifest.min_cli_version.clone())?;
+    Ok(manifest)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +289,7 @@ mod tests {
 
         let enc_manifest = SyncManifest {
             protocol_v: SYNC_PROTOCOL_VERSION,
+            min_cli_version: None,
             cipher: "xchacha20poly1305".into(),
             key_fingerprint: Some("fp".into()),
             latest_snapshot: None,

@@ -307,18 +307,22 @@ export function WorkstreamDetailHeader({
               className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                 isClosedWsStatus(detail.status)
                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : detail.status === 'planned'
-                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                    : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                  : detail.status === 'blocked'
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : detail.status === 'planned'
+                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                      : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
               }`}
             >
               {isClosedWsStatus(detail.status)
                 ? detail.status === 'archived'
                   ? 'Archived'
                   : 'Done'
-                : detail.status === 'planned'
-                  ? 'Planned'
-                  : 'Active'}
+                : detail.status === 'blocked'
+                  ? 'Blocked'
+                  : detail.status === 'planned'
+                    ? 'Planned'
+                    : 'Active'}
             </span>
             <span
               title={formatUpdatedMeta(detail.updated_at).full}

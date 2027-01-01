@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnedAssetRow {
     pub id: String,
     pub scope_id: String,
@@ -81,16 +81,7 @@ impl OwnedAssetRow {
 
     fn as_meta_slice(&self) -> RowMetaSlice<'_> {
         RowMetaSlice {
-            kind: &self.kind,
-            mime_type: &self.mime_type,
-            current_version: &self.current_version,
-            local_blob_sha256: &self.local_blob_sha256,
-            byte_size: self.byte_size,
-            etag: &self.etag,
-            remote_prefix: &self.remote_prefix,
-            source_url: &self.source_url,
-            mount_name: &self.mount_name,
-            schema_json: &self.schema_json,
+            uri: &self.uri,
             verification_status: &self.verification_status,
             provenance_json: &self.provenance_json,
         }
@@ -148,14 +139,6 @@ pub(crate) const SELECT_OWNED_ASSET_BY_ID: &str =
             created_at, updated_at, deleted
      FROM assets WHERE id = ?1 LIMIT 1";
 
-pub(crate) const SELECT_OWNED_ASSET_BY_URI: &str =
-    "SELECT id, scope_id, raw_scope_id, uri, title, description, kind, storage_mode, source_url,
-            mount_name, remote_prefix, local_blob_sha256, mime_type, byte_size, object_count,
-            etag, schema_json, descriptor_json, current_version, tags_json, derived_from_json,
-            provenance_json, verification_status, revision, version_rank, hlc_sort, winner_op_id,
-            created_at, updated_at, deleted
-     FROM assets WHERE uri = ?1 LIMIT 1";
-
 /// Exhaustive, field-by-field application of [`CanonicalAssetProjection`] onto `row`.
 /// No `..` rest pattern: adding any field to [`HeadProjection`] fails compilation here.
 fn apply_canonical_projection(row: &mut OwnedAssetRow, proj: CanonicalAssetProjection) {
@@ -163,6 +146,7 @@ fn apply_canonical_projection(row: &mut OwnedAssetRow, proj: CanonicalAssetProje
         columns:
             HeadProjection {
                 kind,
+                storage_mode,
                 mime_type,
                 current_version,
                 local_blob_sha256,
@@ -177,6 +161,7 @@ fn apply_canonical_projection(row: &mut OwnedAssetRow, proj: CanonicalAssetProje
         provenance_json,
     } = proj;
     row.kind = kind;
+    row.storage_mode = storage_mode;
     row.mime_type = mime_type;
     row.current_version = current_version;
     row.local_blob_sha256 = local_blob_sha256;
@@ -191,15 +176,105 @@ fn apply_canonical_projection(row: &mut OwnedAssetRow, proj: CanonicalAssetProje
     row.recompute_revision();
 }
 
+fn find_legacy_head_entry_mut(
+    prov_val: &mut Value,
+) -> Option<&mut serde_json::Map<String, Value>> {
+    let prov_obj = prov_val.as_object_mut()?;
+    let head_pid = prov_obj
+        .get("head_publication_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let versions = prov_obj.get_mut("versions").and_then(Value::as_array_mut)?;
+    let target_idx = if let Some(hpid) = head_pid.as_deref() {
+        let mut matched: Option<usize> = None;
+        for (idx, v) in versions.iter().enumerate() {
+            if v.get("publication_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(hpid)
+            {
+                if matched.is_some() {
+                    // Ambiguous duplicate head_publication_id: do not hydrate based on array order.
+                    return None;
+                }
+                matched = Some(idx);
+            }
+        }
+        matched
+    } else if versions.len() == 1 {
+        Some(0)
+    } else {
+        None
+    };
+    target_idx.and_then(|i| versions[i].as_object_mut())
+}
+
+/// Deterministic single-row legacy ingress hydration: when a legacy wire `AssetUpsert` or
+/// snapshot row has an unambiguous head entry in `provenance.versions[]` whose `local_blob_sha256`
+/// / `version` / `byte_size` / `mime_type` / `schema` were omitted from the entry and supplied on
+/// the incoming op's own top-level columns, materialize them onto that entry ONCE before decode.
+/// Never invoked during `merge_asset_rows_canonical`, preserving strict join associativity.
+fn hydrate_legacy_head_from_incoming_row(prov_val: &mut Value, row: &OwnedAssetRow) {
+    if row.storage_mode != "managed" || crate::dataset::DatasetKind::parse(&row.kind).is_none() {
+        return;
+    }
+    let Some(entry) = find_legacy_head_entry_mut(prov_val) else {
+        return;
+    };
+    let non_empty = |m: &serde_json::Map<String, Value>, k: &str| {
+        m.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if !non_empty(entry, "blake3")
+        && !non_empty(entry, "local_blob_sha256")
+        && !row.local_blob_sha256.trim().is_empty()
+    {
+        entry.insert(
+            "local_blob_sha256".into(),
+            Value::String(row.local_blob_sha256.trim().to_string()),
+        );
+    }
+    if !non_empty(entry, "version") && !row.current_version.trim().is_empty() {
+        entry.insert(
+            "version".into(),
+            Value::String(row.current_version.trim().to_string()),
+        );
+    }
+    if !entry.get("byte_size").and_then(Value::as_i64).is_some_and(|n| n > 0) && row.byte_size > 0 {
+        entry.insert("byte_size".into(), serde_json::json!(row.byte_size));
+    }
+    if !non_empty(entry, "mime_type") && !row.mime_type.trim().is_empty() {
+        entry.insert(
+            "mime_type".into(),
+            Value::String(row.mime_type.trim().to_string()),
+        );
+    }
+    let has_schema = entry.get("schema").and_then(Value::as_object).is_some_and(|m| !m.is_empty());
+    if !has_schema {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&row.schema_json) {
+            if !m.is_empty() {
+                entry.insert("schema".into(), Value::Object(m));
+            }
+        }
+    }
+}
+
 /// Strict incoming wire canonicalization shared by incremental OpLog apply (`apply_asset_upsert`)
 /// and snapshot restore/merge (`apply_asset_snap`): decodes wire provenance into
 /// `AssetContentState` without re-stamping clocks and applies the single total [`HeadProjection`].
 pub(crate) fn canonicalize_incoming_asset_row(row: &mut OwnedAssetRow) -> Result<()> {
-    let prov_val: Value = serde_json::from_str(&row.provenance_json)
+    let mut prov_val: Value = serde_json::from_str(&row.provenance_json)
         .with_context(|| format!("invalid JSON in asset '{}' provenance_json", row.uri))?;
+    hydrate_legacy_head_from_incoming_row(&mut prov_val, row);
+    if let Ok(updated) = serde_json::to_string(&prov_val) {
+        row.provenance_json = updated;
+    }
     let state = decode_dataset_content_state(&prov_val, &row.kind, &row.storage_mode)?;
     let meta = row.as_meta_slice();
-    if let Some(proj) = project_content_state(&state, &meta, &meta)? {
+    if let Some(proj) = project_content_state(&state, &meta)? {
         apply_canonical_projection(row, proj);
     }
     Ok(())
@@ -236,9 +311,12 @@ pub(crate) fn merge_asset_rows_canonical(
 
     let mut merged = meta_win.clone();
     merged.created_at = min_created;
-    if let Some(proj) =
-        project_content_state(&joined_state, &meta_win.as_meta_slice(), &meta_lose.as_meta_slice())?
-    {
+    // Closed join homomorphism: whenever either input carries versioned managed dataset state,
+    // `joined_state` is versioned (`Empty` or `Published`) and MUST be projected onto `merged`
+    // (normalizing `storage_mode = "managed"` and canonical `DatasetKind`) so `(A ⊔ B) ⊔ C == A ⊔ (B ⊔ C)`
+    // even across mixed `managed`/`Other` rows. When both inputs are `Other`, `project_content_state`
+    // returns `Ok(None)`, preserving unmanaged/reference rows untouched.
+    if let Some(proj) = project_content_state(&joined_state, &meta_win.as_meta_slice())? {
         apply_canonical_projection(&mut merged, proj);
     }
     Ok(merged)
@@ -262,7 +340,7 @@ pub(crate) fn filter_asset_row_by_tombstone(
         return Ok(false);
     }
     let meta = row.as_meta_slice();
-    if let Some(proj) = project_content_state(&pruned_state, &meta, &meta)? {
+    if let Some(proj) = project_content_state(&pruned_state, &meta)? {
         apply_canonical_projection(row, proj);
     }
     Ok(true)

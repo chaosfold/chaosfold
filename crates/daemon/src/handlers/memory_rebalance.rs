@@ -1,13 +1,11 @@
-use super::request_ctx::{
-    control_plane_err_resp, extract_request_facts, mark_persisted_from_headers,
-};
+use super::request_ctx::{control_plane_err_resp, DaemonRequestContext};
 use crate::state::SpaceState;
-use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::ScopePreset;
 pub use kernel_app::knowledge::RebalanceGroupInput;
 use kernel_app::knowledge::{
-    rebalance_memories, RebalanceMemoriesInput, RebalanceMemoriesOutcome,
+    rebalance_memories_with_cap, RebalanceMemoriesInput, RebalanceMemoriesOutcome,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -23,16 +21,23 @@ pub struct MemoryRebalanceBody {
 
 pub async fn memory_rebalance(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<MemoryRebalanceBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "rebalance");
+    let facts = req_ctx.request_facts("rebalance");
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::CollectionRead, req.scope.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
     let input = RebalanceMemoriesInput {
         dry_run: req.dry_run,
         scope: req.scope,
         groups: req.groups,
     };
-    let outcome = match rebalance_memories(&state.store, &facts, input) {
+    let outcome = match rebalance_memories_with_cap(&state.store, &facts, &cap, input) {
         Ok(out) => out,
         Err(err) => return control_plane_err_resp(err),
     };
@@ -46,7 +51,7 @@ pub async fn memory_rebalance(
             ops_count,
         } => {
             if !dry_run {
-                mark_persisted_from_headers(&state, &headers);
+                req_ctx.mark_persisted(&state);
                 state.emit("memory_rebalanced", &active_scope, None, None);
             }
             Json(json!({
@@ -68,7 +73,7 @@ pub async fn memory_rebalance(
             ops_count,
         } => {
             if !dry_run {
-                mark_persisted_from_headers(&state, &headers);
+                req_ctx.mark_persisted(&state);
                 state.emit("memory_rebalanced", &active_scope, None, None);
             }
             Json(json!({

@@ -7,17 +7,19 @@ interface SkillCatalogSidebarProps {
   skills: SkillSummary[];
   query: string;
   includeInactive: boolean;
-  selectedSlug: string | null;
+  selectedTarget: string | null;
+  selectedSkillId?: string | null;
   onQueryChange: (q: string) => void;
   onToggleInactive: () => void;
-  onSelectSkill: (slug: string) => void;
+  onSelectSkill: (target: string) => void;
 }
 
 export function SkillCatalogSidebar({
   skills,
   query,
   includeInactive,
-  selectedSlug,
+  selectedTarget,
+  selectedSkillId = null,
   onQueryChange,
   onToggleInactive,
   onSelectSkill,
@@ -56,12 +58,18 @@ export function SkillCatalogSidebar({
 
       <div className="flex-1 space-y-1 overflow-y-auto p-2">
         {skills.map((sk) => {
-          const active = sk.slug === selectedSlug;
+          const targetId = sk.skill_id || sk.uri || sk.slug;
+          const active = selectedSkillId
+            ? sk.skill_id === selectedSkillId
+            : selectedTarget === sk.skill_id ||
+              selectedTarget === sk.uri ||
+              (selectedTarget === sk.slug &&
+                !skills.some((other) => other.skill_id === selectedTarget || other.uri === selectedTarget));
           return (
             <button
               key={sk.skill_id}
               type="button"
-              onClick={() => onSelectSkill(sk.slug)}
+              onClick={() => onSelectSkill(targetId)}
               className={`w-full rounded-xl p-2.5 text-left transition ${
                 active
                   ? 'border border-indigo-500/35 bg-indigo-500/12'

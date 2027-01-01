@@ -13,17 +13,25 @@ pub(crate) fn quote_fts_term(term: &str) -> String {
 }
 
 fn find_term_char_pos(text: &str, terms: &[String]) -> Option<usize> {
-    let lower_chars: Vec<char> = text.to_lowercase().chars().collect();
+    let mut lowered: Vec<char> = Vec::with_capacity(text.len());
+    let mut orig_offsets: Vec<usize> = Vec::with_capacity(text.len());
+    for (orig_idx, ch) in text.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            lowered.push(lc);
+            orig_offsets.push(orig_idx);
+        }
+    }
     for term in terms {
-        let needle: Vec<char> = term.to_lowercase().chars().collect();
-        if needle.len() < 2 || needle.len() > lower_chars.len() {
+        let needle: Vec<char> = term.chars().flat_map(char::to_lowercase).collect();
+        let eligible = needle.len() >= 2 || needle.iter().any(|c| !c.is_ascii());
+        if !eligible || needle.len() > lowered.len() {
             continue;
         }
-        if let Some(pos) = lower_chars
+        if let Some(pos) = lowered
             .windows(needle.len())
             .position(|w| w == needle.as_slice())
         {
-            return Some(pos);
+            return orig_offsets.get(pos).copied();
         }
     }
     None
@@ -111,7 +119,8 @@ fn map_learning_hit(row: LearningFtsRow, terms: &[String]) -> CrossEntityHit {
     }
 }
 
-fn map_transcript_turn_hit(row: TranscriptTurnFtsRow) -> CrossEntityHit {
+fn map_transcript_turn_hit(row: TranscriptTurnFtsRow, terms: &[String]) -> CrossEntityHit {
+    let snippet = extract_kwic_snippet(&row.content, "", terms, 240);
     CrossEntityHit {
         entity_type: "transcript_turn".into(),
         id: format!("{}#{}", row.session_id, row.turn_index),
@@ -119,14 +128,14 @@ fn map_transcript_turn_hit(row: TranscriptTurnFtsRow) -> CrossEntityHit {
         subtitle: row.session_id,
         workstream_slug: String::new(),
         workstream_id: row.workstream_id.unwrap_or_default(),
-        snippet: row.content.chars().take(240).collect(),
+        snippet,
         score: (((-row.rank).max(0.1) * 4.0) * 100.0).round() / 100.0,
         timestamp: row.timestamp,
     }
 }
 
 pub(crate) fn search_workstreams_fts(
-    session: &SearchReadSession,
+    session: &SearchReadSession<'_>,
     and_expr: &str,
     or_expr: &str,
     terms: &[String],
@@ -142,7 +151,7 @@ pub(crate) fn search_workstreams_fts(
 }
 
 pub(crate) fn search_workstream_refs_fts(
-    session: &SearchReadSession,
+    session: &SearchReadSession<'_>,
     and_expr: &str,
     or_expr: &str,
     terms: &[String],
@@ -158,7 +167,7 @@ pub(crate) fn search_workstream_refs_fts(
 }
 
 pub(crate) fn search_learnings_fts(
-    session: &SearchReadSession,
+    session: &SearchReadSession<'_>,
     and_expr: &str,
     or_expr: &str,
     terms: &[String],
@@ -181,6 +190,17 @@ pub fn search_transcript_turns(
     session_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<CrossEntityHit>> {
+    search_transcript_turns_scoped(store, query, session_id, &ScopeFilter::All, limit)
+}
+
+/// Scope-filtered Layer 0 cold conversation turn search (`transcript_turns_fts`).
+pub fn search_transcript_turns_scoped(
+    store: &Store,
+    query: &str,
+    session_id: Option<&str>,
+    scope: &ScopeFilter,
+    limit: usize,
+) -> Result<Vec<CrossEntityHit>> {
     let parsed_terms = tokenize_query_terms(query);
     if parsed_terms.is_empty() {
         return Ok(Vec::new());
@@ -200,21 +220,34 @@ pub fn search_transcript_turns(
         &session,
         &and_expr,
         &or_expr,
+        &parsed_terms,
         session_id,
+        scope,
         (None, None),
         limit.clamp(1, 50),
     )
 }
 
 pub(crate) fn search_transcript_turns_fts(
-    session: &SearchReadSession,
+    session: &SearchReadSession<'_>,
     and_expr: &str,
     or_expr: &str,
+    terms: &[String],
     session_id: Option<&str>,
+    scope: &ScopeFilter,
     time_window: (Option<&str>, Option<&str>),
     limit: usize,
 ) -> Result<Vec<CrossEntityHit>> {
-    let rows =
-        session.search_transcript_turns_fts(and_expr, or_expr, session_id, time_window, limit)?;
-    Ok(rows.into_iter().map(map_transcript_turn_hit).collect())
+    let rows = session.search_transcript_turns_fts(
+        and_expr,
+        or_expr,
+        scope,
+        session_id,
+        time_window,
+        limit,
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|row| map_transcript_turn_hit(row, terms))
+        .collect())
 }

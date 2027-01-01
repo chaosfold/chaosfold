@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { NowDashboard } from '../NowDashboard';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import {
   makeSession,
   makeStatus,
@@ -68,12 +68,13 @@ describe('NowDashboard (Workstream Lifecycle, DAG Handlers, Cadence & Active Age
       expect(screen.getByText('Telemetry Event Collectors')).toBeInTheDocument();
     });
 
-    const todoWsOptions = Array.from(
-      (screen.getByLabelText('New todo workstream') as HTMLSelectElement).options
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const milestoneWsOptions = Array.from(
+      (screen.getByLabelText('Milestone workstream') as HTMLSelectElement).options
     ).map((o) => o.text);
-    expect(todoWsOptions).toContain('alpha-stream');
-    expect(todoWsOptions).not.toContain('done-stream');
-    expect(todoWsOptions).not.toContain('completed-stream');
+    expect(milestoneWsOptions).toContain('alpha-stream');
+    expect(milestoneWsOptions).not.toContain('done-stream');
+    expect(milestoneWsOptions).not.toContain('completed-stream');
 
     // 1. Workstream with 0 open todos marks done immediately in 1 click without prompt
     const markDoneBtns = screen.getAllByRole('button', { name: 'Mark Done' });
@@ -256,7 +257,7 @@ describe('NowDashboard (Workstream Lifecycle, DAG Handlers, Cadence & Active Age
     expect(onOpenWorkstream).toHaveBeenCalledWith('campaign-master', 'overview');
 
     fireEvent.change(
-      screen.getByPlaceholderText('Filter workstreams by title, slug, stage, or next step…'),
+      screen.getByPlaceholderText('Filter workstreams by title, slug, or next step…'),
       { target: { value: 'Hidden Planned W2' } }
     );
     expect(screen.getByText('Hidden Planned W2')).toBeInTheDocument();
@@ -646,6 +647,7 @@ describe('NowDashboard (Workstream Lifecycle, DAG Handlers, Cadence & Active Age
         action: 'update',
         slug: 'active-note',
         blockers: [],
+        expected_revision: 'rev-1',
       });
       expect(screen.getByText('Needs Your Decision (1)')).toBeInTheDocument();
     });
@@ -659,6 +661,7 @@ describe('NowDashboard (Workstream Lifecycle, DAG Handlers, Cadence & Active Age
         slug: 'explicit-blocked',
         blockers: [],
         status: 'active',
+        expected_revision: 'rev-1',
       });
       expect(screen.getByText(/All clear — no blocked workstreams/)).toBeInTheDocument();
     });
@@ -720,5 +723,85 @@ describe('NowDashboard (Workstream Lifecycle, DAG Handlers, Cadence & Active Age
     expect(screen.getByText('Archived Stream With Historical Blocker')).toBeInTheDocument();
     expect(screen.getByText('Archived')).toBeInTheDocument();
     expect(screen.queryByText(/Blocker: Historical archived blocker/)).not.toBeInTheDocument();
+  });
+
+  it('S7_13 R1: retains selected active workstream ranked > 20 after SSE reorder and handles clear-blockers 409 cleanly', async () => {
+    const twentyOne = Array.from({ length: 21 }, (_, idx) =>
+      makeWorkstream({
+        id: `ws-rank-${idx + 1}`,
+        slug: `ws-rank-${idx + 1}`,
+        title: `Ranked Stream ${idx + 1}`,
+        status: 'active',
+        revision: `rev-${idx + 1}`,
+        blockers_count: idx === 0 ? 1 : 0,
+        blocker_preview: idx === 0 ? 'Pending approval' : '',
+      })
+    );
+    let currentList = twentyOne;
+    vi.spyOn(api, 'listWorkstreams').mockImplementation(async () => ({
+      workstreams: currentList,
+    }));
+    vi.spyOn(api, 'listTodos').mockResolvedValue({ todos: [] });
+    vi.spyOn(api, 'activity').mockResolvedValue({ items: [] });
+    vi.spyOn(api, 'listDaily').mockResolvedValue({
+      from_date: '2026-01-22',
+      to_date: '2026-02-04',
+      tz_offset_minutes: 0,
+      days: [],
+    });
+    vi.spyOn(api, 'listAssets').mockResolvedValue({ assets: [] });
+    vi.spyOn(api, 'graphOverview').mockResolvedValue({
+      nodes: [],
+      edges: [],
+      init_keys: [],
+      domain_counts: {},
+    });
+    vi.spyOn(api, 'manageWorkstream').mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', { error: 'revision_conflict' })
+    );
+
+    const { rerender } = render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenDailyDate={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText(/21 active workstreams/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Milestone workstream')).toBeInTheDocument()
+    );
+
+    // Select rank-20 workstream, then reorder so it becomes rank-21 via SSE
+    const milestoneSelect = screen.getByLabelText('Milestone workstream') as HTMLSelectElement;
+    fireEvent.change(milestoneSelect, { target: { value: 'ws-rank-20' } });
+    expect(milestoneSelect.value).toBe('ws-rank-20');
+
+    currentList = [...twentyOne.slice(0, 19), twentyOne[20], twentyOne[19]];
+    rerender(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={1}
+        onNavigateTab={vi.fn()}
+        onOpenDailyDate={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText('Milestone workstream') as HTMLSelectElement).value).toBe(
+        'ws-rank-20'
+      );
+    });
+
+    // Clear blockers 409 surfaces alert cleanly without unhandled rejection
+    fireEvent.click(screen.getByRole('button', { name: /Clear blockers for Ranked Stream 1/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/changed concurrently \(409 Conflict\)/);
+    });
   });
 });

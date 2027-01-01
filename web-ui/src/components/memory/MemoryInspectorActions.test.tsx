@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MemoryInspector } from '../MemoryInspector';
-import { api, setActiveSpace } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import {
   makeGetResponse,
   makeMemory,
@@ -17,210 +17,92 @@ describe('MemoryInspector aliases, edges, conflicts, and parent governance', () 
     vi.useRealTimers();
   });
 
-  it('adds and removes search aliases with validation, Enter key, and error handling', async () => {
-    const base = makeMemory({ aliases: ['alpha'] });
-    const withBeta = makeMemory({ aliases: ['alpha', 'beta'] });
-    const withGamma = makeMemory({ aliases: ['alpha', 'beta', 'gamma'] });
-    const afterRemove = makeMemory({ aliases: ['beta', 'gamma'] });
-
-    vi.spyOn(api, 'getMemory').mockResolvedValueOnce(makeGetResponse(base));
-    const upsertSpy = vi
-      .spyOn(api, 'upsertMemory')
-      .mockResolvedValueOnce(makeUpsertResponse(withBeta))
-      .mockResolvedValueOnce(makeUpsertResponse(withGamma))
-      .mockRejectedValueOnce(new Error('Alias duplicate'))
-      .mockRejectedValueOnce('raw alias error')
-      .mockResolvedValueOnce(makeUpsertResponse(afterRemove))
-      .mockResolvedValueOnce(makeUpsertResponse(afterRemove))
-      .mockRejectedValueOnce(new Error('Alias locked'))
-      .mockRejectedValueOnce(123);
-
-    const onUpdated = vi.fn();
-    const { rerender } = render(
-      <MemoryInspector
-        memoryKey={base.key}
-        onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
-      />
-    );
-    await waitFor(() => {
-      expect(screen.getByText('alpha')).toBeInTheDocument();
-    });
-
-    const aliasInput = screen.getByPlaceholderText(/Add search alias/);
-
-    fireEvent.change(aliasInput, { target: { value: '   ' } });
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
-    expect(upsertSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(aliasInput, { target: { value: 'beta' } });
-    fireEvent.keyDown(aliasInput, { key: 'Escape' });
-    expect(upsertSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
-    await waitFor(() => {
-      expect(screen.getByText('Alias "beta" added')).toBeInTheDocument();
-    });
-    expect(upsertSpy).toHaveBeenCalledWith(base.key, { add_aliases: ['beta'] });
-    expect(onUpdated).toHaveBeenCalledTimes(1);
-
-    rerender(<MemoryInspector memoryKey={base.key} onClose={vi.fn()} onOpenMemory={vi.fn()} />);
-    fireEvent.change(aliasInput, { target: { value: 'gamma' } });
-    fireEvent.keyDown(aliasInput, { key: 'Enter' });
-    await waitFor(() => {
-      expect(screen.getByText('Alias "gamma" added')).toBeInTheDocument();
-    });
-
-    fireEvent.change(aliasInput, { target: { value: 'err1' } });
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
-    await waitFor(() => {
-      expect(screen.getByText('Alias duplicate')).toBeInTheDocument();
-    });
-
-    fireEvent.change(aliasInput, { target: { value: 'err2' } });
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
-    await waitFor(() => {
-      expect(screen.getByText('Failed to add alias')).toBeInTheDocument();
-    });
-
-    rerender(
-      <MemoryInspector
-        memoryKey={base.key}
-        onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
-      />
-    );
-    const removeButtons = screen.getAllByTitle('Remove alias');
-    fireEvent.click(removeButtons[0]);
-    await waitFor(() => {
-      expect(screen.getByText('Removed alias "alpha"')).toBeInTheDocument();
-    });
-    expect(onUpdated).toHaveBeenCalledTimes(2);
-
-    rerender(<MemoryInspector memoryKey={base.key} onClose={vi.fn()} onOpenMemory={vi.fn()} />);
-    fireEvent.click(screen.getAllByTitle('Remove alias')[0]);
-    await waitFor(() => {
-      expect(screen.getByText('Removed alias "beta"')).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getAllByTitle('Remove alias')[0]);
-    await waitFor(() => {
-      expect(screen.getByText('Alias locked')).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getAllByTitle('Remove alias')[0]);
-    await waitFor(() => {
-      expect(screen.getByText('Failed to remove alias')).toBeInTheDocument();
-    });
-  });
-
-  it('adds graph edges via Link button and Enter key, validates blank input, and handles errors', async () => {
-    const base = makeMemory({ edges: [] });
-    const withEdge1 = makeMemory({
-      edges: [{ src_id: base.key, kind: 'governs_asset', dst_id: 'asset://samples' }],
-    });
-    const withEdge2 = makeMemory({
+  it('renders read-only search aliases and clickable graph edges without manual CRUD forms', async () => {
+    const mem = makeMemory({
+      key: 'personal.multi-parent-leaf',
+      title: 'Multi Parent Leaf',
+      is_init: false,
+      aliases: ['alpha-trigger', 'beta-synonym'],
       edges: [
-        { src_id: base.key, kind: 'governs_asset', dst_id: 'asset://samples' },
-        { src_id: base.key, kind: 'routes_skill', dst_id: 'skill://telemetry' },
+        { src_id: 'personal.multi-parent-leaf', kind: 'load_next', dst_id: 'personal.next-node' },
+        { src_id: 'personal.multi-parent-leaf', kind: 'related', dst_id: 'personal.rel-node' },
+        { src_id: 'personal.multi-parent-leaf', kind: 'supersedes', dst_id: 'personal.old-node' },
+        { src_id: 'personal.multi-parent-leaf', kind: 'governs_asset', dst_id: 'asset://samples' },
+        { src_id: 'personal.multi-parent-leaf', kind: 'routes_skill', dst_id: 'skill://telemetry' },
       ],
     });
 
-    vi.spyOn(api, 'getMemory').mockResolvedValueOnce(makeGetResponse(base));
-    const upsertSpy = vi
-      .spyOn(api, 'upsertMemory')
-      .mockResolvedValueOnce(makeUpsertResponse(withEdge1))
-      .mockResolvedValueOnce(makeUpsertResponse(withEdge2))
-      .mockRejectedValueOnce(new Error('Invalid edge target'))
-      .mockRejectedValueOnce(null);
+    vi.spyOn(api, 'getMemory').mockResolvedValueOnce({
+      ...makeGetResponse(mem, { linked_skills: [] }),
+      parents: ['personal.router-a', 'personal.router-b'],
+      reachable_from_init: true,
+    });
 
-    const onUpdated = vi.fn();
-    const { container, rerender } = render(
+    const onOpenMemory = vi.fn();
+    const onOpenSkill = vi.fn();
+    render(
       <MemoryInspector
-        memoryKey={base.key}
+        memoryKey={mem.key}
         onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
+        onOpenMemory={onOpenMemory}
+        onOpenSkill={onOpenSkill}
       />
     );
+
     await waitFor(() => {
-      expect(screen.getByText('Graph Edges (0)')).toBeInTheDocument();
+      expect(screen.getByText('White-Box Search Aliases (2)')).toBeInTheDocument();
     });
+    expect(screen.getByText('alpha-trigger')).toBeInTheDocument();
+    expect(screen.getByText('beta-synonym')).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Add search alias/)).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Remove alias')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Target memory key or asset URI/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Link' })).not.toBeInTheDocument();
+    expect(screen.queryByTitle(/Detach parent/)).not.toBeInTheDocument();
 
-    const edgeSelect = container.querySelector('select')!;
-    const dstInput = screen.getByPlaceholderText(/Target memory key or asset URI/);
-
-    fireEvent.change(dstInput, { target: { value: '   ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    expect(upsertSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(dstInput, { target: { value: 'asset://samples' } });
-    fireEvent.keyDown(dstInput, { key: 'Tab' });
-    expect(upsertSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(edgeSelect, { target: { value: 'governs_asset' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    await waitFor(() => {
-      expect(screen.getByText('Edge governs_asset → asset://samples added')).toBeInTheDocument();
-    });
-    expect(upsertSpy).toHaveBeenCalledWith(base.key, {
-      add_edges: [{ kind: 'governs_asset', dst: 'asset://samples' }],
-    });
-    expect(onUpdated).toHaveBeenCalledTimes(1);
-
-    rerender(<MemoryInspector memoryKey={base.key} onClose={vi.fn()} onOpenMemory={vi.fn()} />);
-    fireEvent.change(edgeSelect, { target: { value: 'routes_skill' } });
-    fireEvent.change(dstInput, { target: { value: 'skill://telemetry' } });
-    fireEvent.keyDown(dstInput, { key: 'Enter' });
-    await waitFor(() => {
-      expect(screen.getByText('Edge routes_skill → skill://telemetry added')).toBeInTheDocument();
-    });
-
-    fireEvent.change(dstInput, { target: { value: 'bad.key' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    await waitFor(() => {
-      expect(screen.getByText('Invalid edge target')).toBeInTheDocument();
-    });
-
-    fireEvent.change(dstInput, { target: { value: 'bad.key2' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    await waitFor(() => {
-      expect(screen.getByText('Failed to add edge')).toBeInTheDocument();
-    });
+    expect(screen.getByText('Graph Edges (7)')).toBeInTheDocument();
+    expect(screen.getByText('parents (2)')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /personal\.router-a/ }));
+    expect(onOpenMemory).toHaveBeenCalledWith('personal.router-a');
+    fireEvent.click(screen.getByRole('button', { name: /personal\.next-node/ }));
+    expect(onOpenMemory).toHaveBeenCalledWith('personal.next-node');
+    fireEvent.click(screen.getByRole('button', { name: /personal\.rel-node/ }));
+    expect(onOpenMemory).toHaveBeenCalledWith('personal.rel-node');
+    fireEvent.click(screen.getByRole('button', { name: /personal\.old-node/ }));
+    expect(onOpenMemory).toHaveBeenCalledWith('personal.old-node');
+    fireEvent.click(screen.getByRole('button', { name: /routes_skill:.*skill:\/\/telemetry/ }));
+    expect(onOpenSkill).toHaveBeenCalledWith('skill://telemetry');
+    expect(screen.getByText('asset://samples')).toBeInTheDocument();
   });
 
   it('auto-dismisses flash toast after 2400ms', async () => {
     vi.useFakeTimers();
-    const base = makeMemory({ aliases: [] });
-    const updated = makeMemory({ aliases: ['timed-alias'] });
+    const projMem = makeMemory({ scope_id: 'project:demo/app', revision: 'rev_toast' });
+    const personalMem = makeMemory({ scope_id: 'personal', revision: 'rev_toast_2' });
 
-    vi.spyOn(api, 'getMemory').mockResolvedValueOnce(makeGetResponse(base));
-    vi.spyOn(api, 'upsertMemory').mockResolvedValueOnce(makeUpsertResponse(updated));
+    vi.spyOn(api, 'getMemory').mockResolvedValueOnce(makeGetResponse(projMem));
+    vi.spyOn(api, 'upsertMemory').mockResolvedValueOnce(makeUpsertResponse(personalMem));
 
-    render(<MemoryInspector memoryKey={base.key} onClose={vi.fn()} onOpenMemory={vi.fn()} />);
+    render(<MemoryInspector memoryKey={projMem.key} onClose={vi.fn()} onOpenMemory={vi.fn()} />);
 
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    const aliasInput = screen.getByPlaceholderText(/Add search alias/);
-    fireEvent.change(aliasInput, { target: { value: 'timed-alias' } });
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    expect(screen.getByText('Alias "timed-alias" added')).toBeInTheDocument();
+    expect(screen.getByText('Promoted to personal scope')).toBeInTheDocument();
 
     act(() => {
       vi.advanceTimersByTime(2400);
     });
 
-    expect(screen.queryByText('Alias "timed-alias" added')).not.toBeInTheDocument();
+    expect(screen.queryByText('Promoted to personal scope')).not.toBeInTheDocument();
   });
 
   it('displays scope badge, promotes project memory to personal, hides button for personal scope, and handles promote errors', async () => {
@@ -402,229 +284,371 @@ describe('MemoryInspector aliases, edges, conflicts, and parent governance', () 
     expect(screen.queryByText(/Unreachable Graph Island/)).not.toBeInTheDocument();
   });
 
-  it('displays multi-parent incoming edges, jumps to parent, attaches parents via Link, and detaches parents with island refresh and error handling', async () => {
-    const childMem = makeMemory({
-      key: 'personal.multi-parent-leaf',
-      title: 'Multi Parent Leaf',
-      is_init: false,
-      edges: [],
+  it('Promote to personal refreshes revision on 409 preserving ID-addressed loadedKey, then succeeds on deliberate retry', async () => {
+    const memV1 = makeMemory({
+      id: 'mem_id_promote',
+      key: 'demo.proj-rule',
+      title: 'Project Rule',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Initial body',
     });
-    const parentRouterMem = makeMemory({ key: 'personal.router-b', is_init: true, edges: [] });
+    const memV2 = makeMemory({
+      ...memV1,
+      revision: 'rev-2',
+      body: 'Remote updated body',
+    });
+    const memPromoted = makeMemory({
+      ...memV2,
+      scope_id: 'personal',
+      revision: 'rev-3',
+    });
 
-    vi.spyOn(api, 'getMemory')
-      .mockResolvedValueOnce({
-        ...makeGetResponse(childMem, { linked_skills: [] }),
-        parents: ['personal.router-a', 'personal.router-b'],
-        reachable_from_init: true,
-      })
-      .mockResolvedValueOnce({
-        ...makeGetResponse(childMem, { linked_skills: [] }),
-        parents: ['personal.router-a', 'personal.router-c', 'personal.router-d'],
-        reachable_from_init: true,
-      })
-      .mockResolvedValueOnce({
-        ...makeGetResponse(childMem, { linked_skills: [] }),
-        parents: [],
-        reachable_from_init: false,
-        suggested_init_roots: ['personal.router-a'],
-      });
-
+    const getSpy = vi
+      .spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockResolvedValueOnce(makeGetResponse(memV2));
     const upsertSpy = vi
       .spyOn(api, 'upsertMemory')
-      .mockResolvedValueOnce({
-        ...makeUpsertResponse(childMem),
-        graph_connectivity: {
-          reachable_from_init: true,
-          warning: null,
-          suggested_init_roots: [],
-          parents: ['personal.router-a', 'personal.router-b', 'personal.router-c'],
-        },
-      })
-      .mockResolvedValueOnce(makeUpsertResponse(childMem))
-      .mockResolvedValueOnce(makeUpsertResponse(parentRouterMem))
-      .mockRejectedValueOnce(new Error('Parent detach blocked'))
-      .mockRejectedValueOnce('raw detach error')
-      .mockResolvedValueOnce(makeUpsertResponse(parentRouterMem));
+      .mockRejectedValueOnce(
+        new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+      )
+      .mockResolvedValueOnce(makeUpsertResponse(memPromoted));
 
-    const onOpenMemory = vi.fn();
-    const onUpdated = vi.fn();
-    const { container, rerender } = render(
+    render(
       <MemoryInspector
-        memoryKey={childMem.key}
+        memoryKey="mem_id_promote"
         onClose={vi.fn()}
-        onOpenMemory={onOpenMemory}
-        onUpdated={onUpdated}
+        onOpenMemory={vi.fn()}
       />
     );
-
     await waitFor(() => {
-      expect(screen.getByText('parents (2)')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Graph Edges (2)')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /^personal\.router-a$/ }));
-    expect(onOpenMemory).toHaveBeenCalledWith('personal.router-a');
-
-    const edgeSelect = container.querySelector('select')!;
-    const dstInput = screen.getByPlaceholderText(/Target memory key or asset URI/);
-    fireEvent.change(edgeSelect, { target: { value: 'parent' } });
-    fireEvent.change(dstInput, { target: { value: 'personal.router-c' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    await waitFor(() => {
-      expect(screen.getByText('Parent personal.router-c attached')).toBeInTheDocument();
-    });
-    expect(upsertSpy).toHaveBeenCalledWith(childMem.key, { add_parents: ['personal.router-c'] });
-    expect(screen.getByText('parents (3)')).toBeInTheDocument();
-    expect(onUpdated).toHaveBeenCalledTimes(1);
-
-    fireEvent.change(dstInput, { target: { value: 'personal.router-d' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link' }));
-    await waitFor(() => {
-      expect(screen.getByText('Parent personal.router-d attached')).toBeInTheDocument();
-    });
-    expect(screen.getByText('parents (4)')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByTitle('Detach parent personal.router-b'));
-    await waitFor(() => {
-      expect(screen.getByText('Detached parent personal.router-b')).toBeInTheDocument();
-    });
-    expect(upsertSpy).toHaveBeenCalledWith('personal.router-b', {
-      remove_edges: [{ kind: 'load_next', dst: childMem.key }],
-    });
-    expect(onUpdated).toHaveBeenCalledTimes(3);
-
-    rerender(
-      <MemoryInspector memoryKey={childMem.key} onClose={vi.fn()} onOpenMemory={onOpenMemory} />
-    );
-    fireEvent.click(screen.getByTitle('Detach parent personal.router-a'));
-    await waitFor(() => {
-      expect(screen.getByText('Parent detach blocked')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByTitle('Detach parent personal.router-a'));
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
     await waitFor(() => {
-      expect(screen.getByText('Failed to detach parent')).toBeInTheDocument();
+      expect(getSpy).toHaveBeenCalledTimes(2);
     });
+    // Reload MUST use preserved ID handle `mem_id_promote` (not `demo.proj-rule`) so inspector stays visible.
+    expect(getSpy).toHaveBeenNthCalledWith(2, 'mem_id_promote');
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/revision_conflict/)).toBeInTheDocument();
+    expect(screen.queryByText('Promoted to personal scope')).not.toBeInTheDocument();
+    expect(screen.getByText('Remote updated body')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTitle('Detach parent personal.router-a'));
+    // Deliberate retry sends refreshed revision `rev-2` and succeeds!
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
     await waitFor(() => {
-      expect(screen.getByText(/Unreachable Graph Island/)).toBeInTheDocument();
+      expect(screen.getByText('Promoted to personal scope')).toBeInTheDocument();
+    });
+    expect(upsertSpy).toHaveBeenNthCalledWith(2, 'demo.proj-rule', {
+      scope_id: 'personal',
+      expected_revision: 'rev-2',
     });
   });
 
-  it('preserves alias draft on error, clears error on retry, resets draft across nodes/close, and guards in-flight space/node switches', async () => {
-    setActiveSpace('default');
-    const memA = makeMemory({ key: 'demo.mem-a', title: 'Mem A', aliases: ['orig-a'] });
-    const memAUpdated = makeMemory({
+  it('stale 409 promote reload failure is ignored after navigating to another memory', async () => {
+    let rejectReload!: (err: Error) => void;
+    const memA = makeMemory({
+      id: 'mem_a',
       key: 'demo.mem-a',
-      title: 'Mem A',
-      aliases: ['orig-a', 'keep-draft'],
+      title: 'Memory A',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
     });
-    const memB = makeMemory({ key: 'demo.mem-b', title: 'Mem B', aliases: ['orig-b'] });
-
-    vi.spyOn(api, 'getMemory').mockImplementation(async (k: string) => {
-      if (k === memB.key) return makeGetResponse(memB);
-      return makeGetResponse(memA);
-    });
-
-    let resolveInFlight!: (val: ReturnType<typeof makeUpsertResponse>) => void;
-    const inFlightPromise = new Promise<ReturnType<typeof makeUpsertResponse>>((resolve) => {
-      resolveInFlight = resolve;
+    const memB = makeMemory({
+      id: 'mem_b',
+      key: 'demo.mem-b',
+      title: 'Memory B',
+      scope_id: 'personal',
+      revision: 'rev-9',
     });
 
+    vi.spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memA))
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectReload = reject;
+          })
+      )
+      .mockResolvedValueOnce(makeGetResponse(memB));
+    vi.spyOn(api, 'upsertMemory').mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', { error: 'revision_conflict' })
+    );
+
+    const { rerender } = render(
+      <MemoryInspector memoryKey="mem_a" onClose={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
+    await waitFor(() => {
+      expect(screen.getByText(/revision_conflict/)).toBeInTheDocument();
+    });
+
+    // Navigate to Memory B while A's conflict reload is still in flight
+    rerender(<MemoryInspector memoryKey="mem_b" onClose={vi.fn()} onOpenMemory={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByText('Memory B')).toBeInTheDocument();
+    });
+
+    // Late rejection from A's superseded reload must NOT pollute Memory B!
+    rejectReload(new Error('stale reload failure'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText('stale reload failure')).not.toBeInTheDocument();
+    expect(screen.getByText('Memory B')).toBeInTheDocument();
+  });
+
+  it('save-conflict reload preserves ID-addressed loadedKey without blanking inspector', async () => {
+    const memV1 = makeMemory({
+      id: 'mem_id_conflict',
+      key: 'demo.conflict-rule',
+      title: 'Conflict Rule',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Body v1',
+    });
+    const memV2 = makeMemory({ ...memV1, revision: 'rev-2', body: 'Remote body v2' });
+
+    const getSpy = vi
+      .spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockResolvedValueOnce(makeGetResponse(memV2));
+    vi.spyOn(api, 'upsertMemory').mockRejectedValueOnce(
+      new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+    );
+
+    render(<MemoryInspector memoryKey="mem_id_conflict" onClose={vi.fn()} onOpenMemory={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('Conflict Rule')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const bodyInput = screen.getByDisplayValue('Body v1') as HTMLTextAreaElement;
+    fireEvent.change(bodyInput, { target: { value: 'Edited local draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => expect(getSpy).toHaveBeenCalledTimes(2));
+    expect(getSpy).toHaveBeenNthCalledWith(2, 'mem_id_conflict');
+    expect(screen.getByText('Conflict Rule')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Edited local draft')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();
+  });
+
+  it('same-handle mutation superseding an in-flight getMemory rejection suppresses stale load error via snapshotGen guard', async () => {
+    let rejectRefresh!: (err: Error) => void;
+    const memV1 = makeMemory({
+      id: 'mem_snap_guard',
+      key: 'demo.snap-guard',
+      title: 'Snap Guard Rule',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Body snap',
+    });
+    const memPromoted = makeMemory({ ...memV1, scope_id: 'personal', revision: 'rev-2' });
+
+    vi.spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectRefresh = reject;
+          })
+      );
+    vi.spyOn(api, 'upsertMemory')
+      .mockRejectedValueOnce(
+        new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-1b' })
+      )
+      .mockResolvedValueOnce(makeUpsertResponse(memPromoted));
+
+    render(
+      <MemoryInspector memoryKey="mem_snap_guard" onClose={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
+    });
+
+    // Trigger 409 promote -> starts conflict refresh (still pending on same memory handle!).
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
+    await waitFor(() => expect(screen.getByText(/revision_conflict/)).toBeInTheDocument());
+
+    // Enter edit mode & save on the SAME handle (bumps snapshotGenRef without bumping loadReqSeqRef!).
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const bodyInput = screen.getByDisplayValue('Body snap') as HTMLTextAreaElement;
+    fireEvent.change(bodyInput, { target: { value: 'Newer same-handle save' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(screen.getByText('Saved to OpLog')).toBeInTheDocument());
+
+    // Now reject the earlier conflict refresh -> snapshotGen guard must suppress its stale error!
+    await act(async () => {
+      rejectRefresh(new Error('superseded same-handle reload error'));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('superseded same-handle reload error')).not.toBeInTheDocument();
+  });
+
+  it('superseded promote refresh rejecting before a newer save completes does not release save busy state', async () => {
+    let rejectRefresh!: (err: Error) => void;
+    let resolveSave!: (v: ReturnType<typeof makeUpsertResponse>) => void;
+    const memV1 = makeMemory({
+      id: 'mem_busy_order',
+      key: 'demo.busy-order',
+      title: 'Busy Order Rule',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Body busy',
+    });
+    const memSaved = makeMemory({ ...memV1, revision: 'rev-2', body: 'Updated body' });
+
+    vi.spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectRefresh = reject;
+          })
+      );
+    vi.spyOn(api, 'upsertMemory')
+      .mockRejectedValueOnce(
+        new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-1b' })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSave = resolve;
+          })
+      );
+
+    render(
+      <MemoryInspector memoryKey="mem_busy_order" onClose={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
+    await waitFor(() => expect(screen.getByText(/revision_conflict/)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByDisplayValue('Body busy'), { target: { value: 'Updated body' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    // Save is in flight: Save button must be disabled.
+    const saveBtn = screen.getByRole('button', { name: 'Save Changes' });
+    expect(saveBtn).toBeDisabled();
+
+    // Earlier promote refresh rejects BEFORE save completes -> Save must stay disabled!
+    await act(async () => {
+      rejectRefresh(new Error('older promote reload failed'));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+
+    await act(async () => {
+      resolveSave(makeUpsertResponse(memSaved));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByText('Saved to OpLog')).toBeInTheDocument());
+  });
+
+  it('Promote 409 falls back to inline conflict current record when automatic reload fails, then succeeds on retry', async () => {
+    const memV1 = makeMemory({
+      id: 'mem_promote_inline_cur',
+      key: 'demo.promote-inline',
+      title: 'Promote Inline Current',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Body v1',
+    });
+    const memV2 = makeMemory({ ...memV1, revision: 'rev-2', body: 'Inline current body v2' });
+    const memV3 = makeMemory({ ...memV2, scope_id: 'personal', revision: 'rev-3' });
+
+    vi.spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockRejectedValueOnce(new Error('transient get failure'));
     const upsertSpy = vi
       .spyOn(api, 'upsertMemory')
-      .mockRejectedValueOnce(new Error('Transient alias error'))
-      .mockResolvedValueOnce(makeUpsertResponse(memAUpdated))
-      .mockReturnValueOnce(inFlightPromise);
+      .mockRejectedValueOnce(
+        new ApiError(409, 'revision_conflict', {
+          error: 'revision_conflict',
+          actual: 'rev-2',
+          current: memV2,
+        })
+      )
+      .mockResolvedValueOnce(makeUpsertResponse(memV3));
 
-    const onUpdated = vi.fn();
-    const { rerender } = render(
+    render(
       <MemoryInspector
-        memoryKey={memA.key}
+        memoryKey="mem_promote_inline_cur"
         onClose={vi.fn()}
         onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
       />
     );
     await waitFor(() => {
-      expect(screen.getByText('orig-a')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
     });
 
-    // 1. Bug A: failed Add preserves input text & shows error; retry succeeds, clears input & error
-    const aliasInput = screen.getByPlaceholderText(/Add search alias/) as HTMLInputElement;
-    fireEvent.change(aliasInput, { target: { value: 'keep-draft' } });
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
     await waitFor(() => {
-      expect(screen.getByText('Transient alias error')).toBeInTheDocument();
+      expect(screen.getByText('Inline current body v2')).toBeInTheDocument();
     });
-    expect(aliasInput.value).toBe('keep-draft');
+    expect(screen.getByText(/revision_conflict/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Add$/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
     await waitFor(() => {
-      expect(screen.getByText('Alias "keep-draft" added')).toBeInTheDocument();
+      expect(screen.getByText('Promoted to personal scope')).toBeInTheDocument();
     });
-    expect(aliasInput.value).toBe('');
-    expect(screen.queryByText('Transient alias error')).not.toBeInTheDocument();
-    expect(onUpdated).toHaveBeenCalledTimes(1);
+    expect(upsertSpy).toHaveBeenNthCalledWith(2, 'demo.promote-inline', {
+      scope_id: 'personal',
+      expected_revision: 'rev-2',
+    });
+  });
 
-    // 2. Bug B: typing draft on Memory A and switching to Memory B resets newAlias
-    fireEvent.change(aliasInput, { target: { value: 'unsaved-for-a' } });
-    expect(aliasInput.value).toBe('unsaved-for-a');
-    rerender(
-      <MemoryInspector
-        memoryKey={memB.key}
-        onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
-      />
+  it('Promote 409 without inline current never resends a known-rejected revision when reload fails', async () => {
+    const memV1 = makeMemory({
+      id: 'mem_promote_guard',
+      key: 'demo.promote-guard',
+      title: 'Promote Guard',
+      scope_id: 'project:demo-lab',
+      revision: 'rev-1',
+      body: 'Body v1',
+    });
+    const memV2 = makeMemory({ ...memV1, revision: 'rev-2', body: 'Remote body v2' });
+
+    const getSpy = vi
+      .spyOn(api, 'getMemory')
+      .mockResolvedValueOnce(makeGetResponse(memV1))
+      .mockRejectedValueOnce(new Error('transient get failure'))
+      .mockResolvedValueOnce(makeGetResponse(memV2));
+    const upsertSpy = vi
+      .spyOn(api, 'upsertMemory')
+      .mockRejectedValueOnce(
+        new ApiError(409, 'revision_conflict', { error: 'revision_conflict', actual: 'rev-2' })
+      );
+
+    render(
+      <MemoryInspector memoryKey="mem_promote_guard" onClose={vi.fn()} onOpenMemory={vi.fn()} />
     );
     await waitFor(() => {
-      expect(screen.getByText('orig-b')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Promote → personal' })).toBeInTheDocument();
     });
-    expect((screen.getByPlaceholderText(/Add search alias/) as HTMLInputElement).value).toBe('');
 
-    // Closing Inspector (`memoryKey={null}`) and reopening also starts with a clean draft
-    fireEvent.change(screen.getByPlaceholderText(/Add search alias/), {
-      target: { value: 'closing-draft' },
-    });
-    rerender(
-      <MemoryInspector
-        memoryKey={null}
-        onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
-      />
-    );
-    rerender(
-      <MemoryInspector
-        memoryKey={memA.key}
-        onClose={vi.fn()}
-        onOpenMemory={vi.fn()}
-        onUpdated={onUpdated}
-      />
-    );
+    // 1. Promote hits 409 with no inline `current` AND automatic GET fails -> stays guarded on rev-1.
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
     await waitFor(() => {
-      expect(screen.getByText('orig-a')).toBeInTheDocument();
+      expect(screen.getByText(/latest revision could not be loaded/i)).toBeInTheDocument();
     });
-    expect((screen.getByPlaceholderText(/Add search alias/) as HTMLInputElement).value).toBe('');
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
 
-    // 3. In-flight serialization + space/node switch guard drops stale response without mutating target
-    const inputAfterReopen = screen.getByPlaceholderText(/Add search alias/) as HTMLInputElement;
-    fireEvent.change(inputAfterReopen, { target: { value: 'stale-race' } });
-    const addBtn = screen.getByRole('button', { name: /Add$/ });
-    fireEvent.click(addBtn);
-    fireEvent.click(addBtn); // serialized: second click ignored while in-flight
-    expect(upsertSpy).toHaveBeenCalledTimes(3);
-
-    // Switch space while request is in-flight, then resolve old request -> must NOT mutate or notify
-    setActiveSpace('corp');
-    await act(async () => {
-      resolveInFlight(makeUpsertResponse(makeMemory({ key: memA.key, aliases: ['corrupted'] })));
-      await inFlightPromise;
+    // 2. Clicking Promote again while still on rejected `rev-1` reloads instead of resending stale POST!
+    fireEvent.click(screen.getByRole('button', { name: 'Promote → personal' }));
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('Remote body v2')).toBeInTheDocument();
     });
-    expect(screen.queryByText('corrupted')).not.toBeInTheDocument();
-    expect(onUpdated).toHaveBeenCalledTimes(1);
-    setActiveSpace('default');
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Loaded latest memory revision/)).toBeInTheDocument();
   });
 });

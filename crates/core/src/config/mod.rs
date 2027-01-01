@@ -6,6 +6,7 @@ use std::path::Path;
 
 mod credentials;
 mod glob;
+mod path;
 mod sync;
 
 pub use credentials::{
@@ -13,9 +14,13 @@ pub use credentials::{
     resolve_socket_path, CredentialsFile, MountCredentials, SpaceCredentials,
 };
 pub use glob::matches_exclude_path;
+pub use path::{
+    combine_mount_roots, combine_mount_roots_display, combine_mount_roots_with_home,
+    expand_tilde_str_with_home, try_expand_tilde_str_with_home, ConfigPath,
+};
 pub use sync::{
-    DataPlaneConfig, GitSyncConfig, OpenDalSyncConfig, SyncConfig, SyncEncryptionMode,
-    TranscriptEncryptionMode,
+    DataPlaneConfig, GitSyncConfig, OpenDalSyncConfig, ResolvedOpenDalSyncTarget, SyncConfig,
+    SyncEncryptionMode, TranscriptEncryptionMode,
 };
 
 use sync::{default_max_cache_gb, default_true};
@@ -44,7 +49,7 @@ pub struct MountConfig {
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
-    pub root: String,
+    pub root: ConfigPath,
     #[serde(default = "default_access_mode")]
     pub access_mode: String, // read_only | read_write
     #[serde(default)]
@@ -64,12 +69,58 @@ impl Default for MountConfig {
             bucket: String::new(),
             region: String::new(),
             endpoint: String::new(),
-            root: String::new(),
+            root: ConfigPath::default(),
             access_mode: default_access_mode(),
             access_key_id_env: String::new(),
             secret_access_key_env: String::new(),
             virtual_host_style: false,
             disable_write_with_if_match: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountAccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl MountAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
+impl MountConfig {
+    /// Parse and strictly validate `access_mode` (`"read_only"` | `"read_write"`).
+    /// Fails closed on empty or unknown values so typos never silently grant write access.
+    pub fn parsed_access_mode(&self) -> Result<MountAccessMode, crate::error::CoreError> {
+        match self.access_mode.trim().to_ascii_lowercase().as_str() {
+            "read_only" => Ok(MountAccessMode::ReadOnly),
+            "read_write" => Ok(MountAccessMode::ReadWrite),
+            other => Err(crate::error::CoreError::Validation(format!(
+                "unsupported mount access_mode '{}' (expected 'read_only' or 'read_write')",
+                other
+            ))),
+        }
+    }
+
+    /// Enforce that a named mount explicitly grants `access_mode = "read_write"` before use on
+    /// write, upload, or bidirectional sync paths.
+    pub fn ensure_writable(
+        &self,
+        mount_name: &str,
+        context: &str,
+    ) -> Result<(), crate::error::CoreError> {
+        match self.parsed_access_mode()? {
+            MountAccessMode::ReadWrite => Ok(()),
+            MountAccessMode::ReadOnly => Err(crate::error::CoreError::Validation(format!(
+                "mount '{}' has access_mode = 'read_only' and cannot be used for {} (set access_mode = \"read_write\" under [mounts.{}])",
+                mount_name, context, mount_name
+            ))),
         }
     }
 }
@@ -175,13 +226,13 @@ pub struct SpaceConfig {
     #[serde(default)]
     pub paths: Vec<String>,
     #[serde(default)]
-    pub root_dir: String,
+    pub root_dir: ConfigPath,
     #[serde(default)]
-    pub memory_dir: String,
+    pub memory_dir: ConfigPath,
     #[serde(default)]
-    pub data_dir: String,
+    pub data_dir: ConfigPath,
     #[serde(default)]
-    pub credentials_file: String,
+    pub credentials_file: ConfigPath,
     #[serde(default)]
     pub redact_mode: Option<RedactMode>,
     #[serde(default)]
@@ -352,9 +403,40 @@ impl Config {
         }
     }
 
+    /// Save `config.toml` atomically. Read-modify-write mutators MUST prefer `Config::update_locked`
+    /// (or hold `lock_config_mutation`) so concurrent CLI/import writers never clobber updates.
     pub fn save(&self, home: &Path) -> std::io::Result<()> {
         let body = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::atomic_fs::atomic_write_bytes(&home.join("config.toml"), body.as_bytes())
+    }
+
+    /// Acquire the shared cross-process `<home>/run/config.lock`, strictly load `config.toml`,
+    /// apply `mutator`, and atomically persist the result ONLY when `mutator` returns `Ok(Some(_))`.
+    /// When `mutator` returns `Ok(None)`, `config.toml` is left untouched on disk (preserving
+    /// concurrent edits and user TOML comments).
+    pub fn try_update_locked<T, E, F>(home: &Path, mutator: F) -> Result<Option<T>, E>
+    where
+        E: From<crate::error::CoreError> + From<std::io::Error>,
+        F: FnOnce(&mut Self) -> Result<Option<T>, E>,
+    {
+        let _guard = lock_config_mutation(home)?;
+        let mut cfg = Self::load_strict(home)?;
+        let Some(out) = mutator(&mut cfg)? else {
+            return Ok(None);
+        };
+        cfg.save(home)?;
+        Ok(Some(out))
+    }
+
+    /// Acquire the shared cross-process `<home>/run/config.lock`, strictly load `config.toml`,
+    /// apply `mutator`, and atomically persist the result before releasing the lock.
+    pub fn update_locked<T, E, F>(home: &Path, mutator: F) -> Result<T, E>
+    where
+        E: From<crate::error::CoreError> + From<std::io::Error>,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        Ok(Self::try_update_locked(home, |cfg| mutator(cfg).map(Some))?
+            .expect("unconditional update_locked always yields Some"))
     }
 
     /// Authoritative L3 local hydration cache limit in bytes: `[data_plane] max_cache_gb` (or a
@@ -368,6 +450,12 @@ impl Config {
             .saturating_mul(1024 * 1024 * 1024)
     }
 
+    /// Resolve the human-facing `(remote_url, branch)` for `self.sync`, resolving any
+    /// `[mounts.<name>]` references in `self.mounts`.
+    pub fn sync_display_target(&self) -> (String, String) {
+        self.sync.display_target_with_mounts(&self.mounts)
+    }
+
     pub fn normalized_allowed_hosts(&self) -> std::collections::HashSet<String> {
         let mut out = std::collections::HashSet::new();
         for raw in &self.allowed_hosts {
@@ -377,6 +465,23 @@ impl Config {
         }
         out
     }
+}
+
+/// Exclusive cross-process OS file lock guard for `<home>/run/config.lock`.
+/// Dropping the guard releases the lock.
+pub struct ConfigLockGuard(std::fs::File);
+
+impl ConfigLockGuard {
+    pub fn file(&self) -> &std::fs::File {
+        &self.0
+    }
+}
+
+/// Acquire the shared cross-process exclusive lock serializing all `config.toml` mutations
+/// (`space init`, `sync init*`, `sync disable`, `install --cursor-ssh-probe`, and `config import`).
+pub fn lock_config_mutation(home: &Path) -> std::io::Result<ConfigLockGuard> {
+    let lock_path = home.join("run").join("config.lock");
+    crate::atomic_fs::acquire_exclusive_file_lock(&lock_path).map(ConfigLockGuard)
 }
 
 #[cfg(test)]

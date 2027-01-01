@@ -752,7 +752,7 @@ fn learning_state_revision_target_catches_tombstone_transitions_and_resolves_ali
                 status: "promoted".into(),
                 promoted_memory_ids: vec!["personal.rule".into()],
             }],
-            Some(&stale_inbox_check),
+            &stale_inbox_check,
         )
         .unwrap();
 
@@ -771,7 +771,7 @@ fn learning_state_revision_target_catches_tombstone_transitions_and_resolves_ali
                     status: "archived".into(),
                     promoted_memory_ids: vec![],
                 }],
-                Some(&stale_chk),
+                &stale_chk,
             )
             .unwrap_err();
         let conflict = err
@@ -800,7 +800,7 @@ fn learning_state_revision_target_catches_tombstone_transitions_and_resolves_ali
                 status: "promoted".into(),
                 promoted_memory_ids: merged,
             }],
-            Some(&fresh_chk),
+            &fresh_chk,
         )
         .unwrap();
     assert_eq!(
@@ -823,7 +823,7 @@ fn learning_state_revision_target_catches_tombstone_transitions_and_resolves_ali
             ActorRef::default(),
             Some("personal"),
             vec![noop_op.clone()],
-            Some(&missing_chk),
+            &missing_chk,
         )
         .unwrap_err();
     let missing_conflict = missing_err.downcast_ref::<RevisionConflictError>().unwrap();
@@ -840,7 +840,7 @@ fn learning_state_revision_target_catches_tombstone_transitions_and_resolves_ali
             ActorRef::default(),
             Some("personal"),
             vec![noop_op],
-            Some(&lease_chk),
+            &lease_chk,
         )
         .unwrap_err();
     assert_eq!(

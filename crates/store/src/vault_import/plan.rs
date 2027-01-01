@@ -37,12 +37,31 @@ fn collect_ancestor_dirs(notes: &[ScannedNote], external_indices: &[usize]) -> B
     dirs
 }
 
+fn reserve_unique_router_key(base: &str, reserved_keys: &mut HashSet<String>) -> String {
+    if reserved_keys.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let first = format!("{}.router", base);
+    if reserved_keys.insert(first.clone()) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{}.router-{}", base, n);
+        if reserved_keys.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn plan_nested_folder_routers(
     notes: &mut [ScannedNote],
     external_indices: &[usize],
     root_parent_key: &str,
     effective_prefix: &str,
     default_scope: &str,
+    reserved_keys: &mut HashSet<String>,
     planned_routers: &mut Vec<PlannedRouter>,
     router_edges: &mut Vec<(String, String)>,
 ) {
@@ -68,9 +87,12 @@ fn plan_nested_folder_routers(
             None => root_parent_key.to_string(),
         };
         if let Some(existing_note_key) = folder_router_key_by_dir.get(d) {
-            router_edges.push((parent_key, existing_note_key.clone()));
+            if parent_key != *existing_note_key {
+                router_edges.push((parent_key, existing_note_key.clone()));
+            }
         } else {
-            let r_key = slugify_vault_key(effective_prefix, d);
+            let base_key = slugify_vault_key(effective_prefix, d);
+            let r_key = reserve_unique_router_key(&base_key, reserved_keys);
             let dir_title = d.rsplit('/').next().unwrap_or(d).to_string();
             folder_router_key_by_dir.insert(d.clone(), r_key.clone());
             planned_routers.push(PlannedRouter {
@@ -81,7 +103,9 @@ fn plan_nested_folder_routers(
                 dir_rel: d.clone(),
                 parent_key: Some(parent_key.clone()),
             });
-            router_edges.push((parent_key, r_key));
+            if parent_key != r_key {
+                router_edges.push((parent_key, r_key));
+            }
         }
     }
     for &idx in external_indices {
@@ -96,7 +120,9 @@ fn plan_nested_folder_routers(
                 .expect("folder router registered")
                 .clone()
         };
-        router_edges.push((parent_key, notes[idx].key.clone()));
+        if parent_key != notes[idx].key {
+            router_edges.push((parent_key, notes[idx].key.clone()));
+        }
     }
 }
 
@@ -117,14 +143,19 @@ pub(super) fn plan_folder_routers(
         return (Vec::new(), Vec::new());
     }
 
+    // Reserve ALL scanned note keys upfront so synthesized root/folder routers never collide with
+    // scanned notes (e.g., `root.md` or `foo.md` + `foo/bar.md`) in the same import batch (`S3_05`).
+    let mut reserved_keys: HashSet<String> = notes.iter().map(|n| n.key.clone()).collect();
     let mut planned_routers = Vec::new();
     let mut router_edges = Vec::new();
     let root_parent_key = if let Some(p) =
         opts.parent.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
+        reserved_keys.insert(p.to_string());
         p.to_string()
     } else {
-        let rk = slugify_vault_key(effective_prefix, "root");
+        let base_rk = slugify_vault_key(effective_prefix, "root");
+        let rk = reserve_unique_router_key(&base_rk, &mut reserved_keys);
         planned_routers.push(PlannedRouter {
             key: rk.clone(),
             title: format!("{} Imported Knowledge", effective_prefix),
@@ -145,7 +176,9 @@ pub(super) fn plan_folder_routers(
 
     if opts.folder_routers == VaultFolderRouterMode::Flat {
         for &idx in &external_indices {
-            router_edges.push((root_parent_key.clone(), notes[idx].key.clone()));
+            if root_parent_key != notes[idx].key {
+                router_edges.push((root_parent_key.clone(), notes[idx].key.clone()));
+            }
         }
     } else {
         plan_nested_folder_routers(
@@ -154,6 +187,7 @@ pub(super) fn plan_folder_routers(
             &root_parent_key,
             effective_prefix,
             default_scope,
+            &mut reserved_keys,
             &mut planned_routers,
             &mut router_edges,
         );

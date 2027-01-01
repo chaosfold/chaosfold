@@ -12,11 +12,13 @@ import type { EditingRecipeTarget } from './useSqlStudio';
 function SqlStudioSidebar({
   catalog,
   recipes,
+  studioError,
   onSelectCatalog,
   onSelectRecipe,
 }: {
   catalog: CatalogTableInfo[];
   recipes: RecipeRecord[];
+  studioError?: string | null;
   onSelectCatalog: (sampleSql: string) => void;
   onSelectRecipe: (r: RecipeRecord) => void;
 }) {
@@ -24,7 +26,7 @@ function SqlStudioSidebar({
     <aside className="flex max-h-56 w-full shrink-0 flex-col space-y-3 overflow-y-auto border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 md:max-h-none md:w-72 md:space-y-4 md:border-b-0 md:border-r">
       <div>
         <div className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
-          DataFusion Catalog ({catalog.length})
+          DataFusion Catalog ({studioError && catalog.length === 0 ? '—' : catalog.length})
         </div>
         <div className="mt-2 space-y-1.5 text-xs">
           {catalog.map((c) => (
@@ -46,7 +48,15 @@ function SqlStudioSidebar({
           ))}
           {catalog.length === 0 && (
             <div className="rounded-xl border border-dashed border-[var(--border-hairline)] p-3 text-[11px] text-[var(--ink-muted)]">
-              No queryable Parquet/CSV/JSONL datasets yet. Persist versioned datasets via <code className="font-mono-code">chaosfold data put</code> or register external files.
+              {studioError ? (
+                'Catalog unavailable — retry above to load queryable datasets.'
+              ) : (
+                <>
+                  No queryable Parquet/CSV/JSONL datasets yet. Persist versioned datasets via{' '}
+                  <code className="font-mono-code">chaosfold data put</code> or register external
+                  files.
+                </>
+              )}
             </div>
           )}
         </div>
@@ -103,13 +113,19 @@ function SqlResultsPane({
   return (
     <>
       {matErr && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" /> {matErr}
         </div>
       )}
 
       {matRefreshWarn && (
-        <div className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" /> {matRefreshWarn}
         </div>
       )}
@@ -134,7 +150,10 @@ function SqlResultsPane({
       )}
 
       {sqlErr && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+        >
           <AlertTriangle className="h-4 w-4 shrink-0" /> {sqlErr}
         </div>
       )}
@@ -182,12 +201,16 @@ function SqlResultsPane({
 export interface SqlStudioViewProps {
   catalog: CatalogTableInfo[];
   recipes: RecipeRecord[];
+  studioError?: string | null;
   sql: string;
   recipeTitle: string;
   editingRecipe?: EditingRecipeTarget | null;
   saveConflict?: string | null;
   saveRefreshWarn?: string | null;
   savingRecipe?: boolean;
+  reloadingConflict?: boolean;
+  runningSql?: boolean;
+  canReloadConflict?: boolean;
   canOverwriteConflict?: boolean;
   matBusy: boolean;
   matReport: MaterializeReport | null;
@@ -207,6 +230,7 @@ export interface SqlStudioViewProps {
   onReloadConflictingRecipe?: () => void;
   onMaterialize: () => void;
   onRunSql: () => void;
+  onRetryStudioLoad?: () => void;
 }
 
 function SqlEditorBanners({
@@ -214,7 +238,10 @@ function SqlEditorBanners({
   saveConflict,
   saveRefreshWarn,
   savingRecipe,
+  reloadingConflict,
+  canReloadConflict,
   canOverwriteConflict,
+  canSubmitDraft,
   onClearEditingRecipe,
   onReloadConflictingRecipe,
   onForceOverwriteRecipe,
@@ -223,7 +250,10 @@ function SqlEditorBanners({
   saveConflict?: string | null;
   saveRefreshWarn?: string | null;
   savingRecipe?: boolean;
+  reloadingConflict?: boolean;
+  canReloadConflict?: boolean;
   canOverwriteConflict?: boolean;
+  canSubmitDraft?: boolean;
   onClearEditingRecipe?: () => void;
   onReloadConflictingRecipe?: () => void;
   onForceOverwriteRecipe?: () => void;
@@ -244,23 +274,27 @@ function SqlEditorBanners({
         </div>
       )}
       {saveConflict && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        >
           <span className="flex items-center gap-1.5">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> {saveConflict}
           </span>
-          {canOverwriteConflict && (
+          {(canReloadConflict || canOverwriteConflict) && (
             <div className="flex items-center gap-1.5">
-              {onReloadConflictingRecipe && (
+              {onReloadConflictingRecipe && (canReloadConflict || canOverwriteConflict) && (
                 <button
+                  disabled={savingRecipe || reloadingConflict}
                   onClick={onReloadConflictingRecipe}
-                  className="rounded-md border border-amber-500/40 px-2 py-0.5 text-[11px] hover:bg-amber-500/15"
+                  className="rounded-md border border-amber-500/40 px-2 py-0.5 text-[11px] hover:bg-amber-500/15 disabled:opacity-50"
                 >
-                  Reload latest
+                  {reloadingConflict ? 'Reloading…' : 'Reload latest'}
                 </button>
               )}
-              {onForceOverwriteRecipe && (
+              {onForceOverwriteRecipe && canOverwriteConflict && (
                 <button
-                  disabled={savingRecipe}
+                  disabled={savingRecipe || reloadingConflict || canSubmitDraft === false}
                   onClick={onForceOverwriteRecipe}
                   className="rounded-md bg-amber-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                 >
@@ -272,7 +306,10 @@ function SqlEditorBanners({
         </div>
       )}
       {saveRefreshWarn && (
-        <div className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> {saveRefreshWarn}
         </div>
       )}
@@ -286,11 +323,31 @@ export function SqlStudioView(props: SqlStudioViewProps) {
       <SqlStudioSidebar
         catalog={props.catalog}
         recipes={props.recipes}
+        studioError={props.studioError}
         onSelectCatalog={props.onSelectCatalog}
         onSelectRecipe={props.onSelectRecipe}
       />
 
       <div className="flex flex-1 flex-col overflow-hidden p-5 space-y-4">
+        {props.studioError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" /> {props.studioError}
+            </span>
+            {props.onRetryStudioLoad && (
+              <button
+                type="button"
+                onClick={props.onRetryStudioLoad}
+                className="shrink-0 rounded-md border border-rose-500/40 px-2 py-0.5 text-[11px] font-medium hover:bg-rose-500/15"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
         <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 space-y-3">
           <div className="flex items-center justify-between text-xs">
             <span className="font-semibold">
@@ -305,46 +362,66 @@ export function SqlStudioView(props: SqlStudioViewProps) {
             saveConflict={props.saveConflict}
             saveRefreshWarn={props.saveRefreshWarn}
             savingRecipe={props.savingRecipe}
+            reloadingConflict={props.reloadingConflict}
+            canReloadConflict={props.canReloadConflict}
             canOverwriteConflict={props.canOverwriteConflict}
+            canSubmitDraft={Boolean(props.sql.trim() && props.recipeTitle.trim())}
             onClearEditingRecipe={props.onClearEditingRecipe}
             onReloadConflictingRecipe={props.onReloadConflictingRecipe}
             onForceOverwriteRecipe={props.onForceOverwriteRecipe}
           />
           <textarea
             rows={5}
+            disabled={props.reloadingConflict}
             value={props.sql}
             onChange={(e) => props.onSqlChange(e.target.value)}
-            className="font-mono-code w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs"
+            className="font-mono-code w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs disabled:opacity-60"
           />
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <input
+                disabled={props.reloadingConflict}
                 value={props.recipeTitle}
                 onChange={(e) => props.onRecipeTitleChange(e.target.value)}
                 placeholder="Save query as Recipe title…"
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs disabled:opacity-60"
               />
               <button
-                disabled={props.savingRecipe}
+                disabled={
+                  props.savingRecipe ||
+                  props.reloadingConflict ||
+                  Boolean(props.canReloadConflict || props.canOverwriteConflict) ||
+                  !props.recipeTitle.trim() ||
+                  !props.sql.trim()
+                }
+                title={
+                  !props.recipeTitle.trim()
+                    ? 'Enter a Recipe title to save'
+                    : !props.sql.trim()
+                      ? 'Enter a SQL query to save'
+                      : undefined
+                }
                 onClick={props.onSaveRecipe}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-3 py-1.5 text-xs hover:bg-[var(--bg-subtle)] disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" /> {props.savingRecipe ? 'Saving…' : 'Save Recipe'}
               </button>
               <button
-                disabled={props.matBusy}
+                disabled={props.matBusy || !props.sql.trim()}
+                title={!props.sql.trim() ? 'Enter a SQL query to materialize' : undefined}
                 onClick={props.onMaterialize}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-300"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 {props.matBusy ? 'Materializing…' : 'Materialize Parquet'}
               </button>
             </div>
             <button
+              disabled={props.runningSql || !props.sql.trim()}
               onClick={props.onRunSql}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
-              <Play className="h-3.5 w-3.5" /> Run SELECT
+              <Play className="h-3.5 w-3.5" /> {props.runningSql ? 'Running…' : 'Run SELECT'}
             </button>
           </div>
         </div>

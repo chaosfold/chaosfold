@@ -1,20 +1,25 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowDownUp,
+  Calendar,
   ChevronDown,
   ChevronRight,
   Clock,
   GitCommitHorizontal,
   Maximize2,
   Sparkles,
-  X,
 } from 'lucide-react';
-import { formatShortDate } from '../../lib/api';
-import type { WorkstreamSwimlane } from '../../types';
+import { formatShortDate, getActiveSpace } from '../../lib/api';
+import type { WorkstreamActivitySummary } from '../../types';
 import { MarkdownView } from '../MarkdownView';
 import { ExpandablePanelModal } from './ExpandablePanelModal';
-import { type SelectedStageRange, WorkstreamSwimlaneView } from './WorkstreamSwimlane';
-import type { TimelineFilter, UnifiedTimelineEntry } from './workstreamModel';
+import {
+  DATE_ONLY_PATTERN,
+  parseValidDateOnly,
+  type TimelineFilter,
+  type UnifiedTimelineEntry,
+} from './workstreamModel';
 
 const TIMELINE_FILTERS: readonly (readonly [TimelineFilter, string])[] = [
   ['all', 'All'],
@@ -22,6 +27,148 @@ const TIMELINE_FILTERS: readonly (readonly [TimelineFilter, string])[] = [
   ['doc', 'Docs'],
   ['learning', 'Learnings'],
 ];
+
+export function formatActiveDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '< 1m';
+  const totalMins = Math.floor(ms / 60_000);
+  if (totalMins < 1) return '< 1m';
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+function dateToLocalDayKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function localDayKey(timestamp: string): string {
+  const trimmed = timestamp.trim();
+  if (!trimmed) return 'Undated';
+  if (DATE_ONLY_PATTERN.test(trimmed)) {
+    return parseValidDateOnly(trimmed)?.key ?? 'Undated';
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) {
+    return dateToLocalDayKey(new Date(parsed));
+  }
+  return 'Undated';
+}
+
+function formatDayHeading(dayKey: string, todayKey: string, yesterdayKey: string): string {
+  if (dayKey === 'Undated') return 'Undated';
+  if (dayKey === todayKey) return `Today · ${dayKey}`;
+  if (dayKey === yesterdayKey) return `Yesterday · ${dayKey}`;
+  return dayKey;
+}
+
+interface DayGroup {
+  dayKey: string;
+  label: string;
+  items: UnifiedTimelineEntry[];
+}
+
+function groupTimelineByDay(
+  items: UnifiedTimelineEntry[],
+  todayKey: string,
+  yesterdayKey: string
+): DayGroup[] {
+  const byKey = new Map<string, DayGroup>();
+  for (const item of items) {
+    const key = localDayKey(item.timestamp);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      byKey.set(key, {
+        dayKey: key,
+        label: formatDayHeading(key, todayKey, yesterdayKey),
+        items: [item],
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+function formatActiveLabel(summary: WorkstreamActivitySummary): { value: string; hint: string } {
+  if (summary.active_source === 'unhydrated_chunks') {
+    return {
+      value: 'Unhydrated',
+      hint: `${summary.unhydrated_chunk_count} chunk(s) not hydrated locally`,
+    };
+  }
+  if (summary.active_source === 'none') {
+    return { value: '—', hint: 'No recorded activity yet' };
+  }
+  if (summary.active_source === 'timeline_pulse') {
+    return {
+      value: formatActiveDuration(summary.active_ms),
+      hint: 'Burst-clustered timeline activity (15m gap, zero padding)',
+    };
+  }
+  if (summary.active_source === 'transcript_turns') {
+    return {
+      value: formatActiveDuration(summary.active_ms),
+      hint: 'Burst-clustered transcript turn activity (20m gap, zero wall-clock inflation)',
+    };
+  }
+  return { value: '—', hint: 'Unavailable activity source' };
+}
+
+function ActivitySummaryStrip({ summary }: { summary: WorkstreamActivitySummary }) {
+  const active = formatActiveLabel(summary);
+  const hasCounts = summary.event_count > 0 || summary.milestone_count > 0 || summary.decision_count > 0;
+  const firstFmt = summary.first_event_at ? formatShortDate(summary.first_event_at) : null;
+  const lastFmt = summary.last_event_at ? formatShortDate(summary.last_event_at) : null;
+  const spanText =
+    firstFmt && lastFmt ? (firstFmt === lastFmt ? firstFmt : `${firstFmt} → ${lastFmt}`) : null;
+
+  return (
+    <div
+      aria-label="Workstream activity summary"
+      className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11px]"
+    >
+      <span
+        title={active.hint}
+        className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500/10 px-2 py-0.5 font-semibold text-indigo-700 dark:text-indigo-300"
+      >
+        <Activity className="h-3 w-3" />
+        Active {active.value}
+      </span>
+      {summary.session_count > 0 && (
+        <span className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--ink-secondary)]">
+          {summary.session_count} {summary.session_count === 1 ? 'session' : 'sessions'}
+        </span>
+      )}
+      {summary.unhydrated_chunk_count > 0 && (
+        <span className="rounded-md bg-amber-500/12 px-2 py-0.5 text-amber-800 dark:text-amber-300">
+          {summary.unhydrated_chunk_count} unhydrated{' '}
+          {summary.unhydrated_chunk_count === 1 ? 'chunk' : 'chunks'}
+        </span>
+      )}
+      {hasCounts && (
+        <span className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--ink-secondary)]">
+          {summary.milestone_count} {summary.milestone_count === 1 ? 'milestone' : 'milestones'} ·{' '}
+          {summary.decision_count} {summary.decision_count === 1 ? 'decision' : 'decisions'}
+          {summary.event_count > summary.milestone_count + summary.decision_count
+            ? ` · ${summary.event_count} events`
+            : ''}
+        </span>
+      )}
+      {spanText && (
+        <span className="ml-auto inline-flex items-center gap-1 text-[10px] text-[var(--ink-muted)]">
+          <Calendar className="h-3 w-3" />
+          {spanText}
+        </span>
+      )}
+    </div>
+  );
+}
 
 function TimelineEntryCard({
   item,
@@ -78,6 +225,7 @@ function TimelineEntryCard({
         <div className="flex items-center gap-1.5">
           {item.refId && (
             <button
+              type="button"
               onClick={() => onOpenRef(item.refId!)}
               className="rounded-md bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
             >
@@ -86,6 +234,7 @@ function TimelineEntryCard({
           )}
           {hasExpandable && (
             <button
+              type="button"
               onClick={() => onToggleExpand(item.id)}
               className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
@@ -136,6 +285,7 @@ function TimelineEntryCard({
               {item.targets.map((target) => (
                 <button
                   key={target}
+                  type="button"
                   onClick={() => onOpenMemory(target)}
                   className="font-mono-code rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10px] text-indigo-700 hover:underline dark:text-indigo-300"
                 >
@@ -151,8 +301,11 @@ function TimelineEntryCard({
 }
 
 interface WorkstreamTimelineSectionProps {
+  workstreamId?: string;
+  workstreamSlug?: string;
+  scopeGen?: number;
   visibleTimeline: UnifiedTimelineEntry[];
-  swimlane?: WorkstreamSwimlane | null;
+  activitySummary?: WorkstreamActivitySummary | null;
   tlFilter: TimelineFilter;
   tlSort: 'desc' | 'asc';
   expandedIds: Record<string, boolean>;
@@ -161,33 +314,24 @@ interface WorkstreamTimelineSectionProps {
   onToggleExpand: (id: string) => void;
   onOpenRef: (refId: string) => void;
   onOpenMemory: (key: string) => void;
-  onOpenSubWorkstream?: (slug: string) => void;
 }
 
 function TimelineSectionHeader({
   totalCount,
-  hasSwimlane,
-  showFeed,
   collapsed,
-  viewMode,
   tlFilter,
   tlSort,
   onToggleCollapse,
   onExpandModal,
-  onViewModeChange,
   onFilterChange,
   onToggleSort,
 }: {
   totalCount: number;
-  hasSwimlane: boolean;
-  showFeed: boolean;
   collapsed: boolean;
-  viewMode: 'both' | 'swimlane' | 'feed';
   tlFilter: TimelineFilter;
   tlSort: 'desc' | 'asc';
   onToggleCollapse: () => void;
   onExpandModal: () => void;
-  onViewModeChange: (m: 'both' | 'swimlane' | 'feed') => void;
   onFilterChange: (f: TimelineFilter) => void;
   onToggleSort: () => void;
 }) {
@@ -209,37 +353,13 @@ function TimelineSectionHeader({
         </h2>
       </button>
       <div className="flex flex-wrap items-center gap-2 text-[11px]">
-        {hasSwimlane && !collapsed && (
-          <div className="flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
-            {(
-              [
-                ['both', 'Swimlane + Feed'],
-                ['swimlane', 'Swimlane'],
-                ['feed', 'Feed'],
-              ] as const
-            ).map(([mode, label]) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => onViewModeChange(mode)}
-                className={`rounded-md px-2 py-0.5 transition ${
-                  viewMode === mode
-                    ? 'bg-[var(--bg-surface)] font-medium shadow-xs'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {showFeed && !collapsed && (
+        {!collapsed && (
           <>
             <div className="flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5">
               {TIMELINE_FILTERS.map(([key, label]) => (
                 <button
                   key={key}
+                  type="button"
                   onClick={() => onFilterChange(key)}
                   className={`rounded-md px-2 py-0.5 transition ${
                     tlFilter === key
@@ -253,6 +373,7 @@ function TimelineSectionHeader({
             </div>
 
             <button
+              type="button"
               onClick={onToggleSort}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
@@ -277,57 +398,40 @@ function TimelineSectionHeader({
 }
 
 function TimelineFeedList({
-  feedItems,
-  totalCount,
-  stageRange,
+  dayGroups,
   expandedIds,
   bounded,
-  onClearStage,
   onToggleExpand,
   onOpenRef,
   onOpenMemory,
 }: {
-  feedItems: UnifiedTimelineEntry[];
-  totalCount: number;
-  stageRange: SelectedStageRange | null;
+  dayGroups: DayGroup[];
   expandedIds: Record<string, boolean>;
   bounded: boolean;
-  onClearStage: () => void;
   onToggleExpand: (id: string) => void;
   onOpenRef: (refId: string) => void;
   onOpenMemory: (key: string) => void;
 }) {
+  if (dayGroups.length === 0) {
+    return (
+      <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+        No iteration events match this filter yet.
+      </div>
+    );
+  }
   return (
-    <>
-      {stageRange && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/8 px-3 py-1.5 text-[11px]">
-          <span className="text-[var(--ink-secondary)]">
-            Showing <strong className="text-[var(--ink-primary)]">{feedItems.length}</strong> of{' '}
-            {totalCount} feed events in stage{' '}
-            <strong className="text-[var(--ink-primary)]">{stageRange.stage}</strong>
-          </span>
-          <button
-            type="button"
-            onClick={onClearStage}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-indigo-700 hover:bg-indigo-500/15 dark:text-indigo-300"
-          >
-            <X className="h-3 w-3" /> Show all events
-          </button>
-        </div>
-      )}
-
-      {feedItems.length === 0 ? (
-        <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
-          No iteration events match this filter yet.
-        </div>
-      ) : (
-        <div
-          className={`mt-4 ${
-            bounded ? 'max-h-[360px] overflow-y-auto pr-1.5' : ''
-          }`}
-        >
+    <div className={`mt-4 space-y-4 ${bounded ? 'max-h-[420px] overflow-y-auto pr-1.5' : ''}`}>
+      {dayGroups.map((group) => (
+        <div key={group.dayKey}>
+          <div className="mb-2 flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+            <span>{group.label}</span>
+            <span className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] font-medium">
+              {group.items.length}
+            </span>
+            <span className="h-px flex-1 bg-[var(--border-hairline)]" />
+          </div>
           <div className="ml-2 space-y-3 border-l-2 border-[var(--border-hairline)] pl-5">
-            {feedItems.map((item) => (
+            {group.items.map((item) => (
               <TimelineEntryCard
                 key={item.id}
                 item={item}
@@ -339,14 +443,17 @@ function TimelineFeedList({
             ))}
           </div>
         </div>
-      )}
-    </>
+      ))}
+    </div>
   );
 }
 
 export function WorkstreamTimelineSection({
+  workstreamId,
+  workstreamSlug,
+  scopeGen = 0,
   visibleTimeline,
-  swimlane,
+  activitySummary,
   tlFilter,
   tlSort,
   expandedIds,
@@ -355,78 +462,70 @@ export function WorkstreamTimelineSection({
   onToggleExpand,
   onOpenRef,
   onOpenMemory,
-  onOpenSubWorkstream,
 }: WorkstreamTimelineSectionProps) {
-  const [viewMode, setViewMode] = useState<'both' | 'swimlane' | 'feed'>('both');
   const [collapsed, setCollapsed] = useState(false);
-  const [modalMode, setModalMode] = useState<null | 'swimlane' | 'timeline'>(null);
-  const [stageRange, setStageRange] = useState<SelectedStageRange | null>(null);
-  const [resetSelectionSignal, setResetSelectionSignal] = useState(0);
-  const hasSwimlane = Boolean(swimlane && swimlane.lanes.length > 0);
-  const showSwimlane = hasSwimlane && viewMode !== 'feed';
-  const showFeed = !hasSwimlane || viewMode !== 'swimlane';
+  const [modalOpen, setModalOpen] = useState(false);
+  const [todayKey, setTodayKey] = useState(() => dateToLocalDayKey(new Date()));
+  const activeSpace = getActiveSpace();
+  const resetKey = `${activeSpace}:${scopeGen}:${workstreamId ?? activitySummary?.workstream_id ?? ''}:${workstreamSlug ?? activitySummary?.workstream_slug ?? ''}`;
 
   useEffect(() => {
-    setStageRange(null);
-    setModalMode(null);
+    setModalOpen(false);
     setCollapsed(false);
-  }, [swimlane?.workstream_id]);
+  }, [resetKey]);
 
-  const handleStageRangeChange = useCallback((range: SelectedStageRange | null) => {
-    setStageRange(range);
+  useEffect(() => {
+    const syncDate = () => setTodayKey(dateToLocalDayKey(new Date()));
+    const onVis = () => {
+      if (document.visibilityState === 'visible') syncDate();
+    };
+    window.addEventListener('focus', syncDate);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', syncDate);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, []);
 
-  const clearStageFilter = useCallback(() => {
-    setStageRange(null);
-    setResetSelectionSignal((n) => n + 1);
-  }, []);
-
-  const feedItems = useMemo(() => {
-    if (!stageRange) return visibleTimeline;
-    const minTs = stageRange.startedMs - 1000;
-    const maxTs = stageRange.endedMs + 1000;
-    return visibleTimeline.filter((item) => {
-      const ts = Date.parse(item.timestamp);
-      return Number.isFinite(ts) && ts >= minTs && ts <= maxTs;
-    });
-  }, [visibleTimeline, stageRange]);
+  const dayGroups = useMemo(() => {
+    const t = parseValidDateOnly(todayKey);
+    const yestKey = t ? dateToLocalDayKey(new Date(t.year, t.month - 1, t.day - 1)) : '';
+    return groupTimelineByDay(visibleTimeline, todayKey, yestKey);
+  }, [visibleTimeline, todayKey]);
+  const loadedTimelineEvents = useMemo(
+    () => visibleTimeline.filter((e) => e.category === 'milestone').length,
+    [visibleTimeline]
+  );
+  const slugLabel = workstreamSlug ?? activitySummary?.workstream_slug;
+  const isTruncated =
+    (tlFilter === 'all' || tlFilter === 'milestone') &&
+    Boolean(activitySummary && activitySummary.event_count > loadedTimelineEvents);
+  const modalSuffix = isTruncated
+    ? `recent loaded timeline events (${loadedTimelineEvents} of ${activitySummary!.event_count})`
+    : 'chronological view';
+  const modalSubtitle = slugLabel ? `${slugLabel} · ${modalSuffix}` : modalSuffix;
 
   return (
     <>
       <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
         <TimelineSectionHeader
           totalCount={visibleTimeline.length}
-          hasSwimlane={hasSwimlane}
-          showFeed={showFeed}
           collapsed={collapsed}
-          viewMode={viewMode}
           tlFilter={tlFilter}
           tlSort={tlSort}
           onToggleCollapse={() => setCollapsed((v) => !v)}
-          onExpandModal={() => setModalMode('timeline')}
-          onViewModeChange={setViewMode}
+          onExpandModal={() => setModalOpen(true)}
           onFilterChange={onFilterChange}
           onToggleSort={onToggleSort}
         />
 
-        {!collapsed && showSwimlane && swimlane && (
-          <WorkstreamSwimlaneView
-            swimlane={swimlane}
-            onRequestExpand={() => setModalMode('swimlane')}
-            onOpenSubWorkstream={onOpenSubWorkstream}
-            onStageRangeChange={handleStageRangeChange}
-            resetSelectionSignal={resetSelectionSignal}
-          />
-        )}
+        {!collapsed && activitySummary && <ActivitySummaryStrip summary={activitySummary} />}
 
-        {!collapsed && showFeed && (
+        {!collapsed && (
           <TimelineFeedList
-            feedItems={feedItems}
-            totalCount={visibleTimeline.length}
-            stageRange={stageRange}
+            dayGroups={dayGroups}
             expandedIds={expandedIds}
             bounded
-            onClearStage={clearStageFilter}
             onToggleExpand={onToggleExpand}
             onOpenRef={onOpenRef}
             onOpenMemory={onOpenMemory}
@@ -435,42 +534,26 @@ export function WorkstreamTimelineSection({
       </section>
 
       <ExpandablePanelModal
-        open={modalMode !== null}
-        title={
-          modalMode === 'swimlane'
-            ? 'Workstream Stage Swimlane'
-            : `Iteration Timeline (${visibleTimeline.length})`
-        }
-        subtitle={
-          swimlane ? `${swimlane.workstream_slug} · full scrollable view` : 'Full scrollable timeline'
-        }
-        onClose={() => setModalMode(null)}
+        open={modalOpen}
+        title={`Iteration Timeline (${visibleTimeline.length})`}
+        subtitle={modalSubtitle}
+        onClose={() => setModalOpen(false)}
       >
-        {swimlane && (modalMode === 'swimlane' || showSwimlane) && (
-          <WorkstreamSwimlaneView
-            swimlane={swimlane}
-            expanded
-            onOpenSubWorkstream={(slug) => {
-              setModalMode(null);
-              onOpenSubWorkstream?.(slug);
-            }}
-            onStageRangeChange={handleStageRangeChange}
-            resetSelectionSignal={resetSelectionSignal}
-          />
-        )}
-        {modalMode === 'timeline' && (
-          <TimelineFeedList
-            feedItems={feedItems}
-            totalCount={visibleTimeline.length}
-            stageRange={stageRange}
-            expandedIds={expandedIds}
-            bounded={false}
-            onClearStage={clearStageFilter}
-            onToggleExpand={onToggleExpand}
-            onOpenRef={onOpenRef}
-            onOpenMemory={onOpenMemory}
-          />
-        )}
+        {activitySummary && <ActivitySummaryStrip summary={activitySummary} />}
+        <TimelineFeedList
+          dayGroups={dayGroups}
+          expandedIds={expandedIds}
+          bounded={false}
+          onToggleExpand={onToggleExpand}
+          onOpenRef={(refId) => {
+            setModalOpen(false);
+            onOpenRef(refId);
+          }}
+          onOpenMemory={(key) => {
+            setModalOpen(false);
+            onOpenMemory(key);
+          }}
+        />
       </ExpandablePanelModal>
     </>
   );

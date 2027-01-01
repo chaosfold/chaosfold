@@ -32,7 +32,8 @@ pub(super) fn build_graph_from_db(conn: &Connection) -> rusqlite::Result<MemoryG
 fn load_graph_nodes(conn: &Connection, raw: &mut RawGraphBuilder) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT id, scope_id, key, name, title, layer, status, is_init, freshness_profile,
-                description, pattern_key, last_updated_at, recurrence_count, revision
+                description, pattern_key, last_updated_at, recurrence_count, revision,
+                last_confirmed_at
          FROM memories
          WHERE deleted = 0
          ORDER BY key ASC",
@@ -100,6 +101,21 @@ struct AssetGraphStatus {
     inactive: HashSet<String>,
 }
 
+fn resolve_terminal_alias<'a>(
+    start: &'a str,
+    aliases: &'a HashMap<String, String>,
+) -> &'a str {
+    let mut cur = start;
+    let mut visited = HashSet::new();
+    while let Some(next) = aliases.get(cur) {
+        if !visited.insert(cur) {
+            break;
+        }
+        cur = next.as_str();
+    }
+    cur
+}
+
 /// Identify active vs inactive (disabled / deprecated / deleted / tombstoned) assets so forward
 /// recommendations (`node.linked_assets` / `node.linked_skills`) omit deleted or inactive assets
 /// while `by_asset_uri` preserves reverse governance lineage for historical inspection.
@@ -127,14 +143,37 @@ fn load_asset_graph_status(conn: &Connection) -> rusqlite::Result<AssetGraphStat
         target.insert(aid.to_lowercase());
         target.insert(auri.to_lowercase());
     }
-    let mut tomb_stmt =
-        conn.prepare("SELECT entity_id FROM entity_tombstones WHERE entity_kind = 'asset'")?;
-    for row in tomb_stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let tid = row?.to_lowercase();
-        if !status.active.contains(&tid) {
-            status.inactive.insert(tid);
+    let mut tomb_stmt = conn.prepare(
+        "SELECT entity_id, natural_key FROM entity_tombstones WHERE entity_kind = 'asset'",
+    )?;
+    for row in tomb_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (entity_id, natural_key) = row?;
+        for raw_key in [entity_id, natural_key] {
+            let tid = raw_key.trim().to_lowercase();
+            if !tid.is_empty() && !status.active.contains(&tid) {
+                status.inactive.insert(tid);
+            }
         }
     }
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+    let mut alias_stmt = conn.prepare("SELECT alias_id, canonical_id FROM asset_id_aliases")?;
+    for row in alias_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (alias_id, canonical_id) = row?;
+        let alias_lower = alias_id.trim().to_lowercase();
+        let canon_lower = canonical_id.trim().to_lowercase();
+        if !alias_lower.is_empty() && !canon_lower.is_empty() {
+            alias_map.insert(alias_lower, canon_lower);
+        }
+    }
+    for alias in alias_map.keys() {
+        let terminal = resolve_terminal_alias(alias, &alias_map);
+        if status.active.contains(terminal) {
+            status.active.insert(alias.clone());
+        } else if status.inactive.contains(terminal) {
+            status.inactive.insert(alias.clone());
+        }
+    }
+    status.inactive.retain(|k| !status.active.contains(k));
     Ok(status)
 }
 
@@ -352,6 +391,7 @@ fn map_graph_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GraphNodeSumm
         pattern_key: row.get(10)?,
         last_touched_at: last_updated_at.clone(),
         last_updated_at,
+        last_confirmed_at: row.get(14)?,
         revision: row.get(13)?,
         recurrence_count: row.get(12)?,
         activation_score: 0.0,

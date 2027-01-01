@@ -139,13 +139,15 @@ fn maybe_run_auto_dream_on_stop(
     let now_ms = chrono::Utc::now().timestamp_millis();
     match crate::auto_dream::evaluate_auto_dream_ladder(state, &scope_filter, &runners, now_ms) {
         crate::auto_dream::AutoDreamDecision::BackgroundRunner(runner) => {
+            let cooldown_key = format!("__bg_dream__:{}", state.space);
             if state.cue_tracker.should_emit_taxonomy_nudge(
-                "__bg_dream__",
+                &cooldown_key,
                 now_ms,
                 crate::auto_dream::AUTO_DREAM_COOLDOWN_MS,
             ) {
                 crate::auto_dream::spawn_background_auto_dream(
                     state.registry.global_home().to_path_buf(),
+                    state.space.clone(),
                     runner,
                 );
             }

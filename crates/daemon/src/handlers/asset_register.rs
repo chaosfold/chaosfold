@@ -1,18 +1,22 @@
-use super::assets::{asset_link_edge_kind, existing_virtual_folders, AssetManageBody};
+use super::asset_commands::AssetRegisterCommand;
+use super::assets::{
+    asset_link_edge_kind, authorize_asset_in_scope, authorize_memory_links, existing_virtual_folders,
+};
 use super::request_ctx::{
-    actor_from_headers, commit_with_implicit_cas, err_resp, guard_fields_mut,
-    guard_inline_skill_probe, mark_persisted_from_headers, resolve_active_scope,
-    revision_conflict_resp, scope_from_headers, HandlerResult,
+    commit_with_implicit_cas, control_plane_err_resp, err_resp, guard_fields_mut,
+    guard_inline_skill_probe, DaemonRequestContext, HandlerResult,
 };
 use crate::external_assets::{probe_external_asset_with_creds, ProbeOutcome};
 use crate::state::AppState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::{CallerReadCap, ControlPlaneError, ScopePreset, WriteScopeTarget};
 use kernel_core::models::{
     new_ulid, now_utc_rfc3339, suggest_virtual_path, AssetDescriptor, AssetRecord,
 };
 use kernel_core::ops::OpPayload;
+use kernel_core::protocol::WritePrecondition;
 use kernel_core::skill_bundle::{
     collect_skill_bundle, derive_skill_cache_slug, extract_inline_skill_files,
     has_inline_skill_content, is_within_skills_cache, sync_bundle_manifest,
@@ -22,7 +26,7 @@ use kernel_store::{RevisionCheck, RevisionTarget};
 use serde_json::{json, Value};
 
 fn handle_unverified_cloud_probe(
-    req: &mut AssetManageBody,
+    req: &mut AssetRegisterCommand,
     probe: &mut ProbeOutcome,
 ) -> HandlerResult<bool> {
     if probe.status != "credentials_required" {
@@ -66,10 +70,13 @@ fn handle_unverified_cloud_probe(
 }
 
 fn apply_inline_skill_bundle_probe(
-    req: &AssetManageBody,
+    req: &AssetRegisterCommand,
     probe: &mut ProbeOutcome,
+    force_recollect_cache_skill: bool,
 ) -> HandlerResult<()> {
-    if !req.inline_bundle.unwrap_or(false) || probe.parsed.backend != ExternalBackend::Fs {
+    if !(req.inline_bundle.unwrap_or(false) || force_recollect_cache_skill)
+        || probe.parsed.backend != ExternalBackend::Fs
+    {
         return Ok(());
     }
     let raw_path = std::path::Path::new(&probe.parsed.path);
@@ -97,9 +104,13 @@ fn resolve_registered_asset_uri(
     probe: &ProbeOutcome,
     kind: &str,
     is_cache_skill: bool,
-) -> String {
+) -> std::result::Result<(String, Option<AssetRecord>), Box<Response>> {
     if let Some(explicit) = explicit_uri.filter(|s| !s.trim().is_empty()) {
-        return explicit;
+        let existing = state
+            .store
+            .get_asset_by_uri(&explicit)
+            .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
+        return Ok((explicit, existing));
     }
     let base_uri = if kind == "skill" && probe.parsed.backend == ExternalBackend::Fs {
         let slug = probe
@@ -113,7 +124,11 @@ fn resolve_registered_asset_uri(
         derive_asset_uri(&probe.parsed)
     };
     let clean_path = kernel_core::url_parser::strip_presigned_url_query(&probe.parsed.path);
-    let disambiguate_needed = match state.store.get_asset_by_uri(&base_uri).ok().flatten() {
+    let base_existing = state
+        .store
+        .get_asset_by_uri(&base_uri)
+        .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
+    let disambiguate_needed = match base_existing.as_ref() {
         Some(prev) => {
             let allow_cache_reuse =
                 kind == "skill" && probe.parsed.backend == ExternalBackend::Fs && is_cache_skill;
@@ -125,14 +140,19 @@ fn resolve_registered_asset_uri(
     };
     if disambiguate_needed {
         let h = blake3::hash(clean_path.as_bytes()).to_hex();
-        format!("{}-{}", base_uri, &h[..8])
+        let disambiguated = format!("{}-{}", base_uri, &h[..8]);
+        let existing = state
+            .store
+            .get_asset_by_uri(&disambiguated)
+            .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
+        Ok((disambiguated, existing))
     } else {
-        base_uri
+        Ok((base_uri, base_existing))
     }
 }
 
 fn build_registered_descriptor(
-    req: &mut AssetManageBody,
+    req: &mut AssetRegisterCommand,
     existing: Option<&AssetRecord>,
     probe: &ProbeOutcome,
     kind: &str,
@@ -225,6 +245,15 @@ fn resolve_registered_source_and_provenance(
             schema["portable_rel_path"] = json!(prev_rel);
         }
         (src, rem)
+    } else if probe.kind == "skill"
+        && probe.parsed.backend == ExternalBackend::Fs
+        && probe.parsed.is_prefix
+    {
+        // Persist the raw bundle directory path (`parse_external_url` handles
+        // raw local paths verbatim without URL fragment/query/percent-encoding corruption on
+        // `#`, `?`, `%`, or relative `./` paths) so refreshes always probe the full directory.
+        let dir_path = kernel_core::url_parser::strip_presigned_url_query(&probe.parsed.path);
+        (dir_path.clone(), dir_path)
     } else {
         (
             kernel_core::url_parser::strip_presigned_url_query(source_url),
@@ -246,6 +275,7 @@ fn resolve_registered_source_and_provenance(
 struct RegisterFields {
     id: String,
     uri: String,
+    current_version: String,
     expected_revision: String,
     kind: String,
     title: String,
@@ -267,7 +297,7 @@ struct RegisterFields {
 
 fn resolve_register_guarded_strings(
     state: &AppState,
-    req: &mut AssetManageBody,
+    req: &mut AssetRegisterCommand,
     existing: Option<&AssetRecord>,
     probe: &ProbeOutcome,
     uri: &str,
@@ -303,60 +333,70 @@ fn resolve_register_guarded_strings(
 
 fn resolve_register_scope_tags_and_path(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &mut AssetManageBody,
+    cap: &kernel_app::common::CallerScopeCap,
+    auth_cap: &CallerReadCap,
+    req: &mut AssetRegisterCommand,
     existing: Option<&AssetRecord>,
     source_url: &str,
     kind: &str,
     descriptor: &AssetDescriptor,
-) -> (String, Vec<String>, Vec<String>, Vec<String>, String) {
-    let raw_target_scope = req
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| scope_from_headers(headers))
-        .or_else(|| existing.map(|a| a.scope_id.clone()).filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| resolve_active_scope(state, headers));
-    let target_scope = state.store.resolve_canonical_scope(&raw_target_scope);
-    let next_tags = if !req.tags.is_empty() {
-        std::mem::take(&mut req.tags)
-    } else if let Some(prev) = existing {
-        prev.tags.clone()
-    } else if kind == "skill" {
-        vec!["skill".to_string()]
-    } else {
-        Vec::new()
+) -> std::result::Result<(String, Vec<String>, Vec<String>, Vec<String>, String), Box<Response>> {
+    let fallback_scope = existing
+        .map(|a| a.scope_id.as_str())
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s))
+        .unwrap_or_else(|| cap.active_scope());
+    let target_scope = WriteScopeTarget::from_candidate_or_fallback(
+        &state.store,
+        req.scope_id.as_deref(),
+        fallback_scope,
+    )
+    .map_err(|e| Box::new(control_plane_err_resp(e)))?
+    .into_string();
+    let asset_label = existing.map(|a| a.uri.as_str()).unwrap_or(source_url);
+    auth_cap
+        .ensure_entity_in_scope(&state.store, "asset", asset_label, &target_scope)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    let next_tags = match req.tags.take() {
+        Some(t) => t,
+        None => {
+            if let Some(prev) = existing {
+                prev.tags.clone()
+            } else if kind == "skill" {
+                vec!["skill".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
     };
     let next_derived = req
         .derived_from
         .take()
         .unwrap_or_else(|| existing.map(|a| a.derived_from.clone()).unwrap_or_default());
-    let existing_folders = existing_virtual_folders(state);
+    let existing_folders = existing_virtual_folders(state, auth_cap.filter());
     let suggested_vp = if !descriptor.virtual_path.is_empty() {
         descriptor.virtual_path.clone()
     } else {
         suggest_virtual_path(source_url, kind, &next_tags, &existing_folders)
     };
-    (
+    Ok((
         target_scope,
         next_tags,
         next_derived,
         existing_folders,
         suggested_vp,
-    )
+    ))
 }
 
 fn ensure_registered_asset_uri_immutable(
     state: &AppState,
+    auth_cap: &CallerReadCap,
     asset_id: Option<&str>,
     uri: &str,
+    existing_by_uri: Option<AssetRecord>,
 ) -> std::result::Result<Option<AssetRecord>, Box<Response>> {
-    let existing_by_uri = state
-        .store
-        .get_asset_by_uri(uri)
-        .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
+    if let Some(ref prev) = existing_by_uri {
+        authorize_asset_in_scope(state, auth_cap, prev)?;
+    }
     let is_managed_ns = kernel_core::models::is_structured_data_uri(uri)
         || uri.starts_with("dataset://crystallized/")
         || uri.starts_with("table://crystallized/");
@@ -385,6 +425,7 @@ fn ensure_registered_asset_uri_immutable(
             .get_asset_by_id(req_id)
             .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?
         {
+            authorize_asset_in_scope(state, auth_cap, &existing_by_id)?;
             if existing_by_id.uri != uri {
                 return Err(Box::new(err_resp(
                     StatusCode::BAD_REQUEST,
@@ -410,23 +451,37 @@ fn ensure_registered_asset_uri_immutable(
 
 fn prepare_register_fields(
     state: &AppState,
-    headers: &HeaderMap,
-    mut req: AssetManageBody,
+    cap: &kernel_app::common::CallerScopeCap,
+    auth_cap: &CallerReadCap,
+    mut req: AssetRegisterCommand,
     source_url: &str,
     probe: &ProbeOutcome,
     unverified_cloud: bool,
     device_label: &str,
 ) -> std::result::Result<RegisterFields, Box<Response>> {
+    authorize_memory_links(state, auth_cap, &req.link_memory_ids)?;
     let kind = req.kind.take().unwrap_or_else(|| probe.kind.clone());
     let is_cache_skill = kind == "skill"
         && probe.parsed.backend == ExternalBackend::Fs
         && is_within_skills_cache(state.store.cache_dir(), std::path::Path::new(&probe.parsed.path));
-    let uri = resolve_registered_asset_uri(state, req.uri.take(), probe, &kind, is_cache_skill);
-    let existing = ensure_registered_asset_uri_immutable(state, req.asset_id.as_deref(), &uri)?;
+    let (uri, resolved_existing) =
+        resolve_registered_asset_uri(state, req.uri.take(), probe, &kind, is_cache_skill)?;
+    let existing = ensure_registered_asset_uri_immutable(
+        state,
+        auth_cap,
+        req.asset_id.as_deref(),
+        &uri,
+        resolved_existing,
+    )?;
     let expected_revision = existing
         .as_ref()
         .map(|a| a.revision.clone())
         .unwrap_or_default();
+    let current_version = existing
+        .as_ref()
+        .map(|a| a.current_version.clone())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "v1".into());
     let id = existing
         .as_ref()
         .map(|a| a.id.clone())
@@ -445,42 +500,23 @@ fn prepare_register_fields(
     let (target_scope, next_tags, next_derived, existing_folders, suggested_vp) =
         resolve_register_scope_tags_and_path(
             state,
-            headers,
+            cap,
+            auth_cap,
             &mut req,
             existing.as_ref(),
             source_url,
             &kind,
             &descriptor,
-        );
+        )?;
     let (eff_source_url, eff_remote_prefix, schema, provenance) =
         resolve_registered_source_and_provenance(
-            state,
-            existing.as_ref(),
-            source_url,
-            probe,
-            &uri,
-            (is_cache_skill, unverified_cloud),
-            device_label,
+            state, existing.as_ref(), source_url, probe, &uri,
+            (is_cache_skill, unverified_cloud), device_label,
         );
     Ok(RegisterFields {
-        id,
-        uri,
-        expected_revision,
-        kind,
-        title,
-        description,
-        descriptor,
-        target_scope,
-        next_tags,
-        next_derived,
-        existing_folders,
-        suggested_vp,
-        eff_source_url,
-        eff_remote_prefix,
-        schema,
-        provenance,
-        is_cache_skill,
-        unverified_cloud,
+        id, uri, current_version, expected_revision, kind, title, description, descriptor,
+        target_scope, next_tags, next_derived, existing_folders, suggested_vp, eff_source_url,
+        eff_remote_prefix, schema, provenance, is_cache_skill, unverified_cloud,
         link_memory_ids: req.link_memory_ids,
     })
 }
@@ -508,7 +544,7 @@ fn build_register_ops(probe: &ProbeOutcome, fields: &RegisterFields) -> Vec<OpPa
         etag: probe.etag.clone(),
         schema: fields.schema.clone(),
         descriptor: fields.descriptor.clone(),
-        current_version: "v1".into(),
+        current_version: fields.current_version.clone(),
         tags: fields.next_tags.clone(),
         derived_from: fields.next_derived.clone(),
         provenance: fields.provenance.clone(),
@@ -526,65 +562,97 @@ fn build_register_ops(probe: &ProbeOutcome, fields: &RegisterFields) -> Vec<OpPa
     ops
 }
 
+struct RegisterCommitInput<'a> {
+    req: &'a AssetRegisterCommand,
+    precond: &'a WritePrecondition,
+    auth_cap: &'a CallerReadCap,
+    source_url: &'a str,
+    probe: &'a ProbeOutcome,
+    unverified_cloud: bool,
+    device_label: &'a str,
+}
+
+fn attempt_register_commit_once(
+    state: &AppState,
+    req_ctx: &DaemonRequestContext,
+    cap: &kernel_app::common::CallerScopeCap,
+    input: &RegisterCommitInput<'_>,
+    exp_rev: Option<&str>,
+    last_uri: &mut String,
+) -> anyhow::Result<HandlerResult<(RegisterFields, kernel_store::CommitOutcome)>> {
+    let fields = match prepare_register_fields(
+        state,
+        cap,
+        input.auth_cap,
+        input.req.clone(),
+        input.source_url,
+        input.probe,
+        input.unverified_cloud,
+        input.device_label,
+    ) {
+        Ok(f) => f,
+        Err(r) => return Ok(Err(r)),
+    };
+    *last_uri = fields.uri.clone();
+    let ops = build_register_ops(input.probe, &fields);
+    let expected_revision = exp_rev
+        .map(ToString::to_string)
+        .unwrap_or_else(|| fields.expected_revision.clone());
+    let chk = RevisionCheck {
+        target: RevisionTarget::Asset(fields.uri.clone()),
+        expected_revision,
+    };
+    let outcome = state.store.commit_ops_checked_with_outcome(
+        req_ctx.actor("api"),
+        Some(&fields.target_scope),
+        ops,
+        &chk,
+    )?;
+    let canonical_id = outcome
+        .canonical_asset_id(&fields.id)
+        .unwrap_or(&fields.id);
+    let asset_changed = outcome.assets.iter().any(|a| a.changed);
+    if !asset_changed || outcome.asset_record(canonical_id).is_none() {
+        return Ok(Err(Box::new(err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "asset registration for '{}' was superseded by a newer revision or tombstone",
+                fields.uri
+            ),
+        ))));
+    }
+    Ok(Ok((fields, outcome)))
+}
+
 fn commit_register_with_cas(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &AssetManageBody,
-    source_url: &str,
-    probe: &ProbeOutcome,
-    unverified_cloud: bool,
-    device_label: &str,
+    req_ctx: &DaemonRequestContext,
+    cap: &kernel_app::common::CallerScopeCap,
+    input: &RegisterCommitInput<'_>,
 ) -> std::result::Result<(RegisterFields, kernel_store::CommitOutcome), Box<Response>> {
     // R12-P1-10: Guard partial field inheritance (tags/description/descriptor/derived_from) with
-    // implicit CAS so concurrent `describe`/`classify` updates are never clobbered on re-register.
-    let mut prep_err: Option<Box<Response>> = None;
+    // implicit CAS (or caller-supplied explicit `expected_revision` / `If-Match`) so concurrent
+    // `describe`/`classify` updates are never clobbered on re-register.
+    let explicit_rev = input.precond.to_optional_revision();
     let mut last_uri = String::new();
-    let committed = commit_with_implicit_cas(None, |_| {
-        let fields = match prepare_register_fields(
-            state,
-            headers,
-            req.clone(),
-            source_url,
-            probe,
-            unverified_cloud,
-            device_label,
-        ) {
-            Ok(f) => f,
-            Err(r) => {
-                prep_err = Some(r);
-                return Ok(None);
-            }
-        };
-        last_uri = fields.uri.clone();
-        let ops = build_register_ops(probe, &fields);
-        let chk = RevisionCheck {
-            target: RevisionTarget::Asset(fields.uri.clone()),
-            expected_revision: fields.expected_revision.clone(),
-        };
-        let outcome = state.store.commit_ops_checked_with_outcome(
-            actor_from_headers(headers, "api"),
-            Some(&fields.target_scope),
-            ops,
-            Some(&chk),
-        )?;
-        Ok(Some((fields, outcome)))
-    });
-    if let Some(resp) = prep_err {
-        return Err(resp);
-    }
-    match committed {
-        Ok(Some(v)) => Ok(v),
-        Ok(None) => unreachable!("prep_err always set when None"),
+    match commit_with_implicit_cas(explicit_rev.as_deref(), |exp_rev| {
+        attempt_register_commit_once(state, req_ctx, cap, input, exp_rev, &mut last_uri)
+    }) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(resp)) => Err(resp),
         Err(e) => {
-            if let Some(resp) = revision_conflict_resp(
-                &e,
-                json!(state.store.get_asset(&last_uri).ok().flatten()),
-            ) {
-                return Err(Box::new(resp));
-            }
-            Err(Box::new(err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                e.to_string(),
+            let current = state
+                .store
+                .get_asset(&last_uri)
+                .ok()
+                .flatten()
+                .filter(|a| {
+                    input
+                        .auth_cap
+                        .matches(&state.store.resolve_canonical_scope(&a.scope_id))
+                });
+            Err(Box::new(control_plane_err_resp(
+                ControlPlaneError::from_commit_error(e, json!(current)),
             )))
         }
     }
@@ -592,7 +660,7 @@ fn commit_register_with_cas(
 
 fn build_register_success_response(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     source_url: &str,
     probe: ProbeOutcome,
     fields: RegisterFields,
@@ -602,24 +670,17 @@ fn build_register_success_response(
         .canonical_asset_id(&fields.id)
         .unwrap_or(&fields.id)
         .to_string();
-    if fields.is_cache_skill {
-        let files = extract_inline_skill_files(&fields.schema).unwrap_or_default();
-        let b_hash = fields
-            .schema
-            .get("bundle_blake3")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let _ = sync_bundle_manifest(
-            std::path::Path::new(&probe.parsed.path),
-            &fields.uri,
-            b_hash,
-            &files,
-        );
-    }
+    let changed =
+        outcome.assets.iter().any(|a| a.changed) || !fields.link_memory_ids.is_empty();
+    let committed_rev = outcome
+        .asset_record(&canonical_id)
+        .map(|a| a.revision.clone());
     let _ = state.store.mark_candidates_indexed_for_source(&probe.parsed.path);
     let _ = state.store.mark_candidates_indexed_for_source(source_url);
-    mark_persisted_from_headers(state, headers);
-    state.emit("asset_registered", &canonical_id, None, None);
+    if changed {
+        req_ctx.mark_persisted(state);
+        state.emit("asset_registered", &canonical_id, None, committed_rev);
+    }
     let mut resp_body = json!({
         "status": "ok",
         "asset_id": canonical_id,
@@ -641,11 +702,71 @@ fn build_register_success_response(
     Json(resp_body).into_response()
 }
 
+fn sync_registered_cache_skill_manifest(
+    fields: &RegisterFields,
+    outcome: &kernel_store::CommitOutcome,
+    probe: &ProbeOutcome,
+) {
+    if fields.is_cache_skill && outcome.assets.iter().any(|a| a.changed) {
+        let files = extract_inline_skill_files(&fields.schema).unwrap_or_default();
+        let b_hash = fields
+            .schema
+            .get("bundle_blake3")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let _ = sync_bundle_manifest(
+            std::path::Path::new(&probe.parsed.path),
+            &fields.uri,
+            b_hash,
+            &files,
+        );
+    }
+}
+
+fn precheck_register_scope_before_probe(
+    state: &AppState,
+    auth_cap: &CallerReadCap,
+    req: &AssetRegisterCommand,
+) -> HandlerResult<()> {
+    if let Some(target_scope) = WriteScopeTarget::try_from_optional(&state.store, req.scope_id.as_deref())
+        .map_err(|e| Box::new(control_plane_err_resp(e)))?
+    {
+        auth_cap
+            .ensure_entity_in_scope(
+                &state.store,
+                "asset",
+                req.uri.as_deref().unwrap_or("register"),
+                target_scope.as_str(),
+            )
+            .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+    }
+    if let Some(uri) = req.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing) = state
+            .store
+            .get_asset_by_uri(uri)
+            .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?
+        {
+            authorize_asset_in_scope(state, auth_cap, &existing)?;
+        }
+    }
+    if let Some(id) = req.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing) = state
+            .store
+            .get_asset_by_id(id)
+            .map_err(|e| Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?
+        {
+            authorize_asset_in_scope(state, auth_cap, &existing)?;
+        }
+    }
+    authorize_memory_links(state, auth_cap, &req.link_memory_ids)
+}
+
 pub(super) async fn asset_action_register(
     state: &AppState,
-    headers: &HeaderMap,
-    mut req: AssetManageBody,
+    req_ctx: &DaemonRequestContext,
+    mut req: AssetRegisterCommand,
 ) -> Response {
+    let precond = req.precondition.clone();
     let Some(source_url) = req
         .source_url
         .clone()
@@ -653,6 +774,23 @@ pub(super) async fn asset_action_register(
     else {
         return err_resp(StatusCode::BAD_REQUEST, "source_url is required");
     };
+    let cap = match req_ctx
+        .resolve_scope_cap(state, ScopePreset::ScopedAction, req.scope_id.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    if let Err(err) = cap.effective_authority_cap(&state.store) {
+        return control_plane_err_resp(err);
+    }
+    let auth_cap = match cap.ambient_read_cap(&state.store, true) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
+    if let Err(resp) = precheck_register_scope_before_probe(state, &auth_cap, &req) {
+        return *resp;
+    }
     let (live_cfg, live_creds) = state.store.live_config_and_credentials();
     let mut probe = match probe_external_asset_with_creds(&live_cfg, &live_creds, &source_url).await {
         Ok(p) => p,
@@ -662,23 +800,40 @@ pub(super) async fn asset_action_register(
         Ok(v) => v,
         Err(r) => return *r,
     };
-    if let Err(r) = apply_inline_skill_bundle_probe(&req, &mut probe) {
+    // For materialized cache-skill registration, serialize bundle collection, SecretGuard,
+    // CAS commit, AND manifest stamping inside ONE `skill_fs_lock` critical section so concurrent
+    // `asset refresh` or `skill push` can never be overwritten by a stale pre-lock probe.
+    let cache_skill_target = probe.parsed.backend == ExternalBackend::Fs
+        && (req.inline_bundle.unwrap_or(false)
+            || req.kind.as_deref() == Some("skill")
+            || probe.kind == "skill")
+        && is_within_skills_cache(state.store.cache_dir(), std::path::Path::new(&probe.parsed.path));
+    let _skill_guard = cache_skill_target.then(|| {
+        state
+            .skill_fs_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
+    if let Err(r) = apply_inline_skill_bundle_probe(&req, &mut probe, cache_skill_target) {
         return *r;
     }
     if let Err(r) = guard_inline_skill_probe(state, &mut probe) {
         return *r;
     }
-    let (fields, outcome) = match commit_register_with_cas(
-        state,
-        headers,
-        &req,
-        &source_url,
-        &probe,
+    let commit_input = RegisterCommitInput {
+        req: &req,
+        precond: &precond,
+        auth_cap: &auth_cap,
+        source_url: &source_url,
+        probe: &probe,
         unverified_cloud,
-        &live_cfg.device_label,
-    ) {
+        device_label: &live_cfg.device_label,
+    };
+    let (fields, outcome) = match commit_register_with_cas(state, req_ctx, &cap, &commit_input) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    build_register_success_response(state, headers, &source_url, probe, fields, outcome)
+    sync_registered_cache_skill_manifest(&fields, &outcome, &probe);
+    drop(_skill_guard);
+    build_register_success_response(state, req_ctx, &source_url, probe, fields, outcome)
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api } from '../../lib/api';
+import { api, formatApiError, getActiveSpace } from '../../lib/api';
 import type {
   DailyDetailResponse,
   DailySessionSummary,
@@ -14,6 +14,10 @@ export interface DailySessionsState {
   oldestFirstSessions: Record<string, boolean>;
   daySessionTurns: Record<string, CachedTurnSlice>;
   fullSessionTurns: Record<string, CachedTurnSlice>;
+  dayTurnsLoading: Record<string, boolean>;
+  fullTurnsLoading: Record<string, boolean>;
+  dayTurnsError: Record<string, string | null>;
+  fullTurnsError: Record<string, string | null>;
   syncMessage: string | null;
   syncError: string | null;
   demoBlocked: boolean;
@@ -22,6 +26,7 @@ export interface DailySessionsState {
   handleSyncSessions: () => Promise<void>;
   handleToggleSession: (s: DailySessionSummary) => Promise<void>;
   handleToggleAllTurns: (s: DailySessionSummary, totalTurns: number) => Promise<void>;
+  handleRetryTurns: (s: DailySessionSummary, isAllTurns: boolean, totalTurns: number) => Promise<void>;
   toggleMarkdownSession: (sessionId: string) => void;
   toggleOldestFirstSession: (sessionId: string) => void;
 }
@@ -60,17 +65,18 @@ function useExpandedSessionLiveRefresh(args: {
     lastSyncedDetailRef.current = activeDetail;
     if (!expandedSessionId) return;
     const activeSession = activeDetail.sessions.find((x) => x.session_id === expandedSessionId);
-    if (!activeSession || activeSession.last_turn_index === undefined) return;
+    if (!activeSession) return;
     if (allTurnsSessions[expandedSessionId]) {
+      const sessionMaxTurn = Math.max(
+        (activeSession.session_turn_count ?? 0) - 1,
+        activeSession.last_turn_index ?? -1
+      );
       const cachedFull = fullTurnsRef.current[expandedSessionId];
-      if (cachedFull && cachedFull.coveredUpTo < activeSession.last_turn_index) {
-        const total = Math.max(
-          activeSession.session_turn_count ?? 0,
-          activeSession.last_turn_index + 1
-        );
+      if (cachedFull && sessionMaxTurn >= 0 && cachedFull.coveredUpTo < sessionMaxTurn) {
+        const total = Math.max(activeSession.session_turn_count ?? 0, sessionMaxTurn + 1);
         void loadFullTurnsForSession(expandedSessionId, total);
       }
-    } else {
+    } else if (activeSession.last_turn_index !== undefined) {
       const cachedDay = dayTurnsRef.current[`${selectedDate}:${expandedSessionId}`];
       if (cachedDay && cachedDay.coveredUpTo < activeSession.last_turn_index) {
         void loadDayTurnsForSession(activeSession);
@@ -86,38 +92,96 @@ function useExpandedSessionLiveRefresh(args: {
   ]);
 }
 
-function useSessionTurnLoaders(selectedDate: string) {
-  const [daySessionTurns, setDaySessionTurns] = useState<Record<string, CachedTurnSlice>>({});
-  const [fullSessionTurns, setFullSessionTurns] = useState<Record<string, CachedTurnSlice>>({});
+function useTurnCacheBucket(scopeGen: number) {
+  const [slices, setSlices] = useState<Record<string, CachedTurnSlice>>({});
+  const [loading, setLoading] = useState<Record<string, boolean>>({});
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const seqRef = useRef<Map<string, number>>(new Map());
+  const scopeGenRef = useRef(scopeGen);
+  scopeGenRef.current = scopeGen;
+
+  const resetAll = useCallback(() => {
+    seqRef.current.clear();
+    setSlices({});
+    setLoading({});
+    setErrors({});
+  }, []);
+
+  const runFetch = useCallback(
+    async (key: string, fetcher: () => Promise<CachedTurnSlice>, fallbackErr: string) => {
+      const originSpace = getActiveSpace();
+      const originScopeGen = scopeGenRef.current;
+      const seq = (seqRef.current.get(key) ?? 0) + 1;
+      seqRef.current.set(key, seq);
+      const isCurrent = () =>
+        seqRef.current.get(key) === seq &&
+        scopeGenRef.current === originScopeGen &&
+        getActiveSpace() === originSpace;
+      setLoading((prev) => ({ ...prev, [key]: true }));
+      setErrors((prev) => ({ ...prev, [key]: null }));
+      try {
+        const slice = await fetcher();
+        if (!isCurrent()) return;
+        setSlices((prev) => ({ ...prev, [key]: slice }));
+      } catch (err) {
+        if (!isCurrent()) return;
+        setErrors((prev) => ({ ...prev, [key]: formatApiError(err, fallbackErr) }));
+      } finally {
+        if (isCurrent()) setLoading((prev) => ({ ...prev, [key]: false }));
+      }
+    },
+    []
+  );
+
+  return { slices, loading, errors, runFetch, resetAll };
+}
+
+function useSessionTurnLoaders(selectedDate: string, scopeGen: number) {
+  const day = useTurnCacheBucket(scopeGen);
+  const full = useTurnCacheBucket(scopeGen);
+
+  const resetTurnCaches = useCallback(() => {
+    day.resetAll();
+    full.resetAll();
+  }, [day.resetAll, full.resetAll]);
 
   const loadDayTurnsForSession = useCallback(
-    async (s: DailySessionSummary) => {
-      const cacheKey = `${selectedDate}:${s.session_id}`;
+    (s: DailySessionSummary) => {
       const startTurn = s.first_turn_index ?? 0;
       const expectedCount =
         s.last_turn_index !== undefined
           ? Math.max(s.last_turn_index - startTurn + 1, s.turn_count)
           : s.turn_count;
-      const slice = await fetchTurnsInRange(
-        s.session_id,
-        startTurn,
-        expectedCount,
-        s.last_turn_index
+      return day.runFetch(
+        `${selectedDate}:${s.session_id}`,
+        () => fetchTurnsInRange(s.session_id, startTurn, expectedCount, s.last_turn_index),
+        'Failed to load conversation turns'
       );
-      setDaySessionTurns((prev) => ({ ...prev, [cacheKey]: slice }));
     },
-    [selectedDate]
+    [selectedDate, day.runFetch]
   );
 
   const loadFullTurnsForSession = useCallback(
-    async (sessionId: string, expectedTotal: number) => {
-      const slice = await fetchTurnsInRange(sessionId, 0, expectedTotal);
-      setFullSessionTurns((prev) => ({ ...prev, [sessionId]: slice }));
-    },
-    []
+    (sessionId: string, expectedTotal: number) =>
+      full.runFetch(
+        sessionId,
+        () => fetchTurnsInRange(sessionId, 0, expectedTotal),
+        'Failed to load all session turns'
+      ),
+    [full.runFetch]
   );
 
-  return { daySessionTurns, fullSessionTurns, loadDayTurnsForSession, loadFullTurnsForSession };
+  return {
+    daySessionTurns: day.slices,
+    fullSessionTurns: full.slices,
+    dayTurnsLoading: day.loading,
+    fullTurnsLoading: full.loading,
+    dayTurnsError: day.errors,
+    fullTurnsError: full.errors,
+    loadDayTurnsForSession,
+    loadFullTurnsForSession,
+    resetTurnCaches,
+  };
 }
 
 function formatTranscriptSyncOutcome(rep: SyncLocalTranscriptsReport): {
@@ -211,26 +275,26 @@ export function useDailySessions({
   selectedDate,
   activeDetail,
   reloadAll,
+  scopeGen = 0,
 }: {
   selectedDate: string;
   activeDetail: DailyDetailResponse | null;
   reloadAll: () => Promise<void>;
+  scopeGen?: number;
 }): DailySessionsState {
   const flags = useSessionViewFlags();
   const sync = useSessionSyncAction(reloadAll);
-  const { daySessionTurns, fullSessionTurns, loadDayTurnsForSession, loadFullTurnsForSession } =
-    useSessionTurnLoaders(selectedDate);
+  const loaders = useSessionTurnLoaders(selectedDate, scopeGen);
+  const prevScopeGenRef = useRef(scopeGen);
 
-  useExpandedSessionLiveRefresh({
-    activeDetail,
-    expandedSessionId: flags.expandedSessionId,
-    selectedDate,
-    allTurnsSessions: flags.allTurnsSessions,
-    daySessionTurns,
-    fullSessionTurns,
-    loadDayTurnsForSession,
-    loadFullTurnsForSession,
-  });
+  useEffect(() => {
+    if (prevScopeGenRef.current === scopeGen) return;
+    prevScopeGenRef.current = scopeGen;
+    flags.resetForDate();
+    loaders.resetTurnCaches();
+  }, [scopeGen, flags.resetForDate, loaders.resetTurnCaches]);
+
+  useExpandedSessionLiveRefresh({ activeDetail, selectedDate, ...flags, ...loaders });
 
   const handleToggleSession = async (s: DailySessionSummary) => {
     if (flags.expandedSessionId === s.session_id) {
@@ -238,39 +302,25 @@ export function useDailySessions({
       return;
     }
     flags.setExpandedSessionId(s.session_id);
-    const cached = daySessionTurns[`${selectedDate}:${s.session_id}`];
+    const cached = loaders.daySessionTurns[`${selectedDate}:${s.session_id}`];
     if (!cached || (s.last_turn_index !== undefined && cached.coveredUpTo < s.last_turn_index)) {
-      await loadDayTurnsForSession(s);
+      await loaders.loadDayTurnsForSession(s);
     }
   };
 
   const handleToggleAllTurns = async (s: DailySessionSummary, totalTurns: number) => {
     const nextAll = !flags.allTurnsSessions[s.session_id];
     flags.setAllTurnsSessions((prev) => ({ ...prev, [s.session_id]: nextAll }));
-    if (nextAll) {
-      const cachedFull = fullSessionTurns[s.session_id];
-      if (!cachedFull || cachedFull.coveredUpTo < totalTurns - 1) {
-        await loadFullTurnsForSession(s.session_id, totalTurns);
-      }
+    const cachedFull = loaders.fullSessionTurns[s.session_id];
+    if (nextAll && (!cachedFull || cachedFull.coveredUpTo < totalTurns - 1)) {
+      await loaders.loadFullTurnsForSession(s.session_id, totalTurns);
     }
   };
 
-  return {
-    expandedSessionId: flags.expandedSessionId,
-    markdownSessions: flags.markdownSessions,
-    allTurnsSessions: flags.allTurnsSessions,
-    oldestFirstSessions: flags.oldestFirstSessions,
-    daySessionTurns,
-    fullSessionTurns,
-    syncMessage: sync.syncMessage,
-    syncError: sync.syncError,
-    demoBlocked: sync.demoBlocked,
-    syncing: sync.syncing,
-    resetForDate: flags.resetForDate,
-    handleSyncSessions: sync.handleSyncSessions,
-    handleToggleSession,
-    handleToggleAllTurns,
-    toggleMarkdownSession: flags.toggleMarkdownSession,
-    toggleOldestFirstSession: flags.toggleOldestFirstSession,
-  };
+  const handleRetryTurns = (s: DailySessionSummary, isAllTurns: boolean, totalTurns: number) =>
+    isAllTurns
+      ? loaders.loadFullTurnsForSession(s.session_id, totalTurns)
+      : loaders.loadDayTurnsForSession(s);
+
+  return { ...flags, ...sync, ...loaders, handleToggleSession, handleToggleAllTurns, handleRetryTurns };
 }

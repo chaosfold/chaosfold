@@ -1,9 +1,108 @@
 use anyhow::{anyhow, Context, Result};
-use kernel_core::config::{Config, SyncEncryptionMode, TranscriptEncryptionMode};
+use kernel_core::config::{
+    lock_config_mutation, Config, CredentialsFile, SyncEncryptionMode, TranscriptEncryptionMode,
+};
 use kernel_store::Store;
-use kernel_sync::crypto::{encrypt_segment, load_key};
+use kernel_sync::crypto::{encrypt_segment, key_fingerprint, load_key};
 use std::fs;
 use std::path::Path;
+
+/// Immutable `(config, credentials, sync_key)` snapshot captured once under `lock_config_mutation`
+/// at Data Plane entry (`SEAM_02`), guaranteeing a single sync/rekey/hydration pass cannot drift
+/// across keys or mount configs mid-run and enforcing optional `expected_key_fingerprint` pinning.
+pub(super) struct DataPlaneRunSnapshot {
+    pub(super) cfg: Config,
+    pub(super) creds: CredentialsFile,
+    sync_key: std::result::Result<[u8; 32], String>,
+}
+
+impl DataPlaneRunSnapshot {
+    pub(super) fn capture(
+        store: &Store,
+        expected_key_fingerprint: Option<&str>,
+    ) -> Result<Self> {
+        let (cfg, creds, sync_key) = {
+            let _cfg_lock = lock_config_mutation(store.global_home())
+                .context("failed to lock config/key snapshot for data plane run")?;
+            let (cfg, creds) = store.live_config_and_credentials();
+            let sync_key = load_key(store.home(), &cfg.sync).map_err(|e| e.to_string());
+            (cfg, creds, sync_key)
+        };
+        if let Some(raw_expected) = expected_key_fingerprint {
+            let expected = raw_expected.trim();
+            if expected.is_empty() {
+                return Err(anyhow!("expected_key_fingerprint must not be empty"));
+            }
+            match &sync_key {
+                Ok(key) => {
+                    let actual = key_fingerprint(key);
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(anyhow!(
+                            "sync key fingerprint mismatch: expected '{}', actual '{}'",
+                            expected,
+                            actual
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Err(anyhow!(
+                        "sync key fingerprint mismatch: expected '{}', but no usable sync key is loaded ({})",
+                        expected,
+                        err
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            cfg,
+            creds,
+            sync_key,
+        })
+    }
+
+    fn require_pinned_key(&self, context_msg: &str) -> Result<[u8; 32]> {
+        self.sync_key
+            .as_ref()
+            .copied()
+            .map_err(|e| anyhow!("{}: {}", context_msg, e))
+    }
+
+    pub(super) fn resolve_transcript_sync_key(&self) -> Result<Option<[u8; 32]>> {
+        match self.cfg.data_plane.transcript_encryption {
+            TranscriptEncryptionMode::Unset => Err(anyhow!(
+                "Layer 0 transcript upload paused because [data_plane].transcript_encryption is 'unset'. Prompt the user to choose: (1) enable encryption via `chaosfold sync keygen` and set transcript_encryption = \"xchacha20poly1305\", or (2) explicitly allow plaintext upload to their private bucket by setting transcript_encryption = \"none\"."
+            )),
+            TranscriptEncryptionMode::None => Ok(None),
+            TranscriptEncryptionMode::XChaCha20Poly1305 => Ok(Some(self.require_pinned_key(
+                "Layer 0 transcript sync with transcript_encryption='xchacha20poly1305' requires an XChaCha20-Poly1305 sync key (fail-closed)",
+            )?)),
+        }
+    }
+
+    pub(super) fn resolve_table_sync_key(&self) -> Result<Option<[u8; 32]>> {
+        if self.cfg.data_plane.encrypt_tables {
+            Ok(Some(self.require_pinned_key(
+                "encrypt_tables=true requires an XChaCha20-Poly1305 sync key",
+            )?))
+        } else {
+            Ok(self.sync_key.as_ref().copied().ok())
+        }
+    }
+
+    pub(super) fn resolve_todo_image_key(&self) -> Result<Option<[u8; 32]>> {
+        if todo_image_wants_encryption(&self.cfg) {
+            Ok(Some(self.require_pinned_key(
+                "encrypted todo image sync requires an XChaCha20-Poly1305 sync key (fail-closed)",
+            )?))
+        } else if self.cfg.data_plane.todo_image_encryption == TranscriptEncryptionMode::None {
+            Ok(None)
+        } else {
+            Err(anyhow!(
+                "Todo image upload paused because [data_plane].todo_image_encryption is 'unset'. Prompt the user to choose: (1) enable encryption via `chaosfold sync keygen` and set todo_image_encryption = \"xchacha20poly1305\", or (2) explicitly allow plaintext upload by setting todo_image_encryption = \"none\"."
+            ))
+        }
+    }
+}
 
 pub(super) fn require_table_sync_key<'a>(
     opt_key: &'a Option<[u8; 32]>,
@@ -15,29 +114,6 @@ pub(super) fn require_table_sync_key<'a>(
             label
         )
     })
-}
-
-pub(super) fn resolve_transcript_sync_key(store: &Store, cfg: &Config) -> Result<Option<[u8; 32]>> {
-    match cfg.data_plane.transcript_encryption {
-        TranscriptEncryptionMode::Unset => Err(anyhow!(
-            "Layer 0 transcript upload paused because [data_plane].transcript_encryption is 'unset'. Prompt the user to choose: (1) enable encryption via `chaosfold sync keygen --passphrase <passphrase>` (or keyfile) and set transcript_encryption = \"xchacha20poly1305\", or (2) explicitly allow plaintext upload to their private bucket by setting transcript_encryption = \"none\"."
-        )),
-        TranscriptEncryptionMode::None => Ok(None),
-        TranscriptEncryptionMode::XChaCha20Poly1305 => Ok(Some(load_key(store.home(), &cfg.sync).context(
-            "Layer 0 transcript sync with transcript_encryption='xchacha20poly1305' requires an XChaCha20-Poly1305 sync key (fail-closed)",
-        )?)),
-    }
-}
-
-pub(super) fn resolve_table_sync_key(store: &Store, cfg: &Config) -> Result<Option<[u8; 32]>> {
-    if cfg.data_plane.encrypt_tables {
-        Ok(Some(
-            load_key(store.home(), &cfg.sync)
-                .context("encrypt_tables=true requires an XChaCha20-Poly1305 sync key")?,
-        ))
-    } else {
-        Ok(load_key(store.home(), &cfg.sync).ok())
-    }
 }
 
 pub(super) fn todo_image_wants_encryption(cfg: &Config) -> bool {
@@ -55,21 +131,6 @@ pub(super) fn todo_image_decision_required(cfg: &Config) -> bool {
     cfg.data_plane.sync_todo_images
         && cfg.data_plane.todo_image_encryption == TranscriptEncryptionMode::Unset
         && !todo_image_wants_encryption(cfg)
-}
-
-pub(super) fn resolve_todo_image_key(store: &Store, cfg: &Config) -> Result<Option<[u8; 32]>> {
-    if todo_image_wants_encryption(cfg) {
-        let key_res = load_key(store.home(), &cfg.sync).context(
-            "encrypted todo image sync requires an XChaCha20-Poly1305 sync key (fail-closed)",
-        );
-        Ok(Some(key_res?))
-    } else if cfg.data_plane.todo_image_encryption == TranscriptEncryptionMode::None {
-        Ok(None)
-    } else {
-        Err(anyhow!(
-            "Todo image upload paused because [data_plane].todo_image_encryption is 'unset'. Prompt the user to choose: (1) enable encryption via `chaosfold sync keygen` and set todo_image_encryption = \"xchacha20poly1305\", or (2) explicitly allow plaintext upload by setting todo_image_encryption = \"none\"."
-        ))
-    }
 }
 
 pub(super) fn encrypt_if_needed(

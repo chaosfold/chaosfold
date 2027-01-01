@@ -52,14 +52,15 @@ impl ReadOnlyCloudAsset {
     }
 
     /// Bounded recursive file listing under `prefix`, skipping directories and optionally
-    /// filtering by a lowercase filename suffix (e.g. `".parquet"`). Stops once `max_matches`
-    /// files are collected and reports `truncated = true` if at least one more matching file exists.
+    /// filtering by one or more lowercase filename suffixes (e.g. `&[".jsonl", ".ndjson"]`).
+    /// Stops once `max_matches` files are collected and reports `truncated = true` if at least
+    /// one more matching file exists.
     pub async fn list_recursive_files_bounded(
         &self,
         prefix: &str,
         page_limit: usize,
         max_matches: usize,
-        suffix_lower: Option<&str>,
+        suffixes_lower: &[&str],
     ) -> Result<(Vec<RemoteListEntry>, bool)> {
         let cap = max_matches.max(1);
         let mut lister = self
@@ -76,8 +77,9 @@ impl ReadOnlyCloudAsset {
                 continue;
             }
             let path = e.path().to_string();
-            if let Some(sfx) = suffix_lower {
-                if !path.to_ascii_lowercase().ends_with(sfx) {
+            if !suffixes_lower.is_empty() {
+                let lower = path.to_ascii_lowercase();
+                if !suffixes_lower.iter().any(|sfx| lower.ends_with(sfx)) {
                     continue;
                 }
             }
@@ -134,6 +136,9 @@ pub fn build_cloud_operator(
     parsed: &ParsedAssetUrl,
 ) -> Result<CloudOperatorResult> {
     let (effective_backend, mount_name, mount_cfg) = resolve_cloud_mount(config, parsed);
+    if let Some(m) = mount_cfg {
+        m.parsed_access_mode()?;
+    }
     match effective_backend {
         ExternalBackend::S3 => {
             let cred_entry = creds.find_mount(&mount_name, &parsed.bucket);
@@ -183,5 +188,34 @@ pub fn build_cloud_operator(
             })
         }
         ExternalBackend::Http | ExternalBackend::Fs => Ok(CloudOperatorResult::NotCloud),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn w2_2_list_recursive_files_bounded_matches_jsonl_and_ndjson_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("logs/part");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.jsonl"), "{\"id\":1}\n").unwrap();
+        std::fs::write(sub.join("b.NDJSON"), "{\"id\":2}\n").unwrap();
+        std::fs::write(sub.join("ignore.txt"), "nope").unwrap();
+
+        let builder = opendal::services::Fs::default().root(&dir.path().to_string_lossy());
+        let op = ReadOnlyCloudAsset {
+            op: opendal::Operator::new(builder).unwrap().finish(),
+        };
+        let (matched, truncated) = op
+            .list_recursive_files_bounded("logs/", 20, 10, &[".jsonl", ".ndjson"])
+            .await
+            .unwrap();
+        assert!(!truncated);
+        let paths: Vec<String> = matched.into_iter().map(|e| e.path).collect();
+        assert_eq!(paths.len(), 2, "expected both .jsonl and .NDJSON: {paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("a.jsonl")));
+        assert!(paths.iter().any(|p| p.ends_with("b.NDJSON")));
     }
 }

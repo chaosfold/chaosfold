@@ -100,7 +100,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
             let slug = format!("ws-worker-{:02}", i);
 
             let (st, _) = c
-                .request(
+                .request_raw(
                     Method::POST,
                     "/api/v1/sessions/register",
                     Some(json!({
@@ -118,7 +118,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
             // Create & bind own workstream
             let (st, _) = c
-                .request(
+                .request_raw(
                     Method::POST,
                     "/api/v1/workstreams/manage",
                     Some(json!({
@@ -137,7 +137,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
             // Create a todo (automatically attached to this session's bound workstream!)
             let (st, _) = c
-                .request(
+                .request_raw(
                     Method::POST,
                     "/api/v1/todos/manage",
                     Some(json!({
@@ -154,7 +154,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
             // Upsert a distinct memory node
             let (st, _) = c
-                .request(
+                .request_raw(
                     Method::PUT,
                     &format!("/api/v1/memories/stress.node-{:02}", i),
                     Some(json!({
@@ -174,7 +174,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
             // Capture a learning
             let (st, _) = c
-                .request(
+                .request_raw(
                     Method::POST,
                     "/api/v1/learnings",
                     Some(json!({
@@ -190,7 +190,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
             // Verify zero cross-session bleed: session status must still point to own slug
             let (st, status_val) = c
-                .request(
+                .request_raw(
                     Method::POST,
                     "/api/v1/workstreams/manage",
                     Some(json!({ "action": "status" })),
@@ -219,7 +219,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
     // 4. OCC 409 Conflict test on stale If-Match revision
     let (st, _) = client
-        .request(
+        .request_raw(
             Method::PUT,
             "/api/v1/memories/stress.node-00",
             Some(json!({
@@ -235,7 +235,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
     // 5. Secret redaction guardrail -> 422 Unprocessable Entity
     let (st, body) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/learnings",
             Some(json!({
@@ -253,7 +253,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     let sample_file = dir.path().join("release-notes.md");
     std::fs::write(&sample_file, "# Release Notes\nThroughput up 20%").unwrap();
     let (st, reg_local) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/assets/register",
             Some(json!({
@@ -272,7 +272,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
     // Access returns local_path + linked pitfall memories!
     let (st, acc) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/assets/manage",
             Some(json!({ "action": "access", "uri": "asset://ops/release-notes" })),
@@ -288,7 +288,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     {
         let _cloud_env_guard = crate::CLOUD_ENV_LOCK.lock().await;
         let (st, reg_private_s3) = client
-            .request(
+            .request_raw(
                 Method::POST,
                 "/api/v1/assets/register",
                 Some(json!({
@@ -306,7 +306,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
 
     // 7. Structured Workstream slots + cross-entity FTS5 locate + Reflection proposal apply + UDS navigate
     let (st, _) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/workstreams/manage",
             Some(json!({
@@ -327,7 +327,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     assert_eq!(st, StatusCode::OK);
 
     let (st, loc_cross) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/memories/locate",
             Some(json!({ "query": "LOAD_V2_Run35" })),
@@ -344,7 +344,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     );
 
     let (st, prop_resp) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/reflections/manage",
             Some(json!({
@@ -363,7 +363,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     assert_eq!(st, StatusCode::OK);
     let prop_id = prop_resp["proposal"]["id"].as_str().unwrap().to_string();
     let (st, applied) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/reflections/manage",
             Some(json!({ "action": "apply", "id": prop_id })),
@@ -376,7 +376,7 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     assert_eq!(applied["proposal"]["status"], "applied");
 
     let (st, nav_json) = client
-        .request(
+        .request_raw(
             Method::POST,
             "/api/v1/memories/navigate",
             Some(json!({})),
@@ -393,4 +393,99 @@ async fn sixteen_concurrent_sessions_uds_occ_security_and_assets() {
     assert!(report.ok, "doctor failed: {:?}", report.count_mismatches);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn w3_daemon_context_headers_b64_validation_and_cjk_roundtrip() {
+    use kernel_core::protocol::{
+        base64url_encode, HEADER_CWD, HEADER_CWD_B64, HEADER_SCOPE, HEADER_SCOPE_B64,
+    };
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+    let tcp_app = build_router(state.clone(), true);
+    let uds_app = build_router(state.clone(), false);
+
+    // 1. /healthz advertises b64_context_headers: true
+    let resp = uds_app
+        .clone()
+        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+    let hz: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(hz["b64_context_headers"], true);
+
+    // 2. Both UDS and TCP routers reject malformed, duplicate, or conflicting raw+b64 headers with 400
+    for (name1, val1, name2, val2) in [
+        (HEADER_SCOPE_B64, "!!!not-b64!!!", "", ""),
+        (HEADER_CWD_B64, "Zg==", "", ""),
+        (HEADER_SCOPE, "personal", HEADER_SCOPE_B64, "cGVyc29uYWw"),
+        (HEADER_CWD, "/a", HEADER_CWD, "/b"),
+    ] {
+        let mut req_b = Request::builder().uri("/api/v1/status").header(name1, val1);
+        if !name2.is_empty() {
+            req_b = req_b.header(name2, val2);
+        }
+        let r_uds = uds_app
+            .clone()
+            .oneshot(req_b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            r_uds.status(),
+            StatusCode::BAD_REQUEST,
+            "UDS must reject ({name1}={val1}, {name2}={val2})"
+        );
+
+        let mut tcp_b = Request::builder()
+            .uri("/api/v1/status")
+            .header(header::HOST, "127.0.0.1:23653")
+            .header(header::AUTHORIZATION, format!("Bearer {}", state.auth_token))
+            .header(name1, val1);
+        if !name2.is_empty() {
+            tcp_b = tcp_b.header(name2, val2);
+        }
+        let r_tcp = tcp_app
+            .clone()
+            .oneshot(tcp_b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            r_tcp.status(),
+            StatusCode::BAD_REQUEST,
+            "TCP must reject ({name1}={val1}, {name2}={val2})"
+        );
+    }
+
+    // 3. Valid CJK X-Kernel-Cwd-B64 and X-Kernel-Scope-B64 decode through SpaceState & handlers
+    let cjk_cwd = "/tmp/中文工作区/demo-lab";
+    let cjk_scope = "project:local/中文工作区-12345678";
+    let upsert_resp = uds_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/memories/cjk.test-node")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_CWD_B64, base64url_encode(cjk_cwd.as_bytes()))
+                .header(HEADER_SCOPE_B64, base64url_encode(cjk_scope.as_bytes()))
+                .body(Body::from(
+                    json!({
+                        "title": "CJK Node",
+                        "description": "Decoded via X-Kernel-Scope-B64",
+                        "body": "Verified non-ASCII header transport.",
+                        "is_init": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upsert_resp.status(), StatusCode::OK);
+    let node = store.get_memory("cjk.test-node").unwrap().unwrap();
+    assert_eq!(node.scope_id, cjk_scope);
 }

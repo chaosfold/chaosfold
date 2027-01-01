@@ -3,11 +3,11 @@ use kernel_core::models::{now_utc_rfc3339, AssetDescriptor, AssetRecord};
 use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_daemon::analytical::{
     format_extension, hydrate_cloud_asset_for_sql, infer_asset_format, list_analytical_catalog,
-    materialize_and_verify, run_recipe_assertions, run_unified_sql, sql_mentions_identifier,
-    unique_table_name, MaterializeRequest, RunAssertionsRequest, UnifiedSqlRequest,
+    materialize_and_verify, run_recipe_assertions, run_unified_sql, unique_table_name,
+    MaterializeRequest, RunAssertionsRequest, UnifiedSqlRequest,
 };
 use kernel_daemon::state::AppState;
-use kernel_data::AnalyticalFormat;
+use kernel_data::{extract_external_sql_tables, AnalyticalFormat};
 use kernel_store::Store;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -22,19 +22,16 @@ fn helpers_cover_formats_unique_names_and_sql_word_boundaries() {
     assert_eq!(unique_table_name("Samples", &mut used), "samples_2");
     assert_eq!(unique_table_name("Samples", &mut used), "samples_3");
 
-    assert!(sql_mentions_identifier(
-        "select * from samples where x=1",
-        "samples"
-    ));
-    assert!(!sql_mentions_identifier(
-        "select * from samples_extra",
-        "samples"
-    ));
-    assert!(!sql_mentions_identifier("select * from my_samples", "samples"));
-    assert!(sql_mentions_identifier(
-        "select * from samples_extra join samples on 1=1",
-        "samples"
-    ));
+    let tables = extract_external_sql_tables(
+        "WITH tmp AS (SELECT * FROM samples), shadow AS (SELECT * FROM shadow) \
+         SELECT 'not_a_table' /* another_fake */ FROM tmp JOIN shadow ON 1=1",
+    )
+    .unwrap();
+    assert!(tables.contains("samples"));
+    assert!(tables.contains("shadow"));
+    assert!(!tables.contains("tmp"));
+    assert!(!tables.contains("not_a_table"));
+    assert!(!tables.contains("another_fake"));
 
     assert_eq!(format_extension(&AnalyticalFormat::Parquet), "parquet");
     assert_eq!(format_extension(&AnalyticalFormat::Csv), "csv");
@@ -351,7 +348,7 @@ async fn unified_sql_materialize_to_local_and_data_plane_and_assertions_gate() {
         mode: "opendal".into(),
         mount_name: "personal_storage".into(),
         root: dp_dir.path().to_string_lossy().into(),
-        mount_sentinel: String::new(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: kernel_core::config::TranscriptEncryptionMode::Unset,
@@ -534,4 +531,320 @@ async fn unified_sql_materialize_to_local_and_data_plane_and_assertions_gate() {
     .unwrap();
     assert!(!rep_fail_sql.ok);
     assert_eq!(rep_fail_sql.verification_status, "failed");
+}
+
+#[tokio::test]
+async fn w2_2_managed_dataset_blake3_self_heal_and_staged_temp_cleanup() {
+    use axum::http::StatusCode;
+    use kernel_app::dataset::StagedTempFile;
+    use kernel_daemon::asset_store::{
+        resolve_asset_content_response, resolve_local_asset_path_for_access,
+    };
+
+    let dir = tempdir().unwrap();
+    let dp_dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.data_plane = DataPlaneConfig {
+        mode: "opendal".into(),
+        mount_name: "dp_fs".into(),
+        sync_tables: true,
+        ..Default::default()
+    };
+    cfg.mounts.insert(
+        "dp_fs".into(),
+        MountConfig {
+            backend: "fs".into(),
+            root: dp_dir.path().to_string_lossy().to_string().into(),
+            access_mode: "read_write".into(),
+            ..Default::default()
+        },
+    );
+    cfg.save(dir.path()).unwrap();
+
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+
+    // Seed a valid v2 managed Parquet dataset with both local blob AND remote Data Plane copy.
+    let pq = kernel_data::ingest_tabular_bytes_to_parquet(
+        b"service,p99_ms\nSVC-A,42.5\n",
+        Some("csv"),
+        10_000,
+        10_000,
+    )
+    .await
+    .unwrap();
+    let b3 = blake3::hash(&pq.parquet_bytes).to_hex().to_string();
+    let local_sha = store.write_managed_blob(&pq.parquet_bytes).unwrap();
+    let remote_rel = format!("artifacts/ops/heal_metrics/v1-{}.parquet", &b3[..16]);
+    let remote_abs = dp_dir.path().join(&remote_rel);
+    fs::create_dir_all(remote_abs.parent().unwrap()).unwrap();
+    fs::write(&remote_abs, &pq.parquet_bytes).unwrap();
+
+    let uri = "data://shared/ops/heal_metrics";
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![OpPayload::AssetUpsert {
+                id: "ast_heal_metrics".into(),
+                uri: uri.into(),
+                title: "heal_metrics".into(),
+                description: "S5_02 self-heal dataset".into(),
+                kind: "structured_dataset".into(),
+                storage_mode: "managed".into(),
+                source_url: format!("fs://{}", remote_rel),
+                mount_name: "dp_fs".into(),
+                remote_prefix: remote_rel.clone(),
+                local_blob_sha256: local_sha.clone(),
+                mime_type: "application/vnd.apache.parquet".into(),
+                byte_size: pq.parquet_bytes.len() as i64,
+                object_count: 1,
+                etag: format!("blake3:{}", &b3[..16]),
+                schema: pq.schema_json.clone(),
+                descriptor: AssetDescriptor::default(),
+                current_version: "v1".into(),
+                tags: vec![],
+                derived_from: vec![],
+                provenance: json!({
+                    "sql_table": "heal_metrics",
+                    "versions": [{
+                        "publication_id": "pub_heal_1",
+                        "version": "v1",
+                        "kind": "structured_dataset",
+                        "local_blob_sha256": local_sha,
+                        "blake3": b3,
+                        "object_key": remote_rel,
+                        "source_url": format!("fs://{}", remote_rel),
+                        "mount_name": "dp_fs",
+                        "mime_type": "application/vnd.apache.parquet",
+                        "byte_size": pq.parquet_bytes.len() as i64
+                    }]
+                }),
+                verification_status: "verified".into(),
+                timestamp: now_utc_rfc3339(),
+            }],
+        )
+        .unwrap();
+
+    // Corrupt local managed blob on disk (keeping its filename unchanged).
+    let local_blob_path = store.managed_blob_path(&local_sha);
+    fs::write(&local_blob_path, b"CORRUPTED_LOCAL_BYTES").unwrap();
+
+    // 1. SQL, /content, and /access ALL detect corruption and self-heal from remote Data Plane.
+    let sql_res = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT service, p99_ms FROM heal_metrics".into(),
+            assets: vec![],
+            limit: Some(10),
+            engine: None,
+            max_cloud_files: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sql_res.row_count, 1);
+    assert_eq!(sql_res.rows[0]["service"], json!("SVC-A"));
+
+    // Corrupt local blob and clear staged cache again, then test /content and /access.
+    fs::write(&local_blob_path, b"CORRUPTED_AGAIN").unwrap();
+    let _ = fs::remove_dir_all(store.hydrated_cache_dir());
+    let ast = store.get_asset(uri).unwrap().unwrap();
+    let content_resp = resolve_asset_content_response(&state, &ast, None, true).await;
+    assert_eq!(content_resp.status(), StatusCode::OK);
+    assert_eq!(content_resp.headers()["vary"], "X-Kernel-Space");
+
+    fs::write(&local_blob_path, b"CORRUPTED_THIRD_TIME").unwrap();
+    let _ = fs::remove_dir_all(store.hydrated_cache_dir());
+    let access_path = resolve_local_asset_path_for_access(&state, &ast, "", true)
+        .await
+        .unwrap()
+        .expect("self-healed access path");
+    assert_eq!(fs::read(&access_path.local_path).unwrap(), pq.parquet_bytes);
+
+    // 2. When remote copy is gone AND local blob is corrupted, reads MUST fail closed and leave
+    // the local blob file untouched on disk (never silently serving corrupt bytes or deleting it).
+    fs::remove_file(&remote_abs).unwrap();
+    fs::write(&local_blob_path, b"STILL_CORRUPT_LAST_COPY").unwrap();
+    let _ = fs::remove_dir_all(store.hydrated_cache_dir());
+    assert!(run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT * FROM heal_metrics".into(),
+            assets: vec![],
+            limit: Some(10),
+            engine: None,
+            max_cloud_files: None,
+        },
+    )
+    .await
+    .is_err());
+    let bad_resp = resolve_asset_content_response(&state, &ast, None, true).await;
+    assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
+    assert!(resolve_local_asset_path_for_access(&state, &ast, "", true)
+        .await
+        .is_err());
+    assert_eq!(
+        fs::read(&local_blob_path).unwrap(),
+        b"STILL_CORRUPT_LAST_COPY",
+        "read path must never destroy the user's last local copy"
+    );
+
+    // 3. S5_08: StagedTempFile RAII removes its staged file automatically on drop.
+    let tmp_staged = dir.path().join("staged_raii_check.parquet");
+    fs::write(&tmp_staged, b"tmp").unwrap();
+    {
+        let guard = StagedTempFile::new(tmp_staged.clone());
+        assert!(guard.path().is_file());
+    }
+    assert!(!tmp_staged.exists(), "StagedTempFile must remove file on Drop");
+}
+
+#[tokio::test]
+async fn query_sql_separates_storage_infra_500_from_caller_400_and_data_manage_clears_derived_from() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request, StatusCode};
+    use kernel_daemon::router::build_router;
+    use tower::ServiceExt;
+
+    async fn call_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
+        let req = match body {
+            Some(v) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+    let app = build_router(state.clone(), false);
+
+    // 1. data_manage Option<Vec<String>> derived_from: omit preserves, [] explicitly clears!
+    let (st, created) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/data/manage",
+        Some(json!({
+            "action": "put",
+            "target": "data://shared/demo/lineage_test",
+            "content": "service,p99_ms\napi,42\n",
+            "format": "csv",
+            "derived_from": ["data://shared/demo/upstream_source@v1"]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "initial put failed: {created}");
+    let ast_v1 = store
+        .get_asset_by_uri("data://shared/demo/lineage_test")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ast_v1.derived_from,
+        vec!["data://shared/demo/upstream_source@v1".to_string()]
+    );
+
+    // Update omitting `derived_from` preserves existing lineage.
+    let (st, kept) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/data/manage",
+        Some(json!({
+            "action": "put",
+            "target": "data://shared/demo/lineage_test",
+            "content": "service,p99_ms\napi,45\n",
+            "format": "csv"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "omit put failed: {kept}");
+    let ast_v2 = store
+        .get_asset_by_uri("data://shared/demo/lineage_test")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ast_v2.derived_from,
+        vec!["data://shared/demo/upstream_source@v1".to_string()]
+    );
+
+    // Update passing `"derived_from": []` explicitly clears the last lineage edge.
+    let (st, cleared) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/data/manage",
+        Some(json!({
+            "action": "put",
+            "target": "data://shared/demo/lineage_test",
+            "content": "service,p99_ms\napi,48\n",
+            "format": "csv",
+            "derived_from": []
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clear put failed: {cleared}");
+    let ast_v3 = store
+        .get_asset_by_uri("data://shared/demo/lineage_test")
+        .unwrap()
+        .unwrap();
+    assert!(ast_v3.derived_from.is_empty(), "derived_from must be cleared: {:?}", ast_v3.derived_from);
+
+    // 2. Caller SQL syntax / engine mistakes return 400 Bad Request.
+    let (st_bad_sql, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({ "action": "query_sql", "sql": "SELECT FROM ???" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_bad_sql, StatusCode::BAD_REQUEST);
+
+    let (st_bad_eng, _) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({ "action": "query_sql", "sql": "SELECT 1", "engine": "duckdb" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_bad_eng, StatusCode::BAD_REQUEST);
+
+    // 3. Storage/SQLite infrastructure failure during SQL source resolution returns 500 (not 400).
+    let broken_conn = rusqlite::Connection::open(dir.path().join("cache/index.db")).unwrap();
+    broken_conn.execute("DROP TABLE assets", []).unwrap();
+    drop(broken_conn);
+
+    let (st_infra, body_infra) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({ "action": "query_sql", "sql": "SELECT 1 AS ok" })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        st_infra,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "storage infra failure must return 500, got {st_infra}: {body_infra}"
+    );
 }

@@ -759,3 +759,55 @@ fn identical_hlc_daily_note_upserts_are_strictly_commutative_across_oplog_and_sn
         );
     }
 }
+
+#[test]
+fn daily_log_excludes_historical_stage_transition_timeline_events() {
+    let tmp = tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                OpPayload::TimelineAppend {
+                    id: "tml_hist_stage".into(),
+                    timestamp: "2026-03-05T10:00:00Z".into(),
+                    workstream_id: None,
+                    todo_id: None,
+                    kind: "stage_transition".into(),
+                    summary: "Stage: coding -> testing".into(),
+                    details: String::new(),
+                    files: vec![],
+                    commit_sha: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                OpPayload::TimelineAppend {
+                    id: "tml_real_ms".into(),
+                    timestamp: "2026-03-05T10:05:00Z".into(),
+                    workstream_id: None,
+                    todo_id: None,
+                    kind: "milestone".into(),
+                    summary: "Shipped clean daily collector".into(),
+                    details: String::new(),
+                    files: vec![],
+                    commit_sha: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            ],
+        )
+        .unwrap();
+
+    let day = store
+        .daily_detail("2026-03-05", "2026-03-05", 0, &ScopeFilter::All, true)
+        .unwrap();
+    assert_eq!(day.total_events, 1);
+    assert_eq!(day.items.len(), 1);
+    assert_eq!(day.items[0].id, "tml_real_ms");
+    assert!(!day.items.iter().any(|e| e.kind == "stage_transition"));
+
+    let rollup = store
+        .daily_rollup("2026-03-05", "2026-03-05", 0, &ScopeFilter::All, true)
+        .unwrap();
+    assert_eq!(rollup.len(), 1);
+    assert_eq!(rollup[0].total_events, 1);
+}

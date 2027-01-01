@@ -1,4 +1,4 @@
-use super::{HandlerResult, ViewManageBody};
+use super::HandlerResult;
 use crate::handlers::{control_plane_err_resp, err_resp};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -31,8 +31,11 @@ pub(super) fn parse_mount_override(raw: Option<&str>) -> HandlerResult<Option<Vi
     }
 }
 
-pub(super) fn read_view_spec_payload(req: &ViewManageBody) -> HandlerResult<String> {
-    if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+pub(super) fn read_view_spec_payload(
+    path: Option<&str>,
+    content: Option<&str>,
+) -> HandlerResult<String> {
+    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
         return fs::read_to_string(p).map_err(|e| {
             Box::new(err_resp(
                 StatusCode::BAD_REQUEST,
@@ -40,8 +43,8 @@ pub(super) fn read_view_spec_payload(req: &ViewManageBody) -> HandlerResult<Stri
             ))
         });
     }
-    if let Some(txt) = req.content.as_ref().filter(|s| !s.trim().is_empty()) {
-        return Ok(txt.clone());
+    if let Some(txt) = content.filter(|s| !s.trim().is_empty()) {
+        return Ok(txt.to_string());
     }
     Err(Box::new(err_resp(
         StatusCode::BAD_REQUEST,
@@ -51,6 +54,32 @@ pub(super) fn read_view_spec_payload(req: &ViewManageBody) -> HandlerResult<Stri
 
 pub(super) fn validation_err_resp(report: ViewValidationReport) -> Response {
     (StatusCode::UNPROCESSABLE_ENTITY, Json(report)).into_response()
+}
+
+pub(super) fn is_report_archivable(report: &ViewValidationReport) -> bool {
+    !report.diagnostics.is_empty()
+        && report
+            .diagnostics
+            .iter()
+            .all(|d| !matches!(d.code.as_str(), "INPUT_STORE_ERROR" | "INPUT_HYDRATION_FAILED"))
+}
+
+/// Validation error response enriched with the persisted view's `(view_uri, view_revision)` and
+/// an explicit `archivable` flag (excluding transient store/hydration runtime errors) so
+/// Workbench's `DynamicViewCanvas` can render structured diagnostics AND bind its human-only
+/// "Archive Broken View" button strictly to confirmed broken view revisions (`SEAM_01`).
+pub(super) fn validation_err_resp_for_view(
+    report: ViewValidationReport,
+    view: &RecipeRecord,
+) -> Response {
+    let archivable = is_report_archivable(&report);
+    let mut val = serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false }));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("view_uri".into(), json!(view.uri));
+        obj.insert("view_revision".into(), json!(view.revision));
+        obj.insert("archivable".into(), json!(archivable));
+    }
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(val)).into_response()
 }
 
 pub fn collect_view_category_counts(views: &[RecipeRecord]) -> Vec<Value> {
@@ -77,7 +106,7 @@ pub fn build_view_taxonomy_snapshot(store: &Store) -> Value {
         if explicit.is_none() {
             uncategorized_count += 1;
         }
-        let summary = format_view_summary(store, v);
+        let summary = format_view_summary(store, v, &ScopeFilter::All);
         items.push(json!({
             "uri": summary["uri"],
             "shorthand": summary["shorthand"],
@@ -97,15 +126,43 @@ pub fn build_view_taxonomy_snapshot(store: &Store) -> Value {
     })
 }
 
-pub(super) fn effective_view_updated_at(store: &Store, r: &RecipeRecord) -> String {
+pub(super) fn effective_view_updated_at(
+    store: &Store,
+    r: &RecipeRecord,
+    scope_filter: &ScopeFilter,
+) -> String {
     r.input_assets
         .iter()
         .filter_map(|uri| store.get_asset(uri).ok().flatten())
+        .filter(|a| scope_filter.matches(&a.scope_id))
         .map(|a| a.updated_at)
         .fold(r.updated_at.clone(), |best, ts| best.max(ts))
 }
 
-pub(super) fn format_view_summary(store: &Store, r: &RecipeRecord) -> Value {
+fn visible_view_input_assets(
+    store: &Store,
+    r: &RecipeRecord,
+    scope_filter: &ScopeFilter,
+) -> Vec<String> {
+    if matches!(scope_filter, ScopeFilter::All) {
+        return r.input_assets.clone();
+    }
+    r.input_assets
+        .iter()
+        .filter(|uri| match store.get_asset(uri) {
+            Ok(Some(a)) => scope_filter.matches(&a.scope_id),
+            Ok(None) => true,
+            Err(_) => false,
+        })
+        .cloned()
+        .collect()
+}
+
+pub(super) fn format_view_summary(
+    store: &Store,
+    r: &RecipeRecord,
+    scope_filter: &ScopeFilter,
+) -> Value {
     let name = r.uri.rsplit('/').next().unwrap_or(&r.uri).to_string();
     let ws_slug = r
         .provenance
@@ -148,12 +205,12 @@ pub(super) fn format_view_summary(store: &Store, r: &RecipeRecord) -> Value {
         "fingerprint": fingerprint,
         "last_run_at": r.last_run_at,
         "last_run_status": r.last_run_status,
-        "input_assets": r.input_assets,
+        "input_assets": visible_view_input_assets(store, r, scope_filter),
         "workstream_id": r.provenance.get("workstream_id"),
         "workstream_slug": r.provenance.get("workstream_slug"),
         "scope_id": r.scope_id,
         "revision": r.revision,
-        "updated_at": effective_view_updated_at(store, r),
+        "updated_at": effective_view_updated_at(store, r, scope_filter),
     })
 }
 
@@ -167,10 +224,14 @@ pub(super) fn resolve_shared_view_workstream(
         .map_err(|e| Box::new(control_plane_err_resp(e)))
 }
 
-pub fn list_workstream_active_views(store: &Store, ws: &Workstream) -> Vec<Value> {
+pub fn list_workstream_active_views(
+    store: &Store,
+    ws: &Workstream,
+    scope_filter: &ScopeFilter,
+) -> Vec<Value> {
     let prefix = format!("view://ws/{}/", ws.slug);
     store
-        .list_views(&ScopeFilter::All, false)
+        .list_views(scope_filter, false)
         .unwrap_or_default()
         .into_iter()
         .filter(|v| {
@@ -180,14 +241,14 @@ pub fn list_workstream_active_views(store: &Store, ws: &Workstream) -> Vec<Value
                     .and_then(|x| x.as_str())
                     == Some(ws.id.as_str())
         })
-        .map(|v| format_view_summary(store, &v))
+        .map(|v| format_view_summary(store, &v, scope_filter))
         .collect()
 }
 
 pub fn list_active_nav_views(store: &Store, scope_filter: &ScopeFilter) -> Vec<Value> {
     let mut out = Vec::new();
     for v in store.list_views(scope_filter, false).unwrap_or_default() {
-        let summary = format_view_summary(store, &v);
+        let summary = format_view_summary(store, &v, scope_filter);
         if summary["mount"] == "nav" {
             out.push(json!({
                 "shorthand": summary["shorthand"],

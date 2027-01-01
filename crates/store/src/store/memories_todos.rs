@@ -14,6 +14,141 @@ pub struct ActivityItem {
     pub status: String,
 }
 
+/// Authoritative unpaginated timeline aggregate stats for a single workstream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkstreamTimelineStats {
+    pub event_count: usize,
+    pub milestone_count: usize,
+    pub decision_count: usize,
+    pub first_event_at: Option<String>,
+    pub last_event_at: Option<String>,
+    pub has_valid_timestamp: bool,
+}
+
+fn list_timeline_in_conn(
+    conn: &Connection,
+    workstream_id: Option<&str>,
+    limit: usize,
+    scope: &ScopeFilter,
+) -> Result<Vec<TimelineEvent>> {
+    let mut sql = String::from(
+        "SELECT id, scope_id, timestamp, workstream_id, todo_id, kind, summary, details,
+                files_json, commit_sha, metadata_json
+         FROM timeline_events WHERE kind != 'stage_transition'",
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(ws) = workstream_id {
+        let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, ws)?;
+        sql.push_str(" AND workstream_id = ?");
+        dyn_params.push(canon_ws.into());
+    }
+    push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+    sql.push_str(" ORDER BY timestamp DESC LIMIT ?");
+    dyn_params.push((limit.clamp(1, 500) as i64).into());
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_timeline_row)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn workstream_timeline_stats_in_conn(
+    conn: &Connection,
+    canon_ws: &str,
+    scope: &ScopeFilter,
+) -> Result<WorkstreamTimelineStats> {
+    let mut sql = String::from(
+        "SELECT kind, timestamp FROM timeline_events
+         WHERE workstream_id = ? AND kind != 'stage_transition'",
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = vec![canon_ws.to_string().into()];
+    push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut stats = WorkstreamTimelineStats::default();
+    let mut first_instant: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
+    let mut last_instant: Option<(chrono::DateTime<chrono::Utc>, String)> = None;
+    let mut first_raw: Option<String> = None;
+    let mut last_raw: Option<String> = None;
+    for row in rows {
+        let (kind, ts) = row?;
+        stats.event_count += 1;
+        if kind == "milestone" {
+            stats.milestone_count += 1;
+        } else if kind == "decision" {
+            stats.decision_count += 1;
+        }
+        let trimmed = ts.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            let utc = dt.with_timezone(&chrono::Utc);
+            stats.has_valid_timestamp = true;
+            if first_instant.as_ref().is_none_or(|(u, s)| (utc, ts.as_str()) < (*u, s.as_str())) {
+                first_instant = Some((utc, ts.clone()));
+            }
+            if last_instant.as_ref().is_none_or(|(u, s)| (utc, ts.as_str()) > (*u, s.as_str())) {
+                last_instant = Some((utc, ts));
+            }
+        } else if !stats.has_valid_timestamp {
+            if first_raw.as_ref().is_none_or(|s| ts < *s) {
+                first_raw = Some(ts.clone());
+            }
+            if last_raw.as_ref().is_none_or(|s| ts > *s) {
+                last_raw = Some(ts);
+            }
+        }
+    }
+    stats.first_event_at = first_instant.map(|(_, s)| s).or(first_raw);
+    stats.last_event_at = last_instant.map(|(_, s)| s).or(last_raw);
+    Ok(stats)
+}
+
+fn list_workstream_pulse_timestamps_in_conn(
+    conn: &Connection,
+    canon_ws: &str,
+    scope: &ScopeFilter,
+) -> Result<Vec<String>> {
+    let mut sql = String::from(
+        "SELECT timestamp FROM timeline_events
+         WHERE workstream_id = ? AND kind != 'stage_transition' AND timestamp != ''",
+    );
+    let mut dyn_params: Vec<rusqlite::types::Value> = vec![canon_ws.to_string().into()];
+    push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+    sql.push_str(" ORDER BY timestamp ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn load_workstream_activity_parts_in_conn(
+    conn: &Connection,
+    canon_ws: &str,
+    scope: &ScopeFilter,
+) -> Result<(
+    WorkstreamTimelineStats,
+    super::transcripts::WorkstreamActivityEvidence,
+    Vec<String>,
+)> {
+    let stats = workstream_timeline_stats_in_conn(conn, canon_ws, scope)?;
+    let evidence =
+        super::transcript_activity::workstream_activity_evidence_in_conn(conn, canon_ws, scope)?;
+    let pulse_ts = if evidence.session_turn_timestamps.is_empty()
+        && evidence.unhydrated_chunk_count == 0
+        && stats.has_valid_timestamp
+        && stats.event_count >= 2
+    {
+        list_workstream_pulse_timestamps_in_conn(conn, canon_ws, scope)?
+    } else {
+        Vec::new()
+    };
+    Ok((stats, evidence, pulse_ts))
+}
+
 
 fn apply_memory_set_item(mem: &mut MemoryRecord, field: &str, val: String) {
     match field {
@@ -54,27 +189,30 @@ impl Store {
         id_or_key: &str,
         intent: kernel_core::ops::MemoryContentIntent,
     ) -> Result<kernel_core::ops::MemoryCausality> {
-        let mut observed_heads = Vec::new();
-        if intent != kernel_core::ops::MemoryContentIntent::MetadataOnly {
-            let conn = self.open_read_conn()?;
-            let resolved_id = resolve_memory_canonical_id_in_conn(&conn, id_or_key)?;
-            let mem_id: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM memories WHERE deleted = 0 AND (id = ?1 OR key = ?2) LIMIT 1",
-                    params![resolved_id, id_or_key],
-                    map_string_col0,
-                )
-                .optional()?;
-            if let Some(id) = mem_id {
+        let observed_heads = if intent != kernel_core::ops::MemoryContentIntent::MetadataOnly {
+            self.with_read_snapshot(|conn| {
+                let resolved_id = resolve_memory_canonical_id_in_conn(conn, id_or_key)?;
+                let mem_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM memories WHERE deleted = 0 AND (id = ?1 OR key = ?2) LIMIT 1",
+                        params![resolved_id, id_or_key],
+                        map_string_col0,
+                    )
+                    .optional()?;
+                let Some(id) = mem_id else {
+                    return Ok(Vec::new());
+                };
                 let mut stmt = conn.prepare(
                     "SELECT dot_op_id FROM memory_content_versions
                      WHERE memory_id = ?1
                      ORDER BY hlc_sort ASC, dot_op_id ASC",
                 )?;
                 let rows = stmt.query_map([id], map_string_col0)?;
-                observed_heads = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            }
-        }
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+            })?
+        } else {
+            Vec::new()
+        };
         Ok(kernel_core::ops::MemoryCausality {
             v: 1,
             intent,
@@ -182,8 +320,7 @@ pub(super) fn get_memory_in_conn(conn: &Connection, id_or_key: &str) -> Result<O
 
 impl Store {
     pub fn get_memory(&self, id_or_key: &str) -> Result<Option<MemoryRecord>> {
-        let conn = self.open_read_conn()?;
-        get_memory_in_conn(&conn, id_or_key)
+        self.with_read_snapshot(|conn| get_memory_in_conn(conn, id_or_key))
     }
 
     pub fn list_memories(&self, include_inactive: bool) -> Result<Vec<MemoryRecord>> {
@@ -259,34 +396,36 @@ impl Store {
         limit: usize,
         scope: &ScopeFilter,
     ) -> Result<Vec<Todo>> {
-        let conn = self.open_read_conn()?;
-        let mut sql = String::from(
-            "SELECT id, scope_id, workstream_id, title, description, status, priority, due_at,
-                    source, blocker_reason, tags_json, attachments_json, revision, created_at, updated_at
-             FROM todos WHERE deleted = 0",
-        );
-        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(ws) = workstream_id {
-            sql.push_str(" AND workstream_id = ?");
-            dyn_params.push(ws.to_string().into());
-        }
-        if let Some(st) = status {
-            if st == "open" {
-                sql.push_str(" AND status NOT IN ('done', 'cancelled')");
-            } else if st != "all" {
-                sql.push_str(" AND status = ?");
-                dyn_params.push(st.to_string().into());
+        let mut todos = self.with_read_snapshot(|conn| {
+            let mut sql = String::from(
+                "SELECT id, scope_id, workstream_id, title, description, status, priority, due_at,
+                        source, blocker_reason, tags_json, attachments_json, revision, created_at, updated_at
+                 FROM todos WHERE deleted = 0",
+            );
+            let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(ws) = workstream_id {
+                let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, ws)?;
+                sql.push_str(" AND workstream_id = ?");
+                dyn_params.push(canon_ws.into());
             }
-        }
-        push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
-        sql.push_str(
-            " ORDER BY CASE WHEN status IN ('done', 'cancelled') THEN 1 ELSE 0 END ASC, updated_at DESC, priority ASC LIMIT ?",
-        );
-        dyn_params.push((limit.clamp(1, 500) as i64).into());
+            if let Some(st) = status {
+                if st == "open" {
+                    sql.push_str(" AND status NOT IN ('done', 'cancelled')");
+                } else if st != "all" {
+                    sql.push_str(" AND status = ?");
+                    dyn_params.push(st.to_string().into());
+                }
+            }
+            push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
+            sql.push_str(
+                " ORDER BY CASE WHEN status IN ('done', 'cancelled') THEN 1 ELSE 0 END ASC, updated_at DESC, priority ASC LIMIT ?",
+            );
+            dyn_params.push((limit.clamp(1, 500) as i64).into());
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_todo_row)?;
-        let mut todos: Vec<Todo> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_todo_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })?;
         for t in &mut todos {
             self.enrich_todo_attachments(t);
         }
@@ -296,15 +435,17 @@ impl Store {
     /// Return every non-deleted Todo linked to `workstream_id` across all scopes with no row cap.
     /// Used by workstream cascade, scope migration, and open-todo warnings so >500-todo streams stay exact.
     pub fn list_all_todos_for_workstream(&self, workstream_id: &str) -> Result<Vec<Todo>> {
-        let conn = self.open_read_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, scope_id, workstream_id, title, description, status, priority, due_at,
-                    source, blocker_reason, tags_json, attachments_json, revision, created_at, updated_at
-             FROM todos WHERE deleted = 0 AND workstream_id = ?1
-             ORDER BY CASE WHEN status IN ('done', 'cancelled') THEN 1 ELSE 0 END ASC, updated_at DESC, priority ASC",
-        )?;
-        let rows = stmt.query_map([workstream_id], map_todo_row)?;
-        let mut todos: Vec<Todo> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut todos = self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, scope_id, workstream_id, title, description, status, priority, due_at,
+                        source, blocker_reason, tags_json, attachments_json, revision, created_at, updated_at
+                 FROM todos WHERE deleted = 0 AND workstream_id = ?1
+                 ORDER BY CASE WHEN status IN ('done', 'cancelled') THEN 1 ELSE 0 END ASC, updated_at DESC, priority ASC",
+            )?;
+            let rows = stmt.query_map([&canon_ws], map_todo_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+        })?;
         for t in &mut todos {
             self.enrich_todo_attachments(t);
         }
@@ -329,7 +470,7 @@ impl Store {
 
     pub fn get_todo(&self, id: &str) -> Result<Option<Todo>> {
         let conn = self.open_read_conn()?;
-        get_todo_in_conn(&conn, id, &self.data_store_dir)
+        get_todo_in_conn(&conn, id, &self.shared().data_store_dir)
     }
 
 
@@ -339,24 +480,71 @@ impl Store {
         limit: usize,
         scope: &ScopeFilter,
     ) -> Result<Vec<TimelineEvent>> {
-        let conn = self.open_read_conn()?;
-        let mut sql = String::from(
-            "SELECT id, scope_id, timestamp, workstream_id, todo_id, kind, summary, details,
-                    files_json, commit_sha, metadata_json
-             FROM timeline_events WHERE 1=1",
-        );
-        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(ws) = workstream_id {
-            sql.push_str(" AND workstream_id = ?");
-            dyn_params.push(ws.to_string().into());
-        }
-        push_scope_sql(&mut sql, &mut dyn_params, "scope_id", scope);
-        sql.push_str(" ORDER BY timestamp DESC LIMIT ?");
-        dyn_params.push((limit.clamp(1, 500) as i64).into());
+        self.with_read_snapshot(|conn| list_timeline_in_conn(conn, workstream_id, limit, scope))
+    }
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_timeline_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    /// Compute authoritative, unpaginated O(1)-memory timeline stats for a workstream,
+    /// excluding historical `stage_transition` records before aggregation.
+    pub fn workstream_timeline_stats(
+        &self,
+        workstream_id: &str,
+    ) -> Result<WorkstreamTimelineStats> {
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            workstream_timeline_stats_in_conn(conn, &canon_ws, &ScopeFilter::All)
+        })
+    }
+
+    /// Load timeline stats, chunk-attributed transcript evidence, and lazy timeline pulse
+    /// fallback timestamps inside ONE MVCC read snapshot.
+    pub fn workstream_activity_snapshot(
+        &self,
+        workstream_id: &str,
+    ) -> Result<(
+        WorkstreamTimelineStats,
+        super::transcripts::WorkstreamActivityEvidence,
+        Vec<String>,
+    )> {
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            load_workstream_activity_parts_in_conn(conn, &canon_ws, &ScopeFilter::All)
+        })
+    }
+
+    /// Load paginated timeline feed alongside unpaginated stats and transcript activity evidence
+    /// inside ONE MVCC read snapshot so counts, summary, and feed never observe skew.
+    pub fn workstream_timeline_and_activity(
+        &self,
+        workstream_id: &str,
+        timeline_limit: usize,
+    ) -> Result<(
+        Vec<TimelineEvent>,
+        WorkstreamTimelineStats,
+        super::transcripts::WorkstreamActivityEvidence,
+        Vec<String>,
+    )> {
+        self.workstream_timeline_and_activity_scoped(workstream_id, timeline_limit, &ScopeFilter::All)
+    }
+
+    pub fn workstream_timeline_and_activity_scoped(
+        &self,
+        workstream_id: &str,
+        timeline_limit: usize,
+        scope: &ScopeFilter,
+    ) -> Result<(
+        Vec<TimelineEvent>,
+        WorkstreamTimelineStats,
+        super::transcripts::WorkstreamActivityEvidence,
+        Vec<String>,
+    )> {
+        let canon_scope = self.try_resolve_scope_filter(scope.clone())?;
+        self.with_read_snapshot(|conn| {
+            let canon_ws = crate::apply::resolve_workstream_canonical_id(conn, workstream_id)?;
+            let feed = list_timeline_in_conn(conn, Some(&canon_ws), timeline_limit, &canon_scope)?;
+            let (stats, evidence, pulse_ts) =
+                load_workstream_activity_parts_in_conn(conn, &canon_ws, &canon_scope)?;
+            Ok((feed, stats, evidence, pulse_ts))
+        })
     }
 
     /// List every timeline event within `scope` with no row cap (used by lossless vault/markdown exports).
@@ -449,15 +637,29 @@ impl Store {
     }
 
     pub fn entity_history(&self, entity_id_or_key: &str, limit: usize) -> Result<Vec<Value>> {
+        self.entity_history_scoped(entity_id_or_key, limit, &ScopeFilter::All)
+    }
+
+    pub fn entity_history_scoped(
+        &self,
+        entity_id_or_key: &str,
+        limit: usize,
+        scope: &ScopeFilter,
+    ) -> Result<Vec<Value>> {
         let needle = entity_id_or_key.trim();
         if needle.is_empty() {
             return Ok(Vec::new());
         }
+        let canon_scope_filter = self.try_resolve_scope_filter(scope.clone())?;
         let resolved_mem_id = self.get_memory(needle)?.map(|m| m.id);
         let resolved_ws_id = self.get_workstream_by_id_or_slug(needle)?.map(|w| w.id);
-        let (all_ops, _, _) = OpLogManager::read_all_ops(&self.store_dir)?;
+        let (all_ops, _, _) = OpLogManager::read_all_ops(&self.shared().store_dir)?;
         let mut matched: Vec<Value> = Vec::new();
         for env in all_ops.into_iter().rev() {
+            let canon_scope = self.try_resolve_canonical_scope(&env.scope_id)?;
+            if !canon_scope_filter.matches(&canon_scope) {
+                continue;
+            }
             let payload_val = serde_json::to_value(&env.payload).unwrap_or(Value::Null);
             let data = payload_val.get("data").unwrap_or(&payload_val);
             let matches_field = |k: &str| {
@@ -508,7 +710,7 @@ impl Store {
                 "SELECT t.id, t.kind, t.timestamp, t.summary, t.details, COALESCE(w.slug, '')
                  FROM timeline_events t
                  LEFT JOIN workstreams w ON w.id = t.workstream_id
-                 WHERE 1=1",
+                 WHERE t.kind != 'stage_transition'",
             );
             let mut params_v: Vec<rusqlite::types::Value> = Vec::new();
             push_scope_sql(&mut sql, &mut params_v, "t.scope_id", scope);

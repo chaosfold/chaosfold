@@ -1,10 +1,12 @@
 import { Brain, FileText, Target } from 'lucide-react';
 import type { GraphOverviewNode, Workstream, WorkstreamRefMeta } from '../../types';
+import { HighlightedText } from '../markdown/HighlightedText';
 
 interface WorkstreamGoalCardProps {
   detail: Workstream;
   goalRefs: WorkstreamRefMeta[];
   linkedMemories: GraphOverviewNode[];
+  highlightQuery?: string | null;
   onOpenRef: (refId: string) => void;
   onOpenMemory: (key: string) => void;
 }
@@ -13,6 +15,7 @@ export function WorkstreamGoalCard({
   detail,
   goalRefs,
   linkedMemories,
+  highlightQuery = null,
   onOpenRef,
   onOpenMemory,
 }: WorkstreamGoalCardProps) {
@@ -31,7 +34,10 @@ export function WorkstreamGoalCard({
           </span>
         </div>
         <p className="mt-2 text-sm leading-relaxed text-[var(--ink-primary)]">
-          {detail.goal || 'No goal written yet. Click Edit Doc to define one.'}
+          <HighlightedText
+            text={detail.goal || 'No goal written yet. Click Edit Doc to define one.'}
+            highlightQuery={detail.goal ? highlightQuery : null}
+          />
         </p>
 
         {goalRefs.length > 0 && (

@@ -1191,11 +1191,12 @@ fn p2_07_multi_chunk_transcript_ingest_raii_cleans_all_staged_blobs_on_wal_failu
         assert_eq!(parsed.superseded_retirement_target(), retire_target);
     }
     assert!(RemoteObjectState::parse("bogus_state").is_err());
-    assert_eq!(
-        store
-            .earliest_undreamed_signaled_turn_after("ses_none", 10, 5)
-            .unwrap(),
-        None
-    );
-    assert!(store.list_undreamed_signaled_turns_asc(10).unwrap().is_empty());
+    assert!(store
+        .list_undreamed_signaled_turn_indices_in_range("ses_none", 10, 5)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_undreamed_signaled_turns_for_sessions(&std::collections::BTreeMap::new(), 10)
+        .unwrap()
+        .is_empty());
 }

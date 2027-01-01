@@ -1,5 +1,5 @@
 use super::file_ops::{hook_command, read_json_object_strict, write_pretty_json};
-use super::ProjectUninstallOutcome;
+use super::UninstallOutcome;
 use anyhow::Result;
 use kernel_core::branding::CLI_BIN;
 use kernel_hooks::{HookEventKind, HostKind};
@@ -255,7 +255,7 @@ fn strip_managed_hooks_from_array(arr: &mut Vec<Value>, host: &str) -> bool {
     changed
 }
 
-/// Non-destructively merge Chaosfold hooks into `.claude/settings.local.json`, `.codex/hooks.json`,
+/// Non-destructively merge Chaosfold hooks into `.claude/settings.json`, `.codex/hooks.json`,
 /// or `.cursor/hooks.json`, preserving all non-hook keys and all third-party hook entries.
 pub(super) fn merge_hooks_json(
     path: &Path,
@@ -295,7 +295,7 @@ pub(super) fn merge_hooks_json(
 pub(super) fn remove_managed_hooks_from_json(
     path: &Path,
     host: &str,
-    out: &mut ProjectUninstallOutcome,
+    out: &mut UninstallOutcome,
 ) -> Result<()> {
     if !path.is_file() {
         return Ok(());

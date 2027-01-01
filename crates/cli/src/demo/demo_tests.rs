@@ -39,17 +39,16 @@ async fn seed_demo_workspace_at_uses_injectable_clock_and_preserves_counts() {
     let daily_d3 = store.get_daily_note("2026-01-12").unwrap();
     assert!(daily_d3.is_some());
 
-    // Verify rich stage transitions and synthetic multi-agent sessions for demo Swimlanes
+    // Verify timeline events and synthetic multi-agent sessions for demo Activity Summary
     let chk_events = store
         .list_timeline(Some("ws_demo_checkout_v2"), 100, &ScopeFilter::All)
         .unwrap();
-    let stage_tx_count = chk_events
-        .iter()
-        .filter(|e| e.kind == "stage_transition")
-        .count();
+    assert!(!chk_events.is_empty(), "expected non-empty timeline events on checkout-latency-v2");
+    // Non-vacuous check via unfiltered raw export query
+    let all_raw_events = store.list_all_timeline_in_scope(&ScopeFilter::All).unwrap();
     assert!(
-        stage_tx_count >= 12,
-        "expected >= 12 stage_transition events on checkout-latency-v2, got {stage_tx_count}"
+        all_raw_events.iter().all(|e| e.kind != "stage_transition"),
+        "demo workspace must not emit stage_transition events"
     );
     let (sessions, total_sessions) = store
         .list_transcript_sessions(None, Some("ws_demo_checkout_v2"), false, 50, 0)
@@ -64,6 +63,6 @@ async fn seed_demo_workspace_at_uses_injectable_clock_and_preserves_counts() {
         .unwrap();
     assert!(
         cache_ws.created_at < cache_ws.updated_at,
-        "child workstreams must span a real non-zero duration for swimlane display"
+        "child workstreams must span a real non-zero duration"
     );
 }

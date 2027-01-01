@@ -1,4 +1,3 @@
-import { HEADERS } from '../../branding';
 import type {
   AssetCandidateRecord,
   AssetHealth,
@@ -13,7 +12,13 @@ import type {
   ViewSummary,
   VirtualTreeNode,
 } from '../../types';
-import { ApiError, getActiveSpace, req } from './client';
+import {
+  ApiError,
+  getActiveScopeFilter,
+  req,
+  resolveReadScopeParam,
+  scopedFetch,
+} from './client';
 
 export const dataApi = {
   // Assets, Smart Virtual Tree, Candidates, Tables & SQL
@@ -58,7 +63,9 @@ export const dataApi = {
   },
   classifyAssets: (body: {
     asset_id?: string;
+    uri?: string;
     virtual_path?: string;
+    scope_id?: string;
     items?: { asset_id: string; virtual_path: string }[];
     rename_folder?: { from: string; to: string };
   }) =>
@@ -84,13 +91,17 @@ export const dataApi = {
     );
   },
   refreshAsset: (idOrUri: string) =>
-    req<{ status: string; asset: AssetRecord; refreshed: boolean; health?: AssetHealth }>(
-      '/api/v1/assets/manage',
-      {
-        method: 'POST',
-        body: JSON.stringify({ action: 'refresh', asset_id: idOrUri }),
-      }
-    ),
+    req<{
+      status: string;
+      asset?: AssetRecord;
+      refreshed?: boolean;
+      health?: AssetHealth;
+      hint?: string;
+      error?: string;
+    }>('/api/v1/assets/manage', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'refresh', asset_id: idOrUri }),
+    }),
   setAssetLifecycle: (
     action: 'disable' | 'enable' | 'deprecate',
     assetId: string,
@@ -168,14 +179,8 @@ export const dataApi = {
   ): Promise<{ text: string; contentType: string }> => {
     const params = new URLSearchParams({ preview: '1' });
     if (subpath) params.set('subpath', subpath);
-    const space = getActiveSpace();
-    const init: RequestInit =
-      space !== 'default'
-        ? { credentials: 'include', headers: { [HEADERS.space]: space } }
-        : { credentials: 'include' };
-    const res = await fetch(
-      `/api/v1/assets/${encodeURIComponent(id)}/content?${params.toString()}`,
-      init
+    const res = await scopedFetch(
+      `/api/v1/assets/${encodeURIComponent(id)}/content?${params.toString()}`
     );
     if (!res.ok) {
       let detail = '';
@@ -199,11 +204,13 @@ export const dataApi = {
   queryCatalog: () => req<{ catalog: CatalogTableInfo[] }>('/api/v1/query/catalog'),
   queryOrRecipe: <T = unknown>(body: Record<string, unknown>) =>
     req<T>('/api/v1/query', { method: 'POST', body: JSON.stringify(body) }),
-  runSql: (sql: string, limit = 200) =>
-    req<SqlQueryResult>('/api/v1/query', {
+  runSql: (sql: string, limit = 200) => {
+    const scope = getActiveScopeFilter();
+    return req<SqlQueryResult>('/api/v1/query', {
       method: 'POST',
-      body: JSON.stringify({ action: 'query_sql', sql, limit }),
-    }),
+      body: JSON.stringify({ action: 'query_sql', sql, limit, ...(scope ? { scope } : {}) }),
+    });
+  },
   materializeQuery: (body: {
     sql: string;
     slug?: string;
@@ -211,31 +218,40 @@ export const dataApi = {
     virtual_path?: string;
     assertions?: unknown[];
     derived_from?: string[];
-  }) =>
-    req<MaterializeReport>('/api/v1/query', {
+  }) => {
+    const scope = getActiveScopeFilter();
+    return req<MaterializeReport>('/api/v1/query', {
       method: 'POST',
-      body: JSON.stringify({ action: 'materialize', ...body }),
-    }),
+      body: JSON.stringify({ action: 'materialize', ...body, ...(scope ? { scope } : {}) }),
+    });
+  },
   runAssertions: (body: {
     target_table?: string;
     sql?: string;
     asset_id?: string;
     assertions: unknown[];
-  }) =>
-    req<{
+  }) => {
+    const scope = getActiveScopeFilter();
+    return req<{
       ok: boolean;
       target_table: string;
       verification_status: string;
       assertions: AssertionSuiteResult;
     }>('/api/v1/query', {
       method: 'POST',
-      body: JSON.stringify({ action: 'run_assertions', ...body }),
-    }),
-  listRecipes: () =>
-    req<{ recipes: RecipeRecord[] }>('/api/v1/query', {
+      body: JSON.stringify({ action: 'run_assertions', ...body, ...(scope ? { scope } : {}) }),
+    });
+  },
+  listRecipes: () => {
+    const scope = resolveReadScopeParam();
+    return req<{ recipes: RecipeRecord[] }>('/api/v1/query', {
       method: 'POST',
-      body: JSON.stringify({ action: 'list_recipes' }),
-    }),
+      body: JSON.stringify({
+        action: 'list_recipes',
+        scope,
+      }),
+    });
+  },
   listViews: (
     params: {
       mount?: 'nav' | 'ws';
@@ -244,22 +260,32 @@ export const dataApi = {
       scope?: string;
       include_inactive?: boolean;
     } = {}
-  ) =>
-    req<{
+  ) => {
+    const scope = resolveReadScopeParam(params.scope);
+    return req<{
       status: string;
       total: number;
       categories?: { path: string; count: number }[];
       items: ViewSummary[];
     }>('/api/v1/views/manage', {
       method: 'POST',
-      body: JSON.stringify({ action: 'ls', ...params }),
-    }),
-  runView: (target: string, workstream?: string) => {
+      body: JSON.stringify({
+        action: 'ls',
+        ...params,
+        scope,
+      }),
+    });
+  },
+  runView: (target: string, workstream?: string, init?: RequestInit) => {
     const qs = new URLSearchParams({ target });
     if (workstream) qs.set('workstream', workstream);
-    return req<ViewSnapshot>(`/api/v1/views/run?${qs.toString()}`);
+    return req<ViewSnapshot>(`/api/v1/views/run?${qs.toString()}`, init);
   },
-  archiveBrokenView: (target: string, reason = 'Archived broken view from Workbench UI') =>
+  archiveBrokenView: (
+    target: string,
+    reason = 'Archived broken view from Workbench UI',
+    expectedRevision?: string
+  ) =>
     req<{
       status: string;
       id: string;
@@ -268,6 +294,11 @@ export const dataApi = {
       archived_snapshot_uri?: string | null;
     }>('/api/v1/views/manage', {
       method: 'POST',
-      body: JSON.stringify({ action: 'archive_broken', target, reason }),
+      body: JSON.stringify({
+        action: 'archive_broken',
+        target,
+        reason,
+        ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+      }),
     }),
 };

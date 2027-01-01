@@ -6,26 +6,28 @@ use crate::dataset_errors::dataset_error_to_anyhow;
 use crate::state::AppState;
 use anyhow::Result;
 use kernel_app::dataset::{
-    materialize_query, CrystallizedUploadOutcome, DatasetError, MaterializeQueryInput,
+    materialize_query_with_cap, CrystallizedUploadOutcome, DatasetError, MaterializeQueryInput,
+    StagedTempFile,
 };
 use kernel_core::config::{Config, CredentialsFile};
 use kernel_core::models::new_ulid;
 use kernel_core::ops::ActorRef;
 use kernel_store::dataset::WritePrecondition;
-use kernel_sync::crypto::{encrypt_segment, load_key};
+use kernel_sync::crypto::encrypt_segment;
 use std::fs;
-use std::path::PathBuf;
 
 pub(crate) fn stage_materialized_parquet(
     state: &AppState,
     filename: &str,
     parquet_bytes: &[u8],
-) -> Result<PathBuf> {
+) -> Result<StagedTempFile> {
     let staged_dir = state.store.hydrated_cache_dir().join("materialized");
     fs::create_dir_all(&staged_dir)?;
-    let staged_pq = staged_dir.join(filename);
+    let stem = filename.strip_suffix(".parquet").unwrap_or(filename);
+    let unique_name = format!("{}-{}.parquet", stem, new_ulid().to_ascii_lowercase());
+    let staged_pq = staged_dir.join(unique_name);
     fs::write(&staged_pq, parquet_bytes)?;
-    Ok(staged_pq)
+    Ok(StagedTempFile::new(staged_pq))
 }
 
 pub(crate) struct CrystallizedUploadInput<'a> {
@@ -41,6 +43,7 @@ pub(crate) async fn persist_crystallized_storage(
     state: &AppState,
     live_cfg: &Config,
     live_creds: &CredentialsFile,
+    pinned_sync_key: &std::result::Result<[u8; 32], String>,
     input: CrystallizedUploadInput<'_>,
 ) -> std::result::Result<CrystallizedUploadOutcome, DatasetError> {
     let want_encrypt = live_cfg.data_plane.encrypt_tables;
@@ -71,9 +74,10 @@ pub(crate) async fn persist_crystallized_storage(
         if want_encrypt { ".enc" } else { "" }
     );
     let wire_bytes = if want_encrypt {
-        let key = load_key(state.store.home(), &live_cfg.sync)
-            .map_err(|e| DatasetError::BadRequest(e.to_string()))?;
-        encrypt_segment(&key, &remote_key, input.parquet_bytes)
+        let key = pinned_sync_key
+            .as_ref()
+            .map_err(|e| DatasetError::BadRequest(e.clone()))?;
+        encrypt_segment(key, &remote_key, input.parquet_bytes)
             .map_err(|e| DatasetError::Internal(e.to_string()))?
     } else {
         input.parquet_bytes.to_vec()
@@ -107,9 +111,10 @@ pub(crate) async fn materialize_and_verify_app(
     state: &AppState,
     actor: ActorRef,
     scope_id: &str,
+    read_cap: &kernel_app::common::CallerReadCap,
     req: &MaterializeRequest,
 ) -> std::result::Result<MaterializeReport, DatasetError> {
-    let runtime = DaemonDatasetRuntime::new(state);
+    let runtime = DaemonDatasetRuntime::with_read_cap(state, read_cap.clone());
     let input = MaterializeQueryInput {
         sql: req.sql.clone(),
         slug: req.slug.clone(),
@@ -126,7 +131,9 @@ pub(crate) async fn materialize_and_verify_app(
         precondition: WritePrecondition::from_optional_revision(req.expected_revision.as_deref()),
         resolve_conflicts: req.resolve_conflicts.clone(),
     };
-    let out = materialize_query(&state.store, &runtime, actor.clone(), scope_id, &input).await?;
+    let out =
+        materialize_query_with_cap(&state.store, &runtime, actor.clone(), scope_id, read_cap, &input)
+            .await?;
     state.emit("asset_materialized", &out.asset_id, None, None);
     if let Some(alert) = out.failure_alert {
         record_assertion_failure_alert(
@@ -165,7 +172,21 @@ pub async fn materialize_and_verify(
     scope_id: &str,
     req: &MaterializeRequest,
 ) -> Result<MaterializeReport> {
-    materialize_and_verify_app(state, actor, scope_id, req)
+    let facts = kernel_app::common::RequestFacts {
+        header_scope: (!scope_id.trim().is_empty()).then(|| scope_id.to_string()),
+        ..Default::default()
+    };
+    let cap = kernel_app::common::CallerScopeCap::derive(
+        &state.store,
+        &facts,
+        kernel_app::common::ScopePreset::ScopedAction,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let eff_cap = cap
+        .monotonic_mutation_read_cap(&state.store, true)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    materialize_and_verify_app(state, actor, scope_id, &eff_cap, req)
         .await
         .map_err(dataset_error_to_anyhow)
 }

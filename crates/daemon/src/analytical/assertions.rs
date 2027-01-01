@@ -57,9 +57,34 @@ pub(crate) async fn run_recipe_assertions_app(
     state: &AppState,
     actor: ActorRef,
     scope_id: &str,
+    read_cap: &kernel_app::common::CallerReadCap,
     req: &RunAssertionsRequest,
 ) -> std::result::Result<RunAssertionsReport, DatasetError> {
-    let runtime = DaemonDatasetRuntime::new(state);
+    if let Some(aid) = req.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(asset) = state.store.get_asset(aid).map_err(DatasetError::internal)? {
+            if !read_cap.matches(&asset.scope_id) {
+                return Err(DatasetError::Forbidden(format!(
+                    "asset '{}' owned by scope '{}' is outside requested scope",
+                    asset.uri, asset.scope_id
+                )));
+            }
+        }
+    }
+    if let Some(ruri) = req.recipe_uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rcp) = state
+            .store
+            .get_recipe_by_id_or_uri(ruri)
+            .map_err(DatasetError::internal)?
+        {
+            if !read_cap.matches(&rcp.scope_id) {
+                return Err(DatasetError::Forbidden(format!(
+                    "recipe '{}' owned by scope '{}' is outside requested scope",
+                    rcp.uri, rcp.scope_id
+                )));
+            }
+        }
+    }
+    let runtime = DaemonDatasetRuntime::with_read_cap(state, read_cap.clone());
     let input = VerifyPublicationInput {
         target_table: req.target_table.clone(),
         sql: req.sql.clone(),
@@ -96,7 +121,21 @@ pub async fn run_recipe_assertions(
     scope_id: &str,
     req: &RunAssertionsRequest,
 ) -> Result<RunAssertionsReport> {
-    run_recipe_assertions_app(state, actor, scope_id, req)
+    let facts = kernel_app::common::RequestFacts {
+        header_scope: (!scope_id.trim().is_empty()).then(|| scope_id.to_string()),
+        ..Default::default()
+    };
+    let cap = kernel_app::common::CallerScopeCap::derive(
+        &state.store,
+        &facts,
+        kernel_app::common::ScopePreset::ScopedAction,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let eff_cap = cap
+        .monotonic_mutation_read_cap(&state.store, true)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    run_recipe_assertions_app(state, actor, scope_id, &eff_cap, req)
         .await
         .map_err(dataset_error_to_anyhow)
 }

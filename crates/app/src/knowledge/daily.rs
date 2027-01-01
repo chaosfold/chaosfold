@@ -2,8 +2,8 @@
 
 use super::dto::{UpsertDailyNoteInput, UpsertDailyNoteOutcome};
 use crate::common::{
-    commit_with_implicit_cas, guard_fields_mut, guard_vec_mut, resolve_read_scope,
-    ControlPlaneError, RequestFacts,
+    commit_with_implicit_cas, guard_fields_mut, guard_vec_mut, CallerReadCap, CallerScopeCap,
+    ControlPlaneError, RequestFacts, ScopePreset, WriteScopeTarget,
 };
 use chrono::Utc;
 use kernel_core::models::{now_utc_rfc3339, DailyNote};
@@ -55,6 +55,7 @@ fn build_daily_note_upsert_op(
 }
 
 fn resolve_daily_note_write_scope(
+    store: &Store,
     from_date: &str,
     existing: Option<&DailyNote>,
     requested_scope: Option<&str>,
@@ -62,15 +63,18 @@ fn resolve_daily_note_write_scope(
 ) -> Result<String, ControlPlaneError> {
     match existing {
         Some(cur) => {
+            let cur_canon = store
+                .try_resolve_canonical_scope(&cur.scope_id)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
             if let Some(req_scope) = requested_scope {
-                if req_scope != cur.scope_id {
+                if req_scope != cur_canon {
                     return Err(ControlPlaneError::BadRequest(format!(
                         "daily note for '{}' already belongs to scope '{}' and cannot be reassigned to '{}'; omit scope_id to update the space-global daily note",
-                        from_date, cur.scope_id, req_scope
+                        from_date, cur_canon, req_scope
                     )));
                 }
             }
-            Ok(cur.scope_id.clone())
+            Ok(cur_canon)
         }
         None => Ok(requested_scope.unwrap_or(active_scope).to_string()),
     }
@@ -92,74 +96,132 @@ fn resolve_single_daily_date(
     Ok(from_date)
 }
 
+struct DailyNoteCommitCtx<'a> {
+    store: &'a Store,
+    facts: &'a RequestFacts,
+    auth_cap: &'a CallerReadCap,
+    from_date: &'a str,
+    requested_scope: Option<&'a str>,
+    fallback_scope: &'a str,
+    req: &'a UpsertDailyNoteInput,
+}
+
+fn try_commit_daily_note_once(
+    ctx: &DailyNoteCommitCtx<'_>,
+    exp: Option<&str>,
+) -> anyhow::Result<Result<Option<DailyNote>, ControlPlaneError>> {
+    let existing = ctx.store.get_daily_note(ctx.from_date)?;
+    if let Some(cur) = existing.as_ref() {
+        if let Err(err) = ctx.auth_cap.ensure_entity_in_scope(
+            ctx.store,
+            "daily note",
+            ctx.from_date,
+            &cur.scope_id,
+        ) {
+            return Ok(Err(err));
+        }
+    }
+    let write_scope = match resolve_daily_note_write_scope(
+        ctx.store,
+        ctx.from_date,
+        existing.as_ref(),
+        ctx.requested_scope,
+        ctx.fallback_scope,
+    ) {
+        Ok(scope) => scope,
+        Err(err) => return Ok(Err(err)),
+    };
+    if let Err(err) = ctx.auth_cap.ensure_entity_in_scope(
+        ctx.store,
+        "daily note",
+        ctx.from_date,
+        &write_scope,
+    ) {
+        return Ok(Err(err));
+    }
+    let expected_revision = exp
+        .map(ToString::to_string)
+        .unwrap_or_else(|| existing.as_ref().map(|n| n.revision.clone()).unwrap_or_default());
+    let op = match build_daily_note_upsert_op(ctx.store, existing.as_ref(), ctx.from_date, ctx.req)
+    {
+        Ok(op) => op,
+        Err(err) => return Ok(Err(err)),
+    };
+    let rev_check = RevisionCheck {
+        target: RevisionTarget::DailyNote(ctx.from_date.to_string()),
+        expected_revision,
+    };
+    let outcome = ctx.store.commit_ops_checked_with_outcome(
+        ctx.facts.actor.clone(),
+        Some(&write_scope),
+        vec![op],
+        &rev_check,
+    )?;
+    Ok(Ok(outcome.daily_notes.get(ctx.from_date).cloned()))
+}
+
+pub fn upsert_daily_note_with_cap(
+    store: &Store,
+    facts: &RequestFacts,
+    cap: &CallerScopeCap,
+    date_spec: &str,
+    req: UpsertDailyNoteInput,
+) -> Result<UpsertDailyNoteOutcome, ControlPlaneError> {
+    let from_date = resolve_single_daily_date(date_spec, req.tz_offset)?;
+    let auth_cap = cap.ambient_read_cap(store, true)?;
+    let expected_rev = facts
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
+    let fallback_scope = cap.write_target(store, None)?.into_string();
+    let requested_scope = WriteScopeTarget::try_from_optional(store, req.scope_id.as_deref())?
+        .map(WriteScopeTarget::into_string);
+    if let Some(req_scope) = requested_scope.as_deref() {
+        auth_cap.ensure_entity_in_scope(store, "daily note", &from_date, req_scope)?;
+    }
+    let ctx = DailyNoteCommitCtx {
+        store,
+        facts,
+        auth_cap: &auth_cap,
+        from_date: &from_date,
+        requested_scope: requested_scope.as_deref(),
+        fallback_scope: &fallback_scope,
+        req: &req,
+    };
+    let note = commit_with_implicit_cas(expected_rev.as_deref(), |exp| {
+        try_commit_daily_note_once(&ctx, exp)
+    })
+    .map_err(|e| {
+        if e.downcast_ref::<kernel_store::RevisionConflictError>().is_some() {
+            match store.get_daily_note(&from_date) {
+                Ok(Some(cur)) => {
+                    if let Err(forb) = auth_cap.ensure_entity_in_scope(
+                        store,
+                        "daily note",
+                        &from_date,
+                        &cur.scope_id,
+                    ) {
+                        return forb;
+                    }
+                    return ControlPlaneError::from_revision_or_internal(e, json!(Some(cur)));
+                }
+                Ok(None) => return ControlPlaneError::from_revision_or_internal(e, json!(None::<DailyNote>)),
+                Err(lookup_err) => return ControlPlaneError::Internal(lookup_err.to_string()),
+            }
+        }
+        ControlPlaneError::from_revision_or_internal(e, serde_json::Value::Null)
+    })??;
+    Ok(UpsertDailyNoteOutcome {
+        date: from_date,
+        note,
+    })
+}
+
 pub fn upsert_daily_note(
     store: &Store,
     facts: &RequestFacts,
     date_spec: &str,
     req: UpsertDailyNoteInput,
 ) -> Result<UpsertDailyNoteOutcome, ControlPlaneError> {
-    let from_date = resolve_single_daily_date(date_spec, req.tz_offset)?;
-
-    let expected_rev = facts
-        .if_match_revision
-        .as_deref()
-        .or(req.expected_revision.as_deref());
-    let (active_scope, _) = resolve_read_scope(store, facts, None, false);
-    let requested_scope = req
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| store.resolve_canonical_scope(s));
-
-    let mut early_err: Option<ControlPlaneError> = None;
-    let commit_res = commit_with_implicit_cas(expected_rev, |exp| {
-        let existing = store.get_daily_note(&from_date)?;
-        let write_scope = match resolve_daily_note_write_scope(
-            &from_date,
-            existing.as_ref(),
-            requested_scope.as_deref(),
-            &active_scope,
-        ) {
-            Ok(scope) => scope,
-            Err(err) => {
-                early_err = Some(err);
-                return Ok(None);
-            }
-        };
-        let expected_revision = exp
-            .map(ToString::to_string)
-            .unwrap_or_else(|| existing.as_ref().map(|n| n.revision.clone()).unwrap_or_default());
-        let op = match build_daily_note_upsert_op(store, existing.as_ref(), &from_date, &req) {
-            Ok(op) => op,
-            Err(err) => {
-                early_err = Some(err);
-                return Ok(None);
-            }
-        };
-        let rev_check = RevisionCheck {
-            target: RevisionTarget::DailyNote(from_date.clone()),
-            expected_revision,
-        };
-        let outcome = store.commit_ops_checked_with_outcome(
-            facts.actor.clone(),
-            Some(&write_scope),
-            vec![op],
-            Some(&rev_check),
-        )?;
-        Ok(outcome.daily_notes.get(&from_date).cloned())
-    });
-    if let Some(err) = early_err {
-        return Err(err);
-    }
-    let note = commit_res.map_err(|e| {
-        ControlPlaneError::from_revision_or_internal(
-            e,
-            json!(store.get_daily_note(&from_date).ok().flatten()),
-        )
-    })?;
-    Ok(UpsertDailyNoteOutcome {
-        date: from_date,
-        note,
-    })
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, None)?;
+    upsert_daily_note_with_cap(store, facts, &cap, date_spec, req)
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Sparkles, X } from 'lucide-react';
 import { CLI_BIN, HOME_DIR_NAME } from '../branding';
-import { copyTextWithFallback } from '../components/views/viewFormatters';
+import { copyTextWithFallback } from '../lib/clipboard';
 
 interface DemoModeBannerProps {
   onDismiss: () => void;

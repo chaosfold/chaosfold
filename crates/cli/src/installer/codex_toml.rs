@@ -1,5 +1,5 @@
 use super::file_ops::write_if_changed;
-use super::ProjectUninstallOutcome;
+use super::UninstallOutcome;
 use anyhow::Result;
 use kernel_core::branding::PLUGIN_NAME;
 use std::fs;
@@ -499,7 +499,7 @@ pub(super) fn upsert_codex_hooks_feature(path: &Path) -> Result<()> {
 pub(super) fn remove_codex_hooks_feature(
     path: &Path,
     hooks_still_exist: bool,
-    out: &mut ProjectUninstallOutcome,
+    out: &mut UninstallOutcome,
 ) -> Result<()> {
     if !path.is_file() {
         return Ok(());

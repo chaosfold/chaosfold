@@ -2,6 +2,7 @@
 //! single authoritative CLI recovery hint formatter (`Wave 2D`).
 
 use super::uri::{enrich_conflict_branches, find_head_summary};
+use kernel_core::error::CoreError;
 use kernel_core::models::AssetRecord;
 use kernel_store::{extract_head_publication_id_for_asset, RevisionConflictError, Store};
 use serde_json::{json, Value};
@@ -77,9 +78,14 @@ impl DatasetRecoveryOptions {
                 self.current_revision
             )
         } else {
+            let uri = if self.uri.is_empty() { "<uri>" } else { &self.uri };
+            let rev = if self.current_revision.is_empty() {
+                "<current_revision>"
+            } else {
+                &self.current_revision
+            };
             format!(
-                "Re-read current revision via `chaosfold data stat {}` and retry with `--expected-revision {}`.",
-                self.uri, self.current_revision
+                "Re-read current revision via `chaosfold data stat {uri}` and retry with `--expected-revision {rev}`."
             )
         }
     }
@@ -260,8 +266,10 @@ impl DatasetConflict {
 #[derive(Debug)]
 pub enum DatasetError {
     BadRequest(String),
+    Forbidden(String),
     NotFound(String),
     Conflict(Box<DatasetConflict>),
+    ConflictMessage(String),
     SecretDetected(Vec<String>),
     Unprocessable(String),
     UnprocessableJson(Value),
@@ -283,15 +291,197 @@ impl DatasetError {
         Self::Internal(err.to_string())
     }
 
-    /// Map a `Store::commit_*` error into a structured [`DatasetConflict`] on
-    /// [`RevisionConflictError`] or [`DatasetError::Internal`] otherwise.
+    pub fn from_commit_error_scoped(
+        store: &Store,
+        err: anyhow::Error,
+        context: Option<&str>,
+        read_cap: &crate::common::CallerReadCap,
+    ) -> Self {
+        if let Some(rc) = err.downcast_ref::<RevisionConflictError>() {
+            if !rc.target.is_empty() {
+                match store.get_asset(&rc.target) {
+                    Ok(Some(ex)) => {
+                        if let Err(cp_err) =
+                            read_cap.ensure_entity_in_scope(store, "dataset", &rc.target, &ex.scope_id)
+                        {
+                            return match cp_err {
+                                crate::common::ControlPlaneError::Forbidden(msg) => Self::Forbidden(msg),
+                                other => Self::Internal(other.to_string()),
+                            };
+                        }
+                        let code = DatasetConflictCode::for_asset(Some(&ex));
+                        return Self::conflict(DatasetConflict::from_store(
+                            store,
+                            &ex.uri,
+                            Some(&ex),
+                            code,
+                            rc.to_string(),
+                            Some(rc.expected.clone()),
+                            Some(rc.actual.clone()),
+                        ));
+                    }
+                    Ok(None) => match store.get_recipe_by_id_or_uri(&rc.target) {
+                        Ok(Some(rcp)) => {
+                            if let Err(cp_err) = read_cap.ensure_entity_in_scope(
+                                store,
+                                "recipe",
+                                &rc.target,
+                                &rcp.scope_id,
+                            ) {
+                                return match cp_err {
+                                    crate::common::ControlPlaneError::Forbidden(msg) => Self::Forbidden(msg),
+                                    other => Self::Internal(other.to_string()),
+                                };
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(lookup_err) => return Self::Internal(lookup_err.to_string()),
+                    },
+                    Err(lookup_err) => return Self::Internal(lookup_err.to_string()),
+                }
+            }
+            let code = DatasetConflictCode::for_asset(None);
+            return Self::conflict(DatasetConflict::from_store(
+                store,
+                &rc.target,
+                None,
+                code,
+                rc.to_string(),
+                Some(rc.expected.clone()),
+                Some(rc.actual.clone()),
+            ));
+        }
+        Self::from_commit_error(store, err, context)
+    }
+
+    /// Map a `Store::commit_*` error into its domain [`DatasetError`] classification:
+    /// [`RevisionConflictError`] / [`CoreError::RevisionConflict`] -> `Conflict` (409),
+    /// [`CoreError::Conflict`] -> `ConflictMessage` (409),
+    /// [`CoreError::SecretDetected`] -> `SecretDetected` (422),
+    /// [`CoreError::Validation`] / `InvalidIdentifier` / `InvalidUrl` -> `BadRequest` (400),
+    /// [`CoreError::NotFound`] -> `NotFound` (404),
+    /// fallback -> [`DatasetError::Internal`] (500).
     pub fn from_commit_error(store: &Store, err: anyhow::Error, context: Option<&str>) -> Self {
         if let Some(rc) = err.downcast_ref::<RevisionConflictError>() {
             return Self::conflict(DatasetConflict::from_revision_conflict(store, rc));
+        }
+        if let Some(core_err) = err.downcast_ref::<CoreError>() {
+            match core_err {
+                CoreError::RevisionConflict { expected, actual } => {
+                    let rc = RevisionConflictError {
+                        target: String::new(),
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                    };
+                    return Self::conflict(DatasetConflict::from_revision_conflict(store, &rc));
+                }
+                CoreError::SecretDetected(hits) => return Self::SecretDetected(hits.clone()),
+                CoreError::Validation(msg)
+                | CoreError::InvalidIdentifier(msg)
+                | CoreError::InvalidUrl(msg) => return Self::BadRequest(msg.clone()),
+                CoreError::Conflict(msg) => return Self::ConflictMessage(msg.clone()),
+                CoreError::NotFound(msg) => return Self::NotFound(msg.clone()),
+                CoreError::Forbidden(msg) => return Self::Forbidden(msg.clone()),
+                CoreError::Io(_) | CoreError::Serde(_) => {}
+            }
         }
         match context {
             Some(prefix) => Self::Internal(format!("{}: {}", prefix, err)),
             None => Self::Internal(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_from_commit_error_maps_core_and_revision_variants() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Store::open(td.path()).unwrap();
+
+        let rc = DatasetError::from_commit_error(
+            &store,
+            RevisionConflictError {
+                target: "data://shared/demo/t".into(),
+                expected: "r1".into(),
+                actual: "r2".into(),
+            }
+            .into(),
+            None,
+        );
+        assert!(matches!(rc, DatasetError::Conflict(ref c) if c.expected_revision.as_deref() == Some("r1")));
+
+        let core_rc = DatasetError::from_commit_error(
+            &store,
+            CoreError::RevisionConflict {
+                expected: "e1".into(),
+                actual: "a1".into(),
+            }
+            .into(),
+            None,
+        );
+        match core_rc {
+            DatasetError::Conflict(ref c) => {
+                assert_eq!(c.actual_revision.as_deref(), Some("a1"));
+                let hint = c.format_recovery_hint();
+                assert!(hint.contains("chaosfold data stat <uri>"), "hint: {hint}");
+                assert!(hint.contains("--expected-revision a1"), "hint: {hint}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        let sec = DatasetError::from_commit_error(
+            &store,
+            CoreError::SecretDetected(vec!["token".into()]).into(),
+            None,
+        );
+        assert!(matches!(sec, DatasetError::SecretDetected(ref hits) if hits == &vec!["token".to_string()]));
+
+        for bad in [
+            CoreError::Validation("invalid schema".into()),
+            CoreError::InvalidIdentifier("bad slug".into()),
+            CoreError::InvalidUrl("bad url".into()),
+        ] {
+            let mapped = DatasetError::from_commit_error(&store, bad.into(), None);
+            assert!(matches!(mapped, DatasetError::BadRequest(_)));
+        }
+
+        let conf = DatasetError::from_commit_error(
+            &store,
+            CoreError::Conflict("concurrent mutation".into()).into(),
+            None,
+        );
+        assert!(matches!(conf, DatasetError::ConflictMessage(ref m) if m == "concurrent mutation"));
+
+        let empty_hint = DatasetRecoveryOptions {
+            uri: String::new(),
+            current_revision: String::new(),
+            head_selector: "head".into(),
+            first_conflict_selector: None,
+            crystallized_slug: None,
+            supports_parquet_diff: true,
+        }
+        .format_cli_hint();
+        assert!(empty_hint.contains("chaosfold data stat <uri>"));
+        assert!(empty_hint.contains("--expected-revision <current_revision>"));
+
+        let missing = DatasetError::from_commit_error(
+            &store,
+            CoreError::NotFound("missing asset".into()).into(),
+            None,
+        );
+        assert!(matches!(missing, DatasetError::NotFound(ref m) if m == "missing asset"));
+
+        let io_err = DatasetError::from_commit_error(
+            &store,
+            CoreError::Io(std::io::Error::other("io fail")).into(),
+            Some("commit failed"),
+        );
+        assert!(matches!(io_err, DatasetError::Internal(ref m) if m.starts_with("commit failed:")));
+
+        let plain = DatasetError::from_commit_error(&store, anyhow::anyhow!("plain err"), None);
+        assert!(matches!(plain, DatasetError::Internal(ref m) if m == "plain err"));
     }
 }

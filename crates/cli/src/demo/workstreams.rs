@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 
 use super::clock::DemoClock;
 use super::fixtures::{
-    parse_fixture, DemoSessionSpec, DemoSessionTurnSpec, StageTransitionSpec, TimelineSpec,
-    TodoSpec, WorkstreamRefSpec, WorkstreamSpec, SESSIONS_JSON, STAGE_TRANSITIONS_JSON,
-    TIMELINE_JSON, TODOS_JSON, WORKSTREAMS_JSON, WORKSTREAM_REFS_JSON,
+    parse_fixture, DemoSessionSpec, DemoSessionTurnSpec, TimelineSpec, TodoSpec,
+    WorkstreamRefSpec, WorkstreamSpec, SESSIONS_JSON, TIMELINE_JSON, TODOS_JSON, WORKSTREAMS_JSON,
+    WORKSTREAM_REFS_JSON,
 };
 
 fn build_workstream_provenance(spec: &WorkstreamSpec) -> Value {
@@ -17,11 +17,7 @@ fn build_workstream_provenance(spec: &WorkstreamSpec) -> Value {
     } else {
         json!({ "demo": true })
     };
-    if let Some(stage) = spec.stage.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(obj) = prov.as_object_mut() {
-            obj.insert("stage".into(), json!(stage));
-        }
-    }
+    let _ = &spec.stage;
     if let (Some(parent_id), Some(parent_todo_id)) = (&spec.parent_id, &spec.parent_todo_id) {
         write_ws_dag_provenance(
             &mut prov,
@@ -134,21 +130,6 @@ fn build_timeline_op(spec: TimelineSpec, clock: &DemoClock) -> OpPayload {
     }
 }
 
-fn build_stage_transition_op(spec: StageTransitionSpec, clock: &DemoClock) -> OpPayload {
-    OpPayload::TimelineAppend {
-        id: spec.id,
-        timestamp: clock.ts_hours_ago(spec.hours_ago),
-        workstream_id: Some(spec.workstream_id),
-        todo_id: spec.todo_id,
-        kind: "stage_transition".into(),
-        summary: spec.summary,
-        details: String::new(),
-        files: Vec::new(),
-        commit_sha: String::new(),
-        metadata: spec.metadata,
-    }
-}
-
 pub(crate) fn push_workstream_ops(
     ops: &mut Vec<OpPayload>,
     clock: &DemoClock,
@@ -157,7 +138,6 @@ pub(crate) fn push_workstream_ops(
     let refs: Vec<WorkstreamRefSpec> = parse_fixture(WORKSTREAM_REFS_JSON)?;
     let todos: Vec<TodoSpec> = parse_fixture(TODOS_JSON)?;
     let timeline: Vec<TimelineSpec> = parse_fixture(TIMELINE_JSON)?;
-    let transitions: Vec<StageTransitionSpec> = parse_fixture(STAGE_TRANSITIONS_JSON)?;
 
     let ws_count = workstreams.len();
     let todo_count = todos.len();
@@ -170,11 +150,6 @@ pub(crate) fn push_workstream_ops(
         push_todo_lifecycle_ops(ops, todo, clock);
     }
     ops.extend(timeline.into_iter().map(|s| build_timeline_op(s, clock)));
-    ops.extend(
-        transitions
-            .into_iter()
-            .map(|s| build_stage_transition_op(s, clock)),
-    );
     Ok((ws_count, todo_count))
 }
 

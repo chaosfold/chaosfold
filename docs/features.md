@@ -21,10 +21,10 @@ Instead of maintaining giant static instruction files (like `CLAUDE.md` or `AGEN
 chaosfold navigate
 chaosfold locate --query "rate limit" --scope all
 
-# Create a topic router under personal.root, then save a reusable rule beneath it
+# Create a topic router (auto-attaches under personal.root on first write), then save a reusable rule beneath it
 chaosfold memory upsert ops.reliability-router \
   --title "Reliability & Resilience" --layer abstract \
-  --scope-id personal --parent personal.root \
+  --scope-id personal \
   --body-file - <<'EOF'
 Topic router for retry, backoff, and fault-tolerance conventions.
 EOF
@@ -40,14 +40,14 @@ EOF
 
 ---
 
-## 2. Workstreams, Pinned Pitfalls & Timeline Swimlanes
+## 2. Workstreams, Pinned Pitfalls & Chronological Timelines
 
 A **Workstream** tracks a multi-step task so context survives chat compactions and tool switches across **Claude Code, Codex, Cursor, and Antigravity**.
 
 - **Pick Up Anywhere**: Switch from Antigravity to Codex mid-task and say *"continue"*—your agent sees the current goal, progress summary, key decisions, attached Markdown docs, and open todos automatically.
 - **Pin Guardrails (`Cautions`)**: Attach must-follow warnings directly to a task (`--add-caution "..."`). Every new session and sub-task sees those warnings first so agents don't repeat yesterday's mistake.
 - **Break Down Large Projects**: Split multi-part refactors or parallel investigations into child workstreams with dependencies (`--parent`, `--depends-on`). Child tasks inherit the parent's cautions automatically and update progress as they finish.
-- **Timeline Swimlane & Daily Log**: See how time was spent across stages (active work vs. waiting/blocked) in the Workbench **Swimlane** view (`chaosfold ws swimlane <slug>`), or review any day's activity via `chaosfold daily get yesterday`.
+- **Active Stats, Timeline Feed & Daily Log**: Inspect burst-clustered active work time alongside a day-grouped chronological **Timeline Feed** in the Workbench, or review any day's activity via `chaosfold daily get yesterday`.
 
 ```bash
 # Start a tracked task with a guardrail and two dependent sub-tasks
@@ -62,9 +62,9 @@ chaosfold ws create api-latency-batch --parent api-latency --status planned \
   --depends-on api-latency-profile \
   --title "Batch Ledger Writes" --goal "Eliminate per-row fsync bottlenecks"
 
-# Check wave readiness and stage timeline
+# Check wave readiness and full workstream detail
 chaosfold ws dag api-latency
-chaosfold ws swimlane api-latency
+chaosfold ws get api-latency
 ```
 
 ---
@@ -124,12 +124,12 @@ Agents discover the skill automatically when working in that topic and load it o
 
 Chaosfold is 100% local by default. If you work across multiple personal machines (for example, a laptop and a desktop or remote dev box), you can opt in to **mandatory end-to-end encrypted (`XChaCha20-Poly1305`)** sync over a **private Git repo**, a **synced cloud folder** (Dropbox, Google Drive Desktop, iCloud Drive, or Syncthing), or **S3 / R2**.
 
-> **Encryption scope & key prerequisite**: Remote Control Plane sync (`[sync]`: memories, workstreams, todos, views) never uploads plaintext data payloads (only minimal sync coordination metadata such as `meta/manifest.json` and the Git mirror `README.md` are readable)—even if you forget a flag or an agent runs `sync init` for you. Create and back up your key first using either a memorable passphrase (`chaosfold sync keygen --passphrase "<strong-passphrase>"`, recommended for multi-device recovery) or a random 32-byte key file (`chaosfold sync keygen`, back up `sync.key` to a password manager). *(Note: optional Data Plane `[data_plane]` open Parquet tables default to `encrypt_tables = false` for DuckDB/BI interop; set `encrypt_tables = true` in `config.toml` if you also want remote Parquet tables encrypted.)*
+> **Encryption scope & key prerequisite**: Remote Control Plane sync (`[sync]`: memories, workstreams, todos, views) never uploads plaintext data payloads (only minimal sync coordination metadata such as `meta/manifest.json` and the Git mirror `README.md` are readable)—even if you forget a flag or an agent runs `sync init` for you. Create a random 256-bit key first (`chaosfold sync keygen`, written `chmod 0600`) and back it up with `chaosfold config export --passphrase "<strong-passphrase>"` (Argon2id + `XChaCha20-Poly1305`, stored in your password manager). For keys generated via `chaosfold sync keygen`, zero passphrase-derived material is stored in the cloud, so remote storage compromises are immune to offline passphrase guessing (note: `config export` packages on-disk key files, so any `CHAOSFOLD_SYNC_KEY` environment override must be transferred separately). See [security.md](security.md). *(Note: optional Data Plane `[data_plane]` open Parquet tables default to `encrypt_tables = false` for DuckDB/BI interop; set `encrypt_tables = true` in `config.toml` if you also want remote Parquet tables encrypted.)*
 
 ### Option A: Private Git Sync (Recommended Free Default)
 
 ```bash
-chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
+chaosfold sync keygen
 chaosfold sync init \
   --git https://git.example.com/demo-lab/chaosfold-sync.git
 chaosfold sync status
@@ -140,7 +140,7 @@ chaosfold sync status
 Point Chaosfold's filesystem sync backend at any folder synced by your desktop cloud drive client:
 
 ```bash
-chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
+chaosfold sync keygen
 chaosfold sync init-opendal \
   --provider fs \
   --root ~/Dropbox/chaosfold-sync
@@ -175,7 +175,7 @@ secret_access_key = "<your-secret-access-key>"
 Then create your encryption key and bind Control Plane sync to that mount:
 
 ```bash
-chaosfold sync keygen --passphrase "choose-a-strong-passphrase"
+chaosfold sync keygen
 chaosfold sync init-opendal --mount demo_r2 --root control-plane
 chaosfold sync status
 ```
@@ -184,19 +184,21 @@ chaosfold sync status
 
 ### Setting Up a Second Device
 
-Export your settings, credentials, and encryption key as a single passphrase-protected bundle and import it on your second machine:
+Export your settings, credentials, and encryption key as a single Argon2id + `XChaCha20-Poly1305` passphrase-protected bundle (`cfge2_...`) and import it on your second machine:
 
 ```bash
 # On Machine A:
 chaosfold config export --passphrase "choose-a-strong-passphrase"
 
 # On Machine B:
-chaosfold config import "<cfge1_...>" \
+chaosfold config import "<cfge2_...>" \
   --passphrase "choose-a-strong-passphrase" \
   --device-label "demo-laptop"
 ```
 
-If two devices edit the same note or dataset offline at the same time, Chaosfold preserves both versions as inspectable conflicts rather than silently dropping work.
+> **Synced cloud-folder note (Option B)**: `chaosfold sync init-opendal --provider fs` stores the local directory path in `[sync.opendal].root`. If Machine B uses a different home directory or cloud-drive folder location, update `[sync.opendal].root` in `~/.chaosfold/config.toml` on Machine B (and restart the daemon via `chaosfold serve --restart-if-running`) before running `chaosfold sync now`. If you enabled `single_writer = true` on Machine A for Option B remote compaction, keep `single_writer = false` on Machine B so only one device runs non-CAS remote compaction.
+
+If two devices edit the same Memory article or versioned Data dataset offline at the same time, Chaosfold preserves both versions as inspectable conflict branches rather than silently dropping work (while scalar metadata fields and Daily Notes converge deterministically via HLC last-writer-wins).
 
 ---
 
@@ -221,18 +223,18 @@ Your data is never locked in. Export any Space into clean Markdown files with an
 # Export active space as Markdown / Obsidian vault
 chaosfold export ./my-vault --link-style wikilink
 
-# Preview and import an Obsidian vault or Claude memory directory under personal.root
-chaosfold import ./existing-vault --format obsidian --dry-run
-chaosfold import ./existing-vault --format obsidian --parent personal.root
+# Preview and import an Obsidian vault or Claude memory directory under `personal.root`
+# (on a brand-new space, first bootstrap a `--scope-id personal` memory as in Section 1 so `personal.root` exists;
+#  omit `--scope-id` and `--parent` to import into the current workspace project scope)
+chaosfold import ./existing-vault --format obsidian --scope-id personal --parent personal.root --dry-run
+chaosfold import ./existing-vault --format obsidian --scope-id personal --parent personal.root
 ```
 
 ---
 
 ## 9. Agent Integrations, Upgrades & Troubleshooting
 
-- **Global vs. Project-Local Install**:
-  - Daily use (recommended): `chaosfold install --claude --codex --cursor --antigravity`
-  - Repo-scoped only: `chaosfold install --claude --codex --project /path/to/repo`
+- **Global Agent Install**: Run `chaosfold install --claude --codex --cursor --antigravity` once; per-project scope is resolved automatically from each workspace `cwd` without scattering dotfiles into your repositories.
 - **Safe Upgrades**: Run `chaosfold update` (standalone install, or delegates to Homebrew when Homebrew-managed) to update the binary, restart the local daemon, and refresh built-in skills without resetting your agent settings. If you run `brew upgrade chaosfold` directly, re-run `chaosfold install --<agent>` afterward whenever you want to refresh built-in agent skills immediately (running daemons auto-upgrade lazily on the next daemon-backed CLI/hook call, or restart immediately via `chaosfold serve --restart-if-running`).
 - **Clean Uninstall**: `chaosfold uninstall --claude --codex --cursor --antigravity` removes only Chaosfold entries and leaves all third-party hooks and configs untouched.
 - **Privacy & Reminder Controls**: Exclude directories from local session archiving via `[transcripts].exclude_paths` (or disable archiving via `enabled = false`), tune reminder verbosity via `[hooks] stop_nudge = "edits_only" | "all" | "off"` in `~/.chaosfold/config.toml`, and delete any archived session anytime via `chaosfold purge-transcript <session_id>`.

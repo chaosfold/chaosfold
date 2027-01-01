@@ -1,5 +1,5 @@
 use super::plan::guard_text_field;
-use super::ImportPlanAcc;
+use super::{ImportPlanAcc, ImportScopePolicy};
 use crate::Store;
 use anyhow::Result;
 use kernel_core::models::AssetDescriptor;
@@ -63,11 +63,11 @@ struct SkillImportMeta {
 }
 
 fn resolve_skill_import_meta(
+    store: &Store,
     bundle: &SkillBundle,
     m_entry: Option<&VaultExportedSkillEntry>,
-    explicit_scope: Option<&str>,
-    default_scope: &str,
-) -> SkillImportMeta {
+    scope_policy: &ImportScopePolicy,
+) -> Result<SkillImportMeta> {
     let pick = |f: fn(&VaultExportedSkillEntry) -> &str| {
         m_entry
             .map(f)
@@ -76,18 +76,17 @@ fn resolve_skill_import_meta(
             .map(ToString::to_string)
     };
     let raw_desc = pick(|m| &m.description).unwrap_or_else(|| bundle.description.clone());
-    SkillImportMeta {
+    let manifest_scope = pick(|m| &m.scope_id);
+    let scope_id = scope_policy.resolve_item_scope(store, manifest_scope.as_deref())?;
+    Ok(SkillImportMeta {
         uri: pick(|m| &m.uri).unwrap_or_else(|| format!("skill://workspace/{}", bundle.slug)),
-        scope_id: explicit_scope
-            .map(ToString::to_string)
-            .or_else(|| pick(|m| &m.scope_id))
-            .unwrap_or_else(|| default_scope.to_string()),
+        scope_id,
         raw_title: pick(|m| &m.title).unwrap_or_else(|| bundle.title.clone()),
         raw_when: pick(|m| &m.when_to_use).unwrap_or_else(|| raw_desc.clone()),
         raw_desc,
         verification_status: pick(|m| &m.verification_status).unwrap_or_else(|| "verified".into()),
         manifest_version: pick(|m| &m.current_version),
-    }
+    })
 }
 
 struct SkillUpsertDraft<'a> {
@@ -179,7 +178,7 @@ pub(super) struct SkillPlanCtx<'a> {
     pub store: &'a Store,
     pub manifest_skills_by_slug: &'a HashMap<String, VaultExportedSkillEntry>,
     pub opts: &'a VaultImportOptions,
-    pub default_scope: &'a str,
+    pub scope_policy: &'a ImportScopePolicy,
     pub now: &'a str,
 }
 
@@ -188,11 +187,10 @@ fn plan_single_skill_op(
     slug: &str,
     rel_dir: &str,
     skill_path: &Path,
-    explicit_scope: Option<&str>,
     warnings: &mut Vec<String>,
     acc: &mut ImportPlanAcc,
 ) -> Result<()> {
-    let SkillPlanCtx { store, manifest_skills_by_slug, opts, default_scope, now } = *ctx;
+    let SkillPlanCtx { store, manifest_skills_by_slug, opts, scope_policy, now } = *ctx;
     let mut bundle = match collect_skill_bundle(skill_path) {
         Ok(b) => b,
         Err(e) => {
@@ -201,11 +199,11 @@ fn plan_single_skill_op(
         }
     };
     let meta = resolve_skill_import_meta(
+        store,
         &bundle,
         manifest_skills_by_slug.get(slug),
-        explicit_scope,
-        default_scope,
-    );
+        scope_policy,
+    )?;
     let existing = store.get_asset(&meta.uri)?;
     if existing.is_some() && opts.on_conflict == VaultConflictPolicy::Skip {
         acc.skills_skipped += 1;
@@ -267,14 +265,8 @@ pub(super) fn plan_skill_ops(
     warnings: &mut Vec<String>,
     acc: &mut ImportPlanAcc,
 ) -> Result<()> {
-    let explicit_scope = ctx
-        .opts
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     for (slug, rel_dir, skill_path) in skill_candidates {
-        plan_single_skill_op(ctx, slug, rel_dir, skill_path, explicit_scope, warnings, acc)?;
+        plan_single_skill_op(ctx, slug, rel_dir, skill_path, warnings, acc)?;
     }
     Ok(())
 }

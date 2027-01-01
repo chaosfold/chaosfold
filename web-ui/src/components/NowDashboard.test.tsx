@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { NowDashboard } from './NowDashboard';
 import { api } from '../lib/api';
 import {
@@ -49,13 +49,14 @@ describe('NowDashboard (Execution Cockpit)', () => {
     expect(screen.queryByRole('button', { name: /P1 urgent/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Advance' })).not.toBeInTheDocument();
 
-    // Unblock button inside attention strip
+    // Unblock button inside attention strip clears blocker_reason
     fireEvent.click(screen.getAllByRole('button', { name: 'Unblock' })[0]);
     await waitFor(() =>
       expect(spies.manageTodoSpy).toHaveBeenCalledWith({
         action: 'update',
         id: 't-blocked',
         status: 'in_progress',
+        blocker_reason: '',
         expected_revision: 'r4',
       })
     );
@@ -172,7 +173,13 @@ describe('NowDashboard (Execution Cockpit)', () => {
     expect(screen.getByText('0/0 Data Cards')).toBeInTheDocument();
     expect(screen.getByText('0 learnings · 0 evals')).toBeInTheDocument();
     expect(screen.getByText('Active Agents (0)')).toBeInTheDocument();
-    expect(screen.getByText('No Todos in this view')).toBeInTheDocument();
+    expect(screen.getByText('Agent-First Workstreams')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Claude Code, Codex, Cursor, Antigravity, and other connected agents/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Agent-First Todo Inbox')).toBeInTheDocument();
+    // status === null (unknown/pending) must NOT falsely prescribe chaosfold install
+    expect(screen.queryByText('chaosfold install')).not.toBeInTheDocument();
 
     // Singular blocker counts + <=5 domains (no 'other') + non-null empty status
     spies.graphOverviewSpy.mockResolvedValue(makeGraph({ analytics: 2 }));
@@ -246,47 +253,71 @@ describe('NowDashboard (Execution Cockpit)', () => {
   });
 
   it('logs milestones via button click and Enter key with and without workstream selection', async () => {
+    const parentKeyDownSpy = vi.fn();
     render(
-      <NowDashboard
-        status={makeStatus()}
-        refreshTick={0}
-        onNavigateTab={vi.fn()}
-        onOpenWorkstream={vi.fn()}
-        onOpenMemory={vi.fn()}
-      />
+      <div onKeyDown={parentKeyDownSpy}>
+        <NowDashboard
+          status={makeStatus()}
+          refreshTick={0}
+          onNavigateTab={vi.fn()}
+          onOpenWorkstream={vi.fn()}
+          onOpenMemory={vi.fn()}
+        />
+      </div>
     );
 
     await waitFor(() => {
       expect(screen.getByText('Alpha Stream')).toBeInTheDocument();
     });
 
+    expect(
+      screen.queryByPlaceholderText('Log a milestone or decision to the immutable Timeline…')
+    ).not.toBeInTheDocument();
+    const toggleBtn = screen.getByRole('button', { name: /Log note/i });
+    fireEvent.click(toggleBtn);
+
     const milestoneInput = screen.getByPlaceholderText(
       'Log a milestone or decision to the immutable Timeline…'
     );
-    const wsSelect = screen.getByDisplayValue('No workstream');
-    const logButton = screen.getByRole('button', { name: /Log/i });
+    const logButton = screen.getByRole('button', { name: /^Log$/i });
 
-    fireEvent.click(logButton);
+    expect(logButton).toBeDisabled();
     fireEvent.change(milestoneInput, { target: { value: '   ' } });
+    expect(logButton).toBeDisabled();
     fireEvent.keyDown(milestoneInput, { key: 'Enter' });
     expect(spies.createTimelineSpy).not.toHaveBeenCalled();
 
     fireEvent.change(milestoneInput, { target: { value: '  Cut release candidate  ' } });
+    expect(logButton).not.toBeDisabled();
+    parentKeyDownSpy.mockClear();
     fireEvent.keyDown(milestoneInput, { key: 'Escape' });
     expect(spies.createTimelineSpy).not.toHaveBeenCalled();
+    expect(parentKeyDownSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /Log note/i }));
+    expect(
+      screen.queryByPlaceholderText('Log a milestone or decision to the immutable Timeline…')
+    ).not.toBeInTheDocument();
 
-    fireEvent.click(logButton);
+    // Re-opening preserves draft and submits cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const reopenedInput = screen.getByPlaceholderText(
+      'Log a milestone or decision to the immutable Timeline…'
+    );
+    const reopenedSelect = screen.getByDisplayValue('No workstream');
+    const reopenedLogBtn = screen.getByRole('button', { name: /^Log$/i });
+
+    fireEvent.click(reopenedLogBtn);
     await waitFor(() => {
       expect(spies.createTimelineSpy).toHaveBeenCalledWith({
         kind: 'milestone',
         summary: 'Cut release candidate',
-        workstream_id: undefined,
+        no_workstream: true,
       });
     });
 
-    fireEvent.change(wsSelect, { target: { value: 'ws-1' } });
-    fireEvent.change(milestoneInput, { target: { value: 'Merged storage PR' } });
-    fireEvent.keyDown(milestoneInput, { key: 'Enter' });
+    fireEvent.change(reopenedSelect, { target: { value: 'ws-1' } });
+    fireEvent.change(reopenedInput, { target: { value: 'Merged storage PR' } });
+    fireEvent.keyDown(reopenedInput, { key: 'Enter' });
     await waitFor(() => {
       expect(spies.createTimelineSpy).toHaveBeenCalledWith({
         kind: 'milestone',
@@ -297,7 +328,7 @@ describe('NowDashboard (Execution Cockpit)', () => {
     expect(spies.listWorkstreamsSpy).toHaveBeenCalledTimes(3);
   });
 
-  it('filters todos, creates todos, renders all priority/status variants, and cycles every status including fallback', async () => {
+  it('filters todos, supports inline priority triage, omits Now TodoComposer/Edit button, and cycles every status including fallback', async () => {
     render(
       <NowDashboard
         status={makeStatus()}
@@ -313,117 +344,33 @@ describe('NowDashboard (Execution Cockpit)', () => {
     });
 
     expect(screen.getByText('5 open')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Add Todo/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('New todo priority')).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Edit todo')).not.toBeInTheDocument();
 
     // Todo filter tabs: done, all, blocked, open
     fireEvent.click(screen.getAllByRole('button', { name: 'done' })[1]);
     expect(screen.getByText('Done P2 task')).toHaveClass('line-through');
 
+    // Search mismatch while totalTodosCount > 0 shows filter-mismatch state (not Agent-First onboarding)
+    fireEvent.change(screen.getByLabelText('Filter todos'), { target: { value: 'no-such-todo-xyz' } });
+    expect(screen.getByText('No Todos in this view')).toBeInTheDocument();
+    expect(screen.queryByText('Agent-First Todo Inbox')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Filter todos'), { target: { value: '' } });
+
     fireEvent.click(screen.getAllByRole('button', { name: 'all' })[1]);
     expect(screen.getByText('Cancelled P3 task')).toBeInTheDocument();
 
-    const todoInput = screen.getByPlaceholderText('Add an actionable next step or blocker…');
-    const prioSelect = screen.getByLabelText('New todo priority');
-    const todoWsSelect = screen.getByLabelText('New todo workstream');
-    const addButton = screen.getByRole('button', { name: /Add Todo/i });
-    const statusTabs = screen.getByRole('tablist', { name: 'Filter todos by status' });
-
-    expect(screen.getByText('New Todo')).toBeInTheDocument();
-    expect(prioSelect).toHaveDisplayValue('Priority: P2 Normal');
-    expect(todoWsSelect).toHaveDisplayValue('No workstream (optional)');
-    expect(screen.queryByText('Any workstream')).not.toBeInTheDocument();
-    expect(
-      todoInput.compareDocumentPosition(statusTabs) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-
-    fireEvent.click(addButton);
-    fireEvent.change(todoInput, { target: { value: '   ' } });
-    fireEvent.keyDown(todoInput, { key: 'Enter' });
-    expect(spies.manageTodoSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(todoInput, { target: { value: '  Write unit tests  ' } });
-    fireEvent.keyDown(todoInput, { key: 'Tab' });
-    expect(spies.manageTodoSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(addButton);
+    // Inline P0-P3 priority triage sends minimal CAS update
+    const nextPrioSelect = screen.getByLabelText('Priority for Next P2 task') as HTMLSelectElement;
+    expect(nextPrioSelect.value).toBe('2');
+    fireEvent.change(nextPrioSelect, { target: { value: '1' } });
     await waitFor(() => {
       expect(spies.manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'Write unit tests',
-        priority: 2,
-        clear_workstream: true,
-        source: 'user',
-        status: 'next',
-      });
-    });
-
-    fireEvent.change(prioSelect, { target: { value: '1' } });
-    fireEvent.change(todoWsSelect, { target: { value: 'ws-1' } });
-    fireEvent.change(todoInput, { target: { value: 'Unblock CI pipeline' } });
-    spies.manageTodoSpy.mockClear();
-    fireEvent.keyDown(todoInput, { key: 'Enter' });
-    expect(spies.manageTodoSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(addButton);
-    await waitFor(() => {
-      expect(spies.manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'Unblock CI pipeline',
+        action: 'update',
+        id: 't-next',
         priority: 1,
-        workstream_id: 'ws-1',
-        source: 'user',
-        status: 'next',
-      });
-    });
-
-    // Attach + deduplicate + remove + paste image in New Todo composer (including image-only fallback title)
-    const att1 = {
-      blob_file: 'a'.repeat(64) + '.png',
-      filename: 'ui-bug.png',
-      mime_type: 'image/png',
-      byte_size: 512,
-    };
-    const att2 = {
-      blob_file: 'b'.repeat(64) + '.png',
-      filename: 'pasted.png',
-      mime_type: 'image/png',
-      byte_size: 256,
-    };
-    vi.spyOn(api, 'uploadTodoImage')
-      .mockResolvedValueOnce({ attachment: att1 })
-      .mockResolvedValueOnce({ attachment: att1 })
-      .mockResolvedValueOnce({ attachment: att2 });
-
-    const imgInput = screen.getByLabelText('Upload todo image');
-    const f1 = new File([new Uint8Array([1, 2])], 'ui-bug.png', { type: 'image/png' });
-    fireEvent.change(imgInput, { target: { files: [f1] } });
-    await waitFor(() => {
-      expect(screen.getByText('ui-bug.png')).toBeInTheDocument();
-    });
-    fireEvent.change(imgInput, { target: { files: [f1] } });
-    await waitFor(() => {
-      expect(screen.getAllByText('ui-bug.png').length).toBe(1);
-    });
-    const f2 = new File([new Uint8Array([3, 4])], 'pasted.png', { type: 'image/png' });
-    fireEvent.paste(todoInput, {
-      clipboardData: { items: [{ type: 'image/png', getAsFile: () => f2 }] },
-    });
-    await waitFor(() => {
-      expect(screen.getByText('pasted.png')).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Remove ui-bug.png' }));
-    expect(screen.queryByText('ui-bug.png')).not.toBeInTheDocument();
-
-    spies.manageTodoSpy.mockClear();
-    fireEvent.click(addButton);
-    await waitFor(() => {
-      expect(spies.manageTodoSpy).toHaveBeenCalledWith({
-        action: 'create',
-        title: 'pasted.png',
-        priority: 1,
-        workstream_id: 'ws-1',
-        source: 'user',
-        status: 'next',
-        attachments: [att2],
+        expected_revision: 'r2',
       });
     });
 
@@ -444,6 +391,7 @@ describe('NowDashboard (Execution Cockpit)', () => {
           action: 'update',
           id: c.id,
           status: c.next,
+          ...(c.id === 't-blocked' ? { blocker_reason: '' } : {}),
           expected_revision: c.rev,
         });
       });
@@ -550,6 +498,7 @@ describe('NowDashboard (Execution Cockpit)', () => {
     spies.activitySpy.mockRejectedValueOnce(new Error('Transient refresh timeout'));
     spies.listWorkstreamsSpy.mockRejectedValueOnce(new Error('Transient execution timeout'));
 
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
     const milestoneInput = screen.getByPlaceholderText(
       'Log a milestone or decision to the immutable Timeline…'
     ) as HTMLInputElement;
@@ -560,10 +509,433 @@ describe('NowDashboard (Execution Cockpit)', () => {
       expect(spies.createTimelineSpy).toHaveBeenCalledWith({
         kind: 'milestone',
         summary: 'Durable milestone commit',
-        workstream_id: undefined,
+        no_workstream: true,
       });
     });
     await waitFor(() => expect(milestoneInput.value).toBe(''));
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('surfaces inline Retry error instead of false empty state when first-milestone refresh fails on an empty activity feed', async () => {
+    spies.activitySpy.mockReset();
+    spies.activitySpy.mockResolvedValueOnce({ items: [] });
+    spies.activitySpy.mockRejectedValueOnce(new Error('Refresh failed after first milestone'));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/No milestones or activity yet/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const milestoneInput = screen.getByPlaceholderText(
+      'Log a milestone or decision to the immutable Timeline…'
+    ) as HTMLInputElement;
+    fireEvent.change(milestoneInput, { target: { value: 'First durable milestone' } });
+    fireEvent.keyDown(milestoneInput, { key: 'Enter' });
+
+    await waitFor(() => expect(milestoneInput.value).toBe(''));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Refresh failed after first milestone');
+    });
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
+  it('handles malformed activity batch payload ({ items: null }) without crashing NowDashboard', async () => {
+    spies.activitySpy.mockReset();
+    spies.activitySpy.mockResolvedValueOnce({ items: null as unknown as [] });
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Alpha Stream')).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Malformed activity response');
+    });
+  });
+
+  it('ignores Enter key during IME composition on Recent Milestones input', async () => {
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Alpha Stream')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const milestoneInput = screen.getByPlaceholderText(
+      'Log a milestone or decision to the immutable Timeline…'
+    ) as HTMLInputElement;
+    fireEvent.change(milestoneInput, { target: { value: 'Draft IME milestone' } });
+
+    const composingEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(composingEv, 'isComposing', { value: true });
+    fireEvent(milestoneInput, composingEv);
+    expect(spies.createTimelineSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(milestoneInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(spies.createTimelineSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('surfaces graphOverview and listAssets failures explicitly instead of fake empty states and recovers on Retry', async () => {
+    spies.graphOverviewSpy.mockRejectedValueOnce(new Error('graph 500'));
+    spies.listAssetsSpy.mockRejectedValueOnce(new Error('assets 500'));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        activeScope="project:alpha"
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Data Cards unavailable')).toBeInTheDocument();
+      expect(screen.getByText('— memories')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('No memory domains indexed yet.')).not.toBeInTheDocument();
+    expect(screen.queryByText('0/0 Data Cards')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/graph 500.*assets 500/);
+
+    // Clicking Retry recovers both feeds
+    spies.graphOverviewSpy.mockResolvedValueOnce(makeGraph({ analytics: 3 }));
+    spies.listAssetsSpy.mockResolvedValueOnce({ assets: [] });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByText('0/0 Data Cards')).toBeInTheDocument();
+      expect(screen.getByText('analytics')).toBeInTheDocument();
+    });
+  });
+
+  it('prevents a slow initial graphOverview failure from overwriting a newer Retry success', async () => {
+    let rejectInitialGraph!: (err: Error) => void;
+    spies.graphOverviewSpy.mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectInitialGraph = reject; })
+    );
+    spies.listAssetsSpy.mockRejectedValueOnce(new Error('assets 500'));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        activeScope="project:alpha"
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Data Cards unavailable')).toBeInTheDocument();
+    });
+
+    spies.graphOverviewSpy.mockResolvedValueOnce(makeGraph({ recovered: 4 }));
+    spies.listAssetsSpy.mockResolvedValueOnce({ assets: [] });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByText('recovered')).toBeInTheDocument();
+      expect(screen.getByText('0/0 Data Cards')).toBeInTheDocument();
+    });
+
+    // Late rejection from the superseded initial batch must be ignored.
+    rejectInitialGraph(new Error('stale graph 500'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText('recovered')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('AttentionStrip shows loading before hydration, degraded status on feed failure, and All clear only when loaded & healthy', async () => {
+    let resolveAssets!: (v: { assets: [] }) => void;
+    spies.listWorkstreamsSpy.mockResolvedValueOnce({ workstreams: [] });
+    spies.listTodosSpy.mockResolvedValueOnce({ todos: [] });
+    spies.listAssetsSpy.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveAssets = res;
+        })
+    );
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    // 1. Before all three feeds resolve -> neutral loading status, NEVER green All clear!
+    expect(
+      screen.getByText(/Checking workstreams, todos, and data asset health/)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/All clear —/)).not.toBeInTheDocument();
+
+    // 2. Once all three feeds succeed with zero issues -> green All clear!
+    resolveAssets({ assets: [] });
+    await waitFor(() => {
+      expect(screen.getByText(/All clear —/)).toBeInTheDocument();
+    });
+  });
+
+  it('AttentionStrip degrades to role=status on feed error without blocking actionable items or duplicating role=alert', async () => {
+    spies.listWorkstreamsSpy.mockResolvedValueOnce({ workstreams: [] });
+    spies.listTodosSpy.mockResolvedValueOnce({ todos: [] });
+    spies.listAssetsSpy.mockRejectedValueOnce(new Error('assets backend offline'));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Unable to verify all execution health signals/)
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/All clear —/)).not.toBeInTheDocument();
+    // Singular role="alert" preserved for NowAlertStack; degraded AttentionStrip uses role="status".
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Unable to verify all execution health signals/
+    );
+  });
+
+  it('AttentionStrip preserves Needs Your Decision items when a feed fails alongside a blocked todo', async () => {
+    spies.listWorkstreamsSpy.mockResolvedValueOnce({ workstreams: [] });
+    spies.listAssetsSpy.mockRejectedValueOnce(new Error('assets backend offline'));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Needs Your Decision \(\d+\)/)).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent(/assets backend offline/i);
+    });
+    const attentionSection = screen.getByText(/Needs Your Decision \(\d+\)/).closest('section')!;
+    expect(within(attentionSection).getByText('Blocked P1 task')).toBeInTheDocument();
+    expect(
+      within(attentionSection).getAllByRole('button', { name: 'Unblock' }).length
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/Unable to verify all execution health signals/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/All clear —/)).not.toBeInTheDocument();
+  });
+
+  it('drops fixed 760px height when both Now boards are empty, hides timeline composer by default, and uses open-ended chaosfold install hint', async () => {
+    vi.spyOn(api, 'listWorkstreams').mockResolvedValue({ workstreams: [] });
+    vi.spyOn(api, 'listTodos').mockResolvedValue({ todos: [] });
+    vi.spyOn(api, 'activity').mockResolvedValue({ items: [] });
+    vi.spyOn(api, 'graphOverview').mockResolvedValue({
+      nodes: [],
+      edges: [],
+      domain_counts: {},
+      init_keys: [],
+    });
+    vi.spyOn(api, 'listAssets').mockResolvedValue({ assets: [] });
+
+    const { container } = render(
+      <NowDashboard
+        status={{ ...makeStatus(), active_sessions: [] }}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Agent-First Workstreams')).toBeInTheDocument();
+      expect(screen.getByText('Agent-First Todo Inbox')).toBeInTheDocument();
+    });
+    expect(container.querySelector('.lg\\:h-\\[760px\\]')).toBeNull();
+    expect(screen.queryByPlaceholderText(/Log a milestone/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Log note/i })).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.getByText(/No milestones or activity yet — updates from connected agents appear here automatically/i)
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/--claude --codex/i)).not.toBeInTheDocument();
+    expect(screen.getAllByText('chaosfold install').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('distinguishes activity loading and failure from empty state, guards concurrent Retry, and normalizes blank milestone errors', async () => {
+    let rejectFirstActivity!: (err: Error) => void;
+    let resolveRetryActivity!: (v: { items: [] }) => void;
+    spies.activitySpy
+      .mockImplementationOnce(
+        () =>
+          new Promise((_, rej) => {
+            rejectFirstActivity = rej;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveRetryActivity = res;
+          })
+      );
+    spies.createTimelineSpy.mockRejectedValueOnce(new Error('   '));
+
+    render(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={0}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={vi.fn()}
+        onOpenMemory={vi.fn()}
+      />
+    );
+
+    // Pending initial load MUST show Loading activity…, NOT fake empty copy
+    expect(screen.getByText('Loading activity…')).toBeInTheDocument();
+    expect(screen.queryByText(/No milestones or activity yet/i)).not.toBeInTheDocument();
+
+    // Failure MUST surface accessible error + Retry instead of fake empty copy
+    rejectFirstActivity(new Error('activity 503'));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('activity 503');
+    });
+    expect(screen.queryByText(/No milestones or activity yet/i)).not.toBeInTheDocument();
+
+    // Double-clicking Retry while in flight MUST issue only one request and show disabled Retrying…
+    const retryBtn = screen.getByRole('button', { name: 'Retry' });
+    fireEvent.click(retryBtn);
+    fireEvent.click(retryBtn);
+    expect(spies.activitySpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: 'Retrying…' })).toBeDisabled();
+
+    resolveRetryActivity({ items: [] });
+    await waitFor(() => {
+      expect(
+        screen.getByText(/No milestones or activity yet — updates from connected agents appear here automatically/i)
+      ).toBeInTheDocument();
+    });
+
+    // Blank Error message on milestone POST falls back to readable error text
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    fireEvent.change(
+      screen.getByPlaceholderText('Log a milestone or decision to the immutable Timeline…'),
+      { target: { value: 'Trigger blank error' } }
+    );
+    fireEvent.click(screen.getByRole('button', { name: /^Log$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Failed to log milestone');
+    });
+  });
+
+  it('surfaces activity error if post-milestone reload fails before initial activity ever loaded and avoids duplicate alerts under active filter', async () => {
+    spies.activitySpy
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockRejectedValueOnce(new Error('reload 503'))
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 't1',
+            source_type: 'timeline',
+            kind: 'milestone',
+            title: 'Shipped milestone',
+            summary: '',
+            status: 'logged',
+            timestamp: '2025-11-27T10:00:00Z',
+            workstream_slug: '',
+            entity_ref: 't1',
+          },
+        ],
+      })
+      .mockRejectedValueOnce(new Error('filtered refresh 502'));
+
+    const parentKeyDownSpy = vi.fn();
+    const { rerender } = render(
+      <div onKeyDown={parentKeyDownSpy}>
+        <NowDashboard
+          status={makeStatus()}
+          refreshTick={0}
+          onNavigateTab={vi.fn()}
+          onOpenWorkstream={vi.fn()}
+          onOpenMemory={vi.fn()}
+        />
+      </div>
+    );
+
+    expect(screen.getByText('Loading activity…')).toBeInTheDocument();
+
+    // Open composer, verify composing Escape stops propagation without closing
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const input = screen.getByPlaceholderText(
+      'Log a milestone or decision to the immutable Timeline…'
+    );
+    const composingEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    Object.defineProperty(composingEsc, 'isComposing', { value: true });
+    fireEvent(input, composingEsc);
+    expect(parentKeyDownSpy).not.toHaveBeenCalled();
+    expect(input).toBeInTheDocument();
+
+    // Submit milestone while initial activity is still pending; post-POST reload rejects -> MUST show alert + Retry instead of stranding Loading activity…
+    fireEvent.change(input, { target: { value: 'First milestone' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Log$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('reload 503');
+    });
+
+    // Retry loads 1 timeline item, then filter to 'learning' (0 matches) and fail refreshTick -> MUST show only 1 alert, not duplicate alerts
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByText('Shipped milestone')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'learning' }));
+    expect(screen.getByText('No activity matches this filter.')).toBeInTheDocument();
+
+    rerender(
+      <div onKeyDown={parentKeyDownSpy}>
+        <NowDashboard
+          status={makeStatus()}
+          refreshTick={1}
+          onNavigateTab={vi.fn()}
+          onOpenWorkstream={vi.fn()}
+          onOpenMemory={vi.fn()}
+        />
+      </div>
+    );
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getByRole('alert')).toHaveTextContent('filtered refresh 502');
+    });
   });
 });

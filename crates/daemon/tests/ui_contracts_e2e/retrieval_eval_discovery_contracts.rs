@@ -37,7 +37,7 @@ async fn retrieval_eval_workstream_discovery_regression_contracts() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let hdr = [("X-Session-Id", "ses_audit"), ("X-Scope-Id", scope)];
+    let hdr = [("X-Session-Id", "ses_audit"), ("X-Kernel-Scope", scope)];
 
     // Seed memory containing a `/` path so path tokenization is exercised end-to-end
     let (st, mem_res) = call_json(

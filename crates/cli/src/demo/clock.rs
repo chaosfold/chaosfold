@@ -15,10 +15,13 @@ pub(crate) struct DemoClock {
 impl DemoClock {
     pub(crate) fn from_utc_and_date(now_utc: DateTime<Utc>, base_date: NaiveDate) -> Self {
         let ts_days = std::array::from_fn(|offset| {
-            (now_utc - ChronoDuration::days(offset as i64)).to_rfc3339()
+            kernel_core::models::checked_sub_days_utc(now_utc, offset as i64)
+                .unwrap_or(now_utc)
+                .to_rfc3339()
         });
         let cal_days = std::array::from_fn(|offset| {
-            (base_date - ChronoDuration::days(offset as i64))
+            kernel_core::models::checked_sub_days_date(base_date, offset as i64)
+                .unwrap_or(base_date)
                 .format("%Y-%m-%d")
                 .to_string()
         });

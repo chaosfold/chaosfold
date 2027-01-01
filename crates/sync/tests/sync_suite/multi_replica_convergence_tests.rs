@@ -71,10 +71,10 @@ fn make_fs_single_writer_cfg(remote_root: &Path) -> SyncConfig {
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-    cfg.key_file = shared_test_key_path(remote_root);
+    cfg.key_file = shared_test_key_path(remote_root).into();
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = remote_root.to_string_lossy().to_string();
+    cfg.opendal.root = remote_root.to_string_lossy().to_string().into();
     cfg.opendal.single_writer = true;
     cfg
 }
@@ -152,6 +152,7 @@ fn f01_gap_segment_recall_trace_defers_compaction_and_repairs_without_duplicate_
     fs::create_dir_all(remote_root.join("meta"))?;
     let remote_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().into(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: None,
@@ -785,6 +786,7 @@ fn g04_legacy_protocol_and_epoch0_remote_fails_closed() -> Result<()> {
             let (lm_http, lm_iso) = http_now();
             let top_m = SyncManifest {
                 protocol_v: pv,
+                min_cli_version: None,
                 cipher: "none".into(),
                 key_fingerprint: None,
                 latest_snapshot: None,
@@ -961,6 +963,7 @@ fn g05_missing_inherited_chunk_self_heals_or_fails_closed_and_reader_retries_not
     let cipher = test_sync_cipher();
     let stale_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().into(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: Some("snap-already-gcd".into()),

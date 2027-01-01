@@ -247,11 +247,26 @@ fn store_accessors_blobs_guard_commit_auto_seal_and_boot_paths() {
     assert!(fp_rebuilt.get_memory("boot.mem").unwrap().is_some());
     drop(fp_rebuilt);
 
-    // 3. Schema version mismatch -> deletes index.db and rebuilds from OpLog
+    // 3a. Newer schema version (> current) -> refuses to open or overwrite (downgrade guard)
     {
         let conn = Connection::open(dir.path().join("cache/index.db")).unwrap();
         conn.execute(
             "UPDATE meta_state SET value = '9999' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let newer_err = Store::open(dir.path()).err().unwrap();
+    assert!(
+        kernel_core::upgrade::find_upgrade_required_error(newer_err.as_ref()).is_some(),
+        "newer schema_version must return typed UpgradeRequiredError, got: {newer_err:#}"
+    );
+
+    // 3b. Older schema version (< current) -> rebuilds index.db from OpLog
+    {
+        let conn = Connection::open(dir.path().join("cache/index.db")).unwrap();
+        conn.execute(
+            "UPDATE meta_state SET value = '1' WHERE key = 'schema_version'",
             [],
         )
         .unwrap();

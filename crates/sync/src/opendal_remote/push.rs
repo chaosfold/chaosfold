@@ -20,6 +20,7 @@ struct CompactionWritePlan {
     top_manifest_bytes: Vec<u8>,
     expected_manifest_exists: bool,
     live_etag: Option<String>,
+    use_cas: bool,
     old_snapshot_keys: Vec<String>,
     segment_deletes: Vec<(String, String)>,
     gc_grace_secs: u64,
@@ -51,23 +52,32 @@ async fn execute_compaction_writes(
         .write(&plan.snap_manifest_key, plan.snap_manifest_bytes)
         .await
         .context("write remote snapshot manifest")?;
-    // 3. Atomically switch meta/manifest.json pointer via CAS when supported
-    let outcome = store
-        .write_cas(
-            &plan.manifest_key,
-            plan.top_manifest_bytes,
-            plan.expected_manifest_exists,
-            plan.live_etag.as_deref(),
-        )
-        .await?;
-    if outcome == CasWriteOutcome::Conflict {
-        return Ok(None);
-    }
+    // 3. Atomically switch meta/manifest.json pointer via fail-closed CAS when supported, or
+    //    explicit unconditional write strictly when single_writer mode authorized non-CAS (`S1_06`).
+    let switched_with_cas = if plan.use_cas {
+        match store
+            .write_cas(
+                &plan.manifest_key,
+                plan.top_manifest_bytes,
+                plan.expected_manifest_exists,
+                plan.live_etag.as_deref(),
+            )
+            .await?
+        {
+            CasWriteOutcome::SwitchedWithCas => true,
+            CasWriteOutcome::Conflict => return Ok(None),
+        }
+    } else {
+        store
+            .write_unconditional(&plan.manifest_key, plan.top_manifest_bytes)
+            .await?;
+        false
+    };
     // 4. Delete superseded manifests/chunks and GC'd segments ONLY when CAS succeeded.
     //    On non-CAS backends, remote GC is skipped even when `prune_now` (`gc_grace_secs == 0`)
     //    to prevent deleting objects concurrently published by another compactor.
     let mut actually_deleted_rels = Vec::new();
-    if outcome == CasWriteOutcome::SwitchedWithCas {
+    if switched_with_cas {
         let eligible_snap_keys = store
             .collect_eligible_gc_keys(plan.old_snapshot_keys, plan.gc_grace_secs)
             .await;
@@ -126,39 +136,14 @@ impl OpenDalControlPlaneRemote {
         Ok(Some(false))
     }
 
-    pub(super) fn push_segments_impl(
+    fn write_segments_and_optional_manifest_async(
         &self,
-        manifest: &SyncManifest,
-        uploads: &[PendingUpload],
-    ) -> Result<PushOutcome> {
-        self.validate_pending_uploads(manifest, uploads)?;
-        let Some(manifest_exists) = self.check_manifest_precondition_for_segment_push(uploads)?
-        else {
-            return Ok(PushOutcome::NonFastForward);
-        };
-        if manifest_exists && uploads.is_empty() {
-            return Ok(PushOutcome::NothingToPush);
-        }
-
+        manifest_json: Option<Vec<u8>>,
+        to_write: Vec<(String, Vec<u8>)>,
+    ) -> Result<bool> {
         let store = self.object_store.clone();
         let manifest_key = self.manifest_key();
-        let prefix = self.key_prefix.clone();
-        let manifest_json = if !manifest_exists {
-            Some(serde_json::to_vec_pretty(manifest)?)
-        } else {
-            None
-        };
-        let to_write: Vec<(String, Vec<u8>)> = uploads
-            .iter()
-            .map(|u| {
-                (
-                    format!("{}ops/{}/{}", prefix, u.replica_id, u.remote_filename),
-                    u.bytes.clone(),
-                )
-            })
-            .collect();
-
-        let pushed = self.run_async(async move {
+        self.run_async(async move {
             if let Some(m_bytes) = manifest_json {
                 if store
                     .write_cas(&manifest_key, m_bytes, false, None)
@@ -172,11 +157,14 @@ impl OpenDalControlPlaneRemote {
                 store.write(&k, bytes).await.context("write remote segment")?;
             }
             Ok(true)
-        })?;
-        if !pushed {
-            return Ok(PushOutcome::NonFastForward);
-        }
+        })
+    }
 
+    fn update_cached_segments_after_push(
+        &self,
+        manifest: &SyncManifest,
+        uploads: &[PendingUpload],
+    ) -> Option<String> {
         *self.cached_manifest.borrow_mut() = Some(manifest.clone());
         let mut segs = self.cached_segments.borrow().clone().unwrap_or_default();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -193,7 +181,41 @@ impl OpenDalControlPlaneRemote {
         segs.sort_by(|a, b| (&a.replica_id, &a.filename).cmp(&(&b.replica_id, &b.filename)));
         let head = compute_remote_head(Some(manifest), &segs);
         *self.cached_segments.borrow_mut() = Some(segs);
+        head
+    }
 
+    pub(super) fn push_segments_impl(
+        &self,
+        manifest: &SyncManifest,
+        uploads: &[PendingUpload],
+    ) -> Result<PushOutcome> {
+        self.validate_pending_uploads(manifest, uploads)?;
+        let Some(manifest_exists) = self.check_manifest_precondition_for_segment_push(uploads)?
+        else {
+            return Ok(PushOutcome::NonFastForward);
+        };
+        if manifest_exists && uploads.is_empty() {
+            return Ok(PushOutcome::NothingToPush);
+        }
+
+        let manifest_json = if !manifest_exists {
+            Some(serde_json::to_vec_pretty(manifest)?)
+        } else {
+            None
+        };
+        let to_write: Vec<(String, Vec<u8>)> = uploads
+            .iter()
+            .map(|u| {
+                (
+                    format!("{}ops/{}/{}", self.key_prefix, u.replica_id, u.remote_filename),
+                    u.bytes.clone(),
+                )
+            })
+            .collect();
+        if !self.write_segments_and_optional_manifest_async(manifest_json, to_write)? {
+            return Ok(PushOutcome::NonFastForward);
+        }
+        let head = self.update_cached_segments_after_push(manifest, uploads);
         Ok(PushOutcome::Pushed {
             count: uploads.len(),
             head,
@@ -222,6 +244,7 @@ impl OpenDalControlPlaneRemote {
         delete_segment_rel_paths: &[String],
         expected_manifest_exists: bool,
         live_etag: Option<String>,
+        use_cas: bool,
     ) -> Result<CompactionWritePlan> {
         let existing_manifests = self.list_flat_filenames(&self.snapshot_manifests_prefix())?;
         let existing_chunks = self.list_snapshot_chunks()?;
@@ -269,6 +292,7 @@ impl OpenDalControlPlaneRemote {
             top_manifest_bytes: serde_json::to_vec_pretty(manifest)?,
             expected_manifest_exists,
             live_etag,
+            use_cas,
             old_snapshot_keys,
             segment_deletes,
             gc_grace_secs: snapshot.gc_grace_secs,
@@ -291,8 +315,7 @@ impl OpenDalControlPlaneRemote {
                 self.remote_url
             ));
         }
-        let (live_manifest, live_etag) = self.fetch_manifest_with_etag_uncached()?;
-        let live_segs = self.fetch_segments_uncached()?;
+        let (live_manifest, live_etag, live_segs) = self.fetch_consistent_remote_state()?;
         let live_head = compute_remote_head(live_manifest.as_ref(), &live_segs);
         if expected_head != live_head.as_deref() {
             return Ok(CompactionPushOutcome::NonFastForward);
@@ -304,6 +327,7 @@ impl OpenDalControlPlaneRemote {
             delete_segment_rel_paths,
             live_manifest.is_some(),
             live_etag,
+            has_cas,
         )?;
         let store = self.object_store.clone();
         let Some(actually_deleted_rels) =
@@ -343,7 +367,7 @@ mod tests {
         sync_cfg.enabled = true;
         sync_cfg.backend = "opendal".into();
         sync_cfg.opendal.provider = "fs".into();
-        sync_cfg.opendal.root = root.to_string_lossy().into_owned();
+        sync_cfg.opendal.root = root.to_string_lossy().into_owned().into();
         OpenDalControlPlaneRemote::from_configs(
             &Config::default(),
             &CredentialsFile::default(),
@@ -358,6 +382,7 @@ mod tests {
         let remote = make_fs_remote(tmp.path())?;
         let m1 = SyncManifest {
             protocol_v: crate::transport::SYNC_PROTOCOL_VERSION,
+            min_cli_version: None,
             cipher: "xchacha20poly1305".into(),
             key_fingerprint: Some("test-fp".into()),
             latest_snapshot: Some("snap_01".into()),

@@ -346,24 +346,29 @@ fn apply_canonical_asset_ids(staged: &mut StagedPutBatch, outcome: &CommitOutcom
     }
 }
 
-async fn commit_prepared_puts(
-    store: &Store,
-    runtime: &dyn DatasetRuntimePort,
-    actor: ActorRef,
-    prepared: Vec<PreparedDataPut>,
-) -> Result<PutBatchOutcome, DatasetError> {
-    let gate_candidates: Vec<ViewGateCandidate<'_>> = prepared
+fn build_view_gate_candidates(prepared: &[PreparedDataPut]) -> Vec<ViewGateCandidate<'_>> {
+    prepared
         .iter()
         .filter(|p| p.kind == "structured_dataset")
         .map(|p| ViewGateCandidate {
             base_uri: &p.parsed.base_uri,
+            scope_id: &p.target_scope,
             existing_asset: p.existing.as_ref(),
             plain_bytes: &p.plain_bytes,
             next_version: &p.version,
             blake3: &p.blake3_hash,
             schema_json: &p.schema_json,
         })
-        .collect();
+        .collect()
+}
+
+async fn commit_prepared_puts(
+    store: &Store,
+    runtime: &dyn DatasetRuntimePort,
+    actor: ActorRef,
+    prepared: Vec<PreparedDataPut>,
+) -> Result<PutBatchOutcome, DatasetError> {
+    let gate_candidates = build_view_gate_candidates(&prepared);
     let pre_eval_views = if gate_candidates.is_empty() {
         ViewGateOutcome::default()
     } else {

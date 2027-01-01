@@ -140,8 +140,8 @@ async fn cross_replica_todo_image_data_plane_push_and_on_demand_hydration_withou
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "s3_mock".into(),
-            root: dp_bucket.path().to_string_lossy().to_string(),
-            mount_sentinel: String::new(),
+            root: dp_bucket.path().to_string_lossy().to_string().into(),
+            mount_sentinel: String::new().into(),
             share_sync_opendal: false,
             sync_transcripts: false,
             transcript_encryption: TranscriptEncryptionMode::Unset,
@@ -155,8 +155,8 @@ async fn cross_replica_todo_image_data_plane_push_and_on_demand_hydration_withou
     };
     mk_cfg().save(home_a.path()).unwrap();
     mk_cfg().save(home_b.path()).unwrap();
-    write_key_file(&resolve_key_path(home_a.path(), "sync.key"), &key, true).unwrap();
-    write_key_file(&resolve_key_path(home_b.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_a.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home_b.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let app_a = build_router(AppState::new(Arc::new(Store::open(home_a.path()).unwrap()), 0).unwrap(), false);
     let app_b = build_router(AppState::new(Arc::new(Store::open(home_b.path()).unwrap()), 0).unwrap(), false);

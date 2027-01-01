@@ -400,7 +400,10 @@ async fn contract_workstream_mark_done_reopen_cancel_open_todos_and_session_hint
             "goal": "Verify Mark Done + Todo cancellation + session unbind",
             "cwd": repo_str,
         })),
-        &[("X-Session-Id", "ses-close-flow")],
+        &[
+            ("X-Session-Id", "ses-close-flow"),
+            ("X-Kernel-Scope", "project:acme/close-ws"),
+        ],
     )
     .await;
     assert_eq!(st, StatusCode::OK);

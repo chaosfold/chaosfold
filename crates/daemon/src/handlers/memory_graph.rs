@@ -1,11 +1,12 @@
-use super::request_ctx::resolve_read_scope;
+use super::request_ctx::{err_resp, DaemonRequestContext};
 use crate::state::{AppState, SpaceState};
 use axum::extract::Query;
-use axum::http::HeaderMap;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kernel_core::scope::ScopeFilter;
 use kernel_store::graph::{GraphNodeSummary, MemoryGraph};
+use kernel_app::common::ScopePreset;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -64,12 +65,25 @@ fn build_graph_node_json(node: &GraphNodeSummary, domain: String, is_reachable: 
 
 pub async fn graph_overview(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let (_, scope_filter) =
-        resolve_read_scope(&state, &headers, q.get("scope").map(|s| s.as_str()), true);
-    let g = state.store.graph();
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::CollectionRead,
+            q.get("scope").map(|s| s.as_str()),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let scope_filter = cap.read_filter();
+    let g = match state.store.try_graph() {
+        Ok(g) => g,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let reachable = g.reachable_from_init(&scope_filter);
     let mut unreachable_keys = Vec::new();
     let mut nodes = Vec::new();
@@ -104,12 +118,25 @@ pub async fn graph_overview(
 
 pub async fn list_memory_orphans(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let (_, scope_filter) =
-        resolve_read_scope(&state, &headers, q.get("scope").map(|s| s.as_str()), true);
-    let g = state.store.graph();
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::CollectionRead,
+            q.get("scope").map(|s| s.as_str()),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let scope_filter = cap.read_filter();
+    let g = match state.store.try_graph() {
+        Ok(g) => g,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let init_keys = g.init_keys_for_scope(&scope_filter);
     let orphan_keys = g.unreachable_active_keys(&scope_filter);
     let orphans: Vec<Value> = orphan_keys

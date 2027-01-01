@@ -226,7 +226,7 @@ fn space_registry_resolve_reuses_slot_inserted_while_waiting_for_write_lock() {
         .resolve_or_open_slot_locked(&mut slots, "bad_space".into(), &bad_paths)
         .err()
         .expect("opening store on regular file must fail");
-    assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]

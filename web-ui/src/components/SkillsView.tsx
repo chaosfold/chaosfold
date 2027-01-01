@@ -13,6 +13,7 @@ export interface SkillsViewProps {
   initialSkill?: string | null;
   initialFile?: string | null;
   refreshTick: number;
+  scopeGen?: number;
   onSelectSkill?: (slug: string, file: string) => void;
   onOpenMemory: (key: string) => void;
 }
@@ -21,10 +22,11 @@ export function SkillsView({
   initialSkill = null,
   initialFile = null,
   refreshTick,
+  scopeGen = 0,
   onSelectSkill,
   onOpenMemory,
 }: SkillsViewProps) {
-  const studio = useSkillsStudio(initialSkill, initialFile, refreshTick, onSelectSkill);
+  const studio = useSkillsStudio(initialSkill, initialFile, refreshTick, onSelectSkill, scopeGen);
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -52,7 +54,8 @@ export function SkillsView({
           skills={studio.skills}
           query={studio.query}
           includeInactive={studio.includeInactive}
-          selectedSlug={studio.selectedSlug}
+          selectedTarget={studio.selectedTarget}
+          selectedSkillId={studio.detail?.skill_id ?? null}
           onQueryChange={studio.setQuery}
           onToggleInactive={() => studio.setIncludeInactive((v) => !v)}
           onSelectSkill={studio.selectSkill}
@@ -69,7 +72,10 @@ export function SkillsView({
 
         <div className="flex-1 p-3.5 sm:p-5 lg:overflow-y-auto">
           {studio.error && (
-            <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div
+              role="alert"
+              className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+            >
               {studio.error}
             </div>
           )}
@@ -79,6 +85,7 @@ export function SkillsView({
               <SkillMetadataCard
                 detail={studio.detail}
                 deprecating={studio.deprecating}
+                actionBusy={studio.actionBusy}
                 depReason={studio.depReason}
                 depReplacedBy={studio.depReplacedBy}
                 matNotice={studio.matNotice}
@@ -95,6 +102,7 @@ export function SkillsView({
                 detail={studio.detail}
                 viewMode={studio.viewMode}
                 onViewModeChange={studio.setViewMode}
+                onSelectFile={studio.setSelectedFile}
               />
             </div>
           ) : (

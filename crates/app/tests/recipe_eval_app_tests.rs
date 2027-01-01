@@ -4,8 +4,8 @@
 use kernel_app::common::ControlPlaneError;
 use kernel_app::dataset::{
     materialize_query, AppFuture, CrystallizedUploadOutcome, DatasetError, DatasetRuntimePort,
-    MaterializeQueryInput, StructuredUploadPlan, UploadedLocation, ViewGateCandidate,
-    ViewGateOutcome,
+    MaterializeQueryInput, StagedTempFile, StructuredUploadPlan, UploadedLocation,
+    ViewGateCandidate, ViewGateOutcome,
 };
 use kernel_app::eval::{record_or_update_eval_case, EvalUpsertMode, RecordOrUpdateEvalInput};
 use kernel_app::recipe::{
@@ -75,6 +75,7 @@ fn seed_view(store: &Store, uri: &str, title: &str) -> kernel_core::models::Reci
         ViewPutCommitInput {
             existing: None,
             resetting_inactive: false,
+            expected_revision: None,
             uri: uri.into(),
             title: title.into(),
             description: "Demo view".into(),
@@ -297,6 +298,7 @@ fn p1_05_view_lifecycle_rejects_concurrent_input_asset_mutation_409() {
                 action,
                 reason: Some("test".into()),
                 replaced_by: None,
+                expected_revision: None,
                 input_rev_checks: stale_checks.clone(),
             },
         )
@@ -313,6 +315,7 @@ fn p1_05_view_lifecycle_rejects_concurrent_input_asset_mutation_409() {
             action: ViewLifecycleAction::Disable,
             reason: Some("verified green".into()),
             replaced_by: None,
+            expected_revision: None,
             input_rev_checks: vec![kernel_store::RevisionCheck {
                 target: kernel_store::RevisionTarget::Asset("ast_p105_metrics".into()),
                 expected_revision: asset_v2.revision,
@@ -337,6 +340,7 @@ fn view_lifecycle_binds_strictly_to_validated_revision_and_rejects_concurrent_ed
         ViewPutCommitInput {
             existing: Some(validated_v1.clone()),
             resetting_inactive: false,
+            expected_revision: None,
             uri: validated_v1.uri.clone(),
             title: "Latency v2".into(),
             description: "Edited".into(),
@@ -364,6 +368,7 @@ fn view_lifecycle_binds_strictly_to_validated_revision_and_rejects_concurrent_ed
             action: ViewLifecycleAction::Deprecate,
             reason: Some("superseded".into()),
             replaced_by: Some("view://shared/ops/new_panel".into()),
+            expected_revision: None,
             input_rev_checks: vec![],
         },
     )
@@ -388,6 +393,7 @@ fn view_lifecycle_binds_strictly_to_validated_revision_and_rejects_concurrent_ed
             action: ViewLifecycleAction::Deprecate,
             reason: Some("migrated".into()),
             replaced_by: None,
+            expected_revision: None,
             input_rev_checks: vec![],
         },
     )
@@ -409,6 +415,7 @@ fn view_lifecycle_binds_strictly_to_validated_revision_and_rejects_concurrent_ed
             action: ViewLifecycleAction::Enable,
             reason: None,
             replaced_by: None,
+            expected_revision: None,
             input_rev_checks: vec![],
         },
     )
@@ -454,6 +461,7 @@ fn view_lifecycle_binds_strictly_to_validated_revision_and_rejects_concurrent_ed
             action: ViewLifecycleAction::Disable,
             reason: Some("skew test".into()),
             replaced_by: None,
+            expected_revision: None,
             input_rev_checks: vec![],
         },
     )
@@ -484,6 +492,7 @@ fn view_classify_handles_single_batch_rename_and_category_fallback() {
             workstream: None,
         },
         None,
+        &kernel_core::scope::ScopeFilter::All,
     )
     .unwrap();
     assert_eq!(single.items.len(), 1);
@@ -500,6 +509,7 @@ fn view_classify_handles_single_batch_rename_and_category_fallback() {
             to: "Platform".into(),
         },
         None,
+        &kernel_core::scope::ScopeFilter::All,
     )
     .unwrap();
     assert_eq!(renamed.items.len(), 1);
@@ -513,6 +523,7 @@ fn view_classify_handles_single_batch_rename_and_category_fallback() {
         test_actor(),
         &ViewClassifyMode::BatchItems(vec![(v.id.clone(), "Observability".into())]),
         None,
+        &kernel_core::scope::ScopeFilter::All,
     )
     .unwrap();
     assert_eq!(batched.items[0].category.as_deref(), Some("Observability"));
@@ -610,10 +621,14 @@ impl DatasetRuntimePort for MutatingRecipeRuntime {
         Box::pin(async { Ok(ViewGateOutcome::default()) })
     }
 
-    fn stage_temp_parquet(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf, DatasetError> {
+    fn stage_temp_parquet(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<StagedTempFile, DatasetError> {
         let p = self.temp_dir.join(filename);
         std::fs::write(&p, bytes).map_err(DatasetError::internal)?;
-        Ok(p)
+        Ok(StagedTempFile::new(p))
     }
 
     fn catalog_table_name_for_asset(&self, _asset_id: &str) -> Option<String> {
@@ -624,8 +639,17 @@ impl DatasetRuntimePort for MutatingRecipeRuntime {
         Default::default()
     }
 
-    fn has_active_views_referencing_dataset(&self, _uri: &str) -> bool {
-        false
+    fn check_active_head_views_for_dataset(
+        &self,
+        _uri: &str,
+    ) -> Result<(bool, kernel_store::RevisionCheck), DatasetError> {
+        Ok((
+            false,
+            kernel_store::RevisionCheck {
+                target: kernel_store::RevisionTarget::ActiveViewsSet,
+                expected_revision: kernel_store::compute_active_views_set_token(&[]),
+            },
+        ))
     }
 
     fn format_put_view_hint(
@@ -799,12 +823,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: None,
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: None,
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap_err();
@@ -823,12 +850,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: None,
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: None,
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap_err();
@@ -848,12 +878,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: None,
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: None,
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap_err();
@@ -873,12 +906,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: Some(vec!["50ms".into()]),
             forbidden_facts: Some(vec![]),
             source_memory_ids: vec!["personal.root".into()],
+            clear_source_memory_ids: false,
             tags: vec!["slo".into()],
+            clear_tags: false,
             status: None,
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -898,12 +934,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: Some(vec!["25ms".into()]),
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: None,
             retire_status: Some("outdated".into()),
             retire_claims: vec!["50ms".into()],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -930,12 +969,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: None,
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: Some("archived".into()),
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -959,12 +1001,15 @@ fn eval_record_update_history_retire_claims_secret_guard_and_outcome_receipt() {
             required_facts: Some(vec![]),
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: Some("active".into()),
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -1052,6 +1097,7 @@ fn p1_05_commit_view_put_rejects_concurrent_input_asset_change() {
         ViewPutCommitInput {
             existing: None,
             resetting_inactive: false,
+            expected_revision: None,
             uri: "view://shared/demo-lab/metrics-cas".into(),
             title: "Metrics CAS Guard".into(),
             description: String::new(),
@@ -1088,6 +1134,7 @@ fn p1_05_commit_view_put_rejects_concurrent_input_asset_change() {
         ViewPutCommitInput {
             existing: None,
             resetting_inactive: false,
+            expected_revision: None,
             uri: "view://shared/demo-lab/metrics-cas".into(),
             title: "Metrics CAS Guard".into(),
             description: String::new(),
@@ -1126,12 +1173,15 @@ fn p2_01_eval_update_by_internal_id_preserves_natural_case_id_and_runs() {
             required_facts: Some(vec!["30ms".into()]),
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec!["perf".into()],
+            clear_tags: false,
             status: Some("active".into()),
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -1161,12 +1211,15 @@ fn p2_01_eval_update_by_internal_id_preserves_natural_case_id_and_runs() {
             required_facts: None,
             forbidden_facts: None,
             source_memory_ids: vec![],
+            clear_source_memory_ids: false,
             tags: vec![],
+            clear_tags: false,
             status: None,
             retire_status: None,
             retire_claims: vec![],
             diagnostics: None,
             scope: None,
+            expected_revision: None,
         },
     )
     .unwrap();
@@ -1271,4 +1324,443 @@ fn p1_05_recipe_and_view_commits_return_authoritative_transactional_receipts_wit
         .expect("recipe_records must contain canonical uri");
     assert_eq!(rec_by_id.revision, rec_by_uri.revision);
     assert!(!rec_by_id.revision.is_empty());
+}
+
+#[test]
+fn w4_1_sql_recipe_preserves_scope_eval_create_only_cas_and_view_archive_revision_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    // 1. S7_12: Updating an existing project-scoped SQL recipe from another scope preserves scope_id!
+    let r1 = save_sql_recipe(
+        &store,
+        test_actor(),
+        "project:demo-lab",
+        Some(""),
+        SaveSqlRecipeInput {
+            uri: "recipe://local/scoped-sql".into(),
+            title: Some("Scoped SQL".into()),
+            description: None,
+            tier: Some("sql_view".into()),
+            body: "SELECT 1 AS a".into(),
+            input_assets: vec![],
+            output_asset: String::new(),
+            assertions: json!([]),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.get_recipe_by_id_or_uri(&r1.uri).unwrap().unwrap().scope_id,
+        "project:demo-lab"
+    );
+    let r2 = save_sql_recipe(
+        &store,
+        test_actor(),
+        "personal",
+        Some(&r1.revision),
+        SaveSqlRecipeInput {
+            uri: "recipe://local/scoped-sql".into(),
+            title: Some("Scoped SQL v2".into()),
+            description: None,
+            tier: Some("sql_view".into()),
+            body: "SELECT 2 AS a".into(),
+            input_assets: vec![],
+            output_asset: String::new(),
+            assertions: json!([]),
+        },
+    )
+    .unwrap();
+    assert!(r2.changed);
+    assert_eq!(
+        store.get_recipe_by_id_or_uri(&r1.uri).unwrap().unwrap().scope_id,
+        "project:demo-lab",
+        "S7_12: saving existing SQL recipe from another Workbench scope must preserve original scope_id"
+    );
+
+    // 2. S7_12: Eval `expected_revision: Some("")` enforces create-only precondition (409 on dup)!
+    let ev1 = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Record,
+            case_id: "eval.create-only-w4".into(),
+            question: Some("Original question?".into()),
+            description: None,
+            answer: Some("Original answer".into()),
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: false,
+            tags: vec![],
+            clear_tags: false,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: Some(String::new()),
+        },
+    )
+    .unwrap();
+    assert_eq!(ev1.question, "Original question?");
+    let dup_err = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Record,
+            case_id: "eval.create-only-w4".into(),
+            question: Some("Accidental overwrite?".into()),
+            description: None,
+            answer: Some("Overwrite".into()),
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: false,
+            tags: vec![],
+            clear_tags: false,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: Some(String::new()),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(dup_err, ControlPlaneError::RevisionConflict { .. }),
+        "S7_12: create-only eval record must return 409 RevisionConflict on duplicate case_id, got: {dup_err:?}"
+    );
+    assert_eq!(
+        store.get_eval_case("eval.create-only-w4").unwrap().unwrap().question,
+        "Original question?"
+    );
+
+    // 3. SEAM_01: Explicit stale `expected_revision` on `ArchiveBroken` fails closed with 409!
+    let view = seed_view(&store, "view://shared/ops/w4_broken", "Broken View");
+    let stale_archive = commit_view_lifecycle(
+        &store,
+        test_actor(),
+        &view,
+        ViewLifecycleInput {
+            action: ViewLifecycleAction::ArchiveBroken,
+            reason: Some("broken in UI".into()),
+            replaced_by: None,
+            expected_revision: Some("stale_rev_999".into()),
+            input_rev_checks: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(stale_archive, ControlPlaneError::RevisionConflict { .. }),
+        "SEAM_01: archive_broken with stale expected_revision must fail closed with 409"
+    );
+    let exact_archive = commit_view_lifecycle(
+        &store,
+        test_actor(),
+        &view,
+        ViewLifecycleInput {
+            action: ViewLifecycleAction::ArchiveBroken,
+            reason: Some("broken in UI".into()),
+            replaced_by: None,
+            expected_revision: Some(view.revision.clone()),
+            input_rev_checks: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(exact_archive.verification_status, "archived");
+
+    // 4. CAS hardening: explicit expected_revision matching a NEWER DB revision
+    // while passing an older validated_view snapshot MUST still fail closed with RevisionConflict!
+    let view_v1 = seed_view(&store, "view://shared/ops/w4_mismatch", "V1");
+    let (spec_v2, body_v2) = minimal_view_spec("V2");
+    let view_v2 = commit_view_put(
+        &store,
+        test_actor(),
+        ViewPutCommitInput {
+            existing: Some(view_v1.clone()),
+            resetting_inactive: false,
+            expected_revision: None,
+            uri: view_v1.uri.clone(),
+            title: "V2".into(),
+            description: "Demo view v2".into(),
+            spec: spec_v2,
+            next_ver: 2,
+            canonical_body: body_v2,
+            input_uris: vec!["data://metrics/service_metrics".into()],
+            input_rev_checks: Vec::new(),
+            linked_ws_id: None,
+            linked_ws_slug: None,
+            target_scope: "personal".into(),
+        },
+    )
+    .unwrap()
+    .saved;
+    assert_ne!(view_v1.revision, view_v2.revision);
+    let mismatched = commit_view_lifecycle(
+        &store,
+        test_actor(),
+        &view_v1,
+        ViewLifecycleInput {
+            action: ViewLifecycleAction::ArchiveBroken,
+            reason: Some("mismatched rev".into()),
+            replaced_by: None,
+            expected_revision: Some(view_v2.revision.clone()),
+            input_rev_checks: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(mismatched, ControlPlaneError::RevisionConflict { .. }),
+        "expected RevisionConflict when explicit expected_revision != validated_view.revision, got: {mismatched:?}"
+    );
+    assert_eq!(
+        store
+            .get_recipe_by_id_or_uri("view://shared/ops/w4_mismatch")
+            .unwrap()
+            .unwrap()
+            .verification_status,
+        "verified"
+    );
+
+    // 5. `commit_view_put` MUST also reject an explicit expected_revision that differs from the
+    // validated `existing` snapshot revision (even if it matches the newer DB revision), and MUST
+    // honor create-only `Some("")`!
+    let (spec_v3, body_v3) = minimal_view_spec("V3");
+    let put_mismatch = commit_view_put(
+        &store,
+        test_actor(),
+        ViewPutCommitInput {
+            existing: Some(view_v1.clone()),
+            resetting_inactive: false,
+            expected_revision: Some(view_v2.revision.clone()),
+            uri: view_v1.uri.clone(),
+            title: "V3".into(),
+            description: "Stale snapshot with newer rev".into(),
+            spec: spec_v3.clone(),
+            next_ver: 2,
+            canonical_body: body_v3.clone(),
+            input_uris: vec!["data://metrics/service_metrics".into()],
+            input_rev_checks: Vec::new(),
+            linked_ws_id: None,
+            linked_ws_slug: None,
+            target_scope: "personal".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(put_mismatch, ControlPlaneError::RevisionConflict { .. }),
+        "commit_view_put must reject explicit rev != existing snapshot rev: {put_mismatch:?}"
+    );
+    let create_only_dup = commit_view_put(
+        &store,
+        test_actor(),
+        ViewPutCommitInput {
+            existing: Some(view_v2),
+            resetting_inactive: false,
+            expected_revision: Some(String::new()),
+            uri: view_v1.uri.clone(),
+            title: "V3".into(),
+            description: "Create-only duplicate".into(),
+            spec: spec_v3,
+            next_ver: 3,
+            canonical_body: body_v3,
+            input_uris: vec!["data://metrics/service_metrics".into()],
+            input_rev_checks: Vec::new(),
+            linked_ws_id: None,
+            linked_ws_slug: None,
+            target_scope: "personal".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(create_only_dup, ControlPlaneError::RevisionConflict { .. }),
+        "create-only Some(\"\") must reject existing view with RevisionConflict: {create_only_dup:?}"
+    );
+}
+
+#[test]
+fn wave_c_eval_update_explicit_clear_flags_and_legacy_empty_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+
+    let created = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Record,
+            case_id: "eval.wave-c-clear".into(),
+            question: Some("What is demo-lab p99_ms?".into()),
+            description: None,
+            answer: Some("Under 40ms".into()),
+            required_facts: Some(vec!["40ms".into()]),
+            forbidden_facts: None,
+            source_memory_ids: vec!["mem.alpha".into(), "mem.beta".into()],
+            clear_source_memory_ids: false,
+            tags: vec!["slo".into(), "p99".into()],
+            clear_tags: false,
+            status: Some("active".into()),
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(created.tags, vec!["slo", "p99"]);
+    assert_eq!(
+        created.evidence["source_memory_ids"],
+        json!(["mem.alpha", "mem.beta"])
+    );
+
+    // 1. Legacy empty vectors with clear_* = false MUST preserve existing tags and evidence
+    let preserved = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Update,
+            case_id: "eval.wave-c-clear".into(),
+            question: None,
+            description: Some("metadata touch".into()),
+            answer: None,
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: false,
+            tags: vec![],
+            clear_tags: false,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(preserved.tags, vec!["slo", "p99"]);
+    assert_eq!(
+        preserved.evidence["source_memory_ids"],
+        json!(["mem.alpha", "mem.beta"])
+    );
+
+    // 2. Contradictory clear_* + non-empty values MUST fail closed with BadRequest
+    let bad_tags = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Update,
+            case_id: "eval.wave-c-clear".into(),
+            question: None,
+            description: None,
+            answer: None,
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: false,
+            tags: vec!["contradiction".into()],
+            clear_tags: true,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(bad_tags, ControlPlaneError::BadRequest(_)));
+
+    let bad_src = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Update,
+            case_id: "eval.wave-c-clear".into(),
+            question: None,
+            description: None,
+            answer: None,
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec!["mem.gamma".into()],
+            clear_source_memory_ids: true,
+            tags: vec![],
+            clear_tags: false,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(bad_src, ControlPlaneError::BadRequest(_)));
+
+    // 3. Explicit clear_tags clears tags while preserving source_memory_ids
+    let cleared_tags = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Update,
+            case_id: "eval.wave-c-clear".into(),
+            question: None,
+            description: None,
+            answer: None,
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: false,
+            tags: vec![],
+            clear_tags: true,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap();
+    assert!(cleared_tags.tags.is_empty());
+    assert_eq!(
+        cleared_tags.evidence["source_memory_ids"],
+        json!(["mem.alpha", "mem.beta"])
+    );
+
+    // 4. Explicit clear_source_memory_ids clears source_memory_ids to []
+    let cleared_src = record_or_update_eval_case(
+        &store,
+        test_actor(),
+        "personal",
+        RecordOrUpdateEvalInput {
+            mode: EvalUpsertMode::Update,
+            case_id: "eval.wave-c-clear".into(),
+            question: None,
+            description: None,
+            answer: None,
+            required_facts: None,
+            forbidden_facts: None,
+            source_memory_ids: vec![],
+            clear_source_memory_ids: true,
+            tags: vec![],
+            clear_tags: false,
+            status: None,
+            retire_status: None,
+            retire_claims: vec![],
+            diagnostics: None,
+            scope: None,
+            expected_revision: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared_src.evidence["source_memory_ids"], json!([]));
 }

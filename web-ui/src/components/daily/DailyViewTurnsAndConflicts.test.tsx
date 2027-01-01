@@ -320,6 +320,7 @@ describe('DailyView (Session Pagination & 409 OCC Conflicts)', () => {
       .mockResolvedValueOnce(day1v1)
       .mockResolvedValueOnce(day1v2)
       .mockResolvedValueOnce(day1v2)
+      .mockResolvedValueOnce(day1v2)
       .mockImplementationOnce(
         () =>
           new Promise((res) => {
@@ -339,6 +340,7 @@ describe('DailyView (Session Pagination & 409 OCC Conflicts)', () => {
       .mockRejectedValueOnce(new ApiError(409, 'Daily revision conflict'))
       .mockRejectedValueOnce(new Error('Server unreachable'))
       .mockRejectedValueOnce('raw daily error')
+      .mockRejectedValueOnce(new ApiError(409, 'Daily revision conflict'))
       .mockResolvedValueOnce({ ok: true, note: day1v2.note! })
       .mockImplementationOnce(
         () =>
@@ -378,23 +380,30 @@ describe('DailyView (Session Pagination & 409 OCC Conflicts)', () => {
     });
     expect(screen.getByLabelText('Daily headline')).toHaveValue('My Unsaved Daily Draft');
 
-    // Overwrite hits generic Error -> alert shows message, draft intact
+    // Overwrite hits generic Error -> alert shows message without Overwrite button, draft intact
     fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Server unreachable');
     });
+    expect(screen.queryByRole('button', { name: 'Overwrite with My Draft' })).not.toBeInTheDocument();
     expect(upsertSpy).toHaveBeenLastCalledWith(
       '2026-01-18',
       expect.objectContaining({ headline: 'My Unsaved Daily Draft', expected_revision: 'drev_2' })
     );
 
-    // Non-Error rejection -> fallback message
+    // Non-Error rejection -> fallback message without conflict actions
     fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Failed to save daily note');
     });
+    expect(screen.queryByRole('button', { name: 'Reload Latest' })).not.toBeInTheDocument();
 
-    // Reload Latest refreshes draft from remote v2 and clears conflict, then save succeeds
+    // Hit 409 again -> Reload Latest refreshes draft from remote v2 and clears conflict, then save succeeds
+    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeEnabled();
+    });
+    expect(screen.getByRole('button', { name: /Save Daily Note/i })).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
     expect(screen.getByLabelText('Daily headline')).toHaveValue('Day 1 Remote v2');
     fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
@@ -423,22 +432,49 @@ describe('DailyView (Session Pagination & 409 OCC Conflicts)', () => {
     expect(screen.queryByText('Day 1 v1')).not.toBeInTheDocument();
     expect(screen.queryByText('Late save error')).not.toBeInTheDocument();
 
-    // Also test 409 + Overwrite with My Draft when remote note is still null (expected_revision === '')
+    // Code-only 409 when remote note is still null -> Overwrite stays disabled (no blind overwrite)
     getDailySpy.mockResolvedValueOnce(day2Empty);
-    upsertSpy
-      .mockRejectedValueOnce(new ApiError(409, 'Conflict on empty note'))
-      .mockResolvedValueOnce({ ok: true, note: day1v2.note! });
+    upsertSpy.mockRejectedValueOnce(
+      new ApiError(409, 'Revision conflict on empty note', { error: 'revision_conflict' })
+    );
     fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
     fireEvent.change(screen.getByLabelText('Daily headline'), { target: { value: 'Fresh Day 2' } });
+    const callsBeforeEmptyConflict = upsertSpy.mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).toBeDisabled();
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(callsBeforeEmptyConflict + 1);
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
+    expect(upsertSpy).toHaveBeenCalledTimes(callsBeforeEmptyConflict + 1);
+
+    // Authoritative conflict with `actual` revision enables Overwrite and sends an extra request with that revision
+    fireEvent.click(screen.getByRole('button', { name: /Cancel Edit/i }));
+    getDailySpy.mockResolvedValueOnce(day2Empty);
+    upsertSpy
+      .mockRejectedValueOnce(
+        new ApiError(409, 'Revision conflict', {
+          error: 'revision_conflict',
+          actual: 'rev_day2_remote',
+        })
+      )
+      .mockResolvedValueOnce({ ok: true, note: day1v2.note! });
+    fireEvent.click(screen.getByRole('button', { name: /Edit Brief \/ Note/i }));
+    fireEvent.change(screen.getByLabelText('Daily headline'), { target: { value: 'Fresh Day 2 Auth' } });
+    const callsBeforeAuthConflict = upsertSpy.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: /Save Daily Note/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).not.toBeDisabled();
     });
     fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
     await waitFor(() => {
+      expect(upsertSpy).toHaveBeenCalledTimes(callsBeforeAuthConflict + 2);
       expect(upsertSpy).toHaveBeenLastCalledWith(
         '2026-01-14',
-        expect.objectContaining({ headline: 'Fresh Day 2', expected_revision: '' })
+        expect.objectContaining({
+          headline: 'Fresh Day 2 Auth',
+          expected_revision: 'rev_day2_remote',
+        })
       );
     });
   });
@@ -753,5 +789,106 @@ describe('DailyView (Session Pagination & 409 OCC Conflicts)', () => {
       expect(screen.getByText('Recovered turn #2')).toBeInTheDocument();
     });
     expect(txSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('S7_09: refreshes All Turns when session_turn_count grows beyond day last_turn_index and drops out-of-order turn fetches', async () => {
+    vi.spyOn(api, 'listDaily').mockResolvedValue(makeListResp());
+    const mkTurn = (idx: number, content: string) => ({
+      turn_id: `t_${idx}`,
+      session_id: 'conv_multi',
+      workstream_id: 'ws_1',
+      host: 'antigravity',
+      turn_index: idx,
+      source_seq: idx,
+      role: 'user',
+      phase: '',
+      timestamp: '2026-01-18T10:00:00Z',
+      content,
+      tool_calls: [],
+      signal_tags: [],
+      redacted: false,
+      char_len: content.length,
+    });
+    const baseSess = {
+      session_id: 'conv_multi',
+      host: 'antigravity',
+      scope_id: 'personal',
+      cwd: '/w',
+      repo_root: '/w',
+      workstream_id: 'ws_1',
+      workstream_slug: 'alpha',
+      turn_count: 1,
+      session_turn_count: 2,
+      user_turn_count: 1,
+      signal_count: 0,
+      total_chars: 100,
+      deep_discussion: false,
+      first_turn_index: 0,
+      last_turn_index: 0,
+      first_ts: '2026-01-18T08:00:00Z',
+      last_ts: '2026-01-18T08:01:00Z',
+      local_time: '08:00',
+      preview: 'Day 1 prompt',
+      latest_preview: 'Day 1 prompt',
+    };
+    const meta = {
+      session_id: 'conv_multi',
+      scope_id: 'personal',
+      host: 'antigravity',
+      cwd: '/w',
+      repo_root: '/w',
+      workstream_id: 'ws_1',
+      turn_count: 2,
+      user_turn_count: 2,
+      signal_count: 0,
+      dreamed_up_to_turn: -1,
+      first_ts: '2026-01-18T08:00:00Z',
+      last_ts: '2026-01-19T08:00:00Z',
+      purged: false,
+    };
+    vi.spyOn(api, 'getDaily')
+      .mockResolvedValueOnce(makeDetailResp({ sessions: [baseSess] }))
+      .mockResolvedValueOnce(makeDetailResp({ sessions: [{ ...baseSess, session_turn_count: 3 }] }))
+      .mockResolvedValueOnce(makeDetailResp({ sessions: [{ ...baseSess, session_turn_count: 4 }] }));
+    let resolveStaleFull!: (v: { session: typeof meta; turns: ReturnType<typeof mkTurn>[] }) => void;
+    vi.spyOn(api, 'getTranscriptSession')
+      .mockResolvedValueOnce({ session: meta, turns: [mkTurn(0, 'Day1 turn 0')] })
+      .mockResolvedValueOnce({ session: meta, turns: [mkTurn(0, 'Day1 turn 0'), mkTurn(1, 'Day2 turn 1')] })
+      .mockImplementationOnce(
+        () => new Promise((r) => { resolveStaleFull = r; })
+      )
+      .mockResolvedValueOnce({
+        session: { ...meta, turn_count: 4 },
+        turns: [mkTurn(0, 'Day1 turn 0'), mkTurn(1, 'Day2 turn 1'), mkTurn(2, 'Day2 turn 2'), mkTurn(3, 'Day2 newest turn 3')],
+      });
+
+    const { rerender } = render(
+      <DailyView initialDate="2026-01-18" refreshTick={0} onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText('Day 1 prompt')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: /Inspect turns/i }));
+    await waitFor(() => expect(screen.getByText('Day1 turn 0')).toBeInTheDocument());
+    fireEvent.click(screen.getByRole('button', { name: 'Load all turns (2)' }));
+    await waitFor(() => expect(screen.getByText('Day2 turn 1')).toBeInTheDocument());
+
+    // Day-local last_turn_index is still 0, but session_turn_count grows 2 -> 3 (slow), then 3 -> 4 (fast)!
+    rerender(
+      <DailyView initialDate="2026-01-18" refreshTick={1} onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(resolveStaleFull).toBeDefined());
+    rerender(
+      <DailyView initialDate="2026-01-18" refreshTick={2} onOpenWorkstream={vi.fn()} onOpenMemory={vi.fn()} />
+    );
+    await waitFor(() => expect(screen.getByText('Day2 newest turn 3')).toBeInTheDocument());
+
+    // Stale fetch #3 resolves late -> MUST NOT regress turns back to only 3 turns!
+    resolveStaleFull({
+      session: { ...meta, turn_count: 3 },
+      turns: [mkTurn(0, 'Day1 turn 0'), mkTurn(1, 'Day2 turn 1'), mkTurn(2, 'Day2 stale turn 2')],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText('Day2 newest turn 3')).toBeInTheDocument();
+    expect(screen.queryByText('Day2 stale turn 2')).not.toBeInTheDocument();
   });
 });

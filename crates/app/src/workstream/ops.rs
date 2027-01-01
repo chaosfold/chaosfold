@@ -2,8 +2,8 @@
 
 use super::dag::resolve_and_validate_dag_refs;
 use super::dto::{WorkstreamActionContext, WorkstreamManageBody};
-use super::linked_assets::resolve_workstream_linked_assets;
-use crate::common::ControlPlaneError;
+use super::linked_assets::resolve_workstream_linked_assets_scoped;
+use crate::common::{CallerReadCap, ControlPlaneError};
 use kernel_core::models::Workstream;
 use kernel_core::ops::OpPayload;
 use kernel_store::{RevisionCheck, RevisionTarget, Store};
@@ -69,6 +69,7 @@ pub(super) fn resolve_ws_cautions(
 
 fn resolve_ws_parent_todo_id(
     store: &Store,
+    auth_cap: &CallerReadCap,
     req_parent_todo_id: Option<&str>,
     next_parent_id: Option<&str>,
     existing: Option<&Workstream>,
@@ -91,6 +92,7 @@ fn resolve_ws_parent_todo_id(
                     tid
                 )));
             };
+            auth_cap.ensure_entity_in_scope(store, "todo", &pt.id, &pt.scope_id)?;
             if pt.workstream_id.as_deref() != Some(parent_id) {
                 return Err(ControlPlaneError::BadRequest(format!(
                     "parent todo '{}' does not belong to parent workstream '{}'",
@@ -141,8 +143,23 @@ fn collect_ws_raw_deps(
     raw_deps
 }
 
+fn authorize_workstream_ref_if_present(
+    store: &Store,
+    auth_cap: &CallerReadCap,
+    raw_ref: &str,
+) -> Result<(), ControlPlaneError> {
+    if let Some(ws) = store
+        .get_workstream_by_id_or_slug(raw_ref)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
+    {
+        auth_cap.ensure_entity_in_scope(store, "workstream", raw_ref, &ws.scope_id)?;
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_ws_dag_and_provenance(
     store: &Store,
+    auth_cap: &CallerReadCap,
     ws_id: &str,
     req: &mut WorkstreamManageBody,
     existing: Option<&Workstream>,
@@ -156,7 +173,12 @@ pub(super) fn resolve_ws_dag_and_provenance(
         None => existing.and_then(|w| w.parent_workstream_id.clone()),
     };
     let raw_deps = collect_ws_raw_deps(store, req, existing);
-
+    if let Some(ref raw_p) = raw_parent {
+        authorize_workstream_ref_if_present(store, auth_cap, raw_p)?;
+    }
+    for raw_dep in &raw_deps {
+        authorize_workstream_ref_if_present(store, auth_cap, raw_dep)?;
+    }
     let (next_parent_id, next_depends_on) =
         resolve_and_validate_dag_refs(store, ws_id, raw_parent.as_deref(), &raw_deps)
             .map_err(ControlPlaneError::BadRequest)?;
@@ -169,8 +191,16 @@ pub(super) fn resolve_ws_dag_and_provenance(
         })
         .transpose()?
         .flatten();
+    if let Some(ref parent) = parent_ws_obj {
+        let label = raw_parent.as_deref().unwrap_or(parent.id.as_str());
+        auth_cap.ensure_entity_in_scope(store, "workstream", label, &parent.scope_id)?;
+    }
+    for dep_id in &next_depends_on {
+        authorize_workstream_ref_if_present(store, auth_cap, dep_id)?;
+    }
     let next_parent_todo_id = resolve_ws_parent_todo_id(
         store,
+        auth_cap,
         req.parent_todo_id.as_deref(),
         next_parent_id.as_deref(),
         existing,
@@ -184,15 +214,15 @@ pub(super) fn resolve_ws_dag_and_provenance(
     let existing_linked_assets = existing
         .map(|w| w.linked_asset_uris.as_slice())
         .unwrap_or(&[]);
-    let next_linked_assets = resolve_workstream_linked_assets(
+    let next_linked_assets = resolve_workstream_linked_assets_scoped(
         store,
         existing_linked_assets,
         req.linked_assets.take(),
         &req.add_assets,
         &req.remove_assets,
+        Some(auth_cap),
     )?;
     kernel_core::models::write_ws_linked_assets_provenance(&mut provenance, &next_linked_assets);
-    super::swimlane::write_ws_stage_provenance(&mut provenance, req.stage.as_deref());
 
     Ok(ResolvedWsDag {
         next_parent_id,
@@ -271,51 +301,75 @@ pub(super) struct WsOpsOut<'a> {
     pub rev_checks: &'a mut Vec<RevisionCheck>,
 }
 
+fn push_linked_todos_rev_check(
+    ws_id: &str,
+    linked_todos: &[kernel_core::models::Todo],
+    rev_checks: &mut Vec<RevisionCheck>,
+) {
+    let linked_tuples: Vec<(&str, &str, &str)> = linked_todos
+        .iter()
+        .map(|t| (t.id.as_str(), t.status.as_str(), t.revision.as_str()))
+        .collect();
+    rev_checks.push(RevisionCheck {
+        target: RevisionTarget::WorkstreamLinkedTodos(ws_id.to_string()),
+        expected_revision: kernel_store::compute_linked_todos_state_token(&linked_tuples),
+    });
+}
+
 pub(super) fn append_ws_todo_cascade_ops(
     store: &Store,
+    auth_cap: &CallerReadCap,
     ws_id: &str,
     target_scope: &str,
     cascade_status: Option<&str>,
     scope_changed: bool,
     now_ts: &str,
     out: &mut WsOpsOut<'_>,
-) -> anyhow::Result<TodoCascadeCounts> {
+) -> Result<TodoCascadeCounts, ControlPlaneError> {
     let mut counts = TodoCascadeCounts::default();
-    let linked_todos = store.list_all_todos_for_workstream(ws_id)?;
+    let linked_todos = store
+        .list_all_todos_for_workstream(ws_id)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
     if cascade_status.is_some() || scope_changed {
-        let linked_tuples: Vec<(&str, &str, &str)> = linked_todos
-            .iter()
-            .map(|t| (t.id.as_str(), t.status.as_str(), t.revision.as_str()))
-            .collect();
-        out.rev_checks.push(RevisionCheck {
-            target: RevisionTarget::WorkstreamLinkedTodos(ws_id.to_string()),
-            expected_revision: kernel_store::compute_linked_todos_state_token(&linked_tuples),
-        });
+        push_linked_todos_rev_check(ws_id, &linked_todos, out.rev_checks);
     }
+    let target_scope_canon = store
+        .try_resolve_canonical_scope(target_scope)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
     for t in linked_todos {
         let is_open = t.status != "done" && t.status != "cancelled";
         let next_status = if is_open {
-            cascade_status.unwrap_or(t.status.as_str())
+            cascade_status.unwrap_or(t.status.as_str()).to_string()
         } else {
-            t.status.as_str()
+            t.status.clone()
         };
         let status_changed = next_status != t.status;
-        let todo_scope_changed = scope_changed && t.scope_id != target_scope;
+        let todo_scope_changed =
+            scope_changed && store.resolve_canonical_scope(&t.scope_id) != target_scope_canon;
         if status_changed || todo_scope_changed {
+            auth_cap.ensure_entity_in_scope(store, "todo", &t.id, &t.scope_id)?;
             out.rev_checks.push(RevisionCheck {
                 target: RevisionTarget::Todo(t.id.clone()),
                 expected_revision: t.revision.clone(),
             });
+            let next_blocker_reason =
+                crate::common::resolve_todo_blocker_reason(Some(&t), &next_status, None);
+            let op_scope = if todo_scope_changed {
+                target_scope.to_string()
+            } else {
+                t.scope_id.clone()
+            };
+            let next_is_done = next_status == "done";
             out.scoped_ops.push((
-                target_scope.to_string(),
+                op_scope,
                 OpPayload::TodoUpsert {
                     id: t.id,
                     workstream_id: t.workstream_id,
                     title: t.title,
                     description: t.description,
-                    status: next_status.to_string(),
+                    status: next_status,
                     priority: t.priority,
-                    blocker_reason: t.blocker_reason,
+                    blocker_reason: next_blocker_reason,
                     due_at: t.due_at,
                     tags: t.tags,
                     source: t.source,
@@ -324,7 +378,7 @@ pub(super) fn append_ws_todo_cascade_ops(
                 },
             ));
             if status_changed {
-                if next_status == "done" {
+                if next_is_done {
                     counts.completed += 1;
                 } else {
                     counts.cancelled += 1;
@@ -342,27 +396,38 @@ pub(super) fn append_ws_todo_cascade_ops(
 
 pub(super) fn append_parent_todo_sync_op(
     store: &Store,
+    auth_cap: &CallerReadCap,
     is_closing: bool,
     next_parent_id: Option<&String>,
     next_parent_todo_id: Option<&str>,
     now_ts: &str,
     out: &mut WsOpsOut<'_>,
-) -> Option<String> {
+) -> Result<Option<String>, ControlPlaneError> {
     if !is_closing {
-        return None;
+        return Ok(None);
     }
-    let pt = next_parent_todo_id
-        .and_then(|pt_id| store.get_todo(pt_id).ok().flatten())
+    let Some(pt_id) = next_parent_todo_id else {
+        return Ok(None);
+    };
+    let Some(pt) = store
+        .get_todo(pt_id)
+        .map_err(|e| ControlPlaneError::Internal(e.to_string()))?
         .filter(|pt| {
             pt.status != "done"
                 && pt.status != "cancelled"
                 && next_parent_id.is_some()
                 && pt.workstream_id.as_ref() == next_parent_id
-        })?;
+        })
+    else {
+        return Ok(None);
+    };
+    auth_cap.ensure_entity_in_scope(store, "todo", &pt.id, &pt.scope_id)?;
     out.rev_checks.push(RevisionCheck {
         target: RevisionTarget::Todo(pt.id.clone()),
         expected_revision: pt.revision.clone(),
     });
+    let next_blocker_reason =
+        crate::common::resolve_todo_blocker_reason(Some(&pt), "done", None);
     out.scoped_ops.push((
         pt.scope_id.clone(),
         OpPayload::TodoUpsert {
@@ -372,7 +437,7 @@ pub(super) fn append_parent_todo_sync_op(
             description: pt.description,
             status: "done".into(),
             priority: pt.priority,
-            blocker_reason: pt.blocker_reason,
+            blocker_reason: next_blocker_reason,
             due_at: pt.due_at,
             tags: pt.tags,
             source: pt.source,
@@ -380,7 +445,7 @@ pub(super) fn append_parent_todo_sync_op(
             timestamp: now_ts.to_string(),
         },
     ));
-    Some(pt.id)
+    Ok(Some(pt.id))
 }
 
 pub(super) struct WsUpsertOpMeta<'a> {

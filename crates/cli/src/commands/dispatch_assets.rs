@@ -1,12 +1,11 @@
 use super::args::Commands;
 use super::args_data::AssetAction;
 use super::context::{
-    current_cwd_string, ensure_http_ok, print_pretty_json, resolve_cli_fs_path, CliCtx,
+    print_pretty_json, resolve_cli_fs_path, resolve_offline_scope_filter, CliCtx,
 };
 use crate::agent_cmds;
 use anyhow::Result;
 use http::Method;
-use kernel_core::scope::ScopeFilter;
 use kernel_core::space::ResolvedSpace;
 use serde_json::json;
 
@@ -59,11 +58,11 @@ fn resolve_asset_source_url(raw: String) -> Result<String> {
 
 async fn run_asset_register(ctx: &CliCtx, args: AssetRegisterArgs) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
-    let client = ctx.uds_client(&resolved_ns.space);
+    let (client, sid, _, _) = ctx.context_client(&resolved_ns.space, None);
     let source_url = resolve_asset_source_url(args.source_url)?;
     client.ensure_daemon_running().await?;
-    let (status, val) = client
-        .request(
+    let val = client
+        .request_ok(
             Method::POST,
             "/api/v1/assets/register",
             Some(json!({
@@ -74,32 +73,30 @@ async fn run_asset_register(ctx: &CliCtx, args: AssetRegisterArgs) -> Result<()>
                 "virtual_path": args.virtual_path,
                 "link_memory_ids": args.link_memories,
             })),
-            None,
+            sid.as_deref(),
             None,
         )
         .await?;
-    ensure_http_ok(status, &val, "asset-register failed")?;
     print_pretty_json(&val)
 }
 
 async fn run_asset(ctx: &CliCtx, action: AssetAction) -> Result<()> {
     let resolved_ns = ctx.resolve_space()?;
-    let client = ctx.uds_client(&resolved_ns.space);
-    let out = if client.healthz().await {
+    let (client, sid, _, _) = ctx.context_client(&resolved_ns.space, None);
+    let out = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let body = build_asset_daemon_body(action)?;
-        let cwd = current_cwd_string();
-        let (status, val) = client
-            .with_cwd(&cwd)
-            .request(Method::POST, "/api/v1/assets/manage", Some(body), None, None)
-            .await?;
-        if !status.is_success() {
-            let msg = val
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("asset operation failed");
-            anyhow::bail!("{}", msg);
-        }
-        val
+        client
+            .request_ok(
+                Method::POST,
+                "/api/v1/assets/manage",
+                Some(body),
+                sid.as_deref(),
+                None,
+            )
+            .await?
     } else {
         run_asset_offline(ctx, &resolved_ns, action)?
     };
@@ -305,28 +302,42 @@ fn run_asset_offline(
             include_skills,
             include_inactive,
         } => {
-            let mut assets = store.list_assets_filtered(
+            let scope_filter = resolve_offline_scope_filter(&store, None, false);
+            let tree = kernel_daemon::asset_catalog_app::build_asset_tree_core(
+                &store,
                 query.as_deref(),
                 kind.as_deref(),
-                500,
-                &ScopeFilter::All,
+                !include_skills && kind.is_none(),
                 include_inactive,
-            )?;
-            assets.retain(|a| include_skills || kind.is_some() || a.kind != "skill");
-            let (root, folders, unclassified) = kernel_core::models::build_virtual_tree(&assets);
+                &scope_filter,
+            )
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             Ok(json!({
-                "root": root,
-                "folders": folders,
-                "total_assets": assets.len(),
-                "unclassified_count": unclassified,
+                "root": tree.root,
+                "folders": tree.folders,
+                "total_assets": tree.total_assets,
+                "unclassified_count": tree.unclassified_count,
             }))
         }
         AssetAction::Candidates { status, limit } => {
-            let cands = store.list_asset_candidates(Some(&status), limit)?;
-            Ok(json!({ "candidates": cands, "total": cands.len() }))
+            let scope_filter = resolve_offline_scope_filter(&store, None, false);
+            let res = kernel_daemon::asset_catalog_app::list_asset_candidates_with_folders(
+                &store,
+                Some(&status),
+                limit,
+                &scope_filter,
+            )
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            Ok(json!({
+                "candidates": res.candidates,
+                "total": res.total,
+                "existing_folders": res.existing_folders,
+            }))
         }
         AssetAction::DismissCandidate { path } => {
-            let dismissed = store.set_asset_candidate_status(&path, "dismissed")?;
+            let dismissed =
+                kernel_daemon::asset_catalog_app::dismiss_asset_candidate(&store, &path)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
             Ok(json!({ "status": "ok", "dismissed": dismissed }))
         }
         AssetAction::Classify { .. }

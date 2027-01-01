@@ -2,7 +2,7 @@ mod alias_uf;
 mod asset;
 mod asset_row;
 mod daily_note;
-mod eval_merge;
+pub(crate) mod eval_merge;
 mod eval_reflect;
 mod fts;
 mod knowledge;
@@ -10,6 +10,7 @@ mod memory;
 mod memory_mv;
 mod merge;
 mod scope;
+mod todo;
 mod tombstone;
 mod transcript;
 mod transcript_remote;
@@ -21,7 +22,9 @@ pub use crate::dataset::{
     extract_head_publication_id_for_asset, next_version_label_from_asset,
     resolve_requested_conflict_ack_tokens,
 };
-pub use knowledge::RecipeMutationOutcome;
+pub use knowledge::{LearningMutationOutcome, RecipeMutationOutcome};
+pub use todo::TodoDeleteOutcome;
+pub use workstream::WorkstreamRefMutationOutcome;
 pub use fts::{
     reindex_learning_fts, reindex_memory_fts, reindex_transcript_turn_fts,
     reindex_transcript_turn_fts_mode, reindex_workstream_fts, reindex_workstream_ref_fts,
@@ -32,13 +35,12 @@ pub(crate) use alias_uf::{
     normalize_machine_local_tables_in_conn,
 };
 pub(crate) use asset::{
-    recompute_asset_revisions_for_filter, record_asset_alias, resolve_asset_canonical_id,
-    resolve_asset_canonical_id_conn, update_owned_asset_row_in_place, upsert_asset_canonical,
+    merge_or_rekey_asset_row_in_tx, recompute_asset_revisions_for_filter,
+    resolve_asset_canonical_id, resolve_asset_canonical_id_conn, upsert_asset_canonical,
 };
 pub(crate) use asset_row::{
     canonicalize_incoming_asset_row, enforce_asset_tombstone_in_tx, filter_asset_row_by_tombstone,
     load_owned_asset_by, merge_asset_rows_canonical, OwnedAssetRow, SELECT_OWNED_ASSET_BY_ID,
-    SELECT_OWNED_ASSET_BY_URI,
 };
 pub(crate) use eval_merge::{
     upsert_eval_case_canonical, upsert_recall_trace_canonical, EvalCaseUpsertRow,
@@ -53,7 +55,7 @@ pub(crate) use daily_note::{
     recompute_daily_note_revisions_for_filter, upsert_daily_note_canonical, DailyNoteUpsertRow,
 };
 pub(crate) use knowledge::{
-    recompute_recipe_revisions_for_filter, record_learning_alias, resolve_learning_canonical_id,
+    recompute_recipe_revisions_for_filter, resolve_learning_canonical_id,
     upsert_learning_canonical, upsert_recipe_canonical, LearningUpsertRow, RecipeUpsertRow,
 };
 pub(crate) use memory::{
@@ -112,7 +114,11 @@ pub struct PurgeFilePlan {
     pub touched_activation_keys: BTreeSet<String>,
     pub asset_outcomes: Vec<AssetMutationOutcome>,
     pub recipe_outcomes: Vec<RecipeMutationOutcome>,
+    pub todo_delete_outcomes: Vec<TodoDeleteOutcome>,
+    pub workstream_ref_outcomes: Vec<WorkstreamRefMutationOutcome>,
+    pub learning_outcomes: Vec<LearningMutationOutcome>,
     pub scope_redirects_changed: bool,
+    pub transcript_remote_objects_changed: bool,
     pub ops_decoded: usize,
     pub ops_newly_applied: usize,
     pub ops_duplicate: usize,
@@ -126,7 +132,12 @@ impl PurgeFilePlan {
             .extend(other.touched_activation_keys);
         self.asset_outcomes.extend(other.asset_outcomes);
         self.recipe_outcomes.extend(other.recipe_outcomes);
+        self.todo_delete_outcomes.extend(other.todo_delete_outcomes);
+        self.workstream_ref_outcomes
+            .extend(other.workstream_ref_outcomes);
+        self.learning_outcomes.extend(other.learning_outcomes);
         self.scope_redirects_changed |= other.scope_redirects_changed;
+        self.transcript_remote_objects_changed |= other.transcript_remote_objects_changed;
         self.ops_decoded += other.ops_decoded;
         self.ops_newly_applied += other.ops_newly_applied;
         self.ops_duplicate += other.ops_duplicate;
@@ -134,6 +145,9 @@ impl PurgeFilePlan {
 
     pub fn execute(self) {
         for path in self.files {
+            if !kernel_core::atomic_fs::is_real_file(&path) {
+                continue;
+            }
             if let Err(err) = std::fs::remove_file(&path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(
@@ -145,7 +159,9 @@ impl PurgeFilePlan {
             }
         }
         for dir in self.dirs {
-            let _ = std::fs::remove_dir(dir);
+            if kernel_core::atomic_fs::is_real_dir(&dir) {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
 }
@@ -233,10 +249,11 @@ fn apply_op_in_tx(
     match &env.payload {
         OpPayload::WorkstreamUpsert { .. }
         | OpPayload::WorkstreamAddRef { .. }
-        | OpPayload::WorkstreamDelete { .. }
-        | OpPayload::TodoUpsert { .. }
-        | OpPayload::TodoDelete { .. } => {
-            workstream::apply_workstream_or_todo_op(tx, env, &hlc_sort, dirty)
+        | OpPayload::WorkstreamDelete { .. } => {
+            workstream::apply_workstream_op(tx, env, &hlc_sort, dirty)
+        }
+        OpPayload::TodoUpsert { .. } | OpPayload::TodoDelete { .. } => {
+            todo::apply_todo_op(tx, env, &hlc_sort, dirty)
         }
         OpPayload::MemoryUpsert { .. }
         | OpPayload::MemorySetAdd { .. }

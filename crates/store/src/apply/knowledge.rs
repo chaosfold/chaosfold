@@ -10,6 +10,17 @@ use kernel_core::models::compute_revision;
 use kernel_core::ops::{OpEnvelope, OpPayload};
 use rusqlite::{params, OptionalExtension, Transaction};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearningMutationOutcome {
+    pub op_id: String,
+    pub requested_id: String,
+    pub canonical_id: String,
+    pub status: String,
+    pub row_updated: bool,
+    pub tombstone_updated: bool,
+    pub changed: bool,
+}
+
 enum LearningTombstoneDecision {
     Suppressed,
     Proceed {
@@ -46,6 +57,7 @@ fn resolve_learning_tombstone(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct LearningUpsertRow<'a> {
     pub id: &'a str,
     pub scope_id: &'a str,
@@ -69,13 +81,91 @@ pub(crate) struct LearningUpsertRow<'a> {
     pub source_op_id: &'a str,
 }
 
-struct ExistingLearningKey {
-    id: String,
-    status: String,
-    timestamp: String,
-    hlc_sort: String,
-    summary: String,
-    details: String,
+#[derive(Clone)]
+pub(super) struct ExistingLearningKey {
+    pub id: String,
+    pub raw_scope_id: String,
+    pub external_dl_id: String,
+    pub source_workstream_id: String,
+    pub timestamp: String,
+    pub hlc_sort: String,
+    pub summary: String,
+    pub details: String,
+    pub source_slug: String,
+    pub source_sections: String,
+    pub learning_type: String,
+    pub pattern_key: String,
+    pub why_reusable: String,
+    pub suggested_targets_json: String,
+    pub related_files_json: String,
+    pub see_also: String,
+}
+
+impl ExistingLearningKey {
+    /// Complete immutable-source winner order shared identically by incremental capture
+    /// convergence (`knowledge.rs`) and snapshot alias convergence (`alias_uf.rs`).
+    /// Excludes mutable tombstone-overlaid `status` and `promoted_memory_ids_json` (which are
+    /// governed orthogonally by `entity_tombstones(KIND_LEARNING, canonical_id)`), and includes
+    /// every immutable persisted learning fact so ties imply bit-for-bit identical surviving rows.
+    pub(super) fn winner_order(&self) -> [&str; 15] {
+        [
+            self.hlc_sort.as_str(),
+            self.timestamp.as_str(),
+            self.summary.as_str(),
+            self.details.as_str(),
+            self.source_workstream_id.as_str(),
+            self.source_slug.as_str(),
+            self.source_sections.as_str(),
+            self.learning_type.as_str(),
+            self.pattern_key.as_str(),
+            self.why_reusable.as_str(),
+            self.suggested_targets_json.as_str(),
+            self.related_files_json.as_str(),
+            self.see_also.as_str(),
+            self.raw_scope_id.as_str(),
+            self.external_dl_id.as_str(),
+        ]
+    }
+
+    pub(super) fn cmp_winner(&self, other: &Self) -> std::cmp::Ordering {
+        self.winner_order().cmp(&other.winner_order())
+    }
+}
+
+pub(super) fn load_learning_winner_by_id(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> rusqlite::Result<Option<ExistingLearningKey>> {
+    tx.query_row(
+        "SELECT id, raw_scope_id, COALESCE(external_dl_id, ''), COALESCE(source_workstream_id, ''),
+                timestamp, hlc_sort, summary, details, source_slug, source_sections, learning_type,
+                pattern_key, why_reusable, suggested_targets_json, related_files_json, see_also
+         FROM learnings WHERE id = ?1",
+        [id],
+        map_existing_learning_key,
+    )
+    .optional()
+}
+
+fn map_existing_learning_key(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingLearningKey> {
+    Ok(ExistingLearningKey {
+        id: r.get(0)?,
+        raw_scope_id: r.get(1)?,
+        external_dl_id: r.get(2)?,
+        source_workstream_id: r.get(3)?,
+        timestamp: r.get(4)?,
+        hlc_sort: r.get(5)?,
+        summary: r.get(6)?,
+        details: r.get(7)?,
+        source_slug: r.get(8)?,
+        source_sections: r.get(9)?,
+        learning_type: r.get(10)?,
+        pattern_key: r.get(11)?,
+        why_reusable: r.get(12)?,
+        suggested_targets_json: r.get(13)?,
+        related_files_json: r.get(14)?,
+        see_also: r.get(15)?,
+    })
 }
 
 fn load_matching_learnings(
@@ -84,68 +174,43 @@ fn load_matching_learnings(
     norm_dl_id: Option<&str>,
 ) -> rusqlite::Result<Vec<ExistingLearningKey>> {
     let mut stmt = tx.prepare(
-        "SELECT id, status, timestamp, hlc_sort, summary, details FROM learnings
+        "SELECT id, raw_scope_id, COALESCE(external_dl_id, ''), COALESCE(source_workstream_id, ''),
+                timestamp, hlc_sort, summary, details, source_slug, source_sections, learning_type,
+                pattern_key, why_reusable, suggested_targets_json, related_files_json, see_also
+         FROM learnings
          WHERE id = ?1 OR (?2 IS NOT NULL AND external_dl_id = ?2)
          ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map(params![id, norm_dl_id], |r| {
-        Ok(ExistingLearningKey {
-            id: r.get(0)?,
-            status: r.get(1)?,
-            timestamp: r.get(2)?,
-            hlc_sort: r.get(3)?,
-            summary: r.get(4)?,
-            details: r.get(5)?,
-        })
-    })?;
+    let rows = stmt.query_map(params![id, norm_dl_id], map_existing_learning_key)?;
     rows.collect()
 }
 
-fn keep_winning_existing_learning(
+pub(super) fn merge_learning_external_dl_id(
+    matches: &[ExistingLearningKey],
+    incoming: Option<&str>,
+) -> Option<String> {
+    matches
+        .iter()
+        .map(|m| m.external_dl_id.trim())
+        .chain(incoming.into_iter().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .min()
+        .map(ToString::to_string)
+}
+
+fn select_winning_existing_learning(matches: &[ExistingLearningKey]) -> &ExistingLearningKey {
+    matches
+        .iter()
+        .max_by(|a, b| a.cmp_winner(b))
+        .expect("non-empty learning matches")
+}
+
+fn converge_existing_learning_matches(
     tx: &Transaction<'_>,
     matches: &[ExistingLearningKey],
     canonical_id: &str,
-    row: &LearningUpsertRow<'_>,
-    eff_status: &str,
-) -> rusqlite::Result<Option<Option<String>>> {
-    let best = matches
-        .iter()
-        .max_by(|a, b| {
-            (
-                a.hlc_sort.as_str(),
-                u8::from(a.status != "inbox"),
-                a.timestamp.as_str(),
-                a.summary.as_str(),
-                a.details.as_str(),
-                a.id.as_str(),
-            )
-                .cmp(&(
-                    b.hlc_sort.as_str(),
-                    u8::from(b.status != "inbox"),
-                    b.timestamp.as_str(),
-                    b.summary.as_str(),
-                    b.details.as_str(),
-                    b.id.as_str(),
-                ))
-        })
-        .expect("non-empty learning matches");
-    let best_ord = (
-        best.hlc_sort.as_str(),
-        u8::from(best.status != "inbox"),
-        best.timestamp.as_str(),
-        best.summary.as_str(),
-        best.details.as_str(),
-    );
-    let inc_ord = (
-        row.hlc_sort,
-        u8::from(eff_status != "inbox"),
-        row.timestamp,
-        row.summary,
-        row.details,
-    );
-    if best_ord < inc_ord {
-        return Ok(None);
-    }
+) -> rusqlite::Result<bool> {
+    let best = select_winning_existing_learning(matches);
     for m in matches {
         if m.id != best.id {
             tx.execute("DELETE FROM learnings_fts WHERE learning_id = ?1", [&m.id])?;
@@ -158,6 +223,58 @@ fn keep_winning_existing_learning(
             "UPDATE learnings SET id = ?1 WHERE id = ?2",
             params![canonical_id, &best.id],
         )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn keep_winning_existing_learning(
+    tx: &Transaction<'_>,
+    matches: &[ExistingLearningKey],
+    canonical_id: &str,
+    row: &LearningUpsertRow<'_>,
+    merged_dl_id: Option<&str>,
+) -> Result<Option<Option<String>>> {
+    let best = select_winning_existing_learning(matches);
+    let inc = ExistingLearningKey {
+        id: String::new(),
+        raw_scope_id: row.raw_scope_id.to_string(),
+        external_dl_id: merged_dl_id.unwrap_or("").to_string(),
+        source_workstream_id: row.source_workstream_id.unwrap_or("").to_string(),
+        timestamp: row.timestamp.to_string(),
+        hlc_sort: row.hlc_sort.to_string(),
+        summary: row.summary.to_string(),
+        details: row.details.to_string(),
+        source_slug: row.source_slug.to_string(),
+        source_sections: row.source_sections.to_string(),
+        learning_type: row.learning_type.to_string(),
+        pattern_key: row.pattern_key.to_string(),
+        why_reusable: row.why_reusable.to_string(),
+        suggested_targets_json: row.suggested_targets_json.to_string(),
+        related_files_json: row.related_files_json.to_string(),
+        see_also: row.see_also.to_string(),
+    };
+    if best.cmp_winner(&inc).is_lt() {
+        return Ok(None);
+    }
+    let migrated = converge_existing_learning_matches(tx, matches, canonical_id)?;
+    let dl_updated = if let Some(dl) = merged_dl_id {
+        if best.external_dl_id.trim() != dl {
+            tx.execute(
+                "UPDATE learnings SET external_dl_id = ?1 WHERE id = ?2",
+                params![dl, canonical_id],
+            )?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if let Some(t) = load_tombstone(tx, KIND_LEARNING, canonical_id)? {
+        enforce_single_tombstone(tx, &t)?;
+    }
+    if migrated || dl_updated {
         return Ok(Some(Some(canonical_id.to_string())));
     }
     Ok(Some(None))
@@ -204,13 +321,24 @@ pub(crate) fn record_learning_alias(
     Ok(())
 }
 
+enum LearningResolveOutcome {
+    Suppressed {
+        canonical_id: String,
+    },
+    Proceed {
+        canonical_id: String,
+        eff_status: String,
+        eff_promoted: String,
+    },
+}
+
 fn resolve_learning_id_and_tombstone(
     tx: &Transaction<'_>,
     row: &LearningUpsertRow<'_>,
     resolved_incoming_id: &str,
     norm_dl_id: Option<&str>,
     matches: &[ExistingLearningKey],
-) -> Result<Option<(String, String, String)>> {
+) -> Result<LearningResolveOutcome> {
     let nat_key = norm_dl_id.unwrap_or("");
     attach_tombstone_natural_key(tx, KIND_LEARNING, resolved_incoming_id, nat_key)?;
     let nk_tombs = load_tombstones_by_natural_key(tx, KIND_LEARNING, nat_key)?;
@@ -242,20 +370,25 @@ fn resolve_learning_id_and_tombstone(
             },
         )?;
     }
-    let LearningTombstoneDecision::Proceed {
-        status: eff_status,
-        promoted_json: eff_promoted,
-    } = resolve_learning_tombstone(
+    match resolve_learning_tombstone(
         tx,
         &canonical_id,
         row.status,
         row.promoted_memory_ids_json.to_string(),
         row.hlc_sort,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((canonical_id, eff_status, eff_promoted)))
+    )? {
+        LearningTombstoneDecision::Proceed {
+            status: eff_status,
+            promoted_json: eff_promoted,
+        } => Ok(LearningResolveOutcome::Proceed {
+            canonical_id,
+            eff_status,
+            eff_promoted,
+        }),
+        LearningTombstoneDecision::Suppressed => {
+            Ok(LearningResolveOutcome::Suppressed { canonical_id })
+        }
+    }
 }
 
 /// Single semantic authority for `learnings` natural-key (`external_dl_id`) identity convergence
@@ -268,22 +401,50 @@ pub(crate) fn upsert_learning_canonical(
     let norm_dl_id = row.external_dl_id.map(str::trim).filter(|s| !s.is_empty());
     let resolved_incoming_id = resolve_learning_canonical_id(tx, row.id)?;
     let matches = load_matching_learnings(tx, &resolved_incoming_id, norm_dl_id)?;
-    let Some((canonical_id, eff_status, eff_promoted)) =
-        resolve_learning_id_and_tombstone(tx, row, &resolved_incoming_id, norm_dl_id, &matches)?
-    else {
-        return Ok(None);
-    };
+    let merged_dl_id = merge_learning_external_dl_id(&matches, norm_dl_id);
+    let (canonical_id, eff_status, eff_promoted) = match resolve_learning_id_and_tombstone(
+        tx,
+        row,
+        &resolved_incoming_id,
+        merged_dl_id.as_deref(),
+        &matches,
+    )? {
+            LearningResolveOutcome::Proceed {
+                canonical_id,
+                eff_status,
+                eff_promoted,
+            } => (canonical_id, eff_status, eff_promoted),
+            LearningResolveOutcome::Suppressed { canonical_id } => {
+                let migrated = if !matches.is_empty() {
+                    converge_existing_learning_matches(tx, &matches, &canonical_id)?
+                } else {
+                    false
+                };
+                if let Some(t) = load_tombstone(tx, KIND_LEARNING, &canonical_id)? {
+                    enforce_single_tombstone(tx, &t)?;
+                }
+                if migrated {
+                    let survived = tx
+                        .query_row("SELECT 1 FROM learnings WHERE id = ?1", [&canonical_id], |_| {
+                            Ok(true)
+                        })
+                        .optional()?
+                        .unwrap_or(false);
+                    if survived {
+                        return Ok(Some(canonical_id));
+                    }
+                }
+                return Ok(None);
+            }
+        };
     if merge_lww && !matches.is_empty() {
         if let Some(early) = keep_winning_existing_learning(
             tx,
             &matches,
             &canonical_id,
             row,
-            &eff_status,
+            merged_dl_id.as_deref(),
         )? {
-            if let Some(t) = load_tombstone(tx, KIND_LEARNING, &canonical_id)? {
-                enforce_single_tombstone(tx, &t)?;
-            }
             return Ok(early);
         }
     }
@@ -300,7 +461,7 @@ pub(crate) fn upsert_learning_canonical(
             promoted_memory_ids_json, hlc_sort)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
-            canonical_id, row.scope_id, row.raw_scope_id, norm_dl_id, row.timestamp,
+            canonical_id, row.scope_id, row.raw_scope_id, merged_dl_id.as_deref(), row.timestamp,
             row.source_workstream_id, row.source_slug, row.source_sections, row.learning_type,
             row.pattern_key, row.summary, row.details, row.why_reusable, row.suggested_targets_json,
             row.related_files_json, row.see_also, eff_status, eff_promoted, row.hlc_sort,
@@ -669,34 +830,68 @@ fn apply_learning_update_status(
     status: &str,
     promoted_memory_ids: &[String],
     hlc_sort: &str,
+    dirty: &mut DirtyFts,
 ) -> Result<()> {
     let canon_id = resolve_learning_canonical_id(tx, id)?;
-    let existing_dl: String = tx
+    let prior_live: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT COALESCE(external_dl_id, '') FROM learnings WHERE id = ?1",
+            "SELECT COALESCE(external_dl_id, ''), status, promoted_memory_ids_json
+             FROM learnings WHERE id = ?1",
             [&canon_id],
-            map_string_col0,
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .optional()?
-        .unwrap_or_default();
+        .optional()?;
+    let existing_dl = prior_live.as_ref().map(|(dl, _, _)| dl.as_str()).unwrap_or("");
+    let prev_tomb = load_tombstone(tx, KIND_LEARNING, &canon_id)?;
     let promoted_json = serde_json::to_string(promoted_memory_ids)?;
     upsert_tombstone(
         tx,
         &TombstoneUpsert {
-            entity_kind: KIND_LEARNING,
-            entity_id: &canon_id,
-            natural_key: &existing_dl,
-            hlc_sort,
-            source_op_id: &env.op_id,
-            terminal_status: status,
-            pruned_through_hlc: "",
-            payload_json: &promoted_json,
-            updated_at: "",
+            entity_kind: KIND_LEARNING, entity_id: &canon_id, natural_key: existing_dl,
+            hlc_sort, source_op_id: &env.op_id, terminal_status: status,
+            pruned_through_hlc: "", payload_json: &promoted_json, updated_at: "",
         },
     )?;
-    if let Some(t) = load_tombstone(tx, KIND_LEARNING, &canon_id)? {
-        enforce_single_tombstone(tx, &t)?;
+    let post_tomb = load_tombstone(tx, KIND_LEARNING, &canon_id)?;
+    if let Some(ref t) = post_tomb {
+        enforce_single_tombstone(tx, t)?;
     }
+    let post_live: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, promoted_memory_ids_json FROM learnings WHERE id = ?1",
+            [&canon_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let row_updated = prior_live
+        .as_ref()
+        .map(|(_, st, pm)| (st.as_str(), pm.as_str()))
+        != post_live.as_ref().map(|(st, pm)| (st.as_str(), pm.as_str()));
+    let tombstone_updated = prev_tomb
+        .as_ref()
+        .map(|t| (t.terminal_status.as_str(), t.payload_json.as_str()))
+        != post_tomb
+            .as_ref()
+            .map(|t| (t.terminal_status.as_str(), t.payload_json.as_str()));
+    let effective_status = post_live
+        .as_ref()
+        .map(|(st, _)| st.clone())
+        .or_else(|| post_tomb.as_ref().map(|t| t.terminal_status.clone()))
+        .unwrap_or_else(|| status.to_string());
+    let changed = if prior_live.is_some() && post_live.is_some() {
+        row_updated
+    } else {
+        row_updated || tombstone_updated
+    };
+    dirty.purge_plan.learning_outcomes.push(LearningMutationOutcome {
+        op_id: env.op_id.clone(),
+        requested_id: id.to_string(),
+        canonical_id: canon_id,
+        status: effective_status,
+        row_updated,
+        tombstone_updated,
+        changed,
+    });
     Ok(())
 }
 
@@ -741,7 +936,7 @@ pub(super) fn apply_knowledge_op(
     match &env.payload {
         OpPayload::LearningCapture { .. } => apply_learning_capture(tx, env, hlc_sort, dirty),
         OpPayload::LearningUpdateStatus { id, status, promoted_memory_ids } => {
-            apply_learning_update_status(tx, env, id, status, promoted_memory_ids, hlc_sort)
+            apply_learning_update_status(tx, env, id, status, promoted_memory_ids, hlc_sort, dirty)
         }
         OpPayload::TimelineAppend {
             id, timestamp, workstream_id, todo_id, kind, summary, details, files, commit_sha, metadata,
@@ -769,5 +964,174 @@ pub(super) fn apply_knowledge_op(
         }
         OpPayload::DailyNoteUpsert { .. } => super::daily_note::apply_daily_note_upsert(tx, env, hlc_sort),
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod learning_winner_oracle_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn existing_learning_winner_order_is_total_and_ignores_tombstone_overlaid_status() {
+        let base = ExistingLearningKey {
+            id: "lrn_1".into(),
+            raw_scope_id: "project:demo-alpha".into(),
+            external_dl_id: "DL-1".into(),
+            hlc_sort: "0001700000010000-00000000-ra".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            source_workstream_id: "ws_1".into(),
+            source_slug: "s1".into(),
+            source_sections: "sec".into(),
+            learning_type: "correction".into(),
+            pattern_key: "pk".into(),
+            summary: "sum".into(),
+            details: "det".into(),
+            why_reusable: "why".into(),
+            suggested_targets_json: "[]".into(),
+            related_files_json: "[]".into(),
+            see_also: String::new(),
+        };
+        let mut diff_raw_scope = base.clone();
+        diff_raw_scope.raw_scope_id = "project:demo-beta".into();
+        let mut diff_ws = base.clone();
+        diff_ws.source_workstream_id = "ws_2".into();
+        assert_ne!(base.winner_order(), diff_raw_scope.winner_order());
+        assert_ne!(base.winner_order(), diff_ws.winner_order());
+        assert!(base.winner_order() < diff_raw_scope.winner_order());
+        assert!(base.winner_order() < diff_ws.winner_order());
+
+        // Verify keep_winning_existing_learning enforces KIND_LEARNING tombstone on surviving row
+        // regardless of arrival order when tombstone HLC >= surviving row HLC (same HLC, lower tie-break).
+        let row_hi = LearningUpsertRow {
+            id: "lrn_a",
+            scope_id: "project:demo-alpha",
+            raw_scope_id: "project:demo-alpha",
+            external_dl_id: Some("DL-ORACLE-1"),
+            timestamp: "2026-01-01T00:00:02Z",
+            source_workstream_id: None,
+            source_slug: "s",
+            source_sections: "",
+            learning_type: "correction",
+            pattern_key: "pk",
+            summary: "winner",
+            details: "d",
+            why_reusable: "w",
+            suggested_targets_json: "[]",
+            related_files_json: "[]",
+            see_also: "",
+            status: "inbox",
+            promoted_memory_ids_json: "[]",
+            hlc_sort: "0001700000020000-00000000-rb",
+            source_op_id: "op_2",
+        };
+        let row_lo_archived = LearningUpsertRow {
+            id: "lrn_b",
+            status: "archived",
+            hlc_sort: "0001700000020000-00000000-rb",
+            source_op_id: "op_1",
+            summary: "loser",
+            ..row_hi
+        };
+        for pair in [[&row_hi, &row_lo_archived], [&row_lo_archived, &row_hi]] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(crate::schema::SCHEMA_SQL).unwrap();
+            let tx = conn.transaction().unwrap();
+            upsert_learning_canonical(&tx, pair[0], true).unwrap();
+            upsert_learning_canonical(&tx, pair[1], true).unwrap();
+            let (surviving_id, surviving_summary, surviving_status): (String, String, String) = tx
+                .query_row(
+                    "SELECT id, summary, status FROM learnings WHERE external_dl_id = 'DL-ORACLE-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(surviving_id, "lrn_a");
+            assert_eq!(surviving_summary, "winner");
+            assert_eq!(
+                surviving_status, "archived",
+                "tombstone must be enforced on surviving winning learning row in both arrival orders"
+            );
+        }
+    }
+
+    #[test]
+    fn three_way_learning_captures_preserve_external_dl_id_monotonically_across_all_permutations() {
+        let base = LearningUpsertRow {
+            id: "lrn_a",
+            scope_id: "project:demo-alpha",
+            raw_scope_id: "project:demo-alpha",
+            external_dl_id: Some("DL-7"),
+            timestamp: "2026-01-01T00:00:01Z",
+            source_workstream_id: None,
+            source_slug: "ws-alpha",
+            source_sections: "",
+            learning_type: "correction",
+            pattern_key: "pk",
+            summary: "capture_x",
+            details: "d",
+            why_reusable: "w",
+            suggested_targets_json: "[]",
+            related_files_json: "[]",
+            see_also: "",
+            status: "inbox",
+            promoted_memory_ids_json: "[]",
+            hlc_sort: "0001700000010000-00000000-ra",
+            source_op_id: "op_1",
+        };
+        let cap_x = base;
+        let cap_y = LearningUpsertRow {
+            id: "lrn_a",
+            external_dl_id: None,
+            timestamp: "2026-01-01T00:00:03Z",
+            summary: "capture_y_newest",
+            hlc_sort: "0001700000030000-00000000-rc",
+            source_op_id: "op_3",
+            ..base
+        };
+        let cap_z = LearningUpsertRow {
+            id: "lrn_b",
+            external_dl_id: Some("DL-7"),
+            timestamp: "2026-01-01T00:00:02Z",
+            summary: "capture_z_mid",
+            hlc_sort: "0001700000020000-00000000-rb",
+            source_op_id: "op_2",
+            ..base
+        };
+        let ops = [&cap_x, &cap_y, &cap_z];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for perm in perms {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(crate::schema::SCHEMA_SQL).unwrap();
+            let tx = conn.transaction().unwrap();
+            for idx in perm {
+                upsert_learning_canonical(&tx, ops[idx], true).unwrap();
+            }
+            let rows: Vec<(String, Option<String>, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, external_dl_id, summary FROM learnings ORDER BY id")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                rows,
+                vec![(
+                    "lrn_a".to_string(),
+                    Some("DL-7".to_string()),
+                    "capture_y_newest".to_string()
+                )],
+                "perm {perm:?} diverged on learning identity/external_dl_id convergence"
+            );
+        }
     }
 }

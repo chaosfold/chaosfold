@@ -226,10 +226,10 @@ fn p1_03_every_writable_memory_column_changes_revision_and_blocks_stale_cas() {
             ActorRef::default(),
             Some("project:demo-lab"),
             vec![meta_edit],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Memory("demo.prop".into()),
                 expected_revision: rev_v0.clone(),
-            }),
+            },
         )
         .unwrap();
     let rev_v1 = store.get_memory("demo.prop").unwrap().unwrap().revision;
@@ -241,10 +241,10 @@ fn p1_03_every_writable_memory_column_changes_revision_and_blocks_stale_cas() {
             ActorRef::default(),
             Some("project:demo-lab"),
             vec![base_memory_payload()],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Memory("demo.prop".into()),
                 expected_revision: rev_v0,
-            }),
+            },
         )
         .unwrap_err();
     assert!(
@@ -451,10 +451,10 @@ fn p1_04_active_views_set_cas_and_manifest_fork_detection_edge_cases() {
                 verification_status: "verified".into(),
                 timestamp: "2026-02-12T10:00:00Z".into(),
             }],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::ActiveViewsSet,
                 expected_revision: empty_tok.clone(),
-            }),
+            },
         )
         .unwrap();
 
@@ -464,10 +464,10 @@ fn p1_04_active_views_set_cas_and_manifest_fork_detection_edge_cases() {
             ActorRef::default(),
             Some("project:demo-lab"),
             vec![base_memory_payload()],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::ActiveViewsSet,
                 expected_revision: empty_tok,
-            }),
+            },
         )
         .unwrap_err();
     let rev_err = err
@@ -479,8 +479,9 @@ fn p1_04_active_views_set_cas_and_manifest_fork_detection_edge_cases() {
     let mut local_m = SnapshotManifest {
         snapshot_id: "snap_local_1".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-12T10:00:00Z".into(),
-        covered_frontier: BTreeMap::new(),
+        covered_frontier: Default::default(),
         covered_segment_names: BTreeSet::from([
             "malformed_no_slash".into(),
             "rep_a/no_seq_name.seg.zst".into(),
@@ -566,11 +567,7 @@ fn merge_two_snaps(
         .unwrap();
         tx.commit().unwrap();
     }
-    let mut merged_frontier = left.covered_frontier.clone();
-    for (rep, &seq) in &right.covered_frontier {
-        let e = merged_frontier.entry(rep.clone()).or_insert(0);
-        *e = (*e).max(seq);
-    }
+    let merged_frontier = FrontierState::merge_claimed_frontiers(left, Some(right));
     let mut merged_names = left.covered_segment_names.clone();
     merged_names.extend(right.covered_segment_names.iter().cloned());
     let merged_snap = SnapshotManager::write_staged_local_snapshot(
@@ -792,13 +789,13 @@ fn p1_03_multi_entity_full_column_cas_property_suite() {
         mutate(&mut cur_ws);
         store.commit_ops_checked(
             actor.clone(), Some("project:demo-lab"), vec![cur_ws.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Workstream("ws_prop_1".into()), expected_revision: prev_rev.clone() }),
+            &RevisionCheck { target: RevisionTarget::Workstream("ws_prop_1".into()), expected_revision: prev_rev.clone() },
         ).unwrap();
         let next_rev = store.get_workstream_by_id_or_slug("ws_prop_1").unwrap().unwrap().revision;
         assert_ne!(next_rev, prev_rev, "Workstream column '{col}' did NOT advance revision");
         let stale = store.commit_ops_checked(
             actor.clone(), Some("project:demo-lab"), vec![cur_ws.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Workstream("ws_prop_1".into()), expected_revision: prev_rev }),
+            &RevisionCheck { target: RevisionTarget::Workstream("ws_prop_1".into()), expected_revision: prev_rev },
         ).unwrap_err();
         assert!(stale.downcast_ref::<RevisionConflictError>().is_some(), "stale Workstream CAS after '{col}' must fail");
         prev_rev = next_rev;
@@ -844,13 +841,13 @@ fn p1_03_multi_entity_full_column_cas_property_suite() {
         mutate(&mut cur_td);
         store.commit_ops_checked(
             actor.clone(), Some("project:team-alpha"), vec![cur_td.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Todo("tod_prop_1".into()), expected_revision: td_rev.clone() }),
+            &RevisionCheck { target: RevisionTarget::Todo("tod_prop_1".into()), expected_revision: td_rev.clone() },
         ).unwrap();
         let next_rev = store.get_todo("tod_prop_1").unwrap().unwrap().revision;
         assert_ne!(next_rev, td_rev, "Todo column '{col}' did NOT advance revision");
         let stale = store.commit_ops_checked(
             actor.clone(), Some("project:team-alpha"), vec![cur_td.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Todo("tod_prop_1".into()), expected_revision: td_rev }),
+            &RevisionCheck { target: RevisionTarget::Todo("tod_prop_1".into()), expected_revision: td_rev },
         ).unwrap_err();
         assert!(stale.downcast_ref::<RevisionConflictError>().is_some(), "stale Todo CAS after '{col}' must fail");
         td_rev = next_rev;
@@ -879,13 +876,13 @@ fn p1_03_multi_entity_full_column_cas_property_suite() {
         mutate(&mut cur_dn);
         store.commit_ops_checked(
             actor.clone(), Some("personal"), vec![cur_dn.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::DailyNote("2026-02-12".into()), expected_revision: dn_rev.clone() }),
+            &RevisionCheck { target: RevisionTarget::DailyNote("2026-02-12".into()), expected_revision: dn_rev.clone() },
         ).unwrap();
         let next_rev = store.get_daily_note("2026-02-12").unwrap().unwrap().revision;
         assert_ne!(next_rev, dn_rev, "DailyNote column '{col}' did NOT advance revision");
         let stale = store.commit_ops_checked(
             actor.clone(), Some("personal"), vec![cur_dn.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::DailyNote("2026-02-12".into()), expected_revision: dn_rev }),
+            &RevisionCheck { target: RevisionTarget::DailyNote("2026-02-12".into()), expected_revision: dn_rev },
         ).unwrap_err();
         assert!(stale.downcast_ref::<RevisionConflictError>().is_some(), "stale DailyNote CAS after '{col}' must fail");
         dn_rev = next_rev;
@@ -925,13 +922,13 @@ fn p1_03_multi_entity_full_column_cas_property_suite() {
         mutate(&mut cur_rcp);
         store.commit_ops_checked(
             actor.clone(), Some("personal"), vec![cur_rcp.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Recipe("rcp_prop_1".into()), expected_revision: rcp_rev.clone() }),
+            &RevisionCheck { target: RevisionTarget::Recipe("rcp_prop_1".into()), expected_revision: rcp_rev.clone() },
         ).unwrap();
         let next_rev = store.get_recipe_by_id_or_uri("rcp_prop_1").unwrap().unwrap().revision;
         assert_ne!(next_rev, rcp_rev, "Recipe column '{col}' did NOT advance revision");
         let stale = store.commit_ops_checked(
             actor.clone(), Some("personal"), vec![cur_rcp.clone()],
-            Some(&RevisionCheck { target: RevisionTarget::Recipe("rcp_prop_1".into()), expected_revision: rcp_rev }),
+            &RevisionCheck { target: RevisionTarget::Recipe("rcp_prop_1".into()), expected_revision: rcp_rev },
         ).unwrap_err();
         assert!(stale.downcast_ref::<RevisionConflictError>().is_some(), "stale Recipe CAS after '{col}' must fail");
         rcp_rev = next_rev;
@@ -1088,8 +1085,9 @@ fn p1_01_atomic_fork_rescue_captures_pending_wal_writes_and_manifest_fork_helper
     let forked_m = SnapshotManifest {
         snapshot_id: "snap_fk".into(),
         format_v: kernel_store::SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-12T10:00:00Z".into(),
-        covered_frontier: BTreeMap::from([("rep_f".into(), 2)]),
+        covered_frontier: BTreeMap::from([("rep_f".into(), 2)]).into(),
         covered_segment_names: BTreeSet::from([
             "rep_f/000001-0000000000000001.seg.zst".into(),
             "rep_f/000002-aaaaaaaaaaaaaaaa.seg.zst".into(),
@@ -1158,10 +1156,10 @@ fn p1_04_eval_case_full_column_same_ms_cas_property_suite_and_scoped_runs() {
                 actor.clone(),
                 Some("project:demo-lab"),
                 vec![cur_eval.clone()],
-                Some(&RevisionCheck {
+                &RevisionCheck {
                     target: RevisionTarget::EvalCase("eval.prop-cas".into()),
                     expected_revision: prev_rev.clone(),
-                }),
+                },
             )
             .unwrap();
         let next_rev = kernel_store::compute_eval_case_revision(
@@ -1173,10 +1171,10 @@ fn p1_04_eval_case_full_column_same_ms_cas_property_suite_and_scoped_runs() {
                 actor.clone(),
                 Some("project:demo-lab"),
                 vec![cur_eval.clone()],
-                Some(&RevisionCheck {
+                &RevisionCheck {
                     target: RevisionTarget::EvalCase("eval.prop-cas".into()),
                     expected_revision: prev_rev,
-                }),
+                },
             )
             .unwrap_err();
         assert!(

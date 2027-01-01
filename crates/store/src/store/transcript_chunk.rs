@@ -105,6 +105,51 @@ pub(super) fn compute_file_prefix_fingerprint_from_file(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Compute the prefix fingerprint for `[0, base_offset + parsed_delta.len())` directly from the
+/// verified in-memory `parsed_delta` bytes (reading only bytes `< base_offset` from `file`) so a
+/// concurrent equal-length in-place rewrite during parsing can never commit turns from A alongside
+/// a fingerprint computed from B.
+pub(super) fn compute_prefix_fingerprint_with_delta(
+    file: &mut File,
+    base_offset: i64,
+    parsed_delta: &[u8],
+) -> Result<String> {
+    let new_offset = base_offset + parsed_delta.len() as i64;
+    if new_offset <= 0 {
+        return Ok(String::new());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&new_offset.to_le_bytes());
+    let head_len = (new_offset as usize).min(4096);
+    let head_from_file = (base_offset.max(0) as usize).min(head_len);
+    let mut head = vec![0u8; head_from_file];
+    if head_from_file > 0 {
+        file.seek(SeekFrom::Start(0))?;
+        if file.read_exact(&mut head).is_err() {
+            return Ok(String::new());
+        }
+    }
+    head.extend_from_slice(&parsed_delta[..head_len - head_from_file]);
+    hasher.update(&head);
+    if new_offset > 4096 {
+        let tail_start = new_offset - 4096;
+        if tail_start >= base_offset {
+            let rel = (tail_start - base_offset) as usize;
+            hasher.update(&parsed_delta[rel..rel + 4096]);
+        } else {
+            let from_file = (base_offset - tail_start) as usize;
+            let mut tail = vec![0u8; from_file];
+            file.seek(SeekFrom::Start(tail_start as u64))?;
+            if file.read_exact(&mut tail).is_err() {
+                return Ok(String::new());
+            }
+            tail.extend_from_slice(parsed_delta);
+            hasher.update(&tail);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 pub(super) fn read_cursor_snapshot_in_conn(
     conn: &Connection,
     source_str: &str,
@@ -183,48 +228,64 @@ pub(super) fn upsert_ingest_cursor_in_conn(
 pub(super) const MAX_INGEST_DELTA_READ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INGEST_DELTA_LINES: usize = 8_000;
 
-fn scan_past_oversized_line(file: &mut File, start_offset: i64) -> Result<Option<(String, i64)>> {
-    let mut skipped = 0i64;
-    let mut scratch = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut scratch)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if let Some(pos) = scratch[..n].iter().position(|&b| b == b'\n') {
-            return Ok(Some((String::new(), start_offset + skipped + pos as i64 + 1)));
-        }
-        skipped += n as i64;
-    }
+pub(super) struct CompleteTailDelta {
+    pub(super) text: String,
+    pub(super) raw_bytes: Vec<u8>,
+    pub(super) line_end_offsets: Vec<i64>,
+    pub(super) end_offset: i64,
+    pub(super) window_capped: bool,
 }
 
 pub(super) fn read_complete_tail_bytes_from_file(
     file: &mut File,
     byte_offset: i64,
-) -> Result<Option<(String, i64)>> {
+) -> Result<Option<CompleteTailDelta>> {
     file.seek(SeekFrom::Start(byte_offset as u64))?;
     let mut buf = Vec::new();
     file.take(MAX_INGEST_DELTA_READ_BYTES as u64)
         .read_to_end(&mut buf)?;
-    // Cap both byte size and line count, advancing strictly to a complete '\n' boundary.
-    let mut newline_count = 0usize;
-    let mut cut_idx: Option<usize> = None;
+    // Cap both byte size and line count, recording exact raw byte offsets of every '\n'
+    // before UTF-8 lossy decoding so partial-batch retention (`S3_15`) never drifts.
+    let mut line_end_offsets = Vec::new();
     for (idx, &b) in buf.iter().enumerate() {
         if b == b'\n' {
-            cut_idx = Some(idx);
-            newline_count += 1;
-            if newline_count >= MAX_INGEST_DELTA_LINES {
+            line_end_offsets.push(byte_offset + idx as i64 + 1);
+            if line_end_offsets.len() >= MAX_INGEST_DELTA_LINES {
                 break;
             }
         }
     }
-    if let Some(idx) = cut_idx {
-        let complete_len = idx + 1;
-        let text = String::from_utf8_lossy(&buf[..complete_len]).into_owned();
-        return Ok(Some((text, byte_offset + complete_len as i64)));
+    let window_capped =
+        buf.len() == MAX_INGEST_DELTA_READ_BYTES || line_end_offsets.len() >= MAX_INGEST_DELTA_LINES;
+    if let Some(&end_offset) = line_end_offsets.last() {
+        let complete_len = (end_offset - byte_offset) as usize;
+        let raw_bytes = buf[..complete_len].to_vec();
+        let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        return Ok(Some(CompleteTailDelta {
+            text,
+            raw_bytes,
+            line_end_offsets,
+            end_offset,
+            window_capped,
+        }));
     }
     if buf.len() == MAX_INGEST_DELTA_READ_BYTES {
-        return scan_past_oversized_line(file, byte_offset + buf.len() as i64);
+        if let (crate::transcript_parser::OversizedLineScan::FoundNewline(next_off), _) =
+            crate::transcript_parser::scan_past_oversized_line_bounded(
+                file,
+                byte_offset + buf.len() as i64,
+                None,
+                None,
+            )?
+        {
+            return Ok(Some(CompleteTailDelta {
+                text: String::new(),
+                raw_bytes: Vec::new(),
+                line_end_offsets: Vec::new(),
+                end_offset: next_off,
+                window_capped: false,
+            }));
+        }
     }
     Ok(None)
 }
@@ -332,6 +393,123 @@ pub(super) fn derive_session_id_from_path(path: &Path) -> String {
     format!("ses_{}_{}", sanitize_session_dir_name(stem), hash)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IngestScopeBinding {
+    pub(super) resolved_ws_id: Option<String>,
+    pub(super) scope_id: String,
+}
+
+fn resolve_canonical_scope_from_redirects(
+    redirects: &BTreeMap<String, String>,
+    raw: &str,
+) -> String {
+    let mut cur = raw.trim().to_string();
+    for _ in 0..16 {
+        let Some(next) = redirects.get(&cur) else {
+            break;
+        };
+        if next == &cur {
+            break;
+        }
+        cur = next.clone();
+    }
+    cur
+}
+
+pub(super) fn resolve_ingest_binding_in_conn(
+    conn: &Connection,
+    redirects: &BTreeMap<String, String>,
+    session_id: &str,
+    explicit_ws_id: Option<&str>,
+) -> Result<IngestScopeBinding> {
+    let explicit_ws = explicit_ws_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sess_row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT scope_id, bound_workstream_id FROM sessions WHERE session_id = ?1 LIMIT 1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (sess_scope, sess_bound_ws) = match sess_row {
+        Some((raw_scope, bound_ws)) => {
+            let canon = resolve_canonical_scope_from_redirects(redirects, &raw_scope);
+            let scope = (!canon.is_empty()
+                && canon != DEFAULT_SCOPE_ID
+                && !kernel_core::scope::is_scope_filter_keyword(&canon))
+            .then_some(canon);
+            (scope, bound_ws.filter(|s| !s.trim().is_empty()))
+        }
+        None => (None, None),
+    };
+    let raw_ws = explicit_ws.or(sess_bound_ws);
+    let ws_row: Option<(String, String)> = match raw_ws.as_deref() {
+        Some(ws_ref) => conn
+            .query_row(
+                "SELECT id, scope_id FROM workstreams WHERE id = ?1 OR slug = ?1
+                 ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END LIMIT 1",
+                [ws_ref],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        None => None,
+    };
+    let resolved_ws_id = ws_row.as_ref().map(|(id, _)| id.clone()).or(raw_ws);
+    let ws_scope = ws_row
+        .map(|(_, s)| resolve_canonical_scope_from_redirects(redirects, &s))
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s));
+    let scope_id = sess_scope
+        .or(ws_scope)
+        .unwrap_or_else(|| DEFAULT_SCOPE_ID.to_string());
+    Ok(IngestScopeBinding {
+        resolved_ws_id,
+        scope_id,
+    })
+}
+
+pub(super) fn merge_covered_turn_intervals(raw: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for &(start, end) in raw {
+        if end < start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+pub(super) fn is_turn_covered(intervals: &[(i64, i64)], turn_index: i64) -> bool {
+    intervals
+        .iter()
+        .any(|&(start, end)| turn_index >= start && turn_index <= end)
+}
+
+pub(super) fn partition_contiguous_turn_runs<'a>(
+    turns: &'a [TranscriptTurn],
+) -> Vec<&'a [TranscriptTurn]> {
+    if turns.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    for i in 1..turns.len() {
+        if turns[i].turn_index != turns[i - 1].turn_index.saturating_add(1) {
+            runs.push(&turns[start..i]);
+            start = i;
+        }
+    }
+    runs.push(&turns[start..]);
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,8 +566,11 @@ mod tests {
         std::fs::write(&path, &file_a_full).unwrap();
         let mut fd_a = File::open(&path).unwrap();
         let id_a = file_identity_from_meta(&fd_a.metadata().unwrap());
-        let (delta_a, new_off) = read_complete_tail_bytes_from_file(&mut fd_a, 0).unwrap().unwrap();
-        assert!(delta_a.contains("alpha-payload"));
+        let delta_a = read_complete_tail_bytes_from_file(&mut fd_a, 0)
+            .unwrap()
+            .unwrap();
+        let new_off = delta_a.end_offset;
+        assert!(delta_a.text.contains("alpha-payload"));
         assert_eq!(new_off, file_a_full.len() as i64);
 
         // T2: Host atomically rotates `path` to equal-length file B BEFORE fingerprint computation!

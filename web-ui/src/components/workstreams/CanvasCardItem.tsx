@@ -136,7 +136,7 @@ export function CanvasCardItem({
         e.stopPropagation();
         onClickCard(card);
       }}
-      className={`absolute flex flex-col rounded-2xl border shadow-sm transition-shadow ${style} ${
+      className={`pointer-events-auto absolute flex flex-col rounded-2xl border shadow-sm transition-shadow ${style} ${
         isSelected ? 'ring-2 ring-indigo-500 shadow-lg z-10' : 'hover:shadow-md'
       }`}
     >

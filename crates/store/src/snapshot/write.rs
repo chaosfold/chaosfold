@@ -1,8 +1,8 @@
 use super::mappers::*;
 use super::{
-    refs_bucket_for_workstream, ActivationCitationDaysBlockSnapRow, MemoryRetiredDotsBlockSnapRow,
-    SnapshotChunkMeta, SnapshotManager, SnapshotManifest, SnapshotRecord, SnapshotWriteStats,
-    SNAPSHOT_FORMAT_VERSION,
+    refs_bucket_for_workstream, ActivationCitationDaysBlockSnapRow, ClaimedFrontier,
+    MemoryRetiredDotsBlockSnapRow, SnapshotChunkMeta, SnapshotManager, SnapshotManifest,
+    SnapshotRecord, SnapshotWriteStats, SNAPSHOT_FORMAT_VERSION,
 };
 use crate::replica::{atomic_write_bytes, atomic_write_json};
 use anyhow::{anyhow, Context, Result};
@@ -749,9 +749,10 @@ pub(super) fn write_staged_local_snapshot_with_stats(
     let manifest = SnapshotManifest {
         snapshot_id: snapshot_id.clone(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: now,
         max_hlc: spec.max_hlc,
-        covered_frontier: spec.covered_frontier,
+        covered_frontier: ClaimedFrontier::from_claimed_map(spec.covered_frontier),
         chunks,
         table_counts,
         covered_segment_names: spec.covered_segment_names,

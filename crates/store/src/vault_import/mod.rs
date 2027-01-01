@@ -9,6 +9,7 @@ use chrono::Utc;
 use kernel_core::branding::DEFAULT_SCOPE_ID;
 use kernel_core::models::EdgeKind;
 use kernel_core::ops::{ActorRef, OpPayload};
+use kernel_core::scope::is_scope_filter_keyword;
 use kernel_core::vault::{
     VaultExportedSkillEntry, VaultImportFormat, VaultImportItemSummary, VaultImportOptions,
     VaultImportReport, VaultSecretFinding,
@@ -109,6 +110,65 @@ impl ImportPlanAcc {
     }
 }
 
+/// Single Semantic Authority for vault import scope resolution across notes, skills,
+/// synthesized folder routers, edges, and dry-run/commit reports:
+/// `explicit force override > eligible item metadata > validated ambient fallback > personal`.
+/// Rejects/ignores empty strings and read-only scope filter keywords at every input and
+/// canonicalizes through `Store::try_resolve_canonical_scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImportScopePolicy {
+    force: Option<String>,
+    fallback: String,
+}
+
+impl ImportScopePolicy {
+    fn canonical_concrete_opt(store: &Store, raw: Option<&str>) -> Result<Option<String>> {
+        let Some(trimmed) = raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_scope_filter_keyword(s))
+        else {
+            return Ok(None);
+        };
+        let canon = store.try_resolve_canonical_scope(trimmed)?;
+        let canon_t = canon.trim();
+        if canon_t.is_empty() || is_scope_filter_keyword(canon_t) {
+            return Ok(None);
+        }
+        Ok(Some(canon_t.to_string()))
+    }
+
+    pub(super) fn resolve(
+        store: &Store,
+        explicit_override: Option<&str>,
+        ambient_fallback: Option<&str>,
+    ) -> Result<Self> {
+        let force = Self::canonical_concrete_opt(store, explicit_override)?;
+        let fallback = match Self::canonical_concrete_opt(store, ambient_fallback)? {
+            Some(s) => s,
+            None => store.try_resolve_canonical_scope(DEFAULT_SCOPE_ID)?,
+        };
+        Ok(Self { force, fallback })
+    }
+
+    pub(super) fn effective_default(&self) -> &str {
+        self.force.as_deref().unwrap_or(&self.fallback)
+    }
+
+    pub(super) fn resolve_item_scope(
+        &self,
+        store: &Store,
+        item_metadata_scope: Option<&str>,
+    ) -> Result<String> {
+        if let Some(ref forced) = self.force {
+            return Ok(forced.clone());
+        }
+        if let Some(meta) = Self::canonical_concrete_opt(store, item_metadata_scope)? {
+            return Ok(meta);
+        }
+        Ok(self.fallback.clone())
+    }
+}
+
 pub(crate) struct PreparedVaultImport {
     pub(crate) ops: Vec<(String, OpPayload)>,
     pub(crate) checks: Vec<RevisionCheck>,
@@ -119,7 +179,8 @@ fn validate_import_inputs<'a>(
     store: &Store,
     src_dir: &Path,
     opts: &'a VaultImportOptions,
-) -> Result<(PathBuf, &'a str, &'a str)> {
+    ambient_default_scope: Option<&str>,
+) -> Result<(PathBuf, &'a str, ImportScopePolicy)> {
     if !src_dir.exists() || !src_dir.is_dir() {
         bail!("vault source directory does not exist: {}", src_dir.display());
     }
@@ -140,13 +201,9 @@ fn validate_import_inputs<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_prefix);
-    let default_scope = opts
-        .scope_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_SCOPE_ID);
-    Ok((canon_root, effective_prefix, default_scope))
+    let scope_policy =
+        ImportScopePolicy::resolve(store, opts.scope_id.as_deref(), ambient_default_scope)?;
+    Ok((canon_root, effective_prefix, scope_policy))
 }
 
 fn build_import_report(
@@ -182,23 +239,31 @@ fn build_import_report(
     }
 }
 
-pub(crate) fn plan_vault_import(
+fn abort_on_detected_secrets(opts: &VaultImportOptions, acc: &ImportPlanAcc) -> Result<()> {
+    if opts.fail_on_secret && !acc.blocked_secrets.is_empty() {
+        let paths: Vec<&str> = acc.blocked_secrets.iter().map(|b| b.path.as_str()).collect();
+        bail!(
+            "vault import aborted (--fail-on-secret): secrets detected in {}",
+            paths.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn plan_vault_import_with_default_scope(
     store: &Store,
     src_dir: &Path,
     opts: &VaultImportOptions,
+    ambient_default_scope: Option<&str>,
 ) -> Result<PreparedVaultImport> {
-    let (canon_root, effective_prefix, default_scope) =
-        validate_import_inputs(store, src_dir, opts)?;
+    let (canon_root, effective_prefix, scope_policy) =
+        validate_import_inputs(store, src_dir, opts, ambient_default_scope)?;
+    let default_scope = scope_policy.effective_default();
     let now = Utc::now().to_rfc3339();
     let mut scanned =
-        scan::scan_vault_source(&canon_root, opts, effective_prefix, default_scope, &now)?;
-    let (planned_routers, router_edges) = plan::plan_folder_routers(
-        &mut scanned.notes,
-        src_dir,
-        opts,
-        effective_prefix,
-        default_scope,
-    );
+        scan::scan_vault_source(store, &canon_root, opts, effective_prefix, &scope_policy, &now)?;
+    let (planned_routers, router_edges) =
+        plan::plan_folder_routers(&mut scanned.notes, src_dir, opts, effective_prefix, default_scope);
 
     let existing_memories = store.list_memories(true)?;
     let existing_by_key: HashMap<String, &kernel_core::models::MemoryRecord> =
@@ -208,35 +273,25 @@ pub(crate) fn plan_vault_import(
     let mut acc = ImportPlanAcc::default();
     plan::plan_router_ops(store, &planned_routers, &existing_by_key, opts, &now, &mut acc)?;
     plan::plan_note_ops(store, &scanned.notes, &existing_by_key, opts, &now, &mut acc)?;
-    skills::plan_skill_ops(
-        &skills::SkillPlanCtx {
-            store,
-            manifest_skills_by_slug: &scanned.manifest_skills_by_slug,
-            opts,
-            default_scope,
-            now: &now,
-        },
-        &scanned.skill_candidates,
-        &mut scanned.warnings,
-        &mut acc,
-    )?;
+    let skill_ctx = skills::SkillPlanCtx {
+        store,
+        manifest_skills_by_slug: &scanned.manifest_skills_by_slug,
+        opts,
+        scope_policy: &scope_policy,
+        now: &now,
+    };
+    skills::plan_skill_ops(&skill_ctx, &scanned.skill_candidates, &mut scanned.warnings, &mut acc)?;
+    abort_on_detected_secrets(opts, &acc)?;
 
-    if opts.fail_on_secret && !acc.blocked_secrets.is_empty() {
-        let paths: Vec<&str> = acc.blocked_secrets.iter().map(|b| b.path.as_str()).collect();
-        bail!(
-            "vault import aborted (--fail-on-secret): secrets detected in {}",
-            paths.join(", ")
-        );
-    }
-
+    let edge_ctx = edges::EdgePlanCtx {
+        store,
+        default_scope,
+        idx: &link_idx,
+        blocked_keys: &acc.blocked_keys,
+        available_skill_uris: &acc.available_skill_uris,
+    };
     let mut edge_res = edges::plan_import_edges(
-        &edges::EdgePlanCtx {
-            store,
-            default_scope,
-            idx: &link_idx,
-            blocked_keys: &acc.blocked_keys,
-            available_skill_uris: &acc.available_skill_uris,
-        },
+        &edge_ctx,
         &scanned.notes,
         router_edges,
         &mut scanned.attachments_set,
@@ -259,6 +314,63 @@ pub(crate) fn plan_vault_import(
     Ok(PreparedVaultImport { ops, checks, report })
 }
 
+#[cfg(test)]
+pub(crate) fn plan_vault_import(
+    store: &Store,
+    src_dir: &Path,
+    opts: &VaultImportOptions,
+) -> Result<PreparedVaultImport> {
+    plan_vault_import_with_default_scope(store, src_dir, opts, None)
+}
+
+/// Import an Obsidian Vault, Chaosfold exported directory, or Claude Code memory directory
+/// into the active `Store` via a single atomic checked OpLog transaction (or report plan on `--dry-run`).
+///
+/// `ambient_default_scope` supplies a non-overriding fallback scope (e.g. caller's derived CWD/header
+/// scope) so exported notes/skills keep their explicit frontmatter/manifest `scope_id`, while
+/// `opts.scope_id` acts strictly as an explicit force-override.
+pub fn import_vault_with_default_scope(
+    store: &Store,
+    src_dir: &Path,
+    opts: &VaultImportOptions,
+    ambient_default_scope: Option<&str>,
+    actor: ActorRef,
+) -> Result<VaultImportReport> {
+    let prepared = plan_vault_import_with_default_scope(store, src_dir, opts, ambient_default_scope)?;
+    if !opts.dry_run && !prepared.ops.is_empty() {
+        if prepared.checks.is_empty()
+            && prepared
+                .ops
+                .iter()
+                .all(|(_, op)| matches!(op, OpPayload::EdgeAdd { .. }))
+        {
+            let monotonic_edges: Vec<(String, crate::MonotonicOp)> = prepared
+                .ops
+                .into_iter()
+                .map(|(scope, op)| match op {
+                    OpPayload::EdgeAdd {
+                        src_id,
+                        kind,
+                        dst_id,
+                    } => (
+                        scope,
+                        crate::MonotonicOp::EdgeAdd {
+                            src_id,
+                            kind,
+                            dst_id,
+                        },
+                    ),
+                    _ => unreachable!("verified EdgeAdd above"),
+                })
+                .collect();
+            store.append_scoped_monotonic_ops(actor, monotonic_edges)?;
+        } else {
+            store.commit_scoped_ops_checked_many(actor, prepared.ops, &prepared.checks)?;
+        }
+    }
+    Ok(prepared.report)
+}
+
 /// Import an Obsidian Vault, Chaosfold exported directory, or Claude Code memory directory
 /// into the active `Store` via a single atomic checked OpLog transaction (or report plan on `--dry-run`).
 pub fn import_vault(
@@ -267,11 +379,7 @@ pub fn import_vault(
     opts: &VaultImportOptions,
     actor: ActorRef,
 ) -> Result<VaultImportReport> {
-    let prepared = plan_vault_import(store, src_dir, opts)?;
-    if !opts.dry_run && !prepared.ops.is_empty() {
-        store.commit_scoped_ops_checked_many(actor, prepared.ops, &prepared.checks)?;
-    }
-    Ok(prepared.report)
+    import_vault_with_default_scope(store, src_dir, opts, None, actor)
 }
 
 #[cfg(test)]
@@ -381,6 +489,194 @@ mod tests {
         assert!(
             err_upd.downcast_ref::<RevisionConflictError>().is_some(),
             "expected RevisionConflictError on concurrent update, got: {err_upd:?}"
+        );
+    }
+
+    #[test]
+    fn import_scope_policy_separates_ambient_fallback_from_force_override_and_canonicalizes_redirects() {
+        let home = TempDir::new().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        store
+            .commit_ops(
+                ActorRef::default(),
+                Some("personal"),
+                vec![OpPayload::ScopeMerged {
+                    from_scope: "project:example.com/demo/old-alpha".into(),
+                    to_scope: "project:example.com/demo/alpha".into(),
+                    timestamp: "2026-02-14T10:00:00Z".into(),
+                }],
+            )
+            .unwrap();
+
+        let vault = TempDir::new().unwrap();
+        let vk = kernel_core::protocol::VAULT_KEY_FIELD;
+        // 1. Exported note carrying redirected frontmatter scope `old-alpha`
+        fs::write(
+            vault.path().join("exported_note.md"),
+            format!(
+                "---\n{vk}: alpha.exported-rule\nscope_id: project:example.com/demo/old-alpha\ntitle: Exported Rule\n---\nExported note body.\n"
+            ),
+        )
+        .unwrap();
+        // 2. Exported note carrying invalid filter keyword `all` in frontmatter -> must fall back to ambient
+        fs::write(
+            vault.path().join("exported_kw.md"),
+            format!(
+                "---\n{vk}: alpha.exported-kw\nscope_id: all\ntitle: Exported Keyword\n---\nFallback body.\n"
+            ),
+        )
+        .unwrap();
+        // 3. Plain Obsidian note (no chaosfold_key) -> must land in ambient fallback
+        fs::create_dir_all(vault.path().join("Guides")).unwrap();
+        fs::write(
+            vault.path().join("Guides/plain.md"),
+            "# Plain Guide\nPlain guide body.\n",
+        )
+        .unwrap();
+        // 4. Exported skill with manifest scope_id + plain skill without manifest entry
+        fs::create_dir_all(vault.path().join("skills/exported-sk")).unwrap();
+        fs::write(
+            vault.path().join("skills/exported-sk/SKILL.md"),
+            "---\nname: exported-sk\ndescription: Exported skill\n---\n# Exported Skill\n",
+        )
+        .unwrap();
+        fs::create_dir_all(vault.path().join("skills/plain-sk")).unwrap();
+        fs::write(
+            vault.path().join("skills/plain-sk/SKILL.md"),
+            "---\nname: plain-sk\ndescription: Plain skill\n---\n# Plain Skill\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.path().join(kernel_core::vault::VAULT_MANIFEST_FILENAME),
+            serde_json::to_string(&kernel_core::vault::VaultExportManifest {
+                format_version: 2,
+                space: "default".into(),
+                exported_at: "2026-02-14T10:00:00Z".into(),
+                link_style: "markdown".into(),
+                files: vec![],
+                file_digests: Default::default(),
+                skills: vec![kernel_core::vault::VaultExportedSkillEntry {
+                    slug: "exported-sk".into(),
+                    uri: "skill://workspace/exported-sk".into(),
+                    scope_id: "project:example.com/demo/old-alpha".into(),
+                    title: "Exported Skill".into(),
+                    description: "Exported skill".into(),
+                    when_to_use: "testing".into(),
+                    current_version: "v1".into(),
+                    verification_status: "verified".into(),
+                }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // A. Ambient fallback (`project:example.com/demo/beta`) + keyword `options.scope_id = "layered"`
+        //    MUST preserve exported note/skill scopes (canonicalized via redirect -> alpha) while
+        //    landing plain note, exported-kw note, plain skill, and synthesized routers in `beta`!
+        let ambient_opts = VaultImportOptions {
+            scope_id: Some("layered".into()),
+            on_conflict: VaultConflictPolicy::Overwrite,
+            dry_run: true,
+            ..VaultImportOptions::default()
+        };
+        let dry = import_vault_with_default_scope(
+            &store,
+            vault.path(),
+            &ambient_opts,
+            Some("project:example.com/demo/beta"),
+            ActorRef::default(),
+        )
+        .unwrap();
+        let dry_scope = |key: &str| {
+            dry.items
+                .iter()
+                .find(|i| i.key == key)
+                .map(|i| i.scope_id.as_str())
+                .unwrap_or_else(|| panic!("missing dry-run item '{key}': {:?}", dry.items))
+        };
+        assert_eq!(dry_scope("alpha.exported-rule"), "project:example.com/demo/alpha");
+        assert_eq!(dry_scope("alpha.exported-kw"), "project:example.com/demo/beta");
+        assert_eq!(dry_scope("obsidian.guides.plain"), "project:example.com/demo/beta");
+        assert_eq!(dry_scope("obsidian.root"), "project:example.com/demo/beta");
+        assert_eq!(dry_scope("skill://workspace/exported-sk"), "project:example.com/demo/alpha");
+        assert_eq!(dry_scope("skill://workspace/plain-sk"), "project:example.com/demo/beta");
+
+        let commit_opts = VaultImportOptions {
+            dry_run: false,
+            ..ambient_opts
+        };
+        let committed = import_vault_with_default_scope(
+            &store,
+            vault.path(),
+            &commit_opts,
+            Some("project:example.com/demo/beta"),
+            ActorRef::default(),
+        )
+        .unwrap();
+        assert_eq!(committed.items, dry.items);
+        assert_eq!(
+            store.get_memory("alpha.exported-rule").unwrap().unwrap().scope_id,
+            "project:example.com/demo/alpha"
+        );
+        assert_eq!(
+            store.get_memory("alpha.exported-kw").unwrap().unwrap().scope_id,
+            "project:example.com/demo/beta"
+        );
+        assert_eq!(
+            store.get_memory("obsidian.guides.plain").unwrap().unwrap().scope_id,
+            "project:example.com/demo/beta"
+        );
+        assert_eq!(
+            store.get_memory("obsidian.root").unwrap().unwrap().scope_id,
+            "project:example.com/demo/beta"
+        );
+        assert_eq!(
+            store
+                .get_asset("skill://workspace/exported-sk")
+                .unwrap()
+                .unwrap()
+                .scope_id,
+            "project:example.com/demo/alpha"
+        );
+        assert_eq!(
+            store
+                .get_asset("skill://workspace/plain-sk")
+                .unwrap()
+                .unwrap()
+                .scope_id,
+            "project:example.com/demo/beta"
+        );
+
+        // B. Explicit force-override (`options.scope_id = Some("project:example.com/demo/gamma")`)
+        //    MUST override ALL exported notes, skills, and routers uniformly!
+        let force_opts = VaultImportOptions {
+            scope_id: Some("project:example.com/demo/gamma".into()),
+            on_conflict: VaultConflictPolicy::Overwrite,
+            ..VaultImportOptions::default()
+        };
+        let forced = import_vault_with_default_scope(
+            &store,
+            vault.path(),
+            &force_opts,
+            Some("project:example.com/demo/beta"),
+            ActorRef::default(),
+        )
+        .unwrap();
+        assert!(forced
+            .items
+            .iter()
+            .all(|i| i.scope_id == "project:example.com/demo/gamma"));
+        assert_eq!(
+            store.get_memory("alpha.exported-rule").unwrap().unwrap().scope_id,
+            "project:example.com/demo/gamma"
+        );
+        assert_eq!(
+            store
+                .get_asset("skill://workspace/exported-sk")
+                .unwrap()
+                .unwrap()
+                .scope_id,
+            "project:example.com/demo/gamma"
         );
     }
 }

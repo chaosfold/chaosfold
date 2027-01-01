@@ -1,7 +1,7 @@
 //! HTTP-free `verify_publication` (`run_recipe_assertions`) use case (`Wave 2D`).
 
 use super::error::{DatasetConflict, DatasetConflictCode, DatasetError};
-use super::ports::DatasetRuntimePort;
+use super::ports::{DatasetRuntimePort, StagedTempFile};
 use kernel_core::models::now_utc_rfc3339;
 use kernel_core::ops::ActorRef;
 use kernel_data::assertions::{run_assertion_suite, AssertionSuiteResult};
@@ -10,8 +10,8 @@ use kernel_data::{
     AnalyticalTableSource,
 };
 use kernel_store::dataset::{
-    build_dataset_upsert_op, BlobHash, CheckedVerification, DatasetCommand, DatasetView,
-    PublicationId, WritePrecondition,
+    build_dataset_upsert_op, check_asset_precondition, BlobHash, CheckedVerification,
+    DatasetCommand, DatasetView, PublicationId, WritePrecondition,
 };
 use kernel_store::{RevisionCheck, RevisionConflictError, RevisionTarget, Store};
 use serde_json::{json, Value};
@@ -69,7 +69,7 @@ pub fn verification_status_from_assertions(suite: &AssertionSuiteResult) -> &'st
 async fn prepare_assertion_target(
     runtime: &dyn DatasetRuntimePort,
     req: &VerifyPublicationInput,
-) -> Result<(String, Vec<AnalyticalTableSource>), DatasetError> {
+) -> Result<(String, Vec<AnalyticalTableSource>, Option<StagedTempFile>), DatasetError> {
     let target = req
         .target_table
         .as_deref()
@@ -97,13 +97,13 @@ async fn prepare_assertion_target(
             asset_uri: None,
             title: out_target.clone(),
             format: AnalyticalFormat::Parquet,
-            location: staged_pq.to_string_lossy().to_string(),
+            location: staged_pq.path().to_string_lossy().to_string(),
             source_kind: "local_fs".into(),
             publication_id: None,
             content_hash: None,
             narrowed_subpath: false,
         });
-        return Ok((out_target, base));
+        return Ok((out_target, base, Some(staged_pq)));
     }
 
     if target.is_empty() {
@@ -118,7 +118,7 @@ async fn prepare_assertion_target(
             req.max_cloud_files,
         )
         .await?;
-    Ok((target, sources))
+    Ok((target, sources, None))
 }
 
 async fn append_rule_sql_sources(
@@ -185,13 +185,16 @@ fn persist_verification(
         &now_utc_rfc3339(),
     )
     .map_err(DatasetError::bad_request)?;
-    store
-        .commit_ops_checked(actor, Some(&ast.scope_id), vec![op], Some(&chk))
+    let outcome = store
+        .commit_ops_checked_with_outcome(actor, Some(&ast.scope_id), vec![op], &chk)
         .map_err(|e| DatasetError::from_commit_error(store, e, None))?;
-    Ok((ver_status == "failed").then_some(AssertionFailureAlert {
-        entity_ref: ast.id,
-        title: ast.title,
-    }))
+    let committed = outcome.asset_record(&ast.id);
+    let entity_ref = committed
+        .map(|a| a.id.clone())
+        .or_else(|| outcome.canonical_asset_id(&ast.id).map(ToString::to_string))
+        .unwrap_or(ast.id);
+    let title = committed.map(|a| a.title.clone()).unwrap_or(ast.title);
+    Ok((ver_status == "failed").then_some(AssertionFailureAlert { entity_ref, title }))
 }
 
 fn load_pre_eval_target(
@@ -204,10 +207,15 @@ fn load_pre_eval_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        if !matches!(req.precondition, WritePrecondition::Implicit) {
+            return Err(DatasetError::bad_request(
+                "expected_revision / If-Match is only supported when asset_id is provided",
+            ));
+        }
         return Ok(VerifyTarget::AdHoc);
     };
     let existing = store.get_asset(aid).map_err(DatasetError::internal)?;
-    if let Err(mm) = req.precondition.check(existing.as_ref()) {
+    if let Err(mm) = check_asset_precondition(&req.precondition, existing.as_ref()) {
         let uri = existing
             .as_ref()
             .map(|a| a.uri.as_str())
@@ -338,7 +346,7 @@ pub async fn verify_publication(
     req: &VerifyPublicationInput,
 ) -> Result<VerifyPublicationOutcome, DatasetError> {
     let mut verify_target = load_pre_eval_target(store, req)?;
-    let (target, mut sources) = prepare_assertion_target(runtime, req).await?;
+    let (target, mut sources, _staged_guard) = prepare_assertion_target(runtime, req).await?;
     match &mut verify_target {
         VerifyTarget::Bound(pre) => {
             bind_evaluated_source_to_target(pre, req, &target, &sources)?;

@@ -10,10 +10,33 @@ use kernel_data::AnalyticalTableSource;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 pub type AppFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// RAII temporary staged Parquet file handle (`S5_08`): ensures concurrent materializations and
+/// assertion runs never truncate each other's files and always unlink temp files on drop.
+#[derive(Debug)]
+pub struct StagedTempFile {
+    path: PathBuf,
+}
+
+impl StagedTempFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 pub struct StructuredUploadPlan<'a> {
     pub parsed: &'a ParsedDataUri,
@@ -44,6 +67,7 @@ pub struct CrystallizedUploadOutcome {
 
 pub struct ViewGateCandidate<'a> {
     pub base_uri: &'a str,
+    pub scope_id: &'a str,
     pub existing_asset: Option<&'a AssetRecord>,
     pub plain_bytes: &'a [u8],
     pub next_version: &'a str,
@@ -71,6 +95,12 @@ pub struct ViewGateOutcome {
 /// operations outside `kernel-store` and `kernel-data`.
 pub trait DatasetRuntimePort: Sync {
     fn live_config(&self) -> Config;
+
+    /// Caller's ambient read/write capability ceiling (when running behind a scoped request
+    /// surface such as the daemon). Headless/unscoped callers return `None`.
+    fn caller_read_cap(&self) -> Option<&crate::common::CallerReadCap> {
+        None
+    }
 
     fn read_publication_bytes<'a>(
         &'a self,
@@ -104,7 +134,11 @@ pub trait DatasetRuntimePort: Sync {
         local_blob_sha256: &'a str,
     ) -> AppFuture<'a, Result<CrystallizedUploadOutcome, DatasetError>>;
 
-    fn stage_temp_parquet(&self, filename: &str, bytes: &[u8]) -> Result<PathBuf, DatasetError>;
+    fn stage_temp_parquet(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<StagedTempFile, DatasetError>;
 
     fn resolve_complete_sql_sources<'a>(
         &'a self,
@@ -112,6 +146,16 @@ pub trait DatasetRuntimePort: Sync {
         explicit_assets: &'a [String],
         max_cloud_files: Option<usize>,
     ) -> AppFuture<'a, Result<Vec<AnalyticalTableSource>, DatasetError>>;
+
+    fn resolve_complete_sql_sources_scoped<'a>(
+        &'a self,
+        sql: &'a str,
+        explicit_assets: &'a [String],
+        max_cloud_files: Option<usize>,
+        _scope_override: Option<&'a kernel_core::scope::ScopeFilter>,
+    ) -> AppFuture<'a, Result<Vec<AnalyticalTableSource>, DatasetError>> {
+        self.resolve_complete_sql_sources(sql, explicit_assets, max_cloud_files)
+    }
 
     fn run_view_pre_commit_gate<'a>(
         &'a self,
@@ -122,7 +166,12 @@ pub trait DatasetRuntimePort: Sync {
 
     fn catalog_table_name_for_asset(&self, asset_id: &str) -> Option<String>;
 
-    fn has_active_views_referencing_dataset(&self, uri: &str) -> bool;
+    /// Fail-closed check for active head-dependent views on `uri` paired with an
+    /// `ActiveViewsSet` CAS check to eliminate TOCTOU races (`S4_02`).
+    fn check_active_head_views_for_dataset(
+        &self,
+        uri: &str,
+    ) -> Result<(bool, kernel_store::RevisionCheck), DatasetError>;
 
     fn format_put_view_hint(
         &self,

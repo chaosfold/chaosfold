@@ -26,12 +26,28 @@ impl ReadDataPlane {
         &self.inner.bucket
     }
 
+    pub(super) fn key_prefix(&self) -> &str {
+        &self.inner.key_prefix
+    }
+
+    pub(super) fn accepted_destination_ids(&self) -> Vec<String> {
+        self.inner.accepted_destination_ids()
+    }
+
+    pub(super) fn upload_marker(&self, category: &str, key: &str) -> String {
+        self.inner.upload_marker(category, key)
+    }
+
     pub(crate) async fn stat_etag(&self, key: &str, fallback: &str) -> Result<String> {
         self.inner.stat_etag(key, fallback).await
     }
 
     pub(crate) async fn read(&self, key: &str) -> Result<Vec<u8>> {
         self.inner.read(key).await
+    }
+
+    pub(super) async fn read_optional(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.inner.read_optional(key).await
     }
 }
 
@@ -68,13 +84,24 @@ impl TableUploadDataPlane {
     }
 }
 
-/// Resolve a compile-time read-only Data Plane handle (hydration, health check, view gate).
-pub(crate) fn resolve_read_data_plane(store: &Store) -> Option<ReadDataPlane> {
-    let (cfg, creds) = store.live_config_and_credentials();
-    match resolve_data_plane(&cfg, &creds) {
+/// Resolve a compile-time read-only Data Plane handle from a caller-provided immutable
+/// `(cfg, creds)` snapshot (`ARCH-E015`, `SEAM_02`). Permits `read_only` named mounts so
+/// historical hydration works without granting write access.
+pub(crate) fn resolve_read_data_plane_with_cfg(
+    cfg: &Config,
+    creds: &CredentialsFile,
+) -> Option<ReadDataPlane> {
+    match kernel_remote::resolve_read_only_data_plane(cfg, creds) {
         ResolveOutcome::Ready(inner) => Some(ReadDataPlane { inner }),
         _ => None,
     }
+}
+
+/// Resolve a compile-time read-only Data Plane handle (hydration, health check, view gate).
+/// Permits `read_only` named mounts so historical hydration works without granting write access.
+pub(crate) fn resolve_read_data_plane(store: &Store) -> Option<ReadDataPlane> {
+    let (cfg, creds) = store.live_config_and_credentials();
+    resolve_read_data_plane_with_cfg(&cfg, &creds)
 }
 
 /// Resolve a Data Plane handle authorized for table/dataset uploads (`data_plane.sync_tables == true`)

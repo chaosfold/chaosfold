@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import { DataTableBody } from './views/DataTableBody';
 import { useDataTableState } from './views/useDataTableState';
@@ -33,6 +33,18 @@ export function DataTableExplorer({
   compact = false,
 }: DataTableExplorerProps) {
   const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setExpanded(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [expanded]);
   const state = useDataTableState(datasetKey, columns, rows, sqlTable);
   const effectiveTotal = totalRows ?? rows.length;
 
@@ -49,7 +61,9 @@ export function DataTableExplorer({
     sortState: state.sortState,
     categoricalCols: state.categoricalCols,
     catFilters: state.catFilters,
+    hasActiveFilters: state.hasActiveFilters,
     copiedKind: state.copiedKind,
+    copyError: state.copyError,
     sortedCount: state.sortedRows.length,
     visibleRows: state.visibleRows,
     pageStart: state.pageStart,
@@ -64,6 +78,7 @@ export function DataTableExplorer({
       state.setCatFilters((prev) => ({ ...prev, [col]: val }));
       state.setPage(0);
     },
+    onResetFilters: state.resetFilters,
     onToggleSort: state.toggleSort,
     onCopyCsv: state.handleCopyCsv,
     onCopySql: state.handleCopySql,
@@ -72,8 +87,9 @@ export function DataTableExplorer({
       state.setPageSize(size);
       state.setPage(0);
     },
-    onPrevPage: () => state.setPage((p) => Math.max(0, p - 1)),
-    onNextPage: () => state.setPage((p) => Math.min(state.totalPages - 1, p + 1)),
+    onPrevPage: () => state.setPage((p) => Math.max(0, Math.min(p, state.totalPages - 1) - 1)),
+    onNextPage: () =>
+      state.setPage((p) => Math.min(state.totalPages - 1, Math.min(p, state.totalPages - 1) + 1)),
   };
 
   return (

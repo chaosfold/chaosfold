@@ -1,14 +1,15 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Brain, Copy, FileText, X } from 'lucide-react';
-import type { DetailDrawerSpec, WorkstreamRef } from '../../types';
+import type { DetailDrawerSpec } from '../../types';
 import { MarkdownView } from '../MarkdownView';
+import type { DrawerRefState } from './useDynamicViewCanvas';
 import { copyTextWithFallback, formatCellValue, interpolatePrompt } from './viewFormatters';
 
 interface DynamicViewDetailDrawerProps {
   drawerSpec: DetailDrawerSpec;
   selectedRow: Record<string, unknown>;
   activeMemoryKey: string;
-  drawerRef: WorkstreamRef | null;
+  drawerRefState: DrawerRefState;
   copiedIdx: number | null;
   onCopiedIdx: (idx: number | null) => void;
   onOpenMemory: (key: string) => void;
@@ -19,15 +20,17 @@ export function DynamicViewDetailDrawer({
   drawerSpec,
   selectedRow,
   activeMemoryKey,
-  drawerRef,
+  drawerRefState,
   copiedIdx,
   onCopiedIdx,
   onOpenMemory,
   onClose,
 }: DynamicViewDetailDrawerProps) {
   const copyGenRef = useRef(0);
+  const [copyErr, setCopyErr] = useState<string | null>(null);
   useEffect(() => {
     copyGenRef.current += 1;
+    setCopyErr(null);
     return () => {
       copyGenRef.current += 1;
     };
@@ -79,10 +82,16 @@ export function DynamicViewDetailDrawer({
                 onClick={async () => {
                   const gen = ++copyGenRef.current;
                   onCopiedIdx(null);
+                  setCopyErr(null);
                   const prompt = interpolatePrompt(act.template, selectedRow);
                   const ok = await copyTextWithFallback(prompt);
                   if (copyGenRef.current === gen) {
-                    onCopiedIdx(ok ? idx : null);
+                    if (ok) {
+                      onCopiedIdx(idx);
+                    } else {
+                      onCopiedIdx(null);
+                      setCopyErr(`Failed to copy "${act.label}" to clipboard.`);
+                    }
                   }
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
@@ -93,6 +102,15 @@ export function DynamicViewDetailDrawer({
             );
           })}
         </div>
+
+        {copyErr && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            {copyErr}
+          </div>
+        )}
 
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-1.5">
           {Object.entries(selectedRow).map(([k, v]) => (
@@ -109,10 +127,23 @@ export function DynamicViewDetailDrawer({
               <FileText className="h-3.5 w-3.5" />
               Linked Reference Document
             </div>
-            {drawerRef ? (
+            {drawerRefState.status === 'loading' ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] p-3 text-[11px] text-[var(--ink-muted)]">
+                Loading linked reference document…
+              </div>
+            ) : drawerRefState.status === 'error' ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-[11px] text-rose-700 dark:text-rose-300"
+              >
+                {drawerRefState.error || 'Failed to load linked reference document.'}
+              </div>
+            ) : drawerRefState.ref ? (
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5">
-                <div className="mb-2 font-mono-code text-xs font-semibold">{drawerRef.name}</div>
-                <MarkdownView content={drawerRef.content_md} parseFrontmatter />
+                <div className="mb-2 font-mono-code text-xs font-semibold">
+                  {drawerRefState.ref.name}
+                </div>
+                <MarkdownView content={drawerRefState.ref.content_md} parseFrontmatter />
               </div>
             ) : (
               <div className="rounded-xl border border-dashed border-[var(--border-hairline)] p-3 text-[11px] text-[var(--ink-muted)]">

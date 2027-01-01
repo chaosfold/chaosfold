@@ -1,5 +1,6 @@
 //! Workstream DTOs, outcome types, and write critical-section witness (`Step A2`).
 
+use crate::common::{CallerReadCap, ScopeAuthoritySource};
 use kernel_core::models::{SessionRecord, Workstream};
 use kernel_core::scope::ScopeFilter;
 use kernel_store::store::WorkstreamRefMeta;
@@ -78,12 +79,22 @@ pub struct WorkstreamManageBody {
 
 #[derive(Debug, Clone)]
 pub struct WorkstreamActionContext {
+    pub source: ScopeAuthoritySource,
     pub active_scope: String,
+    pub ambient_cap: CallerReadCap,
+    pub read_cap: CallerReadCap,
     pub scope_filter: ScopeFilter,
     pub effective_cwd: Option<String>,
     pub sid: String,
     pub explicit_sid: bool,
     pub sess: Option<SessionRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedTodo {
+    pub id: String,
+    pub workstream_id: Option<String>,
+    pub revision: String,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +103,8 @@ pub struct WorkstreamWriteResult {
     pub workstream: Option<Workstream>,
     pub session_id: String,
     pub parent_workstream_id: Option<String>,
+    pub previous_parent_workstream_id: Option<String>,
+    pub changed_todos: Vec<ChangedTodo>,
     pub completed_todos_count: usize,
     pub cancelled_todos_count: usize,
     pub migrated_todos_count: usize,
@@ -109,6 +122,7 @@ pub struct WorkstreamRefWriteResult {
     pub refs: Vec<WorkstreamRefMeta>,
     pub refs_total: usize,
     pub warnings: Vec<String>,
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone)]

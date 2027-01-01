@@ -924,8 +924,9 @@ fn tx_cas_reflection_guard_and_learning_and_daily_services_work_end_to_end() {
     assert_eq!(dn2.note.as_ref().unwrap().headline, "Shipped Knowledge closure");
     assert_eq!(dn2.note.as_ref().unwrap().user_notes, "Verified");
 
-    // P1-04: Cross-scope partial update preserves original scope when scope_id omitted,
-    // and rejects explicit mismatched scope_id reassignment.
+    // Cross-scope caller (`project:beta`) MUST NOT overwrite or reassign a `project:alpha`-owned
+    // daily note (returns Forbidden), whereas an unscoped caller preserves original scope when
+    // `scope_id` is omitted and receives BadRequest on explicit mismatched reassignment.
     let mut facts_alpha = facts.clone();
     facts_alpha.header_scope = Some("project:alpha".into());
     let mut facts_beta = facts.clone();
@@ -944,7 +945,7 @@ fn tx_cas_reflection_guard_and_learning_and_daily_services_work_end_to_end() {
     )
     .unwrap();
     assert_eq!(dn_a.note.as_ref().unwrap().scope_id, "project:alpha");
-    let dn_b_reject = upsert_daily_note(
+    let dn_b_explicit = upsert_daily_note(
         &store,
         &facts_beta,
         "2026-02-15",
@@ -955,10 +956,34 @@ fn tx_cas_reflection_guard_and_learning_and_daily_services_work_end_to_end() {
         },
     )
     .unwrap_err();
-    assert!(matches!(dn_b_reject, ControlPlaneError::BadRequest(_)));
-    let dn_b_partial = upsert_daily_note(
+    assert!(matches!(dn_b_explicit, ControlPlaneError::Forbidden(_)));
+    let dn_b_omitted = upsert_daily_note(
         &store,
         &facts_beta,
+        "2026-02-15",
+        UpsertDailyNoteInput {
+            headline: Some("Hijack Omitted Scope".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(dn_b_omitted, ControlPlaneError::Forbidden(_)));
+    let facts_unscoped = test_facts(None);
+    let dn_unscoped_reject = upsert_daily_note(
+        &store,
+        &facts_unscoped,
+        "2026-02-15",
+        UpsertDailyNoteInput {
+            headline: Some("Reassign Headline".into()),
+            scope_id: Some("project:beta".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(dn_unscoped_reject, ControlPlaneError::BadRequest(_)));
+    let dn_unscoped_partial = upsert_daily_note(
+        &store,
+        &facts_unscoped,
         "2026-02-15",
         UpsertDailyNoteInput {
             headline: Some("Updated Space-Global Headline".into()),
@@ -966,7 +991,7 @@ fn tx_cas_reflection_guard_and_learning_and_daily_services_work_end_to_end() {
         },
     )
     .unwrap();
-    let updated_note = dn_b_partial.note.as_ref().unwrap();
+    let updated_note = dn_unscoped_partial.note.as_ref().unwrap();
     assert_eq!(updated_note.scope_id, "project:alpha");
     assert_eq!(updated_note.headline, "Updated Space-Global Headline");
     assert_eq!(updated_note.summary, "Alpha Summary");
@@ -1032,4 +1057,618 @@ fn tx_cas_reflection_guard_and_learning_and_daily_services_work_end_to_end() {
             .is_some_and(|n| n.related.iter().any(|k| k == &dst.key)),
         "remove_edges by ULID must normalize and remove canonical edge"
     );
+}
+
+#[test]
+fn w4_1_s7_01_promote_append_preserves_existing_memory_and_enforces_cas_and_learning_checks() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let facts = RequestFacts::default();
+
+    // Seed an existing rich memory and two learnings (one inbox, one archived).
+    let existing = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            title: Some("Original DB Runbook".into()),
+            description: Some("Original critical description".into()),
+            body: Some("# Runbook\nKeep original steps intact.".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let orig_rev = existing.revision.clone().unwrap();
+
+    let lrn_ok = capture_learning(
+        &store,
+        &facts,
+        CaptureLearningInput {
+            summary: "Check WAL checkpoint busy row".into(),
+            details: "Verify busy == 0 explicitly.".into(),
+            why_reusable: "Prevents silent truncation skip.".into(),
+            learning_type: "correction".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lrn_arch = capture_learning(
+        &store,
+        &facts,
+        CaptureLearningInput {
+            summary: "Obsolete note".into(),
+            details: "Archived".into(),
+            why_reusable: "Old".into(),
+            learning_type: "observation".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    update_learning_status(
+        &store,
+        &facts,
+        &lrn_arch.id,
+        UpdateLearningStatusInput {
+            status: "archived".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Omitting expected_revision on promote_append fails closed (400 BadRequest).
+    let no_rev = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            body: Some("New snippet".into()),
+            promote_learning_ids: vec![lrn_ok.id.clone()],
+            promote_append: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(no_rev, ControlPlaneError::BadRequest(_)));
+
+    // 2. Missing or archived learning fails closed (404 / 409).
+    let missing_lrn = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            body: Some("New snippet".into()),
+            promote_learning_ids: vec!["lrn_does_not_exist".into()],
+            promote_append: true,
+            expected_revision: Some(orig_rev.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(missing_lrn, ControlPlaneError::NotFound(_)));
+
+    let archived_lrn = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            body: Some("New snippet".into()),
+            promote_learning_ids: vec![lrn_arch.id.clone()],
+            promote_append: true,
+            expected_revision: Some(orig_rev.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(archived_lrn, ControlPlaneError::ConflictMessage(_)));
+
+    // 3. Stale expected_revision (or create-only "" on existing key) returns 409 WITHOUT appending!
+    let stale_err = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            title: Some("Clobber Attempt".into()),
+            description: Some("Clobber Desc".into()),
+            body: Some("Should not append".into()),
+            promote_learning_ids: vec![lrn_ok.id.clone()],
+            promote_append: true,
+            expected_revision: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(stale_err, ControlPlaneError::RevisionConflict { .. }));
+    let untouched = store.get_memory("personal.db-runbook").unwrap().unwrap();
+    assert_eq!(untouched.body, "# Runbook\nKeep original steps intact.");
+
+    // 4. Exact expected_revision preserves original title/description and appends dated update!
+    let promoted = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            title: Some("Should Be Preserved".into()),
+            description: Some("Should Not Overwrite".into()),
+            body: Some("## Summary\nCheck WAL checkpoint busy row".into()),
+            promote_learning_ids: vec![lrn_ok.id.clone()],
+            promote_append: true,
+            expected_revision: Some(orig_rev),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mem = promoted.memory.expect("committed memory");
+    assert_eq!(mem.title, "Original DB Runbook");
+    assert_eq!(mem.description, "Original critical description");
+    assert!(mem.body.contains("Keep original steps intact."));
+    assert!(mem.body.contains("### Promoted Update ("));
+    assert!(mem.body.contains("Check WAL checkpoint busy row"));
+    assert_eq!(
+        store.get_learning(&lrn_ok.id).unwrap().unwrap().status,
+        "promoted"
+    );
+
+    // 5. Create-only promote_append (`expected_revision: ""`) on brand-new key creates memory cleanly!
+    let lrn_new = capture_learning(
+        &store,
+        &facts,
+        CaptureLearningInput {
+            summary: "New topic learning".into(),
+            details: "Fresh guidance".into(),
+            why_reusable: "Reusable".into(),
+            learning_type: "pattern".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let created = upsert_memory(
+        &store,
+        &facts,
+        "personal.fresh-promoted",
+        UpsertMemoryInput {
+            title: Some("Fresh Promoted Title".into()),
+            description: Some("Fresh desc".into()),
+            body: Some("## Summary\nNew topic learning".into()),
+            promote_learning_ids: vec![lrn_new.id.clone()],
+            promote_append: true,
+            expected_revision: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let created_mem = created.memory.expect("created memory");
+    assert_eq!(created_mem.title, "Fresh Promoted Title");
+    assert_eq!(created_mem.description, "Fresh desc");
+    assert_eq!(created_mem.body, "## Summary\nNew topic learning");
+
+    // 6. Duplicate promote_append of same learning into SAME memory key -> 409;
+    // promoting same learning to a DIFFERENT memory key still succeeds; leading Markdown indentation preserved!
+    let mem_rev_after = store.get_memory("personal.db-runbook").unwrap().unwrap().revision;
+    let dup_same_mem = upsert_memory(
+        &store,
+        &facts,
+        "personal.db-runbook",
+        UpsertMemoryInput {
+            body: Some("Duplicate append attempt".into()),
+            promote_learning_ids: vec![lrn_ok.id.clone()],
+            promote_append: true,
+            expected_revision: Some(mem_rev_after),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(dup_same_mem, ControlPlaneError::ConflictMessage(_)),
+        "expected ConflictMessage on duplicate promote_append to same memory, got: {dup_same_mem:?}"
+    );
+
+    let indented = upsert_memory(
+        &store,
+        &facts,
+        "personal.code-indent",
+        UpsertMemoryInput {
+            title: Some("Indented Code Guide".into()),
+            body: Some("    fn main() {}\n    println!(\"ok\");\n".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let indent_rev = indented.memory.unwrap().revision;
+    let promoted_other = upsert_memory(
+        &store,
+        &facts,
+        "personal.code-indent",
+        UpsertMemoryInput {
+            body: Some("Extra check".into()),
+            // Duplicate [id, id] must deduplicate cleanly into a single LearningUpdateStatus op
+            promote_learning_ids: vec![lrn_ok.id.clone(), lrn_ok.id.clone()],
+            promote_append: true,
+            expected_revision: Some(indent_rev),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let indent_body = promoted_other.memory.unwrap().body;
+    assert!(
+        indent_body.starts_with("    fn main() {}"),
+        "promote_append must preserve leading 4-space Markdown code-block indentation, got: {indent_body:?}"
+    );
+    assert!(indent_body.contains("Extra check"));
+
+    // Query-filter keywords ("project", "layered", "all", "default", "*")
+    // passed as `scope_id` MUST NOT persist as literal `memories.scope_id`.
+    for kw in ["project", "layered", "all", "default", "*"] {
+        let out = upsert_memory(
+            &store,
+            &facts,
+            &format!("personal.scope-kw-{}", kw.replace('*', "star")),
+            UpsertMemoryInput {
+                title: Some("Keyword Guard".into()),
+                body: Some("Body".into()),
+                scope_id: Some(kw.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mem = out.memory.unwrap();
+        assert_eq!(
+            mem.scope_id, "personal",
+            "scope filter keyword '{kw}' must not persist as literal scope_id"
+        );
+    }
+}
+
+#[test]
+fn rebalance_rejects_router_equal_to_parent_by_key_id_dry_run_and_atomically() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let facts = test_facts(Some("personal"));
+
+    let root = upsert_memory(
+        &store,
+        &facts,
+        "personal.root",
+        UpsertMemoryInput {
+            title: Some("Personal Root".into()),
+            layer: Some("abstract".into()),
+            is_init: Some(true),
+            body: Some("Root hub".into()),
+            scope_id: Some("personal".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .memory
+    .unwrap();
+    upsert_memory(
+        &store,
+        &facts,
+        "personal.child-a",
+        UpsertMemoryInput {
+            title: Some("Child A".into()),
+            body: Some("Child A body".into()),
+            add_parents: vec!["personal.root".into()],
+            scope_id: Some("personal".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_memory(
+        &store,
+        &facts,
+        "personal.child-b",
+        UpsertMemoryInput {
+            title: Some("Child B".into()),
+            body: Some("Child B body".into()),
+            add_parents: vec!["personal.root".into()],
+            scope_id: Some("personal".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Direct equal key rejected (both live and dry_run).
+    for dry_run in [false, true] {
+        let err = rebalance_memories(
+            &store,
+            &facts,
+            RebalanceMemoriesInput {
+                dry_run,
+                scope: Some("personal".into()),
+                groups: vec![RebalanceGroupInput {
+                    router_key: "personal.root".into(),
+                    parent_root_key: "personal.root".into(),
+                    title: "Self Router".into(),
+                    description: "Should fail".into(),
+                    member_keys: vec!["personal.child-a".into()],
+                    supersede_pairs: vec![],
+                }],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ControlPlaneError::BadRequest(ref m) if m.contains("router_key must differ from parent_root_key")),
+            "expected BadRequest for router == parent (dry_run={dry_run}), got: {err:?}"
+        );
+    }
+
+    // 2. ID-addressed router resolving to same canonical key as parent_root_key rejected.
+    let err_id = rebalance_memories(
+        &store,
+        &facts,
+        RebalanceMemoriesInput {
+            dry_run: false,
+            scope: Some("personal".into()),
+            groups: vec![RebalanceGroupInput {
+                router_key: root.id.clone(),
+                parent_root_key: "personal.root".into(),
+                title: "ID Alias Self Router".into(),
+                description: "Should fail".into(),
+                member_keys: vec!["personal.child-a".into()],
+                supersede_pairs: vec![],
+            }],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_id, ControlPlaneError::BadRequest(ref m) if m.contains("router_key must differ from parent_root_key")),
+        "expected BadRequest for ID-addressed router == parent, got: {err_id:?}"
+    );
+
+    // 3. Atomic multi-group rejection leaves existing `load_next` edges completely intact.
+    let err_batch = rebalance_memories(
+        &store,
+        &facts,
+        RebalanceMemoriesInput {
+            dry_run: false,
+            scope: Some("personal".into()),
+            groups: vec![
+                RebalanceGroupInput {
+                    router_key: "personal.valid-router".into(),
+                    parent_root_key: "personal.root".into(),
+                    title: "Valid Group".into(),
+                    description: "First group".into(),
+                    member_keys: vec!["personal.child-b".into()],
+                    supersede_pairs: vec![],
+                },
+                RebalanceGroupInput {
+                    router_key: "personal.root".into(),
+                    parent_root_key: "personal.root".into(),
+                    title: "Invalid Second Group".into(),
+                    description: "Triggers atomic abort".into(),
+                    member_keys: vec!["personal.child-a".into()],
+                    supersede_pairs: vec![],
+                },
+            ],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err_batch, ControlPlaneError::BadRequest(_)));
+    assert!(store.get_memory("personal.valid-router").unwrap().is_none());
+    let g = store.graph();
+    assert!(g.nodes_by_key["personal.root"]
+        .load_next
+        .contains(&"personal.child-a".to_string()));
+    assert!(g.nodes_by_key["personal.root"]
+        .load_next
+        .contains(&"personal.child-b".to_string()));
+    assert!(store.doctor_verify().unwrap().ok);
+}
+
+#[test]
+fn reflection_proposal_visibility_and_sanitization_strip_foreign_scope_refs() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let alpha_scope = "project:github.com/team-alpha/app";
+    let beta_scope = "project:github.com/team-beta/app";
+    let alpha_filter = ScopeFilter::Layered {
+        project: alpha_scope.to_string(),
+    };
+    let actor = ActorRef::default();
+
+    // Seed alpha + beta entities: memories, learnings, workstreams, and a transcript session with `#` in its id
+    upsert_memory(
+        &store,
+        &test_facts(Some(alpha_scope)),
+        "alpha.target",
+        UpsertMemoryInput {
+            title: Some("Alpha".into()),
+            body: Some("Alpha body".into()),
+            scope_id: Some(alpha_scope.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    upsert_memory(
+        &store,
+        &test_facts(Some(beta_scope)),
+        "beta.secret",
+        UpsertMemoryInput {
+            title: Some("Beta".into()),
+            body: Some("Beta body".into()),
+            scope_id: Some(beta_scope.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .commit_ops(
+            actor.clone(),
+            Some(alpha_scope),
+            vec![
+                OpPayload::LearningCapture {
+                    id: "lrn_alpha_1".into(),
+                    external_dl_id: None,
+                    timestamp: "2026-02-14T10:00:00Z".into(),
+                    source_workstream_id: None,
+                    source_slug: String::new(),
+                    source_sections: String::new(),
+                    learning_type: "correction".into(),
+                    pattern_key: String::new(),
+                    summary: "alpha learning".into(),
+                    details: String::new(),
+                    why_reusable: String::new(),
+                    suggested_targets: vec![],
+                    related_files: vec![],
+                    see_also: String::new(),
+                    status: "inbox".into(),
+                    promoted_memory_ids: vec![],
+                },
+                OpPayload::WorkstreamUpsert {
+                    id: "ws_alpha_1".into(),
+                    slug: "alpha-ws".into(),
+                    title: "Alpha WS".into(),
+                    status: "active".into(),
+                    goal: "goal".into(),
+                    current_state: "active".into(),
+                    cautions: vec![],
+                    decisions: vec![],
+                    blockers: vec![],
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    touched_files: vec![],
+                    provenance: json!({}),
+                    repo_refs: vec![],
+                    canvas_layout: json!({}),
+                    timestamp: "2026-02-14T10:00:00Z".into(),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_ops(
+            actor.clone(),
+            Some(beta_scope),
+            vec![
+                OpPayload::LearningCapture {
+                    id: "lrn_beta_1".into(),
+                    external_dl_id: None,
+                    timestamp: "2026-02-14T10:00:01Z".into(),
+                    source_workstream_id: None,
+                    source_slug: String::new(),
+                    source_sections: String::new(),
+                    learning_type: "correction".into(),
+                    pattern_key: String::new(),
+                    summary: "beta learning".into(),
+                    details: String::new(),
+                    why_reusable: String::new(),
+                    suggested_targets: vec![],
+                    related_files: vec![],
+                    see_also: String::new(),
+                    status: "inbox".into(),
+                    promoted_memory_ids: vec![],
+                },
+                OpPayload::WorkstreamUpsert {
+                    id: "ws_beta_1".into(),
+                    slug: "beta-ws".into(),
+                    title: "Beta WS".into(),
+                    status: "active".into(),
+                    goal: "goal".into(),
+                    current_state: "active".into(),
+                    cautions: vec![],
+                    decisions: vec![],
+                    blockers: vec![],
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    touched_files: vec![],
+                    provenance: json!({}),
+                    repo_refs: vec![],
+                    canvas_layout: json!({}),
+                    timestamp: "2026-02-14T10:00:01Z".into(),
+                },
+                OpPayload::TranscriptChunkRecorded {
+                    chunk_id: "chk_beta_1".into(),
+                    session_id: "ses#beta".into(),
+                    host: "codex".into(),
+                    workstream_id: Some("ws_beta_1".into()),
+                    cwd: String::new(),
+                    repo_root: String::new(),
+                    blob_rel_path: "blobs/transcripts/chk_beta_1.zst".into(),
+                    blake3_hash: "a".repeat(64),
+                    start_turn_index: 1,
+                    end_turn_index: 1,
+                    turn_count: 1,
+                    user_turn_count: 1,
+                    signal_count: 1,
+                    user_turn_bitmap: String::new(),
+                    signal_turn_bitmap: String::new(),
+                    first_ts: "2026-02-14T10:00:01Z".into(),
+                    last_ts: "2026-02-14T10:00:02Z".into(),
+                    timestamp: "2026-02-14T10:00:02Z".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // Turn ref parsing supports `#` in session_id with numeric turn suffix and blank input
+    assert!(resolve_turn_ref_session(&store, "   ").unwrap().is_none());
+    assert_eq!(
+        resolve_turn_ref_session(&store, "ses#beta#1")
+            .unwrap()
+            .expect("session with # in id")
+            .session_id,
+        "ses#beta"
+    );
+
+    let mut prop = kernel_core::models::ReflectionProposal {
+        id: "rfp_1".into(),
+        scope_id: alpha_scope.into(),
+        kind: "update_ws_cautions".into(),
+        status: "pending".into(),
+        title: "Caution".into(),
+        rationale: "rationale".into(),
+        target_memory_key: "ws:beta-ws".into(),
+        payload: json!({
+            "superseded_by": "beta.secret",
+            "dst": "beta.secret",
+            "target_scope": beta_scope,
+            "learning_id": "lrn_beta_1",
+            "dl_id": "lrn_beta_1",
+            "workstream_slug": "beta-ws",
+            "learning_ids": ["lrn_alpha_1", "lrn_beta_1"]
+        }),
+        source_trace_ids: vec!["trc_missing".into()],
+        source_learning_ids: vec!["lrn_alpha_1".into(), "lrn_beta_1".into()],
+        source_turn_refs: vec!["ses#beta#1".into()],
+        dream_run_id: None,
+        created_at: "2026-02-14T10:00:02Z".into(),
+        resolved_at: None,
+    };
+
+    // ScopeFilter::All always passes and leaves proposal untouched
+    assert!(is_reflection_proposal_visible(&store, &ScopeFilter::All, &prop));
+    let mut untouched = prop.clone();
+    sanitize_visible_reflection_proposal(&store, &ScopeFilter::All, &mut untouched);
+    assert_eq!(untouched.source_learning_ids.len(), 2);
+
+    // Alpha filter rejects proposal targeting beta workstream (both explicit slug & ws: fallback)
+    assert!(!is_reflection_proposal_visible(&store, &alpha_filter, &prop));
+    let mut ws_fallback = prop.clone();
+    ws_fallback.payload = json!({});
+    ws_fallback.source_learning_ids = vec!["lrn_alpha_1".into()];
+    ws_fallback.source_turn_refs = vec![];
+    assert!(!is_reflection_proposal_visible(&store, &alpha_filter, &ws_fallback));
+
+    // archive_learning skips primary target memory check and still enforces learning provenance
+    let mut archive_prop = prop.clone();
+    archive_prop.kind = "archive_learning".into();
+    archive_prop.target_memory_key = "beta.secret".into();
+    archive_prop.source_turn_refs = vec![];
+    assert!(!is_reflection_proposal_visible(&store, &alpha_filter, &archive_prop));
+    archive_prop.source_learning_ids = vec!["lrn_alpha_1".into()];
+    archive_prop.payload = json!({ "learning_id": "lrn_alpha_1" });
+    assert!(is_reflection_proposal_visible(&store, &alpha_filter, &archive_prop));
+
+    // Sanitization strips every foreign-scope field while keeping alpha refs intact
+    sanitize_visible_reflection_proposal(&store, &alpha_filter, &mut prop);
+    assert_eq!(prop.source_learning_ids, vec!["lrn_alpha_1".to_string()]);
+    assert!(prop.source_turn_refs.is_empty());
+    let obj = prop.payload.as_object().unwrap();
+    assert!(!obj.contains_key("superseded_by"));
+    assert!(!obj.contains_key("dst"));
+    assert!(!obj.contains_key("target_scope"));
+    assert!(!obj.contains_key("learning_id"));
+    assert!(!obj.contains_key("dl_id"));
+    assert!(!obj.contains_key("workstream_slug"));
+    assert_eq!(obj["learning_ids"], json!(["lrn_alpha_1"]));
 }

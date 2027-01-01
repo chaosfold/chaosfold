@@ -10,6 +10,7 @@ mod dispatch_ops;
 mod dispatch_retrieval;
 mod dispatch_storage;
 mod dispatch_sync;
+mod dispatch_sync_ops;
 mod dispatch_views;
 mod context;
 
@@ -30,6 +31,12 @@ use context::CliCtx;
 
 /// Execute a parsed CLI invocation and return the desired process exit code.
 pub async fn run_cli(cli: Cli) -> Result<i32> {
+    run_cli_inner(cli)
+        .await
+        .map_err(dispatch_sync_ops::surface_cli_upgrade_required)
+}
+
+async fn run_cli_inner(cli: Cli) -> Result<i32> {
     let ctx = CliCtx::new(cli.home.as_deref(), cli.space, cli.session_id);
     match cli.command {
         cmd @ (Commands::Serve { .. }

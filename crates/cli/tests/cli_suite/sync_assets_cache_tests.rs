@@ -68,10 +68,7 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
             space: None,
             session_id: None,
             command: Commands::Sync {
-                action: SyncAction::Keygen {
-                    force: false,
-                    passphrase: None,
-                },
+                action: SyncAction::Keygen { force: false },
             },
         })
         .await
@@ -120,33 +117,14 @@ async fn cli_sync_subcommands_cover_offline_and_online_uds() {
         0
     );
 
-    // 3. Keygen --force overwrites key cleanly (random + passphrase-derived)
+    // 3. Keygen --force overwrites random sync key cleanly
     assert_eq!(
         run_cli(Cli {
             home: Some(home.path().to_path_buf()),
             space: None,
             session_id: None,
             command: Commands::Sync {
-                action: SyncAction::Keygen {
-                    force: true,
-                    passphrase: None,
-                },
-            },
-        })
-        .await
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        run_cli(Cli {
-            home: Some(home.path().to_path_buf()),
-            space: None,
-            session_id: None,
-            command: Commands::Sync {
-                action: SyncAction::Keygen {
-                    force: true,
-                    passphrase: Some("my-custom-passphrase".into()),
-                },
+                action: SyncAction::Keygen { force: true },
             },
         })
         .await
@@ -279,8 +257,9 @@ async fn cli_asset_tree_classify_candidates_and_objects_cover_offline_and_online
     // Seed a pending candidate offline
     {
         let store = Store::open(home.path()).unwrap();
+        let active_cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
         store
-            .record_asset_candidate(&kernel_store::AssetCandidateInput { path: &csv.to_string_lossy(), kind_hint: "file", ext: "csv", byte_size: 16, session_id: "ses_cli", cwd: &data_dir.path().to_string_lossy(), suggested_virtual_path: "Analytics/Events" })
+            .record_asset_candidate(&kernel_store::AssetCandidateInput { path: &csv.to_string_lossy(), kind_hint: "file", ext: "csv", byte_size: 16, session_id: "ses_cli", cwd: &active_cwd, suggested_virtual_path: "Analytics/Events" })
             .unwrap();
     }
 

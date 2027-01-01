@@ -307,4 +307,156 @@ fn scope_filter_modes_and_matching() {
             scope_id: "project:b".to_string()
         }
     );
+
+    // S6_04: scope filter keyword classification
+    for kw in ["all", "*", "project", "layered", "default", " project "] {
+        assert!(is_scope_filter_keyword(kw), "expected keyword: {kw}");
+    }
+    for concrete in ["personal", "project:demo-lab/app", "PROJECT", ""] {
+        assert!(!is_scope_filter_keyword(concrete), "expected concrete: {concrete}");
+    }
+    // filter keywords in explicit_scope or CHAOSFOLD_SCOPE env must never leak as concrete scopes
+    let kw_fallback = resolve_project_scope_from_inputs(
+        Path::new("/tmp/demo"),
+        Some("project"),
+        Some("all"),
+        Some("https://github.com/demo-lab/app.git"),
+        Some(Path::new("/tmp/demo")),
+        None,
+        None,
+    );
+    assert_eq!(kw_fallback.scope_id, "project:github.com/demo-lab/app");
+    assert_eq!(kw_fallback.source, "git_remote");
+}
+
+#[test]
+fn w3_context_header_base64url_codec_and_validation() {
+    use kernel_core::protocol::*;
+
+    // RFC 4648 unpadded base64url round-trip across lengths 0..=4 + CJK + emoji
+    for (raw, expected_b64) in [
+        ("", ""),
+        ("f", "Zg"),
+        ("fo", "Zm8"),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg"),
+        ("/tmp/中文项目/demo", "L3RtcC_kuK3mlofpobnnm64vZGVtbw"),
+        ("project:local/测试-🚀", "cHJvamVjdDpsb2NhbC_mtYvor5Ut8J-agA"),
+    ] {
+        let enc = base64url_encode(raw.as_bytes());
+        assert_eq!(enc, expected_b64, "base64url_encode({raw:?})");
+        assert_eq!(base64url_decode(&enc).unwrap(), raw.as_bytes());
+    }
+    // Reject padding, invalid chars, invalid length, and non-canonical trailing bits
+    for bad in ["Zg==", "Zm8=", "A", "ab+c", "ab/c", "Zh", "Zm9"] {
+        assert!(base64url_decode(bad).is_err(), "must reject {bad:?}");
+    }
+
+    // ASCII stays on raw header; non-ASCII uses companion *-B64 header
+    assert_eq!(
+        encode_context_header(
+            HEADER_CWD,
+            HEADER_CWD_B64,
+            " /workspace/demo-lab ",
+            MAX_CONTEXT_HEADER_CWD_BYTES
+        )
+        .unwrap(),
+        (HEADER_CWD, "/workspace/demo-lab".to_string())
+    );
+    let (hdr_name, hdr_val) = encode_context_header(
+        HEADER_CWD,
+        HEADER_CWD_B64,
+        "/workspace/中文项目/demo",
+        MAX_CONTEXT_HEADER_CWD_BYTES,
+    )
+    .unwrap();
+    assert_eq!(hdr_name, HEADER_CWD_B64);
+    assert!(is_ascii_header_safe(&hdr_val));
+    assert_eq!(
+        decode_context_header(
+            HEADER_CWD,
+            HEADER_CWD_B64,
+            &[],
+            &[hdr_val.as_bytes()],
+            MAX_CONTEXT_HEADER_CWD_BYTES
+        )
+        .unwrap()
+        .as_deref(),
+        Some("/workspace/中文项目/demo")
+    );
+
+    // Reject control characters, duplicates, conflicting raw+b64, invalid UTF-8, and oversized values
+    assert!(encode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        "bad\r\nscope",
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    assert!(encode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        "   ",
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[b"a", b"b"],
+        &[],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[],
+        &[b"Zg", b"Zg"],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[b"personal"],
+        &[b"Zg"],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[],
+        &[b""],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    let bad_utf8_b64 = base64url_encode(&[0xFF, 0xFE]);
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[],
+        &[bad_utf8_b64.as_bytes()],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    let too_big = "a".repeat(MAX_CONTEXT_HEADER_SCOPE_BYTES + 1);
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[too_big.as_bytes()],
+        &[],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
+    let too_big_b64 = base64url_encode(too_big.as_bytes());
+    assert!(decode_context_header(
+        HEADER_SCOPE,
+        HEADER_SCOPE_B64,
+        &[],
+        &[too_big_b64.as_bytes()],
+        MAX_CONTEXT_HEADER_SCOPE_BYTES
+    )
+    .is_err());
 }

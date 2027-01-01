@@ -262,9 +262,9 @@ describe('AssetsSqlView (Previews, Registration Modal & Multi-Part Datasets)', (
       virtual_path: undefined,
       granularity: undefined,
       when_to_use: undefined,
-      aliases: [],
-      entities: [],
-      link_memory_ids: [],
+      aliases: undefined,
+      entities: undefined,
+      link_memory_ids: undefined,
     });
     expect(listSpy).toHaveBeenCalledTimes(2);
 

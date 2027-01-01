@@ -174,9 +174,10 @@ fn build_snap(snap_id: &str, records: &[SnapshotRecord]) -> (SnapshotManifest, V
     let manifest = SnapshotManifest {
         snapshot_id: snap_id.into(),
         format_v: SNAPSHOT_FORMAT_VERSION,
+        min_cli_version: None,
         created_at: "2026-02-10T12:00:00Z".into(),
         max_hlc: None,
-        covered_frontier: covered,
+        covered_frontier: covered.into(),
         covered_segment_names: [format!("rep_{snap_id}/000001-0000000000000000.seg.zst")]
             .into_iter()
             .collect(),

@@ -1,6 +1,8 @@
-import { ChevronDown, ChevronRight, GitBranch, Pin, Plus, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, GitBranch, Pin, Search } from 'lucide-react';
 import { formatUpdatedMeta } from '../../lib/api';
+import type { GuardedCopyState } from '../useGuardedCopy';
 import { isClosedWsStatus, type SidebarWorkstreamRow } from '../../lib/workstreamDag';
+import { WorkstreamsAgentOnboardingCard } from '../WorkstreamsAgentOnboardingCard';
 import type { WorkstreamStatusFilter } from './workstreamModel';
 
 interface SidebarWorkstreamItemProps {
@@ -60,6 +62,11 @@ function SidebarWorkstreamItem({
           {isClosedWsStatus(w.status) && (
             <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
               {w.status === 'archived' ? 'archived' : 'done'}
+            </span>
+          )}
+          {w.status === 'blocked' && (
+            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">
+              blocked
             </span>
           )}
           {w.status === 'planned' && (
@@ -125,16 +132,20 @@ function SidebarWorkstreamItem({
                         className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold ${
                           isClosedWsStatus(child.status)
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : child.status === 'planned'
-                              ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                              : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                            : child.status === 'blocked'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : child.status === 'planned'
+                                ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                : 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
                         }`}
                       >
                         {isClosedWsStatus(child.status)
                           ? 'done'
-                          : child.status === 'planned'
-                            ? 'planned'
-                            : 'active'}
+                          : child.status === 'blocked'
+                            ? 'blocked'
+                            : child.status === 'planned'
+                              ? 'planned'
+                              : 'active'}
                       </span>
                     </div>
                     <div className="mt-0.5 flex items-center justify-between gap-1 text-[9px] text-[var(--ink-muted)]">
@@ -168,7 +179,14 @@ interface WorkstreamsSidebarProps {
   onToggleExpandParent: (id: string, nextExpanded: boolean) => void;
   onSelectParent: (slug: string) => void;
   onOpenSubWorkstream: (slug: string) => void;
-  onOpenCreateModal: () => void;
+  listLoaded?: boolean;
+  totalWorkstreamsCount?: number;
+  scopeGen?: number;
+  showInstallHint?: boolean;
+  onboardingCopy?: GuardedCopyState;
+  listError?: string | null;
+  retryingList?: boolean;
+  onRetryList?: () => void;
 }
 
 export function WorkstreamsSidebar({
@@ -185,7 +203,14 @@ export function WorkstreamsSidebar({
   onToggleExpandParent,
   onSelectParent,
   onOpenSubWorkstream,
-  onOpenCreateModal,
+  listLoaded = true,
+  totalWorkstreamsCount = sidebarGroups.length,
+  scopeGen = 0,
+  showInstallHint = false,
+  onboardingCopy,
+  listError = null,
+  retryingList = false,
+  onRetryList,
 }: WorkstreamsSidebarProps) {
   return (
     <aside
@@ -198,12 +223,6 @@ export function WorkstreamsSidebar({
           <span className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
             Workstreams ({sidebarGroups.length})
           </span>
-          <button
-            onClick={onOpenCreateModal}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-500"
-          >
-            <Plus className="h-3 w-3" /> New
-          </button>
         </div>
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
@@ -249,17 +268,56 @@ export function WorkstreamsSidebar({
       </div>
 
       <div className="flex-1 space-y-1 overflow-y-auto p-2">
-        {sidebarGroups.map((group) => (
-          <SidebarWorkstreamItem
-            key={group.workstream.id}
-            group={group}
-            selectedSlug={selectedSlug}
-            expandedParents={expandedParents}
-            onSelectParent={onSelectParent}
-            onToggleExpandParent={onToggleExpandParent}
-            onOpenSubWorkstream={onOpenSubWorkstream}
-          />
-        ))}
+        {listError && (
+          <div
+            role="alert"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            <span>{listError}</span>
+            {onRetryList && (
+              <button
+                type="button"
+                disabled={retryingList}
+                onClick={onRetryList}
+                className="shrink-0 rounded border border-rose-500/40 bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {retryingList ? 'Retrying…' : 'Retry'}
+              </button>
+            )}
+          </div>
+        )}
+        {sidebarGroups.length === 0 && !listError ? (
+          <div className="px-2 py-4 text-center text-[11px] text-[var(--ink-muted)]">
+            {!listLoaded || retryingList ? (
+              'Loading workstreams…'
+            ) : totalWorkstreamsCount === 0 ? (
+              <>
+                <span className="hidden md:inline">No workstreams yet.</span>
+                <div className="md:hidden">
+                  <WorkstreamsAgentOnboardingCard
+                    scopeGen={scopeGen}
+                    showInstallHint={showInstallHint}
+                    copyState={onboardingCopy}
+                  />
+                </div>
+              </>
+            ) : (
+              'No workstreams match this filter.'
+            )}
+          </div>
+        ) : (
+          sidebarGroups.map((group) => (
+            <SidebarWorkstreamItem
+              key={group.workstream.id}
+              group={group}
+              selectedSlug={selectedSlug}
+              expandedParents={expandedParents}
+              onSelectParent={onSelectParent}
+              onToggleExpandParent={onToggleExpandParent}
+              onOpenSubWorkstream={onOpenSubWorkstream}
+            />
+          ))
+        )}
       </div>
     </aside>
   );

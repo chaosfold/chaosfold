@@ -527,6 +527,22 @@ fn sanitize_op_payload_covers_every_variant_and_mode() {
     assert!(!trace_json.contains(&secret));
     assert!(trace_json.contains("[REDACTED:"));
 
+    // Mandatory masking on RecallTraceUpsert MUST hold even when redact_mode = Off.
+    let mut trace_off = OpPayload::RecallTraceUpsert {
+        trace_id: "trc_off".into(),
+        session_id: None,
+        question: format!("find {}", secret),
+        step: Some(json!({"query": secret})),
+        outcome: Some("missed".into()),
+        notes: Some(format!("note {}", secret)),
+        missing_target: Some(format!("missing {}", secret)),
+        timestamp: "2026-02-12T00:00:00Z".into(),
+    };
+    sanitize_op_payload(&mut trace_off, &guard, &RedactMode::Off).unwrap();
+    let trace_off_json = serde_json::to_string(&trace_off).unwrap();
+    assert!(!trace_off_json.contains(&secret));
+    assert!(trace_off_json.contains("[REDACTED:"));
+
     let mut trace_none = OpPayload::RecallTraceUpsert {
         trace_id: "trc_2".into(),
         session_id: None,

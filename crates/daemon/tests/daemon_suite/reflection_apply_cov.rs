@@ -93,7 +93,7 @@ async fn apply_reflection_proposal_every_kind_and_error_branch() {
         "applied"
     );
 
-    // 5. add_edge (valid + invalid/empty dst skipped)
+    // 5. add_edge (valid succeeds; empty dst rejected fail-closed per S4_05)
     let p_edge = create_custom_proposal(&state, test_actor(), kernel_daemon::reflection::CustomProposalInput { kind: "add_edge".into(), title: "Add related edge".into(), rationale: "link nodes".into(), target_memory_key: "workspace.base".into(), payload: json!({ "kind": "related", "dst": "workspace.dst" }), source_trace_ids: vec![], source_learning_ids: vec![], source_turn_refs: vec![], dream_run_id: None })
     .unwrap();
     assert_eq!(
@@ -106,12 +106,12 @@ async fn apply_reflection_proposal_every_kind_and_error_branch() {
 
     let p_edge_noop = create_custom_proposal(&state, test_actor(), kernel_daemon::reflection::CustomProposalInput { kind: "add_edge".into(), title: "Empty dst edge".into(), rationale: "noop".into(), target_memory_key: "workspace.base".into(), payload: json!({}), source_trace_ids: vec![], source_learning_ids: vec![], source_turn_refs: vec![], dream_run_id: None })
     .unwrap();
+    assert!(apply_reflection_proposal(&state, test_actor(), &p_edge_noop.id)
+        .await
+        .is_err());
     assert_eq!(
-        apply_reflection_proposal(&state, test_actor(), &p_edge_noop.id)
-            .await
-            .unwrap()
-            .status,
-        "applied"
+        store.get_reflection_proposal(&p_edge_noop.id).unwrap().unwrap().status,
+        "pending"
     );
 
     // 6. update_description missing target -> Err

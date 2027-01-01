@@ -41,7 +41,7 @@ fn configure_fs_data_plane(home: &Path, dp_root: &Path, sync_tables: bool, encry
             bucket: String::new(),
             region: String::new(),
             endpoint: String::new(),
-            root: String::new(),
+            root: String::new().into(),
             access_mode: "read_write".into(),
             access_key_id_env: String::new(),
             secret_access_key_env: String::new(),
@@ -52,8 +52,8 @@ fn configure_fs_data_plane(home: &Path, dp_root: &Path, sync_tables: bool, encry
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "local_dp".into(),
-        root: dp_root.to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_root.to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -163,7 +163,7 @@ async fn p1_06_todo_image_upload_stays_local_until_commit_and_honors_data_plane_
     // sync.encryption = None, but data_plane.encrypt_tables = true -> Todo images MUST encrypt too!
     configure_fs_data_plane(home.path(), dp_bucket.path(), false, true);
     let key = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &key, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &key, true).unwrap();
 
     let store = Arc::new(Store::open(home.path()).unwrap());
     let app = build_router(AppState::new(store.clone(), 0).unwrap(), false);

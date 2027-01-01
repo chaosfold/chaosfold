@@ -1,13 +1,10 @@
 use kernel_cli::installer::{
     install_antigravity_global_with, install_antigravity_plugin, install_antigravity_plugin_with,
-    install_antigravity_project, install_claude_global, install_claude_global_with,
-    install_claude_project, install_codex_global, install_codex_global_with,
-    install_codex_project,
-    install_cursor_project, resolve_cli_command_path, resolve_cli_command_path_for,
-    uninstall_antigravity_global, uninstall_antigravity_project, uninstall_claude_global,
-    uninstall_claude_project, uninstall_codex_global, uninstall_codex_project, uninstall_cursor_project, write_codex_bundle,
-    write_codex_bundle_with, InstallBinMode, ProjectInstallOptions, ANTIGRAVITY_INSTALL_NOTICE,
-    CODEX_DESKTOP_HOOKS_NOTICE,
+    install_claude_global, install_claude_global_with, install_codex_global,
+    install_codex_global_with, install_cursor_global, install_cursor_global_with,
+    resolve_cli_command_path, resolve_cli_command_path_for, uninstall_antigravity_global,
+    uninstall_claude_global, uninstall_codex_global, uninstall_cursor_global, write_codex_bundle,
+    write_codex_bundle_with, ANTIGRAVITY_INSTALL_NOTICE, CODEX_DESKTOP_HOOKS_NOTICE,
 };
 use kernel_core::branding::{CLI_BIN, DOCTOR_SKILL_NAME, PLUGIN_NAME};
 use serde_json::Value;
@@ -17,7 +14,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 #[test]
-fn resolve_cli_command_path_handles_global_project_stable_and_override() {
+fn resolve_cli_command_path_handles_global_stable_and_override() {
     // Global default: returns canonical/absolute exe path even without user_home match
     let ok = resolve_cli_command_path(Ok(PathBuf::from("/opt/dev/target/release/chaosfold")));
     assert_eq!(ok, "/opt/dev/target/release/chaosfold");
@@ -37,7 +34,6 @@ fn resolve_cli_command_path_handles_global_project_stable_and_override() {
     fs::write(&stable_link, "#!/bin/sh\n").unwrap();
     assert_eq!(
         resolve_cli_command_path_for(
-            InstallBinMode::Global,
             Ok(versioned_bin.clone()),
             None,
             Some(fake_home.path()),
@@ -48,42 +44,21 @@ fn resolve_cli_command_path_handles_global_project_stable_and_override() {
     // Global mode with user_home = None keeps canonical exe path
     let canonical_ver = fs::canonicalize(&versioned_bin).unwrap();
     assert_eq!(
-        resolve_cli_command_path_for(InstallBinMode::Global, Ok(versioned_bin.clone()), None, None),
+        resolve_cli_command_path_for(Ok(versioned_bin.clone()), None, None),
         canonical_ver.to_string_lossy()
     );
 
-    // Project mode defaults to portable bare `chaosfold` even when exe is absolute
+    // Explicit --bin overrides global resolution verbatim (trimmed)
     assert_eq!(
         resolve_cli_command_path_for(
-            InstallBinMode::Project,
-            Ok(versioned_bin.clone()),
-            None,
-            Some(fake_home.path()),
-        ),
-        CLI_BIN
-    );
-
-    // Explicit --bin overrides both Global and Project modes verbatim (trimmed)
-    assert_eq!(
-        resolve_cli_command_path_for(
-            InstallBinMode::Global,
-            Ok(versioned_bin.clone()),
+            Ok(versioned_bin),
             Some("  /custom/global/chaosfold  "),
             Some(fake_home.path()),
         ),
         "/custom/global/chaosfold"
     );
-    assert_eq!(
-        resolve_cli_command_path_for(
-            InstallBinMode::Project,
-            Ok(versioned_bin),
-            Some("  /custom/project/chaosfold  "),
-            Some(fake_home.path()),
-        ),
-        "/custom/project/chaosfold"
-    );
 
-    // Global fallback to bare `chaosfold` only when current_exe() fails
+    // Fallback to bare `chaosfold` only when current_exe() fails
     let fallback = resolve_cli_command_path(Err(io::Error::new(io::ErrorKind::NotFound, "missing")));
     assert_eq!(fallback, CLI_BIN);
 }
@@ -152,10 +127,19 @@ fn explicit_target_installers_produce_cli_first_bundles_and_remove_legacy_mcp() 
         "trust the Chaosfold hooks",
         "stop_nudge",
         "diag-probe",
+        "Legacy Project-Local Leftover Audit",
+        "Mandatory Global-Overlap Preflight",
+        "~/.gemini/config/skills",
+        ".claude/settings.local.json",
+        ".agents/plugins/chaosfold",
     ] {
         assert!(doctor_skill.contains(needle), "missing doctor section: {needle}");
     }
+    assert!(!doctor_skill.contains("--project <project_dir>"));
+    assert!(!doctor_skill.contains("--write-agents-md"));
     assert!(!doctor_skill.contains("Trust all"));
+    assert!(!doctor_skill.contains("xattr -d"));
+    assert!(!doctor_skill.contains("codesign --force"));
 
     // Claude global (auto-cleans any legacy plugins/chaosfold directory)
     let claude_dir = tmp.path().join("claude");
@@ -196,98 +180,76 @@ fn explicit_target_installers_produce_cli_first_bundles_and_remove_legacy_mcp() 
 }
 
 #[test]
-fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
-    let project = TempDir::new().unwrap();
-    let default_opts = ProjectInstallOptions::default();
-    let agents_opts = ProjectInstallOptions {
-        write_agents_md: true,
-        scope_override: Some("project:demo-app".into()),
-        bin_override: Some("/opt/bin/chaosfold".into()),
-    };
+fn global_installers_non_destructive_merge_toml_features_and_uninstall() {
+    let tmp = TempDir::new().unwrap();
+    let scope = Some("project:demo-app");
+    let custom_bin = Some("/opt/bin/chaosfold");
 
-    // Verify global vs project binary defaults and explicit override
+    // Verify global binary defaults and explicit override
     let fake_bin_dir = TempDir::new().unwrap();
     let fake_cli = fake_bin_dir.path().join("chaosfold");
     fs::write(&fake_cli, "").unwrap();
     assert_eq!(
-        resolve_cli_command_path_for(InstallBinMode::Global, Ok(fake_cli.clone()), Some("  /custom/chaosfold  "), None),
+        resolve_cli_command_path_for(Ok(fake_cli.clone()), Some("  /custom/chaosfold  "), None),
         "/custom/chaosfold"
     );
     assert_eq!(
-        resolve_cli_command_path_for(InstallBinMode::Project, Ok(fake_cli.clone()), None, None),
-        CLI_BIN
-    );
-    assert_eq!(
-        resolve_cli_command_path_for(InstallBinMode::Global, Ok(fake_cli.clone()), None, None),
+        resolve_cli_command_path_for(Ok(fake_cli.clone()), None, None),
         fs::canonicalize(&fake_cli).unwrap().to_string_lossy()
     );
 
-    // 1. Fresh Antigravity + Claude + Codex + Cursor project installs default to portable bare `chaosfold`
-    let agy_proj = install_antigravity_project(project.path(), &default_opts).unwrap();
-    assert_eq!(agy_proj.bin, CLI_BIN);
-    assert_eq!(agy_proj.notice.as_deref(), Some(ANTIGRAVITY_INSTALL_NOTICE));
-    assert!(agy_proj.written[0].join("hooks.json").exists());
-    assert!(!agy_proj.written[0].join("mcp_config.json").exists());
-    assert!(agy_proj.written[0].join("skills/chaosfold-dream/SKILL.md").exists());
-    assert!(agy_proj.written[0].join("skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
-    assert!(!agy_proj.scope_id.is_empty());
+    // 1. Fresh global Antigravity + Claude + Codex + Cursor installs against temp global roots
+    let agy_dir = tmp.path().join("agy");
+    let claude_dir = tmp.path().join("claude");
+    let codex_dir = tmp.path().join("codex");
+    let cursor_dir = tmp.path().join("cursor");
 
-    let claude_res = install_claude_project(project.path(), &default_opts).unwrap();
-    assert_eq!(claude_res.bin, CLI_BIN);
-    assert_eq!(claude_res.written.len(), 4);
-    assert!(!project.path().join(".mcp.json").exists());
-    assert!(!project.path().join("CLAUDE.md").exists());
-    assert!(project.path().join(".claude/settings.local.json").exists());
-    assert!(project.path().join(".claude/skills/chaosfold-dream/SKILL.md").exists());
-    assert!(project.path().join(".claude/skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
+    let agy_res = install_antigravity_global_with(Some(&agy_dir), scope, custom_bin).unwrap();
+    assert_eq!(agy_res.bin, "/opt/bin/chaosfold");
+    assert_eq!(agy_res.notice, ANTIGRAVITY_INSTALL_NOTICE);
+    assert!(agy_dir.join("hooks.json").exists());
+    assert!(!agy_dir.join("mcp_config.json").exists());
+    assert!(agy_dir.join("skills/chaosfold-dream/SKILL.md").exists());
+    assert!(agy_dir.join("skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
 
-    let cursor_res = install_cursor_project(project.path(), &default_opts).unwrap();
-    assert_eq!(cursor_res.bin, CLI_BIN);
+    let claude_res = install_claude_global_with(Some(&claude_dir), scope, custom_bin).unwrap();
+    assert_eq!(claude_res.bin, "/opt/bin/chaosfold");
+    assert_eq!(claude_res.written.len(), 5);
+    assert!(claude_dir.join("settings.json").exists());
+    assert!(claude_dir.join("CLAUDE.md").exists());
+    assert!(claude_dir.join("skills/chaosfold-dream/SKILL.md").exists());
+    assert!(claude_dir.join("skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
+
+    let cursor_res = install_cursor_global_with(Some(&cursor_dir), scope, custom_bin).unwrap();
+    assert_eq!(cursor_res.bin, "/opt/bin/chaosfold");
     assert_eq!(cursor_res.written.len(), 5);
-    assert!(project.path().join(".cursor/hooks.json").exists());
-    assert!(project
-        .path()
-        .join(format!(".cursor/rules/{}.mdc", PLUGIN_NAME))
-        .exists());
-    assert!(project.path().join(".cursor/skills/chaosfold-dream/SKILL.md").exists());
-    assert!(project.path().join(".cursor/skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
+    assert!(cursor_dir.join("hooks.json").exists());
+    let cursor_mdc_path = cursor_dir.join(format!("rules/{}.mdc", PLUGIN_NAME));
+    assert!(cursor_mdc_path.exists());
+    let cursor_mdc = fs::read_to_string(&cursor_mdc_path).unwrap();
+    assert!(
+        cursor_mdc.contains("\nglobs: \"*\"\n"),
+        "Cursor rule YAML must quote wildcard glob, got:\n{cursor_mdc}"
+    );
+    assert!(
+        !cursor_mdc.contains("\nglobs: *\n"),
+        "Cursor rule YAML must not contain unquoted globs: *"
+    );
+    assert!(cursor_mdc.contains("\nalwaysApply: true\n"));
+    assert!(cursor_dir.join("skills/chaosfold-dream/SKILL.md").exists());
+    assert!(cursor_dir.join("skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
 
-    // Default Codex project install is zero-intrusion (does NOT create or modify AGENTS.md) and writes bare `chaosfold`
-    let codex_default = install_codex_project(project.path(), &default_opts).unwrap();
-    assert_eq!(codex_default.bin, CLI_BIN);
-    assert_eq!(codex_default.notice.as_deref(), Some(CODEX_DESKTOP_HOOKS_NOTICE));
-    assert_eq!(codex_default.written.len(), 5);
-    assert!(project.path().join(".agents/skills/chaosfold-dream/SKILL.md").exists());
-    assert!(project.path().join(".agents/skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
-    let cfg_path = project.path().join(".codex/config.toml");
-    let agents_path = project.path().join("AGENTS.md");
-    assert!(cfg_path.exists());
-    assert!(!agents_path.exists());
-    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    let codex_res = install_codex_global_with(Some(&codex_dir), scope, custom_bin).unwrap();
+    assert_eq!(codex_res.bin, "/opt/bin/chaosfold");
+    assert_eq!(codex_res.notice, CODEX_DESKTOP_HOOKS_NOTICE);
+    assert_eq!(codex_res.written.len(), 6);
+    assert!(codex_dir.join("skills/chaosfold-dream/SKILL.md").exists());
+    assert!(codex_dir.join("skills").join(DOCTOR_SKILL_NAME).join("SKILL.md").exists());
+    let cfg_text = fs::read_to_string(codex_dir.join("config.toml")).unwrap();
     assert!(!cfg_text.contains("mcp_servers"));
     let _: toml::Value = toml::from_str(&cfg_text).unwrap();
 
-    // Opt-in write_agents_md=true + explicit scope/bin writes the marked section into AGENTS.md
-    let codex_res = install_codex_project(project.path(), &agents_opts).unwrap();
-    assert_eq!(codex_res.written.len(), 6);
-    assert_eq!(codex_res.scope_id, "project:demo-app");
-    assert_eq!(codex_res.bin, "/opt/bin/chaosfold");
-    assert!(agents_path.exists());
-
     // 2. Non-destructive JSON deep-merge: preserves existing Claude permissions and third-party hooks!
-    // Also plant a legacy `.mcp.json` with third-party + Chaosfold servers to verify uninstall cleans only ours.
-    let legacy_mcp = serde_json::json!({
-        "customTop": true,
-        "mcpServers": {
-            "github": { "command": "npx", "args": ["-y", "github-mcp"] },
-            "chaosfold": { "command": "chaosfold", "args": ["mcp"] }
-        }
-    });
-    fs::write(
-        project.path().join(".mcp.json"),
-        serde_json::to_string_pretty(&legacy_mcp).unwrap(),
-    )
-    .unwrap();
     let existing_claude_settings = serde_json::json!({
         "permissions": { "allow": ["Bash(cargo test:*)"] },
         "hooks": {
@@ -296,7 +258,7 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
         }
     });
     fs::write(
-        project.path().join(".claude/settings.local.json"),
+        claude_dir.join("settings.json"),
         serde_json::to_string_pretty(&existing_claude_settings).unwrap(),
     )
     .unwrap();
@@ -306,7 +268,7 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
         }
     });
     fs::write(
-        project.path().join(".codex/hooks.json"),
+        codex_dir.join("hooks.json"),
         serde_json::to_string_pretty(&existing_codex_hooks).unwrap(),
     )
     .unwrap();
@@ -317,66 +279,46 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
         }
     });
     fs::write(
-        project.path().join(".cursor/hooks.json"),
+        cursor_dir.join("hooks.json"),
         serde_json::to_string_pretty(&existing_cursor_hooks).unwrap(),
     )
     .unwrap();
 
-    let claude_opts_res = install_claude_project(project.path(), &agents_opts).unwrap();
-    assert_eq!(claude_opts_res.written.len(), 5);
-    assert!(project.path().join("CLAUDE.md").exists());
-    install_claude_project(project.path(), &agents_opts).unwrap(); // idempotent re-install!
-    install_codex_project(project.path(), &agents_opts).unwrap();
-    install_codex_project(project.path(), &agents_opts).unwrap(); // idempotent re-install!
-    install_cursor_project(project.path(), &agents_opts).unwrap();
-    install_cursor_project(project.path(), &agents_opts).unwrap(); // idempotent re-install!
+    install_claude_global_with(Some(&claude_dir), scope, custom_bin).unwrap();
+    install_claude_global_with(Some(&claude_dir), scope, custom_bin).unwrap(); // idempotent re-install!
+    install_codex_global_with(Some(&codex_dir), scope, custom_bin).unwrap();
+    install_codex_global_with(Some(&codex_dir), scope, custom_bin).unwrap(); // idempotent re-install!
+    install_cursor_global_with(Some(&cursor_dir), scope, custom_bin).unwrap();
+    install_cursor_global_with(Some(&cursor_dir), scope, custom_bin).unwrap(); // idempotent re-install!
 
-    let merged_settings: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".claude/settings.local.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        merged_settings["permissions"]["allow"][0],
-        "Bash(cargo test:*)"
-    );
-    assert_eq!(
-        merged_settings["hooks"]["SessionStart"].as_array().unwrap().len(),
-        2
-    );
+    let merged_settings: Value =
+        serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(merged_settings["permissions"]["allow"][0], "Bash(cargo test:*)");
+    assert_eq!(merged_settings["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
     assert!(merged_settings["hooks"]["PreToolUse"].is_array());
 
-    let merged_codex_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".codex/hooks.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        merged_codex_hooks["hooks"]["Stop"].as_array().unwrap().len(),
-        2
-    );
-    let merged_cursor_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".cursor/hooks.json")).unwrap(),
-    )
-    .unwrap();
+    let merged_codex_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(codex_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(merged_codex_hooks["hooks"]["Stop"].as_array().unwrap().len(), 2);
+    let merged_cursor_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(cursor_dir.join("hooks.json")).unwrap()).unwrap();
     assert_eq!(merged_cursor_hooks["version"], 1);
-    assert_eq!(
-        merged_cursor_hooks["hooks"]["stop"].as_array().unwrap().len(),
-        2
-    );
+    assert_eq!(merged_cursor_hooks["hooks"]["stop"].as_array().unwrap().len(), 2);
 
     // 2b. Codex TOML with pre-existing [features] does NOT emit duplicate [features] table
     //     and strips any legacy Chaosfold MCP server block cleanly.
     let p_toml = TempDir::new().unwrap();
-    fs::create_dir_all(p_toml.path().join(".codex")).unwrap();
     fs::write(
-        p_toml.path().join(".codex/config.toml"),
+        p_toml.path().join("config.toml"),
         format!(
             "[features]\nweb_search = true\n\n[mcp_servers.other]\ncommand = \"other\"\n# {0}:start\n[mcp_servers.{0}]\ncommand = \"chaosfold\"\n# {0}:end\n",
             PLUGIN_NAME
         ),
     )
     .unwrap();
-    install_codex_project(p_toml.path(), &default_opts).unwrap();
-    let toml_text = fs::read_to_string(p_toml.path().join(".codex/config.toml")).unwrap();
+    install_codex_global(Some(p_toml.path())).unwrap();
+    let toml_text = fs::read_to_string(p_toml.path().join("config.toml")).unwrap();
     assert_eq!(toml_text.matches("[features]").count(), 1);
     assert!(toml_text.contains("hooks = true"));
     let parsed_toml: toml::Value = toml::from_str(&toml_text).unwrap();
@@ -387,198 +329,158 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
 
     // Also test existing [features] at EOF without hooks=true AND with hooks=true already present
     let p_toml_eof = TempDir::new().unwrap();
-    fs::create_dir_all(p_toml_eof.path().join(".codex")).unwrap();
-    fs::write(p_toml_eof.path().join(".codex/config.toml"), "[features]\nfoo = true\n").unwrap();
-    install_codex_project(p_toml_eof.path(), &default_opts).unwrap();
-    let eof_text = fs::read_to_string(p_toml_eof.path().join(".codex/config.toml")).unwrap();
+    fs::write(p_toml_eof.path().join("config.toml"), "[features]\nfoo = true\n").unwrap();
+    install_codex_global(Some(p_toml_eof.path())).unwrap();
+    let eof_text = fs::read_to_string(p_toml_eof.path().join("config.toml")).unwrap();
     assert!(eof_text.contains("hooks = true"));
     let _: toml::Value = toml::from_str(&eof_text).unwrap();
-    // Re-install when hooks = true is already present
-    install_codex_project(p_toml_eof.path(), &default_opts).unwrap();
-    let eof_text2 = fs::read_to_string(p_toml_eof.path().join(".codex/config.toml")).unwrap();
+    install_codex_global(Some(p_toml_eof.path())).unwrap();
+    let eof_text2 = fs::read_to_string(p_toml_eof.path().join("config.toml")).unwrap();
     assert_eq!(eof_text2.matches("hooks = true").count(), 1);
 
-    // Non-empty config.toml without [features] appends marked [features] block cleanly
+    // Non-empty config.toml without [features] appends [features] block cleanly
     let p_toml_other = TempDir::new().unwrap();
-    fs::create_dir_all(p_toml_other.path().join(".codex")).unwrap();
-    fs::write(p_toml_other.path().join(".codex/config.toml"), "[model]\nname = \"gpt-5\"\n").unwrap();
-    install_codex_project(p_toml_other.path(), &default_opts).unwrap();
-    let other_text = fs::read_to_string(p_toml_other.path().join(".codex/config.toml")).unwrap();
+    fs::write(p_toml_other.path().join("config.toml"), "[model]\nname = \"gpt-5\"\n").unwrap();
+    install_codex_global(Some(p_toml_other.path())).unwrap();
+    let other_text = fs::read_to_string(p_toml_other.path().join("config.toml")).unwrap();
     let parsed_other: toml::Value = toml::from_str(&other_text).unwrap();
     assert_eq!(parsed_other["features"]["hooks"], toml::Value::Boolean(true));
 
     // 2c. Symmetric uninstall preserves third-party entries and removes empty Chaosfold-only files!
-    let un_claude = uninstall_claude_project(project.path()).unwrap();
+    let un_claude = uninstall_claude_global(Some(&claude_dir)).unwrap();
     assert!(!un_claude.updated.is_empty());
-    let after_mcp: Value =
-        serde_json::from_str(&fs::read_to_string(project.path().join(".mcp.json")).unwrap())
+    let after_settings: Value =
+        serde_json::from_str(&fs::read_to_string(claude_dir.join("settings.json")).unwrap())
             .unwrap();
-    assert!(after_mcp["mcpServers"]["github"].is_object());
-    assert!(after_mcp["mcpServers"].get(PLUGIN_NAME).is_none());
-    let after_settings: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".claude/settings.local.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        after_settings["hooks"]["SessionStart"].as_array().unwrap().len(),
-        1
-    );
-    assert!(!project.path().join(".claude/skills/chaosfold-dream").exists());
-    assert!(!project.path().join(".claude/skills").join(DOCTOR_SKILL_NAME).exists());
-    assert!(!project.path().join("CLAUDE.md").exists());
+    assert_eq!(after_settings["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+    assert!(!claude_dir.join("skills/chaosfold-dream").exists());
+    assert!(!claude_dir.join("skills").join(DOCTOR_SKILL_NAME).exists());
+    assert!(!claude_dir.join("CLAUDE.md").exists());
 
-    let un_codex = uninstall_codex_project(project.path()).unwrap();
+    let un_codex = uninstall_codex_global(Some(&codex_dir)).unwrap();
     assert!(!un_codex.updated.is_empty() || !un_codex.removed.is_empty());
-    let after_codex_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".codex/hooks.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        after_codex_hooks["hooks"]["Stop"].as_array().unwrap().len(),
-        1
-    );
-    assert!(!project.path().join(".agents/skills").join(DOCTOR_SKILL_NAME).exists());
-    assert!(!project.path().join("AGENTS.md").exists());
+    let after_codex_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(codex_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(after_codex_hooks["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    assert!(!codex_dir.join("skills").join(DOCTOR_SKILL_NAME).exists());
+    assert!(!codex_dir.join("AGENTS.md").exists());
 
-    let un_agy = uninstall_antigravity_project(project.path()).unwrap();
+    let un_agy = uninstall_antigravity_global(Some(&agy_dir)).unwrap();
     assert_eq!(un_agy.removed.len(), 1);
-    assert!(!project.path().join(".agents/plugins").join(PLUGIN_NAME).exists());
+    assert!(!agy_dir.exists());
 
-    let un_cursor = uninstall_cursor_project(project.path()).unwrap();
+    let un_cursor = uninstall_cursor_global(Some(&cursor_dir)).unwrap();
     assert!(!un_cursor.updated.is_empty());
-    let after_cursor_hooks: Value = serde_json::from_str(
-        &fs::read_to_string(project.path().join(".cursor/hooks.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        after_cursor_hooks["hooks"]["stop"].as_array().unwrap().len(),
-        1
-    );
-    assert!(!project.path().join(".cursor/skills").join(DOCTOR_SKILL_NAME).exists());
-    assert!(!project
-        .path()
-        .join(format!(".cursor/rules/{}.mdc", PLUGIN_NAME))
-        .exists());
+    let after_cursor_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(cursor_dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(after_cursor_hooks["hooks"]["stop"].as_array().unwrap().len(), 1);
+    assert!(!cursor_dir.join("skills").join(DOCTOR_SKILL_NAME).exists());
+    assert!(!cursor_dir.join(format!("rules/{}.mdc", PLUGIN_NAME)).exists());
 
-    // Pure Chaosfold-only project (with legacy single-server .mcp.json): uninstall removes all Chaosfold files cleanly
-    let clean_proj = TempDir::new().unwrap();
-    install_claude_project(clean_proj.path(), &default_opts).unwrap();
-    fs::write(
-        clean_proj.path().join(".mcp.json"),
-        serde_json::json!({"mcpServers": { PLUGIN_NAME: {"command": "chaosfold"} }}).to_string(),
-    )
-    .unwrap();
-    install_codex_project(clean_proj.path(), &default_opts).unwrap();
-    install_antigravity_project(clean_proj.path(), &default_opts).unwrap();
-    install_cursor_project(clean_proj.path(), &default_opts).unwrap();
-    uninstall_claude_project(clean_proj.path()).unwrap();
-    uninstall_codex_project(clean_proj.path()).unwrap();
-    uninstall_antigravity_project(clean_proj.path()).unwrap();
-    uninstall_cursor_project(clean_proj.path()).unwrap();
-    assert!(!clean_proj.path().join(".mcp.json").exists());
-    assert!(!clean_proj.path().join(".claude/settings.local.json").exists());
-    assert!(!clean_proj.path().join(".codex/hooks.json").exists());
-    assert!(!clean_proj.path().join(".codex/config.toml").exists());
-    assert!(!clean_proj.path().join(".cursor/hooks.json").exists());
-    // Uninstall on empty project is a clean no-op
-    uninstall_claude_project(clean_proj.path()).unwrap();
-    uninstall_codex_project(clean_proj.path()).unwrap();
-    uninstall_antigravity_project(clean_proj.path()).unwrap();
-    uninstall_cursor_project(clean_proj.path()).unwrap();
+    // Pure Chaosfold-only global dirs: uninstall removes all Chaosfold files cleanly and repeats as no-op
+    let clean_root = TempDir::new().unwrap();
+    let clean_claude = clean_root.path().join("claude");
+    let clean_codex = clean_root.path().join("codex");
+    let clean_agy = clean_root.path().join("agy");
+    let clean_cursor = clean_root.path().join("cursor");
+    install_claude_global(Some(&clean_claude)).unwrap();
+    install_codex_global(Some(&clean_codex)).unwrap();
+    install_antigravity_global_with(Some(&clean_agy), None, None).unwrap();
+    install_cursor_global(Some(&clean_cursor)).unwrap();
+    uninstall_claude_global(Some(&clean_claude)).unwrap();
+    uninstall_codex_global(Some(&clean_codex)).unwrap();
+    uninstall_antigravity_global(Some(&clean_agy)).unwrap();
+    uninstall_cursor_global(Some(&clean_cursor)).unwrap();
+    assert!(!clean_claude.join("settings.json").exists());
+    assert!(!clean_codex.join("hooks.json").exists());
+    assert!(!clean_codex.join("config.toml").exists());
+    assert!(!clean_cursor.join("hooks.json").exists());
+    assert!(uninstall_claude_global(Some(&clean_claude)).unwrap().removed.is_empty());
+    assert!(uninstall_codex_global(Some(&clean_codex)).unwrap().removed.is_empty());
+    assert!(uninstall_antigravity_global(Some(&clean_agy)).unwrap().removed.is_empty());
+    assert!(uninstall_cursor_global(Some(&clean_cursor)).unwrap().removed.is_empty());
 
-    // Uninstall when third-party-only or non-Chaosfold/malformed files exist -> clean no-op without mutating
+    // Uninstall when third-party-only or non-Chaosfold files exist -> clean no-op without mutating
     let third_party = TempDir::new().unwrap();
-    fs::create_dir_all(third_party.path().join(".claude")).unwrap();
-    fs::create_dir_all(third_party.path().join(".codex")).unwrap();
+    let tp_claude = third_party.path().join("claude");
+    let tp_codex = third_party.path().join("codex");
+    fs::create_dir_all(&tp_claude).unwrap();
+    fs::create_dir_all(&tp_codex).unwrap();
     fs::write(
-        third_party.path().join(".mcp.json"),
-        r#"{"mcpServers":{"other":{"command":"other"}}}"#,
-    )
-    .unwrap();
-    fs::write(
-        third_party.path().join(".claude/settings.local.json"),
+        tp_claude.join("settings.json"),
         r#"{"hooks":{"SessionStart":"not-an-array","Stop":[{"hooks":[{"type":"command","command":"echo custom"}]}]}}"#,
     )
     .unwrap();
+    fs::write(tp_codex.join("hooks.json"), r#"{"other":true}"#).unwrap();
     fs::write(
-        third_party.path().join(".codex/hooks.json"),
-        r#"{"other":true}"#,
-    )
-    .unwrap();
-    fs::write(
-        third_party.path().join(".codex/config.toml"),
+        tp_codex.join("config.toml"),
         format!("# {0}:end\n[model]\nname = \"x\"\n# {0}:start\n", PLUGIN_NAME),
     )
     .unwrap();
-    fs::write(third_party.path().join("AGENTS.md"), "# User instructions only\n").unwrap();
-    let noop_claude = uninstall_claude_project(third_party.path()).unwrap();
+    fs::write(tp_codex.join("AGENTS.md"), "# User instructions only\n").unwrap();
+    let noop_claude = uninstall_claude_global(Some(&tp_claude)).unwrap();
     assert!(noop_claude.updated.is_empty() && noop_claude.removed.is_empty());
-    let noop_codex = uninstall_codex_project(third_party.path()).unwrap();
+    let noop_codex = uninstall_codex_global(Some(&tp_codex)).unwrap();
     assert!(noop_codex.updated.is_empty() && noop_codex.removed.is_empty());
-    // Also test .mcp.json without mcpServers key at all
-    fs::write(third_party.path().join(".mcp.json"), r#"{"other":1}"#).unwrap();
-    let noop_claude2 = uninstall_claude_project(third_party.path()).unwrap();
-    assert!(noop_claude2.updated.is_empty() && noop_claude2.removed.is_empty());
 
     // 3. Idempotent re-install preserves surrounding custom text in AGENTS.md & config.toml
-    //    and recovers malformed / non-object JSON files cleanly.
+    //    and fails closed on malformed / non-object JSON files.
     let p_mal = TempDir::new().unwrap();
-    install_codex_project(p_mal.path(), &agents_opts).unwrap();
-    let existing_agents = fs::read_to_string(p_mal.path().join("AGENTS.md")).unwrap();
+    let mal_codex = p_mal.path().join("codex");
+    let mal_claude = p_mal.path().join("claude");
+    install_codex_global_with(Some(&mal_codex), scope, custom_bin).unwrap();
+    let existing_agents = fs::read_to_string(mal_codex.join("AGENTS.md")).unwrap();
     fs::write(
-        p_mal.path().join("AGENTS.md"),
+        mal_codex.join("AGENTS.md"),
         format!("# Custom Header\n\n{}\n# Custom Footer\n", existing_agents),
     )
     .unwrap();
-    let existing_cfg = fs::read_to_string(p_mal.path().join(".codex/config.toml")).unwrap();
+    let existing_cfg = fs::read_to_string(mal_codex.join("config.toml")).unwrap();
     fs::write(
-        p_mal.path().join(".codex/config.toml"),
+        mal_codex.join("config.toml"),
         format!("# top comment\n{}\n# bottom\n", existing_cfg),
     )
     .unwrap();
-    fs::write(p_mal.path().join(".codex/hooks.json"), r#"{"hooks":"not-an-object"}"#).unwrap();
-    fs::create_dir_all(p_mal.path().join(".claude")).unwrap();
+    fs::write(mal_codex.join("hooks.json"), r#"{"hooks":"not-an-object"}"#).unwrap();
+    fs::create_dir_all(&mal_claude).unwrap();
     fs::write(
-        p_mal.path().join(".claude/settings.local.json"),
+        mal_claude.join("settings.json"),
         r#"{"hooks":{"SessionStart":"not-array"}}"#,
     )
     .unwrap();
 
-    // Malformed `hooks` / event shapes must fail closed rather than silently clobbering user files.
-    assert!(install_codex_project(p_mal.path(), &agents_opts).is_err());
-    assert!(install_claude_project(p_mal.path(), &agents_opts).is_err());
+    assert!(install_codex_global_with(Some(&mal_codex), scope, custom_bin).is_err());
+    assert!(install_claude_global_with(Some(&mal_claude), scope, custom_bin).is_err());
     assert_eq!(
-        fs::read_to_string(p_mal.path().join(".codex/hooks.json")).unwrap(),
+        fs::read_to_string(mal_codex.join("hooks.json")).unwrap(),
         r#"{"hooks":"not-an-object"}"#
     );
     assert_eq!(
-        fs::read_to_string(p_mal.path().join(".claude/settings.local.json")).unwrap(),
+        fs::read_to_string(mal_claude.join("settings.json")).unwrap(),
         r#"{"hooks":{"SessionStart":"not-array"}}"#
     );
 
-    // Once valid JSON objects are present, install updates AGENTS.md while preserving custom header/footer.
-    fs::write(p_mal.path().join(".codex/hooks.json"), "{}").unwrap();
-    fs::write(p_mal.path().join(".claude/settings.local.json"), "{}").unwrap();
-    install_codex_project(p_mal.path(), &agents_opts).unwrap();
-    install_claude_project(p_mal.path(), &agents_opts).unwrap();
+    fs::write(mal_codex.join("hooks.json"), "{}").unwrap();
+    fs::write(mal_claude.join("settings.json"), "{}").unwrap();
+    install_codex_global_with(Some(&mal_codex), scope, custom_bin).unwrap();
+    install_claude_global_with(Some(&mal_claude), scope, custom_bin).unwrap();
 
-    let updated_agents = fs::read_to_string(p_mal.path().join("AGENTS.md")).unwrap();
+    let updated_agents = fs::read_to_string(mal_codex.join("AGENTS.md")).unwrap();
     assert!(updated_agents.starts_with("# Custom Header\n\n"));
     assert!(updated_agents.contains("# Custom Footer\n"));
 
     // Uninstall preserves both header & footer in AGENTS.md and suffix-only files
-    uninstall_codex_project(p_mal.path()).unwrap();
-    let stripped_agents = fs::read_to_string(p_mal.path().join("AGENTS.md")).unwrap();
+    uninstall_codex_global(Some(&mal_codex)).unwrap();
+    let stripped_agents = fs::read_to_string(mal_codex.join("AGENTS.md")).unwrap();
     assert!(stripped_agents.contains("# Custom Header"));
     assert!(stripped_agents.contains("# Custom Footer"));
     assert!(!stripped_agents.contains("<!-- chaosfold:start -->"));
 
-    // Suffix-only marked file removal
     let p_suf = TempDir::new().unwrap();
-    install_codex_project(p_suf.path(), &agents_opts).unwrap();
+    install_codex_global_with(Some(p_suf.path()), scope, custom_bin).unwrap();
     let a = fs::read_to_string(p_suf.path().join("AGENTS.md")).unwrap();
     fs::write(p_suf.path().join("AGENTS.md"), format!("{}\n# Trailing\n", a)).unwrap();
-    uninstall_codex_project(p_suf.path()).unwrap();
+    uninstall_codex_global(Some(p_suf.path())).unwrap();
     assert_eq!(
         fs::read_to_string(p_suf.path().join("AGENTS.md")).unwrap().trim(),
         "# Trailing"
@@ -587,29 +489,28 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
     // Existing files without markers: newline, no newline, empty, reversed markers
     let p_nl = TempDir::new().unwrap();
     fs::write(p_nl.path().join("AGENTS.md"), "# Existing Rules\n").unwrap();
-    install_codex_project(p_nl.path(), &agents_opts).unwrap();
+    install_codex_global_with(Some(p_nl.path()), scope, custom_bin).unwrap();
     assert!(fs::read_to_string(p_nl.path().join("AGENTS.md"))
         .unwrap()
         .starts_with("# Existing Rules\n\n<!-- "));
 
     let p_no_nl = TempDir::new().unwrap();
     fs::write(p_no_nl.path().join("AGENTS.md"), "# No Trailing Newline").unwrap();
-    install_codex_project(p_no_nl.path(), &agents_opts).unwrap();
+    install_codex_global_with(Some(p_no_nl.path()), scope, custom_bin).unwrap();
     assert!(fs::read_to_string(p_no_nl.path().join("AGENTS.md"))
         .unwrap()
         .starts_with("# No Trailing Newline\n\n<!-- "));
 
     let p_empty = TempDir::new().unwrap();
     fs::write(p_empty.path().join("AGENTS.md"), "").unwrap();
-    install_codex_project(p_empty.path(), &agents_opts).unwrap();
+    install_codex_global_with(Some(p_empty.path()), scope, custom_bin).unwrap();
     assert!(fs::read_to_string(p_empty.path().join("AGENTS.md"))
         .unwrap()
         .contains(&format!("<!-- {}:start -->", PLUGIN_NAME)));
 
     let p_bad = TempDir::new().unwrap();
-    fs::create_dir_all(p_bad.path().join(".codex")).unwrap();
     fs::write(
-        p_bad.path().join(".codex/config.toml"),
+        p_bad.path().join("config.toml"),
         format!("# {}:start\nunclosed_key = true\n", PLUGIN_NAME),
     )
     .unwrap();
@@ -618,7 +519,7 @@ fn project_installers_non_destructive_merge_toml_features_and_uninstall() {
         PLUGIN_NAME
     );
     fs::write(p_bad.path().join("AGENTS.md"), &rev_agents).unwrap();
-    let bad_err = install_codex_project(p_bad.path(), &agents_opts).unwrap_err();
+    let bad_err = install_codex_global_with(Some(p_bad.path()), scope, custom_bin).unwrap_err();
     assert!(bad_err.to_string().contains("malformed"));
     let bad_agents = fs::read_to_string(p_bad.path().join("AGENTS.md")).unwrap();
     assert_eq!(bad_agents, rev_agents);
@@ -786,11 +687,6 @@ fn codex_global_hardening_covers_hooks_false_flip_permissions_quoting_and_strict
     fs::create_dir_all(&arr_json_dir).unwrap();
     fs::write(arr_json_dir.join("hooks.json"), "[1, 2, 3]").unwrap();
     assert!(install_codex_global(Some(&arr_json_dir)).is_err());
-
-    let bad_mcp_proj = tmp.path().join("bad-mcp-proj");
-    fs::create_dir_all(&bad_mcp_proj).unwrap();
-    fs::write(bad_mcp_proj.join(".mcp.json"), "{bad").unwrap();
-    assert!(uninstall_claude_project(&bad_mcp_proj).is_err());
 
     let bad_claude_global = tmp.path().join("bad-claude-global");
     fs::create_dir_all(&bad_claude_global).unwrap();

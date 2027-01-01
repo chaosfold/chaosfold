@@ -1,12 +1,17 @@
 import { FolderKanban, Search } from 'lucide-react';
 import type { WorkstreamSummary } from '../../types';
+import { WorkstreamsAgentOnboardingCard } from '../WorkstreamsAgentOnboardingCard';
 import type { WsFilterMode } from './nowSelectors';
 import { WorkstreamCard } from './WorkstreamCard';
 
 const WS_FILTERS: readonly WsFilterMode[] = ['active', 'blocked', 'done', 'all'];
 
 export function WorkstreamsBoard({
+  scopeGen = 0,
+  loaded = false,
+  showInstallHint = false,
   totalWorkstreamsCount,
+  loadFailed = false,
   filteredWorkstreams,
   wsFilter,
   wsQuery,
@@ -20,7 +25,11 @@ export function WorkstreamsBoard({
   onRequestMarkDone,
   onDismissConfirmDone,
 }: {
+  scopeGen?: number;
+  loaded?: boolean;
+  showInstallHint?: boolean;
   totalWorkstreamsCount: number;
+  loadFailed?: boolean;
   filteredWorkstreams: WorkstreamSummary[];
   wsFilter: WsFilterMode;
   wsQuery: string;
@@ -43,13 +52,14 @@ export function WorkstreamsBoard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FolderKanban className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-          <h2 className="text-sm font-semibold">Workstreams &amp; Stage Progress</h2>
+          <h2 className="text-sm font-semibold">Workstreams &amp; Progress</h2>
         </div>
         <div className="flex items-center gap-2">
           <div className="flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
             {WS_FILTERS.map((f) => (
               <button
                 key={f}
+                type="button"
                 onClick={() => onSelectWsFilter(f)}
                 className={`rounded-md px-2 py-0.5 capitalize transition ${
                   wsFilter === f
@@ -62,10 +72,11 @@ export function WorkstreamsBoard({
             ))}
           </div>
           <button
+            type="button"
             onClick={onViewAllWorkstreams}
             className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
           >
-            View all {totalWorkstreamsCount} →
+            {loadFailed || !loaded ? 'View all — →' : `View all ${totalWorkstreamsCount} →`}
           </button>
         </div>
       </div>
@@ -75,15 +86,33 @@ export function WorkstreamsBoard({
         <input
           value={wsQuery}
           onChange={(e) => onChangeWsQuery(e.target.value)}
-          placeholder="Filter workstreams by title, slug, stage, or next step…"
+          placeholder="Filter workstreams by title, slug, or next step…"
           className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] py-1.5 pl-8 pr-3 text-xs"
         />
       </div>
 
-      <div className="mt-3 max-h-[600px] min-h-0 flex-1 space-y-2.5 overflow-y-auto pb-1 pr-1 lg:max-h-none">
+      <div
+        className={`mt-3 max-h-[600px] min-h-0 flex-1 overflow-y-auto pb-1 pr-1 lg:max-h-none ${
+          filteredWorkstreams.length === 0 ? 'flex flex-col' : 'space-y-2.5'
+        }`}
+      >
         {filteredWorkstreams.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
-            No workstreams match this filter.
+          <div className="my-auto">
+            {loadFailed ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                Unable to load workstreams.
+              </div>
+            ) : !loaded ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                Loading workstreams…
+              </div>
+            ) : totalWorkstreamsCount === 0 ? (
+              <WorkstreamsAgentOnboardingCard scopeGen={scopeGen} showInstallHint={showInstallHint} />
+            ) : (
+              <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-10 text-center text-xs text-[var(--ink-muted)]">
+                No workstreams match this filter.
+              </div>
+            )}
           </div>
         ) : (
           filteredWorkstreams.map((ws) => (

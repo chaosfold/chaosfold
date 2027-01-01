@@ -27,10 +27,10 @@ fn make_fs_sync_cfg(root: &Path) -> SyncConfig {
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-    cfg.key_file = shared_test_key_path(root);
+    cfg.key_file = shared_test_key_path(root).into();
     cfg.compact_gc_grace_secs = 0;
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = root.to_string_lossy().to_string();
+    cfg.opendal.root = root.to_string_lossy().to_string().into();
     cfg.opendal.single_writer = true;
     cfg
 }
@@ -362,6 +362,7 @@ fn p1_08_opendal_concurrent_first_init_rejects_mismatched_cipher() -> Result<()>
     // encrypted push attempt MUST return NonFastForward without writing any segment!
     let plain_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: "none".into(),
         key_fingerprint: None,
         latest_snapshot: None,
@@ -379,6 +380,7 @@ fn p1_08_opendal_concurrent_first_init_rejects_mismatched_cipher() -> Result<()>
 
     let other_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: "xchacha20poly1305".into(),
         key_fingerprint: Some("other-device-fp".into()),
         latest_snapshot: None,

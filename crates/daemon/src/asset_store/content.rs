@@ -1,5 +1,7 @@
 use crate::analytical::{hydrate_cloud_asset_for_sql, infer_asset_format};
-use crate::data_handlers::materialize_data_artifact_version_with_mime;
+use crate::data_handlers::{
+    is_managed_versioned_dataset, materialize_data_artifact_version_resolved,
+};
 use crate::external_assets::{
     guess_mime, read_asset_content_preview_with_cache, read_bounded_local_file,
     ContentPreviewOutcome, MAX_REMOTE_PREVIEW_BYTES,
@@ -51,7 +53,7 @@ fn json_preview_response(
         [
             (header::CONTENT_TYPE, content_type.to_string()),
             (header::CACHE_CONTROL, cache_control.to_string()),
-            (header::VARY, "X-Chaosfold-Space".to_string()),
+            (header::VARY, kernel_core::protocol::HEADER_SPACE.to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         body,
@@ -93,7 +95,7 @@ fn format_bytes_preview_response(
         [
             (header::CONTENT_TYPE, mime_type.clone()),
             (header::CACHE_CONTROL, cache_control.to_string()),
-            (header::VARY, "X-Chaosfold-Space".to_string()),
+            (header::VARY, kernel_core::protocol::HEADER_SPACE.to_string()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
             (
                 header::CONTENT_SECURITY_POLICY,
@@ -123,7 +125,20 @@ fn read_staged_content_response(
             let mime = resolve_mime_for_path(path, explicit_mime);
             format_bytes_preview_response(bytes, mime, cache_control, want_preview)
         }
-        Err(e) => err_resp(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("inline preview limit") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else if e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, msg)
+        }
     }
 }
 
@@ -145,19 +160,20 @@ pub async fn resolve_asset_content_response(
     subpath: Option<&str>,
     want_preview: bool,
 ) -> Response {
-    if kernel_core::models::is_structured_data_uri(&asset.uri) {
+    if is_managed_versioned_dataset(asset) {
         let trimmed_sub = subpath.unwrap_or("").trim();
         let ver_opt = (!trimmed_sub.is_empty()).then_some(trimmed_sub);
-        // Mutable Head requests must never be cached as immutable (`P2-06`); explicit version
-        // / publication selectors are immutable once published.
-        let cache_control = if ver_opt.is_some() {
-            "private, max-age=31536000, immutable"
-        } else {
-            "private, no-store"
-        };
-        return match materialize_data_artifact_version_with_mime(state, asset, ver_opt).await {
-            Ok((path, resolved_mime)) => {
-                read_staged_content_response(&path, &resolved_mime, cache_control, want_preview)
+        return match materialize_data_artifact_version_resolved(state, asset, ver_opt).await {
+            Ok(mat) => {
+                // S5_05: Only exact immutable `PublicationId` selectors may be cached as
+                // `immutable`; mutable heads (`None`, `latest`, `head`) and mutable version
+                // labels (`v1`) MUST return `private, no-store`.
+                let cache_control = if mat.immutable_selector {
+                    "private, max-age=31536000, immutable"
+                } else {
+                    "private, no-store"
+                };
+                read_staged_content_response(&mat.path, &mat.mime_type, cache_control, want_preview)
             }
             Err(e) => err_resp(StatusCode::NOT_FOUND, e.to_string()),
         };
@@ -165,8 +181,7 @@ pub async fn resolve_asset_content_response(
 
     let existing_managed = existing_managed_blob_path(state, asset);
     if existing_managed.is_none()
-        && (asset.source_url.starts_with("fs://")
-            || asset.uri.starts_with("dataset://crystallized/"))
+        && asset.source_url.starts_with("fs://")
         && !asset.remote_prefix.is_empty()
     {
         let fmt = infer_asset_format(asset).unwrap_or(AnalyticalFormat::Parquet);

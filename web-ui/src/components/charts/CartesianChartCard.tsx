@@ -58,15 +58,18 @@ function ChartGridlines({ layout }: { layout: CartesianLayout }) {
 
 function ChartXAxisAndCrosshair({
   xLabels,
+  slotTitles,
   layout,
   hoverIdx,
   onHoverChange,
 }: {
   xLabels: string[];
+  slotTitles: string[];
   layout: CartesianLayout;
   hoverIdx: number | null;
   onHoverChange: (idx: number | null) => void;
 }) {
+  const safeHoverIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < xLabels.length ? hoverIdx : null;
   return (
     <>
       {xLabels.map((lbl, idx) => {
@@ -85,11 +88,11 @@ function ChartXAxisAndCrosshair({
           </text>
         );
       })}
-      {hoverIdx !== null && (
+      {safeHoverIdx !== null && (
         <line
-          x1={layout.padL + (hoverIdx + 0.5) * layout.slotW}
+          x1={layout.padL + (safeHoverIdx + 0.5) * layout.slotW}
           y1={layout.mainTop}
-          x2={layout.padL + (hoverIdx + 0.5) * layout.slotW}
+          x2={layout.padL + (safeHoverIdx + 0.5) * layout.slotW}
           y2={layout.plotBottom}
           stroke="currentColor"
           strokeOpacity={0.45}
@@ -108,7 +111,9 @@ function ChartXAxisAndCrosshair({
           data-testid={`chart-hit-${idx}`}
           onMouseEnter={() => onHoverChange(idx)}
           onMouseLeave={() => onHoverChange(null)}
-        />
+        >
+          {slotTitles[idx] && <title>{slotTitles[idx]}</title>}
+        </rect>
       ))}
     </>
   );
@@ -165,10 +170,13 @@ export function CartesianChartCard({
     subPane
   );
 
-  const hoveredRow = hoverIdx !== null ? plottedRows[hoverIdx] : undefined;
-  const hoverSummary = hoveredRow
-    ? formatHoverSummary(hoveredRow, xField, effectiveLayers, layout.hasSubPane ? subPane!.layers : [])
-    : null;
+  const subLayers = layout.hasSubPane ? subPane!.layers : [];
+  const slotTitles = plottedRows.map((row) =>
+    formatHoverSummary(row, xField, effectiveLayers, subLayers)
+  );
+  const safeHoverIdx =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < plottedRows.length ? hoverIdx : null;
+  const hoverSummary = safeHoverIdx !== null ? slotTitles[safeHoverIdx] : null;
   const badgeLabel = hasExplicitLayers ? `${effectiveLayers.length} layers` : chartType.toUpperCase();
   const fallbackLabel = yField || effectiveLayers[0].y_field || xField;
 
@@ -215,8 +223,9 @@ export function CartesianChartCard({
           )}
           <ChartXAxisAndCrosshair
             xLabels={xLabels}
+            slotTitles={slotTitles}
             layout={layout}
-            hoverIdx={hoverIdx}
+            hoverIdx={safeHoverIdx}
             onHoverChange={onHoverChange}
           />
         </svg>

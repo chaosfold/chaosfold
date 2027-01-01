@@ -1,29 +1,23 @@
-import { useEffect, useState } from 'react';
-import { api, getActiveSpace } from '../../lib/api';
-import { useLatestRequest } from '../../lib/useLatestRequest';
+import { api, useScopedQuery } from '../../lib/api';
 import type { RecallTraceRecord } from '../../types';
 
-export function useTracesState(active: boolean, refreshTick: number) {
-  const [traces, setTraces] = useState<RecallTraceRecord[]>([]);
-  const req = useLatestRequest();
+const EMPTY_TRACES: RecallTraceRecord[] = [];
 
-  useEffect(() => {
-    if (!active) return;
-    const ticket = req.begin();
-    const originSpace = getActiveSpace();
-    void api
-      .traces(50)
-      .then((res) => {
-        if (!req.isCurrent(ticket) || getActiveSpace() !== originSpace) return;
-        setTraces(res.traces);
-      })
-      .catch(() => {
-        /* ignore transient trace load failures on tab/space switch */
-      });
-    return () => {
-      req.invalidate();
-    };
-  }, [active, refreshTick, req]);
+export function useTracesState(active: boolean, refreshTick: number, scopeGen = 0) {
+  const query = useScopedQuery<RecallTraceRecord[]>({
+    active,
+    scopeGen,
+    refreshTick,
+    initialData: EMPTY_TRACES,
+    errorFallback: 'Failed to load recall traces',
+    clearOnError: true,
+    load: async () => (await api.traces(50)).traces,
+  });
 
-  return { traces };
+  return {
+    traces: query.data,
+    loaded: query.loaded,
+    error: query.error,
+    retry: query.retry,
+  };
 }

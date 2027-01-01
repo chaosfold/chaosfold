@@ -107,3 +107,29 @@ export function splitYamlFrontmatter(raw: string): ParsedFrontmatter {
   }
   return { fields, body: after.trim() };
 }
+
+export function resolveRelativeDocPath(baseFilePath: string, href: string): string | null {
+  const cleaned = href.trim().split('#')[0].split('?')[0];
+  if (!cleaned || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned) || cleaned.startsWith('/')) {
+    return null;
+  }
+  let decoded = cleaned;
+  try {
+    decoded = decodeURIComponent(cleaned);
+  } catch {
+    // Keep raw path if percent-encoding is malformed
+  }
+  const baseParts = baseFilePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (baseParts.length > 0) baseParts.pop();
+  const stack = [...baseParts];
+  for (const seg of decoded.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return stack.length > 0 ? stack.join('/') : null;
+}

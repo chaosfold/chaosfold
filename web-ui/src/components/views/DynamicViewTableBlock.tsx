@@ -45,6 +45,7 @@ function TableFilterControls({
         const fKey = `${blockId}:${flt.column}:${flt.kind}`;
         const cur = filterValues[fKey] ?? '';
         const distinct = collectDistinctColumnValues(rows, flt.column);
+        const options = cur && !distinct.includes(cur) ? [cur, ...distinct] : distinct;
         if (flt.kind === 'search') {
           return (
             <div key={fKey} className="relative">
@@ -69,7 +70,7 @@ function TableFilterControls({
               className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs"
             >
               <option value="">{flt.label || flt.column}: All</option>
-              {distinct.map((opt) => (
+              {options.map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
                 </option>
@@ -89,7 +90,7 @@ function TableFilterControls({
             >
               All
             </button>
-            {distinct.map((opt) => (
+            {options.map((opt) => (
               <button
                 key={opt}
                 onClick={() => onFilterChange(fKey, opt)}
@@ -149,6 +150,7 @@ export interface DynamicViewTableBlockProps {
   filterValues: Record<string, string>;
   sortOverride: SortOverride | null;
   selectedRowState: SelectedRowState | null;
+  selectable?: boolean;
   isCollapsed: boolean;
   onFilterChange: (key: string, value: string) => void;
   onSortChange: (next: SortOverride) => void;
@@ -162,6 +164,7 @@ export function DynamicViewTableBlock({
   filterValues,
   sortOverride,
   selectedRowState,
+  selectable = true,
   isCollapsed,
   onFilterChange,
   onSortChange,
@@ -242,16 +245,21 @@ export function DynamicViewTableBlock({
                 {sortedRows.map((row) => {
                   const rKey = computeRowKey(row, block.row_key);
                   const isSelected =
-                    selectedRowState?.query === block.query && selectedRowState.key === rKey;
+                    selectable &&
+                    selectedRowState?.query === block.query &&
+                    selectedRowState.key === rKey;
                   return (
                     <tr
                       key={rKey}
-                      onClick={() =>
-                        onSelectRow({ query: block.query, keyCols: block.row_key, key: rKey })
+                      onClick={
+                        selectable
+                          ? () =>
+                              onSelectRow({ query: block.query, keyCols: block.row_key, key: rKey })
+                          : undefined
                       }
-                      className={`cursor-pointer transition ${
-                        isSelected ? 'bg-indigo-500/10' : 'hover:bg-[var(--bg-canvas)]'
-                      }`}
+                      className={`transition ${
+                        selectable ? 'cursor-pointer' : ''
+                      } ${isSelected ? 'bg-indigo-500/10' : 'hover:bg-[var(--bg-canvas)]'}`}
                     >
                       {block.columns.map((col: TableColumnSpec) => (
                         <DataTableCell key={col.key} col={col} raw={row[col.key]} />

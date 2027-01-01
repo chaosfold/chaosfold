@@ -36,4 +36,5 @@ pub struct TodoWriteResult {
 pub struct TodoDeleteResult {
     pub id: String,
     pub workstream_id: Option<String>,
+    pub deleted: bool,
 }

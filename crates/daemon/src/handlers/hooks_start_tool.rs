@@ -77,7 +77,12 @@ fn append_workstream_start_lines(
     }
 }
 
-fn append_active_ws_details_lines(state: &AppState, ws: &Workstream, lines: &mut Vec<String>) {
+fn append_active_ws_details_lines(
+    state: &AppState,
+    ws: &Workstream,
+    scope_filter: &ScopeFilter,
+    lines: &mut Vec<String>,
+) {
     let ws_cautions = collect_workstream_caution_lines(state, ws);
     if !ws_cautions.is_empty() {
         lines.push(format!("- Workstream cautions (`{}`):", ws.slug));
@@ -87,7 +92,11 @@ fn append_active_ws_details_lines(state: &AppState, ws: &Workstream, lines: &mut
         &state.store,
         ws,
     ));
-    let ws_arts = crate::data_handlers::list_workstream_structured_artifacts(&state.store, ws);
+    let ws_arts = crate::data_handlers::list_workstream_structured_artifacts(
+        &state.store,
+        ws,
+        scope_filter,
+    );
     if !ws_arts.is_empty() {
         let preview: Vec<String> = ws_arts
             .iter()
@@ -192,7 +201,9 @@ fn append_backlog_and_inbox_lines(
             kernel_core::branding::CLI_BIN
         ));
     }
-    let stale_obs_cutoff = (chrono::Utc::now() - chrono::Duration::days(30))
+    let now_utc = chrono::Utc::now();
+    let stale_obs_cutoff = kernel_core::models::checked_sub_days_utc(now_utc, 30)
+        .unwrap_or(now_utc)
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let inbox_summary = state
         .store
@@ -295,7 +306,7 @@ pub(super) fn handle_hook_session_start(
         &mut lines,
     );
     if let Some(ws) = active_ws {
-        append_active_ws_details_lines(state, ws, &mut lines);
+        append_active_ws_details_lines(state, ws, &ctx.scope_filter, &mut lines);
     }
     append_memory_and_nav_lines(state, &ctx.scope_filter, &open_todos, &mut lines);
 
@@ -379,7 +390,7 @@ pub(super) async fn handle_hook_post_tool_use(
     ctx: &HookContext,
     input: &NormalizedHookInput,
 ) -> Response {
-    let folders = existing_virtual_folders(state);
+    let folders = existing_virtual_folders(state, &ctx.scope_filter);
     let effective_touch = if input.is_read_only {
         ToolTouchKind::None
     } else {

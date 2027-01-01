@@ -10,8 +10,8 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_data".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: false,
         transcript_encryption: TranscriptEncryptionMode::None,
@@ -24,7 +24,7 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
     };
     write_config(home.path(), &cfg);
     let k = generate_key_bytes();
-    write_key_file(&resolve_key_path(home.path(), "sync.key"), &k, true).unwrap();
+    write_key_file(&resolve_key_path(home.path(), &"sync.key".into()).unwrap(), &k, true).unwrap();
 
     let store = Store::open(home.path()).unwrap();
     let b_v1 = store.write_managed_blob(b"PAR1v1").unwrap();
@@ -269,7 +269,7 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
     assert_eq!(r_pre.todo_images_pushed, 1);
 
     let dp_dir_new = tempdir().unwrap();
-    cfg.data_plane.root = dp_dir_new.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir_new.path().to_string_lossy().to_string().into();
     cfg.data_plane.encrypt_tables = true;
     cfg.sync.encryption = kernel_core::config::SyncEncryptionMode::XChaCha20Poly1305;
     write_config(home.path(), &cfg);
@@ -282,7 +282,7 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(true),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -346,7 +346,7 @@ async fn sync_data_plane_sweeps_local_structured_artifacts() {
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(true),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await

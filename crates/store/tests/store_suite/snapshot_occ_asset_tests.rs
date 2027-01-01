@@ -42,10 +42,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
                 verification_status: "verified".into(),
                 provenance: json!({}),
             }],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Memory("cas.mem".into()),
                 expected_revision: String::new(),
-            }),
+            },
         )
         .unwrap();
     let dummy_op = OpPayload::TodoDelete {
@@ -58,10 +58,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
             ActorRef::default(),
             Some("personal"),
             vec![dummy_op.clone()],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Memory("cas.mem".into()),
                 expected_revision: "wrong_rev".into(),
-            }),
+            },
         )
         .unwrap_err();
     let conflict = err_m.downcast_ref::<RevisionConflictError>().unwrap();
@@ -94,20 +94,20 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
                     timestamp: now.clone(),
                 },
             )],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Workstream("cas-ws".into()),
                 expected_revision: String::new(),
-            }),
+            },
         )
         .unwrap();
     assert!(store
         .commit_scoped_ops_checked(
             ActorRef::default(),
             vec![("personal".into(), dummy_op.clone())],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Workstream("cas-ws".into()),
                 expected_revision: "stale".into(),
-            }),
+            },
         )
         .unwrap_err()
         .downcast_ref::<RevisionConflictError>()
@@ -134,20 +134,20 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
                     timestamp: now.clone(),
                 },
             )],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Todo("tod_cas".into()),
                 expected_revision: String::new(),
-            }),
+            },
         )
         .unwrap();
     assert!(store
         .commit_scoped_ops_checked(
             ActorRef::default(),
             vec![("personal".into(), dummy_op.clone())],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Todo("tod_cas".into()),
                 expected_revision: "stale".into(),
-            }),
+            },
         )
         .unwrap_err()
         .downcast_ref::<RevisionConflictError>()
@@ -167,10 +167,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
                 tags: vec![],
                 timestamp: now,
             }],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::DailyNote("2026-02-05".into()),
                 expected_revision: String::new(),
-            }),
+            },
         )
         .unwrap();
     assert!(store
@@ -178,10 +178,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
             ActorRef::default(),
             Some("personal"),
             vec![dummy_op.clone()],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::DailyNote("2026-02-05".into()),
                 expected_revision: "stale".into(),
-            }),
+            },
         )
         .unwrap_err()
         .downcast_ref::<RevisionConflictError>()
@@ -217,10 +217,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
             ActorRef::default(),
             Some("personal"),
             vec![make_asset_op(vec![])],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Asset("ast_cas".into()),
                 expected_revision: String::new(),
-            }),
+            },
         )
         .unwrap();
     let rev_before = store.get_asset("ast_cas").unwrap().unwrap().revision;
@@ -229,10 +229,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
             ActorRef::default(),
             Some("personal"),
             vec![dummy_op],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Asset("ast_cas".into()),
                 expected_revision: "stale".into(),
-            }),
+            },
         )
         .unwrap_err()
         .downcast_ref::<RevisionConflictError>()
@@ -242,10 +242,10 @@ fn commit_ops_checked_covers_all_revision_targets_and_conflict_display() {
             ActorRef::default(),
             Some("personal"),
             vec![make_asset_op(vec!["tier1".into()])],
-            Some(&RevisionCheck {
+            &RevisionCheck {
                 target: RevisionTarget::Asset("data://shared/cas/metrics".into()),
                 expected_revision: rev_before.clone(),
-            }),
+            },
         )
         .unwrap();
     let rev_after = store.get_asset("ast_cas").unwrap().unwrap().revision;

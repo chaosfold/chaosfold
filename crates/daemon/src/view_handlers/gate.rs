@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct InMemoryDatasetCandidate<'a> {
     pub base_uri: &'a str,
+    pub scope_id: &'a str,
     pub existing_asset: Option<&'a AssetRecord>,
     pub plain_bytes: &'a [u8],
     pub next_version: &'a str,
@@ -170,7 +171,7 @@ async fn collect_prev_passing_assertions(
         .iter()
         .all(|mu| candidate_map[mu.as_str()].existing_asset.is_some());
     if all_matched_existed {
-        if let Ok(old_snap) = eval_saved_view_spec(state, view, spec).await {
+        if let Ok(old_snap) = eval_saved_view_spec(state, view, spec, None).await {
             had_prev_baseline = true;
             for (qname, q) in &old_snap.queries {
                 for a in &q.assertions {
@@ -272,9 +273,15 @@ async fn compile_view_under_candidates(
     matched_uris: &[String],
     candidate_map: &BTreeMap<&str, &InMemoryDatasetCandidate<'_>>,
 ) -> Result<ViewSnapshot, DatasetError> {
-    let new_sources =
-        resolve_view_inputs(state, spec, &view.scope_id, view_ws_slug, candidate_map)
-            .await
+    let new_sources = resolve_view_inputs(
+        state,
+        spec,
+        &view.scope_id,
+        None,
+        view_ws_slug,
+        candidate_map,
+    )
+    .await
             .map_err(|rep| {
                 linked_view_broken_err(
                     &view.uri,

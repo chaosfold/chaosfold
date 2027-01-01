@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { copyTextWithFallback } from '../lib/clipboard';
 import type { TodoHandlerWorkstream } from '../lib/workstreamDag';
 import type { Todo } from '../types';
 import {
@@ -15,7 +16,11 @@ import {
   TodoModalViewBody,
   TodoWorkstreamBadges,
 } from './modals/TodoModalSubcomponents';
-import { useTodoDraftEditor, type TodoSaveHandler } from './modals/useTodoDraftEditor';
+import {
+  useTodoDraftEditor,
+  type TodoConflictReloadHandler,
+  type TodoSaveHandler,
+} from './modals/useTodoDraftEditor';
 
 export {
   summarizeTodoDescription,
@@ -30,41 +35,68 @@ export {
 interface TodoDetailModalProps {
   todo: Todo | null;
   mode?: TodoModalMode;
+  missingFromLiveList?: boolean;
   workstreamSlug?: string;
   handlers?: TodoHandlerWorkstream[];
   unassignedLabel?: string | null;
   unassignedTitle?: string;
+  highlightQuery?: string | null;
+  onClearHighlight?: () => void;
   onModeChange?: (mode: TodoModalMode) => void;
   onClose: () => void;
   onSave?: TodoSaveHandler;
-  onConflictReload?: () => Promise<void> | void;
+  onConflictReload?: TodoConflictReloadHandler;
   onOpenWorkstream?: (slug: string) => void;
 }
 
 export function TodoDetailModal({
   todo,
   mode = 'view',
+  missingFromLiveList = false,
   workstreamSlug,
   handlers = [],
   unassignedLabel,
   unassignedTitle,
+  highlightQuery = null,
+  onClearHighlight,
   onModeChange,
   onClose,
   onSave,
   onConflictReload,
   onOpenWorkstream,
 }: TodoDetailModalProps) {
-  const [copiedId, setCopiedId] = useState(false);
+  const [copiedTodoId, setCopiedTodoId] = useState<string | null>(null);
+  const [copyErr, setCopyErr] = useState<string | null>(null);
+  const copyGenRef = useRef(0);
   const isEdit = mode === 'edit';
   const editor = useTodoDraftEditor({ todo, isEdit, onSave, onClose, onConflictReload });
 
   useEffect(() => {
-    setCopiedId(false);
+    copyGenRef.current += 1;
+    setCopiedTodoId(null);
+    setCopyErr(null);
+    return () => {
+      copyGenRef.current += 1;
+    };
   }, [todo?.id]);
+
+  const handleCopyTodoId = async (targetId: string) => {
+    const gen = ++copyGenRef.current;
+    setCopyErr(null);
+    const ok = await copyTextWithFallback(targetId);
+    if (copyGenRef.current !== gen) return;
+    if (ok) {
+      setCopiedTodoId(targetId);
+    } else {
+      setCopiedTodoId(null);
+      setCopyErr(`Could not copy ID ${targetId} to clipboard.`);
+    }
+  };
 
   useEffect(() => {
     if (!todo) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === 'Escape') {
         onClose();
       }
@@ -95,21 +127,32 @@ export function TodoDetailModal({
           todo={todo}
           isEdit={isEdit}
           displayPriority={isEdit ? editor.draftPrio : todo.priority}
-          copiedId={copiedId}
+          copiedId={copiedTodoId === todo.id}
+          copyErr={copyErr}
           workstreamSlug={workstreamSlug}
           handlers={handlers}
           unassignedLabel={unassignedLabel}
           unassignedTitle={unassignedTitle}
-          onCopiedId={() => setCopiedId(true)}
+          highlightQuery={isEdit ? null : highlightQuery}
+          onCopyId={() => void handleCopyTodoId(todo.id)}
           onModeChange={onModeChange}
           onClose={onClose}
           onOpenWorkstream={onOpenWorkstream}
         />
 
         {isEdit ? (
-          <TodoModalEditBody todo={todo} editor={editor} onClose={onClose} />
+          <TodoModalEditBody
+            todo={todo}
+            editor={editor}
+            missingFromLiveList={missingFromLiveList}
+            onClose={onClose}
+          />
         ) : (
-          <TodoModalViewBody todo={todo} />
+          <TodoModalViewBody
+            todo={todo}
+            highlightQuery={highlightQuery}
+            onClearHighlight={onClearHighlight}
+          />
         )}
       </div>
     </div>

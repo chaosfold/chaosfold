@@ -6,7 +6,10 @@ mod sha256;
 
 use anyhow::{Context, Result};
 use download::{curl_download_to_file, resolve_release_artifact, ResolvedRelease};
-use install_ops::{install_single_binary, restart_and_refresh_hosts, TempDirCleanup};
+use install_ops::{
+    activate_restart_and_refresh_hosts, stage_sign_and_verify_binary, verify_binary_version,
+    PostUpdateOps, StagedBinary, TempDirCleanup,
+};
 use kernel_core::branding::{
     APP_NAME, APP_VERSION, BUILD_GIT_SHA, CLI_BIN, ENV_RELEASE_BASE_URL, PLUGIN_NAME,
 };
@@ -19,8 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-pub(crate) use install_ops::restart_updated_daemon_verified_locked;
-pub use install_ops::{restart_updated_daemon, restart_updated_daemon_verified};
+pub(crate) use install_ops::restart_updated_daemon_with_deadline_locked;
+pub use install_ops::{
+    parse_cli_version_output, restart_updated_daemon, restart_updated_daemon_verified,
+};
 pub use progress::{
     format_bytes, format_download_progress, format_eta, format_progress_abort_newline,
     format_progress_frame, should_emit_progress,
@@ -120,6 +125,8 @@ pub struct SelfUpdateReport {
     pub refreshed_hosts: Vec<String>,
     #[serde(default)]
     pub hooks_changed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_refresh_error: Option<String>,
     #[serde(skip)]
     pub elapsed_secs: f64,
 }
@@ -159,7 +166,9 @@ pub fn format_human_update_summary_with_color(report: &SelfUpdateReport, color: 
     } else {
         "not running"
     };
-    let hosts_state = if report.refreshed_hosts.is_empty() {
+    let hosts_state = if let Some(ref err) = report.host_refresh_error {
+        format!("failed ({})", err)
+    } else if report.refreshed_hosts.is_empty() {
         "none".to_string()
     } else {
         report.refreshed_hosts.join(", ")
@@ -196,11 +205,11 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateReport> {
     run_self_update_with_env(opts, &|k| std::env::var(k).ok())
 }
 
-fn download_and_install_release_binary(
+fn download_and_stage_release_binary(
     release: &ResolvedRelease,
     target: &str,
     install_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<(StagedBinary, PathBuf)> {
     let target_entry = &release.manifest.targets[target];
     let asset_name = &target_entry.asset;
     let expected_sha256 = target_entry.sha256.trim().to_ascii_lowercase();
@@ -254,16 +263,19 @@ fn download_and_install_release_binary(
     }
 
     emit_status_line(&format!(
-        "[4/5] Installing & signing {} into {}...",
+        "[4/5] Staging, signing & smoke-testing {} for {}...",
         CLI_BIN,
         install_dir.display()
     ));
     fs::create_dir_all(install_dir).context("failed to create install directory")?;
     let dst_bin = install_dir.join(CLI_BIN);
-    // Atomically stage + sign + rename the unified binary BEFORE signaling the running daemon,
-    // so macOS `launchd` KeepAlive (if present) immediately launches the updated binary.
-    install_single_binary(&staged_bin, &dst_bin)?;
-    Ok(dst_bin)
+    let staged = stage_sign_and_verify_binary(
+        &staged_bin,
+        &dst_bin,
+        &release.manifest.version,
+        &release.manifest.git_sha,
+    )?;
+    Ok((staged, dst_bin))
 }
 
 struct UpdateRunMeta<'a> {
@@ -277,13 +289,20 @@ fn finish_update_report(
     meta: UpdateRunMeta<'_>,
     manifest: ReleaseManifest,
     install_dir: &Path,
-    post_ops: Option<(bool, bool, Vec<String>, Vec<String>)>,
+    post_ops: Option<PostUpdateOps>,
     up_to_date: bool,
 ) -> SelfUpdateReport {
-    let (updated, daemon_stopped, daemon_restarted, refreshed_hosts, hooks_changed_hosts) =
+    let (updated, daemon_stopped, daemon_restarted, refreshed_hosts, hooks_changed_hosts, host_refresh_error) =
         match post_ops {
-            Some((stopped, restarted, hosts, changed)) => (true, stopped, restarted, hosts, changed),
-            None => (false, false, false, Vec::new(), Vec::new()),
+            Some(ops) => (
+                true,
+                ops.daemon_stopped,
+                ops.daemon_restarted,
+                ops.refreshed_hosts,
+                ops.hooks_changed_hosts,
+                ops.host_refresh_error,
+            ),
+            None => (false, false, false, Vec::new(), Vec::new(), None),
         };
     SelfUpdateReport {
         ok: true,
@@ -301,17 +320,18 @@ fn finish_update_report(
         daemon_restarted,
         refreshed_hosts,
         hooks_changed_hosts,
+        host_refresh_error,
         elapsed_secs: meta.overall_start.elapsed().as_secs_f64(),
     }
 }
 
-fn apply_self_update_install(
+fn prepare_self_update_install(
     homebrew_managed: bool,
     release: &ResolvedRelease,
     target: &str,
     install_dir: &Path,
     env_lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<(PathBuf, PathBuf)> {
+) -> Result<(Option<StagedBinary>, PathBuf, PathBuf, String)> {
     if homebrew_managed {
         let brew_env_val = env_lookup("CHAOSFOLD_BREW_BIN");
         let brew_bin = resolve_brew_bin(brew_env_val.as_deref());
@@ -321,13 +341,34 @@ fn apply_self_update_install(
         ));
         run_homebrew_upgrade(&brew_bin)?;
         let dst = resolve_homebrew_exec_bin(install_dir);
+        let (_, obs_sha) = verify_binary_version(&dst, &release.manifest.version, None)
+            .with_context(|| {
+                format!(
+                    "Homebrew upgrade completed, but installed {} does not match expected release {} (the Homebrew tap may still be lagging behind GitHub releases)",
+                    dst.display(),
+                    release.manifest.tag
+                )
+            })?;
+        // Match the actual installed Homebrew bottle SHA (or version-only when built without `.git`
+        // as `unknown`) so post-upgrade daemon identity checks stay consistent.
+        let verified_sha = obs_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .unwrap_or_default()
+            .to_string();
         let dir = dst.parent().unwrap_or(install_dir).to_path_buf();
         emit_status_line("[3/3] Restarting daemon & refreshing host integrations...");
-        Ok((dst, dir))
+        Ok((None, dst, dir, verified_sha))
     } else {
-        let dst = download_and_install_release_binary(release, target, install_dir)?;
-        emit_status_line("[5/5] Restarting daemon & refreshing host integrations...");
-        Ok((dst, install_dir.to_path_buf()))
+        let (staged, dst) = download_and_stage_release_binary(release, target, install_dir)?;
+        emit_status_line("[5/5] Installing binary, restarting daemon & refreshing host integrations...");
+        Ok((
+            Some(staged),
+            dst,
+            install_dir.to_path_buf(),
+            release.manifest.git_sha.clone(),
+        ))
     }
 }
 
@@ -405,14 +446,17 @@ pub fn run_self_update_with_env(
         ));
     }
 
-    let (dst_bin, effective_install_dir) =
-        apply_self_update_install(homebrew_managed, &release, &target, &install_dir, env_lookup)?;
-    let expected = (
-        release.manifest.version.as_str(),
-        release.manifest.git_sha.as_str(),
-    );
-    let post_ops =
-        restart_and_refresh_hosts(&opts.home, &opts.user_home, &dst_bin, expected, env_lookup)?;
+    let (staged, dst_bin, effective_install_dir, verified_sha) =
+        prepare_self_update_install(homebrew_managed, &release, &target, &install_dir, env_lookup)?;
+    let expected = (release.manifest.version.as_str(), verified_sha.as_str());
+    let post_ops = activate_restart_and_refresh_hosts(
+        &opts.home,
+        &opts.user_home,
+        staged,
+        &dst_bin,
+        expected,
+        env_lookup,
+    )?;
     Ok(finish_update_report(
         meta,
         release.manifest,

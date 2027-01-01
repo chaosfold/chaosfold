@@ -283,12 +283,11 @@ pub fn resolve_materialized_skill_dir(cache_root: &Path, uri: &str, fallback_id:
     }
 }
 
-/// Return true if `candidate` resides inside `<cache_root>/skills` (handling macOS `/var` -> `/private/var` symlinks).
+/// Return true if `candidate` canonically resides inside `<cache_root>/skills`.
+/// Always canonicalizes both paths first so lexical `..` segments or symlinks inside
+/// `<cache_root>/skills` pointing outside can never pass the containment check (`S1_05`).
 pub fn is_within_skills_cache(cache_root: &Path, candidate: &Path) -> bool {
     let skills_dir = cache_root.join("skills");
-    if candidate.starts_with(&skills_dir) {
-        return true;
-    }
     match (fs::canonicalize(&skills_dir), fs::canonicalize(candidate)) {
         (Ok(c_skills), Ok(c_cand)) => c_cand.starts_with(&c_skills),
         _ => false,

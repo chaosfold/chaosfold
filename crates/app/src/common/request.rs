@@ -4,10 +4,11 @@
 //! domain (`workstream`, `todo`, `dataset`) preserves its exact precedence rules.
 
 use super::error::ControlPlaneError;
+use super::scope_cap::CallerReadCap;
 use kernel_core::branding::DEFAULT_SCOPE_ID;
 use kernel_core::models::Workstream;
 use kernel_core::ops::ActorRef;
-use kernel_core::scope::{build_scope_filter, ScopeFilter};
+use kernel_core::protocol::WritePrecondition;
 use kernel_store::Store;
 
 #[derive(Debug, Clone, Default)]
@@ -17,6 +18,21 @@ pub struct RequestFacts {
     pub header_cwd: Option<String>,
     pub header_session_id: Option<String>,
     pub if_match_revision: Option<String>,
+}
+
+impl RequestFacts {
+    /// Merge header `If-Match` and body `expected_revision` through the single strict
+    /// [`WritePrecondition`] policy, rejecting conflicting or malformed values with `400 Bad Request`.
+    pub fn resolve_precondition(
+        &self,
+        body_expected_revision: Option<&str>,
+    ) -> Result<WritePrecondition, ControlPlaneError> {
+        WritePrecondition::from_if_match_and_body(
+            self.if_match_revision.as_deref(),
+            body_expected_revision,
+        )
+        .map_err(ControlPlaneError::BadRequest)
+    }
 }
 
 pub fn canonicalize_existing_cwd(raw: &str) -> String {
@@ -52,37 +68,25 @@ pub fn count_numeric_markdown_table_rows(md: &str) -> usize {
         .count()
 }
 
-pub fn resolve_read_scope(
-    store: &Store,
-    facts: &RequestFacts,
-    requested: Option<&str>,
-    default_all_when_unscoped: bool,
-) -> (String, ScopeFilter) {
-    let header_or_session_scope = facts
-        .header_scope
-        .clone()
-        .or_else(|| {
-            facts
-                .header_session_id
-                .as_deref()
-                .and_then(|sid| store.get_session(sid).ok().flatten())
-                .map(|s| s.scope_id)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .map(|s| store.resolve_canonical_scope(&s));
-    let active = header_or_session_scope
-        .clone()
-        .unwrap_or_else(|| DEFAULT_SCOPE_ID.to_string());
-    let req_clean = requested.map(str::trim).filter(|s| !s.is_empty());
-    if req_clean.is_none() && header_or_session_scope.is_none() && default_all_when_unscoped {
-        return (active, ScopeFilter::All);
+/// Single semantic authority for Todo `blocker_reason` across direct updates and workstream
+/// cascade/parent transitions: clears stale `blocker_reason` to `""` whenever a `blocked` todo
+/// leaves `blocked` without an explicit replacement reason.
+pub fn resolve_todo_blocker_reason(
+    existing: Option<&kernel_core::models::Todo>,
+    next_status: &str,
+    explicit_reason: Option<String>,
+) -> String {
+    if let Some(reason) = explicit_reason {
+        return reason;
     }
-    let filter = store.resolve_scope_filter(build_scope_filter(
-        &active,
-        store.live_config().scope_mode,
-        req_clean,
-    ));
-    (active, filter)
+    if existing.is_some_and(|t| t.status.trim().eq_ignore_ascii_case("blocked"))
+        && !next_status.trim().eq_ignore_ascii_case("blocked")
+    {
+        return String::new();
+    }
+    existing
+        .map(|t| t.blocker_reason.clone())
+        .unwrap_or_default()
 }
 
 pub fn resolve_effective_session_id(
@@ -130,6 +134,7 @@ pub fn session_bound_workstream_id(
     sid: &str,
     explicit_sid: bool,
     cwd: Option<&str>,
+    read_cap: &CallerReadCap,
 ) -> Option<String> {
     store
         .get_session(sid)
@@ -137,6 +142,7 @@ pub fn session_bound_workstream_id(
         .flatten()
         .and_then(|s| s.bound_workstream_id)
         .and_then(|id| store.get_workstream_by_id_or_slug(&id).ok().flatten())
+        .filter(|w| read_cap.matches(&w.scope_id))
         .filter(|w| explicit_sid || workstream_matches_cwd(w, cwd))
         .map(|w| w.id)
 }

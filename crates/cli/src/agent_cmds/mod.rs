@@ -10,7 +10,7 @@ mod ws;
 mod tests;
 
 pub(crate) use daemon_client::{
-    encode_uri_path_segment, print_stderr_line, print_stdout_line, try_print_stdout_line,
+    encode_uri_path_segment, print_stderr_line, try_print_stdout_line,
 };
 pub use daemon_client::{
     call_daemon_json, merge_json_reader, open_cli_store, parse_todo_priority, read_text_arg,

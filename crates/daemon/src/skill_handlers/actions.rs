@@ -1,48 +1,66 @@
-use super::{
-    bump_version_label, canonical_skill_cli_target, linked_memories_for_uri, paths_same_location,
-    SkillManageBody,
+use super::commands::{
+    HandlerResult, SkillInspectCommand, SkillLifecycleCommand, SkillListCommand, SkillPushCommand,
+    SkillUseCommand,
 };
+use super::{canonical_skill_cli_target, linked_memories_for_uri};
 use crate::handlers::{
-    actor_from_headers, apply_asset_lifecycle_transition, err_resp, guard_skill_bundle_mut,
-    inactive_asset_error_message, mark_persisted_from_headers,
+    apply_asset_lifecycle_transition, control_plane_err_resp, err_resp,
+    inactive_asset_error_message, AssetLifecycleParams, DaemonRequestContext,
 };
+use crate::skill_push::{push_skill_from_path, SkillPushMode};
 use crate::state::AppState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::CallerReadCap;
 use kernel_core::error::CoreError;
-use kernel_core::models::{now_utc_rfc3339, AssetRecord};
-use kernel_core::ops::OpPayload;
+use kernel_core::models::AssetRecord;
 use kernel_core::scope::ScopeFilter;
 use kernel_core::skill_bundle::{
-    collect_skill_bundle, derive_skill_cache_slug, effective_skill_bundle_hash,
-    ensure_no_dual_skill_cache_dirs, extract_inline_skill_files, has_inline_skill_content,
-    inspect_skill_cache_manifest, materialize_skill_bundle,
-    resolve_materialized_skill_dir, sanitize_bundle_rel_path, sync_bundle_manifest, SkillBundle,
-    SkillManifestStatus, BUNDLE_MANIFEST_FILE,
+    collect_skill_bundle, derive_skill_cache_slug, extract_inline_skill_files,
+    has_inline_skill_content, materialize_skill_bundle, resolve_materialized_skill_dir,
+    sanitize_bundle_rel_path,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-type HandlerResult<T> = std::result::Result<T, Box<Response>>;
-
-fn resolve_skill_target(
+fn resolve_skill_target_in_cap(
     state: &AppState,
-    raw_target: Option<&str>,
-    scope_filter: &ScopeFilter,
-    missing_msg: &str,
+    target: &str,
+    eff_cap: &CallerReadCap,
 ) -> HandlerResult<AssetRecord> {
-    let Some(target) = raw_target.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(Box::new(err_resp(StatusCode::BAD_REQUEST, missing_msg)));
-    };
-    match state.store.resolve_skill_asset(target, scope_filter) {
-        Ok(Some(asset)) => Ok(asset),
+    match state.store.resolve_skill_asset(target, eff_cap.filter()) {
+        Ok(Some(asset)) => {
+            eff_cap
+                .ensure_entity_in_scope(&state.store, "skill", target, &asset.scope_id)
+                .map_err(|e| Box::new(control_plane_err_resp(e)))?;
+            Ok(asset)
+        }
         Ok(None) => Err(Box::new(err_resp(
             StatusCode::NOT_FOUND,
             format!("skill not found: {}", target),
         ))),
         Err(e) if matches!(e.downcast_ref::<CoreError>(), Some(CoreError::Conflict(_))) => {
+            let clean_key = target.trim();
+            let in_scope: Vec<String> = state
+                .store
+                .list_all_assets_of_kind_in_scope("skill", eff_cap.filter(), true)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| derive_skill_cache_slug(&a.uri, &a.id) == clean_key)
+                .map(|a| a.uri)
+                .collect();
+            if in_scope.is_empty() {
+                return Err(Box::new(err_resp(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "skill '{}' is outside caller scope '{}'",
+                        clean_key,
+                        eff_cap.filter().display_label()
+                    ),
+                )));
+            }
             Err(Box::new(err_resp(StatusCode::CONFLICT, e.to_string())))
         }
         Err(e) => Err(Box::new(err_resp(
@@ -54,21 +72,20 @@ fn resolve_skill_target(
 
 pub(super) fn handle_list(
     state: &AppState,
-    req: &SkillManageBody,
+    cmd: &SkillListCommand,
     active_scope: &str,
     scope_filter: &ScopeFilter,
 ) -> Response {
-    let limit = req.limit.unwrap_or(100);
-    let list = state
-        .store
-        .list_assets_filtered(
-            req.query.as_deref(),
-            Some("skill"),
-            limit,
-            scope_filter,
-            req.include_inactive,
-        )
-        .unwrap_or_default();
+    let list = match state.store.list_assets_filtered(
+        cmd.query.as_deref(),
+        Some("skill"),
+        cmd.limit,
+        scope_filter,
+        cmd.include_inactive,
+    ) {
+        Ok(items) => items,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     let cache_dir = state.store.cache_dir();
     let skills: Vec<Value> = list
         .into_iter()
@@ -76,7 +93,7 @@ pub(super) fn handle_list(
             let slug = derive_skill_cache_slug(&a.uri, &a.id);
             let mat_dir = resolve_materialized_skill_dir(cache_dir, &a.uri, &a.id);
             let materialized = mat_dir.join("SKILL.md").is_file();
-            let linked = linked_memories_for_uri(state, &a.uri);
+            let linked = linked_memories_for_uri(state, &a.uri, scope_filter);
             json!({
                 "skill_id": a.id,
                 "uri": a.uri,
@@ -111,19 +128,14 @@ pub(super) fn handle_list(
 
 pub(super) fn handle_use(
     state: &AppState,
-    req: &SkillManageBody,
-    scope_filter: &ScopeFilter,
+    cmd: &SkillUseCommand,
+    eff_cap: &CallerReadCap,
 ) -> Response {
     let _skill_guard = state
         .skill_fs_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let asset = match resolve_skill_target(
-        state,
-        req.target.as_deref(),
-        scope_filter,
-        "target (slug, skill:// URI, or skill_id) is required",
-    ) {
+    let asset = match resolve_skill_target_in_cap(state, &cmd.target, eff_cap) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
@@ -131,7 +143,7 @@ pub(super) fn handle_use(
         return err_resp(StatusCode::CONFLICT, msg);
     }
     let slug = derive_skill_cache_slug(&asset.uri, &asset.id);
-    let sub = req.subpath.as_deref().unwrap_or("");
+    let sub = cmd.subpath.as_deref().unwrap_or("");
     let mat = match materialize_skill_bundle(
         state.store.cache_dir(),
         &asset.uri,
@@ -144,7 +156,7 @@ pub(super) fn handle_use(
         Err(CoreError::Conflict(msg)) => return err_resp(StatusCode::CONFLICT, msg),
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let linked = linked_memories_for_uri(state, &asset.uri);
+    let linked = linked_memories_for_uri(state, &asset.uri, eff_cap.filter());
     let hint_target = canonical_skill_cli_target(state, &asset.id, &asset.uri, &slug);
     Json(json!({
         "status": "ok",
@@ -164,386 +176,67 @@ pub(super) fn handle_use(
     .into_response()
 }
 
-fn build_push_upsert_op(
-    asset: AssetRecord,
-    bundle: &SkillBundle,
-    next_ver: &str,
-) -> (String, String, OpPayload) {
-    let next_schema = bundle.to_schema_json(
-        asset
-            .schema
-            .get("portable_rel_path")
-            .and_then(|v| v.as_str()),
-    );
-    let next_desc = if !bundle.description.is_empty() {
-        bundle.description.clone()
-    } else {
-        asset.description
-    };
-    let id = asset.id.clone();
-    let scope_id = asset.scope_id;
-    let op = OpPayload::AssetUpsert {
-        id: asset.id,
-        uri: asset.uri,
-        title: asset.title,
-        description: next_desc,
-        kind: "skill".into(),
-        storage_mode: "managed".into(),
-        source_url: asset.source_url,
-        mount_name: asset.mount_name,
-        remote_prefix: asset.remote_prefix,
-        local_blob_sha256: asset.local_blob_sha256,
-        mime_type: "text/markdown".into(),
-        byte_size: bundle.total_bytes,
-        object_count: bundle.files.len() as i64,
-        etag: format!("bundle:{}", &bundle.bundle_blake3[..16]),
-        schema: next_schema,
-        descriptor: asset.descriptor,
-        current_version: next_ver.to_string(),
-        tags: asset.tags,
-        derived_from: asset.derived_from,
-        provenance: asset.provenance,
-        verification_status: "verified".into(),
-        timestamp: now_utc_rfc3339(),
-    };
-    (id, scope_id, op)
-}
-
-fn commit_skill_push_cas(
+fn resolve_skill_target_for_mutation(
     state: &AppState,
-    headers: &HeaderMap,
-    asset_id: &str,
-    expected_prev_hash: Option<&str>,
-    bundle: &kernel_core::skill_bundle::SkillBundle,
-) -> Result<String, anyhow::Error> {
-    let actor = actor_from_headers(headers, "api");
-    crate::handlers::commit_with_implicit_cas(None, |_| {
-        let fresh = state
-            .store
-            .get_asset(asset_id)?
-            .ok_or_else(|| anyhow::anyhow!("skill asset disappeared during push: {asset_id}"))?;
-        if let Some(msg) = inactive_asset_error_message(&fresh) {
-            return Err(CoreError::Conflict(msg).into());
-        }
-        if effective_skill_bundle_hash(&fresh.schema).as_deref() != expected_prev_hash {
-            return Err(CoreError::Conflict(format!(
-                "refusing stale skill push for '{}': persisted bundle changed concurrently; reconcile before retrying",
-                fresh.uri
-            ))
-            .into());
-        }
-        let next_ver = bump_version_label(Some(&fresh.current_version), true);
-        let chk = kernel_store::RevisionCheck {
-            target: kernel_store::RevisionTarget::Asset(fresh.id.clone()),
-            expected_revision: fresh.revision.clone(),
-        };
-        let (_, scope_id, op) = build_push_upsert_op(fresh, bundle, &next_ver);
-        state
-            .store
-            .commit_ops_checked(actor.clone(), Some(&scope_id), vec![op], Some(&chk))?;
-        Ok(next_ver)
-    })
-}
-
-fn manifest_dir_for_push(source_path: &Path) -> PathBuf {
-    if source_path.is_file() {
-        match source_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        }
-    } else {
-        source_path.to_path_buf()
-    }
-}
-
-struct PreparedPush {
-    manifest_dir: PathBuf,
-    is_file_source: bool,
-    is_implicit_cache: bool,
-    bundle: SkillBundle,
-}
-
-fn refresh_skill_cache_manifest_if_eligible(
-    state: &AppState,
-    prep: &PreparedPush,
-    uri: &str,
-    asset_id: &str,
-    committed: bool,
-) -> Option<String> {
-    if !prep.manifest_dir.is_dir() {
-        return None;
-    }
-    let can_stamp = match inspect_skill_cache_manifest(&prep.manifest_dir, uri) {
-        SkillManifestStatus::Valid(_) => true,
-        SkillManifestStatus::Missing => {
-            let resolved = resolve_materialized_skill_dir(state.store.cache_dir(), uri, asset_id);
-            paths_same_location(&prep.manifest_dir, &resolved)
-                && ensure_no_dual_skill_cache_dirs(state.store.cache_dir(), uri, asset_id).is_ok()
-        }
-        SkillManifestStatus::WrongUri(_) | SkillManifestStatus::Malformed(_) => false,
-    };
-    if !can_stamp {
-        return None;
-    }
-    if prep.is_file_source
-        && !committed
-        && !collect_skill_bundle(&prep.manifest_dir).is_ok_and(|dir_b| {
-            dir_b.skipped_files.is_empty() && dir_b.bundle_blake3 == prep.bundle.bundle_blake3
-        })
-    {
-        return None;
-    }
-    if let Err(err) = sync_bundle_manifest(
-        &prep.manifest_dir,
-        uri,
-        &prep.bundle.bundle_blake3,
-        &prep.bundle.files,
-    ) {
-        tracing::warn!("failed to refresh skill cache manifest after push: {err}");
-        return Some(format!("failed to refresh skill cache manifest: {err}"));
-    }
-    None
-}
-
-fn hash_prefix(raw: &str) -> String {
-    raw.chars().take(12).collect()
-}
-
-fn ensure_push_manifest_ownership(
-    source_path: &Path,
-    manifest_dir: &Path,
-    uri: &str,
-) -> HandlerResult<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(source_path) {
-        if meta.file_type().is_symlink() {
-            return Err(Box::new(err_resp(
-                StatusCode::CONFLICT,
-                format!("refusing skill push for '{}': source path is a symlink", uri),
-            )));
-        }
-    }
-    if !manifest_dir.exists() {
-        return Ok(());
-    }
-    match inspect_skill_cache_manifest(manifest_dir, uri) {
-        SkillManifestStatus::WrongUri(other) => Err(Box::new(err_resp(
-            StatusCode::CONFLICT,
-            format!(
-                "refusing skill push for '{}': directory manifest belongs to '{}'",
-                uri, other
-            ),
-        ))),
-        SkillManifestStatus::Malformed(reason) => Err(Box::new(err_resp(
-            StatusCode::CONFLICT,
-            format!("refusing skill push for '{}': {}", uri, reason),
-        ))),
-        SkillManifestStatus::Valid(_) | SkillManifestStatus::Missing => Ok(()),
-    }
-}
-
-fn ensure_push_baseline_current(
-    manifest_dir: &Path,
-    is_implicit_cache: bool,
-    uri: &str,
-    prev_hash: Option<&str>,
-) -> HandlerResult<()> {
-    let Some(prev_hash) = prev_hash.filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    match inspect_skill_cache_manifest(manifest_dir, uri) {
-        SkillManifestStatus::Valid(base_hash) if base_hash != prev_hash => {
-            Err(Box::new(err_resp(
-                StatusCode::CONFLICT,
-                format!(
-                    "refusing stale skill push for '{}': local directory baseline ({}) differs from persisted bundle ({}). Reconcile with the latest saved version or run `chaosfold skill save <dir> --uri {}` explicitly.",
-                    uri,
-                    hash_prefix(&base_hash),
-                    hash_prefix(prev_hash),
-                    uri,
-                ),
-            )))
-        }
-        SkillManifestStatus::WrongUri(other) => Err(Box::new(err_resp(
-            StatusCode::CONFLICT,
-            format!(
-                "refusing skill push for '{}': directory manifest belongs to '{}'",
-                uri, other
-            ),
-        ))),
-        SkillManifestStatus::Malformed(reason) => Err(Box::new(err_resp(
-            StatusCode::CONFLICT,
-            format!("refusing skill push for '{}': {}", uri, reason),
-        ))),
-        SkillManifestStatus::Missing if is_implicit_cache => Err(Box::new(err_resp(
-            StatusCode::CONFLICT,
-            format!(
-                "refusing stale skill push for '{}': materialized cache is missing '{}' baseline manifest; pass `--path <dir>` explicitly or run `chaosfold skill save <dir> --uri {}`.",
-                uri, BUNDLE_MANIFEST_FILE, uri
-            ),
-        ))),
-        SkillManifestStatus::Valid(_) | SkillManifestStatus::Missing => Ok(()),
-    }
-}
-
-fn ensure_no_tracked_files_skipped(asset: &AssetRecord, bundle: &SkillBundle) -> HandlerResult<()> {
-    if bundle.skipped_files.is_empty() {
-        return Ok(());
-    }
-    let Some(prev_files) = extract_inline_skill_files(&asset.schema) else {
-        return Ok(());
-    };
-    let dropped: Vec<&str> = prev_files
-        .keys()
-        .filter(|tracked| {
-            bundle.skipped_files.iter().any(|s| {
-                tracked.as_str() == s.as_str()
-                    || tracked.starts_with(&format!("{}/", s))
-            })
-        })
-        .map(String::as_str)
-        .collect();
-    if !dropped.is_empty() {
-        return Err(Box::new(err_resp(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "refusing to push '{}': previously tracked file(s) [{}] were skipped during collection (oversized, binary, non-UTF-8, or symlink)",
-                asset.uri,
-                dropped.join(", ")
-            ),
-        )));
-    }
-    Ok(())
-}
-
-fn resolve_push_source_dir(
-    state: &AppState,
-    req: &SkillManageBody,
-    asset: &AssetRecord,
-) -> HandlerResult<(PathBuf, PathBuf, bool)> {
-    if let Some(raw) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let p: PathBuf = Path::new(raw).components().collect();
-        if p.is_file() {
-            let confirmed_single_file = asset.object_count <= 1
-                && extract_inline_skill_files(&asset.schema).is_some_and(|m| m.len() == 1);
-            if !confirmed_single_file {
-                return Err(Box::new(err_resp(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "skill '{}' tracks multiple or legacy files; pass the skill directory path instead of '{}' so companion files are not dropped",
-                        asset.uri, raw
-                    ),
-                )));
-            }
-        }
-        let manifest_dir = manifest_dir_for_push(&p);
-        return Ok((p, manifest_dir, false));
-    }
-    match ensure_no_dual_skill_cache_dirs(state.store.cache_dir(), &asset.uri, &asset.id) {
-        Ok(()) => {}
-        Err(CoreError::Conflict(msg)) => {
-            return Err(Box::new(err_resp(
-                StatusCode::CONFLICT,
-                format!("{}; or pass `--path` explicitly", msg),
-            )));
-        }
-        Err(e) => {
-            return Err(Box::new(err_resp(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                e.to_string(),
-            )));
-        }
-    }
-    let dir = resolve_materialized_skill_dir(state.store.cache_dir(), &asset.uri, &asset.id);
-    Ok((dir.clone(), dir, true))
-}
-
-fn prepare_push_bundle(
-    state: &AppState,
-    req: &SkillManageBody,
-    asset: &AssetRecord,
-) -> HandlerResult<PreparedPush> {
-    let (source_path, manifest_dir, is_implicit_cache) =
-        resolve_push_source_dir(state, req, asset)?;
-    let is_file_source = source_path.is_file();
-    ensure_push_manifest_ownership(&source_path, &manifest_dir, &asset.uri)?;
-    let mut bundle = collect_skill_bundle(&source_path)
-        .map_err(|e| Box::new(err_resp(StatusCode::BAD_REQUEST, e.to_string())))?;
-    ensure_push_manifest_ownership(&source_path, &manifest_dir, &asset.uri)?;
-    ensure_no_tracked_files_skipped(asset, &bundle)?;
-    guard_skill_bundle_mut(state, &mut bundle)?;
-    Ok(PreparedPush {
-        manifest_dir,
-        is_file_source,
-        is_implicit_cache,
-        bundle,
-    })
+    target: &str,
+    eff_cap: &CallerReadCap,
+) -> HandlerResult<AssetRecord> {
+    resolve_skill_target_in_cap(state, target, eff_cap)
 }
 
 pub(super) fn handle_push(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &SkillManageBody,
-    scope_filter: &ScopeFilter,
+    req_ctx: &DaemonRequestContext,
+    cmd: &SkillPushCommand,
+    eff_cap: &CallerReadCap,
 ) -> Response {
-    let _skill_guard = state
-        .skill_fs_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let asset = match resolve_skill_target(
-        state,
-        req.target.as_deref(),
-        scope_filter,
-        "target is required for skill push",
-    ) {
+    let asset = match resolve_skill_target_for_mutation(state, &cmd.target, eff_cap) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    if let Some(msg) = inactive_asset_error_message(&asset) {
-        return err_resp(StatusCode::CONFLICT, msg);
-    }
-    let slug = derive_skill_cache_slug(&asset.uri, &asset.id);
-    let prep = match prepare_push_bundle(state, req, &asset) {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let actor = req_ctx.actor("api");
+    let explicit_rev = cmd.precondition.to_optional_revision();
+    let out = match push_skill_from_path(
+        &state.store,
+        &state.skill_fs_lock,
+        eff_cap,
+        actor,
+        &asset.id,
+        cmd.path.as_deref(),
+        SkillPushMode::SkillPush,
+        explicit_rev.as_deref(),
+    ) {
+        Ok(o) => o,
+        Err(err) => return control_plane_err_resp(err),
     };
-    let prev_hash = effective_skill_bundle_hash(&asset.schema);
-    if prev_hash.as_deref() == Some(prep.bundle.bundle_blake3.as_str()) {
-        let manifest_warning =
-            refresh_skill_cache_manifest_if_eligible(state, &prep, &asset.uri, &asset.id, false);
+    if !out.pushed {
         return Json(json!({
-            "status": "ok", "pushed": false, "skill_id": asset.id, "slug": slug,
-            "uri": asset.uri, "version": asset.current_version, "bundle_blake3": prep.bundle.bundle_blake3,
-            "skipped_files": prep.bundle.skipped_files, "manifest_warning": manifest_warning,
+            "status": "ok",
+            "pushed": false,
+            "skill_id": out.asset_id,
+            "slug": out.slug,
+            "uri": out.uri,
+            "version": out.version,
+            "bundle_blake3": out.bundle_blake3,
+            "skipped_files": out.skipped_files,
+            "manifest_warning": out.manifest_warning,
         }))
         .into_response();
     }
-    if let Err(resp) = ensure_push_baseline_current(
-        &prep.manifest_dir,
-        prep.is_implicit_cache,
-        &asset.uri,
-        prev_hash.as_deref(),
-    ) {
-        return *resp;
-    }
-    let next_ver = match commit_skill_push_cas(
-        state,
-        headers,
-        &asset.id,
-        prev_hash.as_deref(),
-        &prep.bundle,
-    ) {
-        Ok(v) => v,
-        Err(e) => return err_resp(StatusCode::CONFLICT, e.to_string()),
-    };
-    let manifest_warning =
-        refresh_skill_cache_manifest_if_eligible(state, &prep, &asset.uri, &asset.id, true);
-    mark_persisted_from_headers(state, headers);
-    state.emit("asset_updated", &asset.id, None, None);
+    req_ctx.mark_persisted(state);
+    state.emit("asset_updated", &out.asset_id, None, out.revision.clone());
     Json(json!({
-        "status": "ok", "pushed": true, "skill_id": asset.id, "slug": slug, "uri": asset.uri,
-        "version": next_ver, "file_count": prep.bundle.files.len(),
-        "total_bytes": prep.bundle.total_bytes, "bundle_blake3": prep.bundle.bundle_blake3,
-        "skipped_files": prep.bundle.skipped_files, "manifest_warning": manifest_warning,
+        "status": "ok",
+        "pushed": true,
+        "skill_id": out.asset_id,
+        "slug": out.slug,
+        "uri": out.uri,
+        "version": out.version,
+        "file_count": out.file_count,
+        "total_bytes": out.total_bytes,
+        "bundle_blake3": out.bundle_blake3,
+        "skipped_files": out.skipped_files,
+        "manifest_warning": out.manifest_warning,
     }))
     .into_response()
 }
@@ -573,15 +266,10 @@ fn resolve_inspect_files_map(asset: &AssetRecord) -> HandlerResult<BTreeMap<Stri
 
 pub(super) fn handle_inspect(
     state: &AppState,
-    req: &SkillManageBody,
-    scope_filter: &ScopeFilter,
+    cmd: &SkillInspectCommand,
+    eff_cap: &CallerReadCap,
 ) -> Response {
-    let asset = match resolve_skill_target(
-        state,
-        req.target.as_deref(),
-        scope_filter,
-        "target is required for skill inspect",
-    ) {
+    let asset = match resolve_skill_target_in_cap(state, &cmd.target, eff_cap) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
@@ -589,10 +277,10 @@ pub(super) fn handle_inspect(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
-    let want_raw = req
+    let want_raw = cmd
         .file
         .as_deref()
-        .or(req.subpath.as_deref())
+        .or(cmd.subpath.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("SKILL.md");
@@ -612,7 +300,7 @@ pub(super) fn handle_inspect(
     let files: Vec<String> = files_map.keys().cloned().collect();
     let file_sizes: BTreeMap<String, usize> =
         files_map.iter().map(|(k, v)| (k.clone(), v.len())).collect();
-    let linked = linked_memories_for_uri(state, &asset.uri);
+    let linked = linked_memories_for_uri(state, &asset.uri, eff_cap.filter());
     Json(json!({
         "status": "ok",
         "skill_id": asset.id,
@@ -642,31 +330,26 @@ pub(super) fn handle_inspect(
 
 pub(super) fn handle_lifecycle(
     state: &AppState,
-    headers: &HeaderMap,
-    req: &SkillManageBody,
-    scope_filter: &ScopeFilter,
+    req_ctx: &DaemonRequestContext,
+    cmd: &SkillLifecycleCommand,
+    eff_cap: &CallerReadCap,
 ) -> Response {
-    let asset = match resolve_skill_target(
-        state,
-        req.target.as_deref(),
-        scope_filter,
-        "target is required",
-    ) {
+    let asset = match resolve_skill_target_for_mutation(state, &cmd.target, eff_cap) {
         Ok(a) => a,
         Err(resp) => return *resp,
     };
-    let next_status = match req.action.as_str() {
-        "disable" => "disabled",
-        "deprecate" => "deprecated",
-        _ => "verified",
-    };
+    let next_status = cmd.action.next_status();
     let (updated, cache_purged) = match apply_asset_lifecycle_transition(
         state,
-        headers,
+        req_ctx,
         asset,
-        next_status,
-        req.reason.as_deref(),
-        req.replaced_by.as_deref(),
+        eff_cap,
+        AssetLifecycleParams {
+            next_status,
+            reason: cmd.reason.as_deref(),
+            replaced_by: cmd.replaced_by.as_deref(),
+            precond: &cmd.precondition,
+        },
     ) {
         Ok(pair) => pair,
         Err(resp) => return *resp,

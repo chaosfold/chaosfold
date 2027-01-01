@@ -47,7 +47,7 @@ fn create_ws(
     if req.action.is_empty() {
         req.action = "create".into();
     }
-    let ctx = resolve_workstream_action_ctx(store, facts, &req);
+    let ctx = resolve_workstream_action_ctx(store, facts, &req)?;
     let lock = TestWsWriteGuard;
     let permit = WorkstreamWritePermit::from_guard(&lock);
     upsert_workstream(store, permit, facts, &ctx, req)
@@ -363,10 +363,10 @@ fn workstream_pinning_linked_assets_cautions_refs_compact_and_cas() {
     assert!(matches!(stale, Err(ControlPlaneError::RevisionConflict { .. })));
 
     // Bind & status helpers
-    let ctx = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default());
+    let ctx = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default()).unwrap();
     let bound_res = bind_workstream_session(&store, &ctx, Some("alpha-stream")).unwrap();
     assert_eq!(bound_res.workstream.id, ws.id);
-    let ctx2 = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default());
+    let ctx2 = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default()).unwrap();
     let (bound_opt, hint_opt) = resolve_bound_and_cwd_hint(&store, &ctx2);
     assert!(bound_opt.is_some());
     assert!(resolve_status_hint(bound_opt.as_ref(), hint_opt.as_ref()).contains("Session is bound"));
@@ -620,7 +620,7 @@ fn todo_cascade_workstream_reopen_attachments_delete_and_secret_guard() {
     assert_eq!(detached.todo.as_ref().unwrap().scope_id, "personal");
 
     // Close ws so any accidental reattachment would also reopen it.
-    let closed_ctx = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default());
+    let closed_ctx = resolve_workstream_action_ctx(&store, &facts, &WorkstreamManageBody::default()).unwrap();
     let _ = upsert_workstream(
         &store,
         WorkstreamWritePermit::from_guard(&lock),
@@ -758,4 +758,345 @@ fn p1_03_p1_04_workstream_stage_cas_and_missing_explicit_rev_conflict() {
         matches!(stale, ControlPlaneError::RevisionConflict { .. }),
         "stale expected_revision after stage transition must fail with RevisionConflict, got: {stale:?}"
     );
+}
+
+#[test]
+fn wave_c_todo_unblock_clears_blocker_reason_direct_cascade_and_parent() {
+    let (_tmp, store) = open_test_store();
+    let lock = TestWsWriteGuard;
+    let facts = demo_facts("sess_wave_c_unblock");
+
+    // 1. Direct todo unblock clears blocker_reason when blocker_reason is omitted, while
+    //    preserving it when staying blocked and honoring explicit overrides.
+    let created = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "create".into(),
+            title: Some("Deploy service_metrics pipeline".into()),
+            status: Some("blocked".into()),
+            blocker_reason: Some("waiting on schema freeze".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    assert_eq!(
+        created.todo.as_ref().unwrap().blocker_reason,
+        "waiting on schema freeze"
+    );
+
+    // Stay blocked (whitespace-padded status `" blocked "` + title edit) -> preserve blocker_reason
+    let still_blocked = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "update".into(),
+            id: Some(created.id.clone()),
+            title: Some("Deploy service_metrics v2".into()),
+            status: Some(" blocked ".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    assert_eq!(still_blocked.todo.as_ref().unwrap().status, "blocked");
+    assert_eq!(
+        still_blocked.todo.as_ref().unwrap().blocker_reason,
+        "waiting on schema freeze"
+    );
+
+    // Transition blocked -> in_progress with blocker_reason: None -> cleared to ""
+    let unblocked = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "update".into(),
+            id: Some(created.id.clone()),
+            status: Some("in_progress".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    assert_eq!(unblocked.todo.as_ref().unwrap().status, "in_progress");
+    assert_eq!(unblocked.todo.as_ref().unwrap().blocker_reason, "");
+
+    // Re-block then unblock with explicit blocker_reason -> explicit value wins
+    let _ = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "update".into(),
+            id: Some(created.id.clone()),
+            status: Some("blocked".into()),
+            blocker_reason: Some("old block".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    let explicit_note = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "update".into(),
+            id: Some(created.id.clone()),
+            status: Some("done".into()),
+            blocker_reason: Some("resolved externally".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    assert_eq!(
+        explicit_note.todo.as_ref().unwrap().blocker_reason,
+        "resolved externally"
+    );
+
+    // 2. Workstream cascade close (`complete_open_todos: true`) AND parent_todo auto-completion
+    //    MUST clear blocker_reason on blocked todos transitioning to done, while scope migration
+    //    without close preserves blocker_reason.
+    let parent_ws = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "create".into(),
+            slug: Some("demo-parent-ws".into()),
+            title: Some("Parent WS".into()),
+            goal: Some("Coordinate demo-lab rollout".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let parent_todo = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "create".into(),
+            workstream_id: Some(parent_ws.ws_id.clone()),
+            title: Some("Parent blocked milestone".into()),
+            status: Some("blocked".into()),
+            blocker_reason: Some("waiting on child wave".into()),
+            ..Default::default()
+        },
+        None,
+        "project:demo-lab",
+    )
+    .unwrap();
+    let child_ws = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "create".into(),
+            slug: Some("demo-child-ws".into()),
+            title: Some("Child WS".into()),
+            goal: Some("Execute child milestone".into()),
+            parent_workstream: Some(parent_ws.ws_id.clone()),
+            parent_todo_id: Some(parent_todo.id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let child_todo = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "create".into(),
+            workstream_id: Some(child_ws.ws_id.clone()),
+            title: Some("Child blocked task".into()),
+            status: Some("blocked".into()),
+            blocker_reason: Some("waiting on vendor".into()),
+            ..Default::default()
+        },
+        None,
+        "project:demo-lab",
+    )
+    .unwrap();
+
+    // Cross-project scope migration MUST fail closed (403) when caller is pinned to `project:demo-lab`,
+    // and succeed cleanly for an unscoped admin caller while preserving blocked child_todo's blocker_reason.
+    let cross_scope_denied = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-child-ws".into()),
+            scope: Some("project:team-alpha".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(cross_scope_denied, ControlPlaneError::Forbidden(_)));
+
+    let admin_facts = RequestFacts::default();
+    let _ = create_ws(
+        &store,
+        &admin_facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-child-ws".into()),
+            scope: Some("project:team-alpha".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_migrate = store.get_todo(&child_todo.id).unwrap().unwrap();
+    assert_eq!(after_migrate.status, "blocked");
+    assert_eq!(after_migrate.blocker_reason, "waiting on vendor");
+
+    // Closing child_ws with complete_open_todos=true marks BOTH child_todo and parent_todo done
+    // AND clears both blocker_reasons to "".
+    let _ = create_ws(
+        &store,
+        &admin_facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-child-ws".into()),
+            status: Some("done".into()),
+            complete_open_todos: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let child_after = store.get_todo(&child_todo.id).unwrap().unwrap();
+    assert_eq!(child_after.status, "done");
+    assert_eq!(child_after.blocker_reason, "");
+
+    let parent_after = store.get_todo(&parent_todo.id).unwrap().unwrap();
+    assert_eq!(parent_after.status, "done");
+    assert_eq!(parent_after.blocker_reason, "");
+}
+
+#[test]
+fn status_only_close_preserves_linked_personal_todo_scope_and_alias_canonical_noop() {
+    let (_tmp, store) = open_test_store();
+    let facts = demo_facts("sess_ws_close_scope");
+
+    // 1. Project workstream with an explicitly `personal`-scoped linked todo.
+    let ws = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "create".into(),
+            slug: Some("demo-cascade-ws".into()),
+            title: Some("Demo Cascade WS".into()),
+            goal: Some("Preserve linked personal todo scope on close".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ws.workstream.as_ref().unwrap().scope_id, "project:demo-lab");
+
+    let lock = TestWsWriteGuard;
+    let personal_todo = upsert_todo(
+        &store,
+        WorkstreamWritePermit::from_guard(&lock),
+        &facts,
+        TodoManageBody {
+            action: "create".into(),
+            workstream_id: Some(ws.ws_id.clone()),
+            title: Some("Personal follow-up".into()),
+            scope: Some("personal".into()),
+            ..Default::default()
+        },
+        None,
+        "personal",
+    )
+    .unwrap();
+    assert_eq!(personal_todo.todo.as_ref().unwrap().scope_id, "personal");
+
+    // 2. Status-only close (`complete_open_todos = true`, NO scope change) must complete the todo
+    //    WITHOUT rewriting its scope to `project:demo-lab` and with `migrated_todos_count == 0`.
+    let closed = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-cascade-ws".into()),
+            status: Some("done".into()),
+            complete_open_todos: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(closed.completed_todos_count, 1);
+    assert_eq!(closed.migrated_todos_count, 0);
+    let after_close = store.get_todo(&personal_todo.id).unwrap().unwrap();
+    assert_eq!(after_close.status, "done");
+    assert_eq!(after_close.scope_id, "personal");
+
+    // 3. Updating scope to a redirected alias pointing at the SAME canonical scope (`project:demo-lab`)
+    //    must NOT trigger spurious todo migration.
+    store
+        .commit_ops(
+            facts.actor.clone(),
+            Some("personal"),
+            vec![OpPayload::ScopeMerged {
+                from_scope: "project:legacy-demo-lab".into(),
+                to_scope: "project:demo-lab".into(),
+                timestamp: "2026-02-20T10:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+    let alias_noop = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-cascade-ws".into()),
+            scope: Some("project:legacy-demo-lab".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(alias_noop.migrated_todos_count, 0);
+    assert_eq!(store.get_todo(&personal_todo.id).unwrap().unwrap().scope_id, "personal");
+
+    // 4. Genuine cross-project scope move (`project:demo-lab` -> `project:team-alpha`) is forbidden
+    //    when pinned to `project:demo-lab`, and migrates linked todos when executed by an unscoped caller.
+    let denied_move = create_ws(
+        &store,
+        &facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-cascade-ws".into()),
+            scope: Some("project:team-alpha".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(denied_move, ControlPlaneError::Forbidden(_)));
+
+    let admin_facts = RequestFacts::default();
+    let moved = create_ws(
+        &store,
+        &admin_facts,
+        WorkstreamManageBody {
+            action: "update".into(),
+            slug: Some("demo-cascade-ws".into()),
+            scope: Some("project:team-alpha".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(moved.migrated_todos_count, 1);
+    assert_eq!(
+        store.get_todo(&personal_todo.id).unwrap().unwrap().scope_id,
+        "project:team-alpha"
+    );
+    assert!(store.doctor_verify().unwrap().ok);
 }

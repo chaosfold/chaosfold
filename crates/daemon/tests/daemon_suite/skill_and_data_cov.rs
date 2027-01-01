@@ -1244,4 +1244,31 @@ async fn skill_detach_host_refuses_unbundled_preserves_divergent_and_protects_di
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(asset_ambig_err["error"].as_str().unwrap().contains("ambiguous"));
+
+    // Saving a skill from a scratch dir with `detach_host: true` and 0 host exposures MUST
+    // still materialize it into `~/.chaosfold/cache/skills/<slug>` matching CLI help contract.
+    let scratch_skill = home.path().join("scratch-detach-skill");
+    fs::create_dir_all(&scratch_skill).unwrap();
+    fs::write(scratch_skill.join("SKILL.md"), "# Scratch Detach\n").unwrap();
+    let (st, save_scratch) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/skills/manage",
+        Some(json!({
+            "action": "save",
+            "path": scratch_skill.to_string_lossy(),
+            "slug": "scratch-detach-zero-exp",
+            "detach_host": true
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "scratch detach_host save failed: {save_scratch}");
+    assert!(
+        store
+            .cache_dir()
+            .join("skills/scratch-detach-zero-exp/SKILL.md")
+            .is_file(),
+        "detach_host: true must materialize local skill cache even with 0 host exposures"
+    );
 }

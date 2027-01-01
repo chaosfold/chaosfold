@@ -1,12 +1,20 @@
 use super::matching::{normalize_path_pattern, normalize_remote_prefix, remote_matches_prefix};
-use super::{
-    expand_tilde_with_home, normalize_path_comparable, validate_space_id, ResolvedSpace, SpacePaths,
-};
+use super::{normalize_path_comparable, validate_space_id, ResolvedSpace, SpacePaths};
 use crate::branding::{DEFAULT_SPACE_ID, ENV_SPACE};
-use crate::config::Config;
+use crate::config::{Config, ConfigPath};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+/// Reject any reserved `[spaces.default]` section before routing, resolving, or exporting spaces.
+pub fn reject_reserved_default_space(cfg: &Config) -> Result<(), String> {
+    if cfg.spaces.contains_key(DEFAULT_SPACE_ID) {
+        return Err(format!(
+            "space id '{}' is reserved for the root home; configure default settings in top-level [sync]/[mounts]/[data_plane] instead of [spaces.{}]",
+            DEFAULT_SPACE_ID, DEFAULT_SPACE_ID
+        ));
+    }
+    Ok(())
+}
 
 /// Resolve physical `memory_dir`, `data_dir`, and optional `credentials_file` for `space_id`.
 pub fn resolve_space_paths(
@@ -24,6 +32,7 @@ pub fn resolve_space_paths_with_home(
     space_id: &str,
     user_home: Option<&str>,
 ) -> Result<SpacePaths, String> {
+    reject_reserved_default_space(cfg)?;
     let trimmed = space_id.trim();
     if trimmed.is_empty() || trimmed == DEFAULT_SPACE_ID {
         return Ok(SpacePaths {
@@ -39,31 +48,27 @@ pub fn resolve_space_paths_with_home(
         return Err(format!("unknown space '{}'", trimmed));
     };
 
-    let resolve_anchored = |raw: &str| {
-        let p = expand_tilde_with_home(raw, user_home);
-        if p.is_absolute() {
-            p
-        } else {
-            global_home.join(p)
-        }
+    let resolve_anchored = |raw: &ConfigPath| -> Result<PathBuf, String> {
+        raw.try_resolve_against_with_home(global_home, user_home)
+            .map_err(|e| e.to_string())
     };
-    let base_dir = if !sp.root_dir.trim().is_empty() {
-        resolve_anchored(&sp.root_dir)
+    let base_dir = if !sp.root_dir.is_empty() {
+        resolve_anchored(&sp.root_dir)?
     } else {
         global_home.join("spaces").join(trimmed)
     };
-    let memory_dir = if !sp.memory_dir.trim().is_empty() {
-        resolve_anchored(&sp.memory_dir)
+    let memory_dir = if !sp.memory_dir.is_empty() {
+        resolve_anchored(&sp.memory_dir)?
     } else {
         base_dir.clone()
     };
-    let data_dir = if !sp.data_dir.trim().is_empty() {
-        resolve_anchored(&sp.data_dir)
+    let data_dir = if !sp.data_dir.is_empty() {
+        resolve_anchored(&sp.data_dir)?
     } else {
         base_dir
     };
-    let credentials_file = if !sp.credentials_file.trim().is_empty() {
-        Some(resolve_anchored(&sp.credentials_file))
+    let credentials_file = if !sp.credentials_file.is_empty() {
+        Some(resolve_anchored(&sp.credentials_file)?)
     } else {
         None
     };
@@ -100,16 +105,16 @@ pub fn validate_space_layouts_with_home(
         resolve_space_paths_with_home(global_home, cfg, DEFAULT_SPACE_ID, user_home)?;
     let mut all = vec![default_paths.clone()];
 
-    let mut mem_owners: HashMap<PathBuf, String> = HashMap::new();
-    let mut data_owners: HashMap<PathBuf, String> = HashMap::new();
+    let mut dir_owners: HashMap<PathBuf, String> = HashMap::new();
     let def_mem = normalize_path_comparable(&default_paths.memory_dir);
     let def_data = normalize_path_comparable(&default_paths.data_dir);
     let reserved_store = normalize_path_comparable(&global_home.join("store"));
     let reserved_cache = normalize_path_comparable(&global_home.join("cache"));
-    mem_owners.insert(def_mem, DEFAULT_SPACE_ID.to_string());
-    data_owners.insert(def_data, DEFAULT_SPACE_ID.to_string());
+    dir_owners.insert(def_mem, DEFAULT_SPACE_ID.to_string());
+    dir_owners.insert(def_data, DEFAULT_SPACE_ID.to_string());
 
     for id in cfg.spaces.keys() {
+        validate_space_id(id)?;
         let paths = resolve_space_paths_with_home(global_home, cfg, id, user_home)?;
         let norm_mem = normalize_path_comparable(&paths.memory_dir);
         let norm_data = normalize_path_comparable(&paths.data_dir);
@@ -124,7 +129,7 @@ pub fn validate_space_layouts_with_home(
                 id
             ));
         }
-        if let Some(existing) = mem_owners.insert(norm_mem.clone(), id.clone()) {
+        if let Some(existing) = dir_owners.get(&norm_mem) {
             return Err(format!(
                 "space '{}' memory_dir '{}' collides with space '{}'",
                 id,
@@ -132,7 +137,7 @@ pub fn validate_space_layouts_with_home(
                 existing
             ));
         }
-        if let Some(existing) = data_owners.insert(norm_data.clone(), id.clone()) {
+        if let Some(existing) = dir_owners.get(&norm_data) {
             return Err(format!(
                 "space '{}' data_dir '{}' collides with space '{}'",
                 id,
@@ -140,6 +145,8 @@ pub fn validate_space_layouts_with_home(
                 existing
             ));
         }
+        dir_owners.insert(norm_mem, id.clone());
+        dir_owners.insert(norm_data, id.clone());
         all.push(paths);
     }
     Ok(all)
@@ -175,6 +182,9 @@ fn match_best_remote_space(cfg: &Config, normalized_remotes: &[String]) -> Optio
         String,
     )> = None;
     for (sp_id, sp_cfg) in &cfg.spaces {
+        if sp_id == DEFAULT_SPACE_ID {
+            continue;
+        }
         for raw_rule in &sp_cfg.git_remotes {
             let Some(norm_prefix) = normalize_remote_prefix(raw_rule) else {
                 continue;
@@ -223,6 +233,9 @@ fn match_best_path_space(
 
     let mut best: Option<((usize, usize, i32, std::cmp::Reverse<String>), String, String)> = None;
     for (sp_id, sp_cfg) in &cfg.spaces {
+        if sp_id == DEFAULT_SPACE_ID {
+            continue;
+        }
         for raw_rule in &sp_cfg.paths {
             let Some(rule_path) = normalize_path_pattern(raw_rule, user_home) else {
                 continue;
@@ -261,6 +274,7 @@ pub fn resolve_space_from_inputs(
     cwd: &Path,
     inputs: &SpaceResolveInputs<'_>,
 ) -> Result<ResolvedSpace, String> {
+    reject_reserved_default_space(cfg)?;
     let SpaceResolveInputs {
         explicit_space,
         env_space,
@@ -330,12 +344,7 @@ pub fn resolve_space_from_inputs(
 }
 
 fn run_git_query(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").current_dir(cwd).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    crate::scope::run_env_clean_git_stdout(cwd, args)
 }
 
 fn collect_git_remotes(repo_root: &Path) -> Vec<String> {
@@ -447,7 +456,11 @@ pub fn resolve_space(
 }
 
 /// Resolve the active space purely from `cwd` and live Git metadata (ignoring process env).
-pub fn resolve_space_for_cwd(global_home: &Path, cfg: &Config, cwd: &Path) -> ResolvedSpace {
+pub fn resolve_space_for_cwd(
+    global_home: &Path,
+    cfg: &Config,
+    cwd: &Path,
+) -> Result<ResolvedSpace, String> {
     resolve_space_for_cwd_and_remotes(global_home, cfg, cwd, &[])
 }
 
@@ -458,7 +471,7 @@ pub fn resolve_space_for_cwd_and_remotes(
     cfg: &Config,
     cwd: &Path,
     extra_remotes: &[String],
-) -> ResolvedSpace {
+) -> Result<ResolvedSpace, String> {
     let user_home = std::env::var("HOME").ok();
     if cfg.spaces.is_empty() {
         return resolve_space_from_inputs(
@@ -470,8 +483,7 @@ pub fn resolve_space_for_cwd_and_remotes(
                 user_home: user_home.as_deref(),
                 ..Default::default()
             },
-        )
-        .expect("cwd-only space resolution cannot fail");
+        );
     }
     let repo_root = if !cwd.as_os_str().is_empty() && cwd.exists() {
         run_git_query(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
@@ -498,7 +510,6 @@ pub fn resolve_space_for_cwd_and_remotes(
             ..Default::default()
         },
     )
-    .expect("cwd-only space resolution cannot fail")
 }
 
 /// Build a summary map of configured space paths (always starting with `default`).
@@ -516,6 +527,9 @@ pub fn list_space_configs(global_home: &Path, cfg: &Config) -> BTreeMap<String, 
         },
     );
     for id in cfg.spaces.keys() {
+        if id == DEFAULT_SPACE_ID {
+            continue;
+        }
         if let Ok(paths) =
             resolve_space_paths_with_home(global_home, cfg, id, home_env.as_deref())
         {

@@ -23,6 +23,7 @@ export interface UiSpecChart {
 export interface SingleMetricPoint {
   label: string;
   value: number;
+  rawValue?: unknown;
   row: Record<string, unknown>;
 }
 
@@ -116,7 +117,7 @@ export function extractSingleMetricPoints(
     if (num === null) continue;
     const rawX = r[xField];
     const label = rawX === null || rawX === undefined ? '' : String(rawX);
-    points.push({ label, value: num, row: r });
+    points.push({ label, value: num, rawValue: r[targetY], row: r });
   }
   return points;
 }

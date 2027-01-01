@@ -192,6 +192,9 @@ export interface AssetTreeRailProps {
   activeGroupFilter: string | null;
   renameFrom: string | null;
   renameTo: string;
+  renameBusy?: boolean;
+  renameError?: string | null;
+  loadError?: string | null;
   smartTreeRoot: VirtualTreeNode;
   flatGroups: FlatAssetGroup[];
   selectedAssetId?: string;
@@ -207,6 +210,7 @@ export interface AssetTreeRailProps {
   onCancelRename: () => void;
   onRenameToChange: (val: string) => void;
   onSubmitRename: () => void;
+  onRetryLoad?: () => void;
   onSelectAsset: (a: AssetRecord) => void;
 }
 
@@ -284,6 +288,64 @@ function FlatAssetGroupList({
   );
 }
 
+function RenameFolderBanner({
+  renameFrom,
+  renameTo,
+  renameBusy,
+  renameError,
+  onCancelRename,
+  onRenameToChange,
+  onSubmitRename,
+}: {
+  renameFrom: string;
+  renameTo: string;
+  renameBusy?: boolean;
+  renameError?: string | null;
+  onCancelRename: () => void;
+  onRenameToChange: (val: string) => void;
+  onSubmitRename: () => void;
+}) {
+  return (
+    <div className="space-y-1.5 border-b border-indigo-500/25 bg-indigo-500/8 p-2.5 text-[11px]">
+      <div className="flex items-center justify-between">
+        <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+          Rename Virtual Folder (logical only)
+        </span>
+        <button onClick={onCancelRename} className="rounded p-0.5 hover:bg-[var(--bg-subtle)]">
+          <X className="h-3 w-3" />
+        </button>
+      </div>
+      <div className="truncate font-mono-code text-[10px] text-[var(--ink-muted)]">
+        From: {renameFrom}
+      </div>
+      <div className="flex gap-1.5">
+        <input
+          aria-label="New virtual folder path"
+          value={renameTo}
+          onChange={(e) => onRenameToChange(e.target.value)}
+          placeholder="New folder path (e.g. Engineering/Benchmarks)"
+          className="min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
+        />
+        <button
+          disabled={renameBusy}
+          onClick={onSubmitRename}
+          className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+        >
+          {renameBusy ? 'Renaming…' : 'Rename'}
+        </button>
+      </div>
+      {renameError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          {renameError}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function AssetTreeRail(props: AssetTreeRailProps) {
   return (
     <aside className="flex max-h-64 w-full shrink-0 flex-col border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] md:max-h-none md:w-84 md:border-b-0 md:border-r">
@@ -318,7 +380,15 @@ export function AssetTreeRail(props: AssetTreeRailProps) {
         </div>
 
         <div className="flex flex-wrap gap-1 text-[10px]">
-          {['', 'raw_blob', 'sqlite_table', 'parquet_dataset', 'external_prefix'].map((k) => (
+          {[
+            '',
+            'structured_dataset',
+            'structured_json',
+            'raw_blob',
+            'sqlite_table',
+            'parquet_dataset',
+            'external_prefix',
+          ].map((k) => (
             <button
               key={k || 'all'}
               onClick={() => props.onKindChange(k)}
@@ -349,33 +419,32 @@ export function AssetTreeRail(props: AssetTreeRailProps) {
       </div>
 
       {props.renameFrom && (
-        <div className="space-y-1.5 border-b border-indigo-500/25 bg-indigo-500/8 p-2.5 text-[11px]">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold text-indigo-700 dark:text-indigo-300">
-              Rename Virtual Folder (logical only)
-            </span>
-            <button onClick={props.onCancelRename} className="rounded p-0.5 hover:bg-[var(--bg-subtle)]">
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-          <div className="truncate font-mono-code text-[10px] text-[var(--ink-muted)]">
-            From: {props.renameFrom}
-          </div>
-          <div className="flex gap-1.5">
-            <input
-              aria-label="New virtual folder path"
-              value={props.renameTo}
-              onChange={(e) => props.onRenameToChange(e.target.value)}
-              placeholder="New folder path (e.g. Engineering/Benchmarks)"
-              className="min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
-            />
+        <RenameFolderBanner
+          renameFrom={props.renameFrom}
+          renameTo={props.renameTo}
+          renameBusy={props.renameBusy}
+          renameError={props.renameError}
+          onCancelRename={props.onCancelRename}
+          onRenameToChange={props.onRenameToChange}
+          onSubmitRename={props.onSubmitRename}
+        />
+      )}
+
+      {props.loadError && (
+        <div
+          role="alert"
+          className="m-2 flex items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <span className="min-w-0 break-words">{props.loadError}</span>
+          {props.onRetryLoad && (
             <button
-              onClick={props.onSubmitRename}
-              className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              type="button"
+              onClick={props.onRetryLoad}
+              className="shrink-0 rounded-md border border-rose-500/40 px-2 py-0.5 font-medium hover:bg-rose-500/15"
             >
-              Rename
+              Retry
             </button>
-          </div>
+          )}
         </div>
       )}
 

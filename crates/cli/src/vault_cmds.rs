@@ -1,4 +1,4 @@
-use crate::agent_cmds::{open_cli_store, print_stdout_line, uds_client_for_space};
+use crate::agent_cmds::{open_cli_store, try_print_stdout_line, uds_client_for_space};
 use anyhow::{bail, Result};
 use clap::Args;
 use http::Method;
@@ -7,6 +7,7 @@ use kernel_core::vault::{
     VaultConflictPolicy, VaultExportOptions, VaultExportReport, VaultFolderRouterMode,
     VaultImportFormat, VaultImportOptions, VaultImportReport, VaultLinkStyle,
 };
+use kernel_uds::UdsClient;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,7 @@ pub struct ImportArgs {
     /// Input format preset (`obsidian` or `claude-memory`)
     #[arg(long, default_value = "obsidian")]
     pub format: String,
-    /// Target scope_id (`personal` or `project:...`; omit to keep `scope_id` from Chaosfold exports or default to `personal`)
+    /// Target scope_id (`personal` or `project:...`; omit to keep `scope_id` from Chaosfold exports or fall back to the active workspace/project scope)
     #[arg(long)]
     pub scope_id: Option<String>,
     /// Existing `abstract` router key to attach imported notes under
@@ -180,21 +181,17 @@ pub async fn run_export_command(
         space: resolved_ns.space.clone(),
     };
     let client = uds_client_for_space(home, &resolved_ns.space);
-    let report: VaultExportReport = if client.healthz().await {
+    let report: VaultExportReport = if matches!(
+        client.probe_daemon_for_dispatch().await?,
+        kernel_uds::DaemonDispatchState::Compatible
+    ) {
         let body = json!({
             "out_dir": abs_out,
             "options": opts,
         });
-        let (status, val) = client
-            .request(Method::POST, "/api/v1/vault/export", Some(body), None, None)
+        let val = client
+            .request_ok(Method::POST, "/api/v1/vault/export", Some(body), None, None)
             .await?;
-        if status.as_u16() >= 400 {
-            let msg = val
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("export failed");
-            bail!("{}", msg);
-        }
         serde_json::from_value(val)?
     } else {
         let store = open_cli_store(home, resolved_ns)?;
@@ -203,9 +200,9 @@ pub async fn run_export_command(
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&report)?;
-        print_stdout_line(&rendered);
+        try_print_stdout_line(&rendered)?;
     } else {
-        print_stdout_line(&format_export_summary(&report));
+        try_print_stdout_line(&format_export_summary(&report))?;
     }
     Ok(())
 }
@@ -213,6 +210,15 @@ pub async fn run_export_command(
 pub async fn run_import_command(
     home: &Path,
     resolved_ns: &ResolvedSpace,
+    args: ImportArgs,
+) -> Result<()> {
+    let client = uds_client_for_space(home, &resolved_ns.space);
+    run_import_command_with_client(client, None, args).await
+}
+
+pub async fn run_import_command_with_client(
+    client: UdsClient,
+    session_id: Option<&str>,
     args: ImportArgs,
 ) -> Result<()> {
     let Some(fmt) = VaultImportFormat::parse(&args.format) else {
@@ -247,28 +253,26 @@ pub async fn run_import_command(
         fail_on_secret: args.fail_on_secret,
         dry_run: args.dry_run,
     };
-    let client = uds_client_for_space(home, &resolved_ns.space);
     client.ensure_daemon_running().await?;
     let body = json!({
         "src_dir": abs_src,
         "options": opts,
     });
-    let (status, val) = client
-        .request(Method::POST, "/api/v1/vault/import", Some(body), None, None)
+    let val = client
+        .request_ok(
+            Method::POST,
+            "/api/v1/vault/import",
+            Some(body),
+            session_id,
+            None,
+        )
         .await?;
-    if status.as_u16() >= 400 {
-        let msg = val
-            .get("error")
-            .and_then(|e| e.as_str())
-            .unwrap_or("import failed");
-        bail!("{}", msg);
-    }
     let report: VaultImportReport = serde_json::from_value(val)?;
     if args.json {
         let rendered = serde_json::to_string_pretty(&report)?;
-        print_stdout_line(&rendered);
+        try_print_stdout_line(&rendered)?;
     } else {
-        print_stdout_line(&format_import_summary(&report));
+        try_print_stdout_line(&format_import_summary(&report))?;
     }
     Ok(())
 }

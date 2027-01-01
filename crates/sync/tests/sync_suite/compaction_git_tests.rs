@@ -118,7 +118,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         git_remote_a.push_compaction(Some("0000000000000000000000000000000000000000"), &cur_m, &snap_up, &[], "cas")?,
         CompactionPushOutcome::NonFastForward
     );
-    let real_head = git_remote_a.probe_remote_head()?;
+    let real_head = git_remote_a.fetch_and_reset()?;
     assert!(git_remote_a
         .push_compaction(real_head.as_deref(), &cur_m, &snap_up, &["invalid/rel".into()], "bad")
         .is_err());
@@ -214,6 +214,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
                     let edge_c = test_sync_cipher();
                     *self.manifest.borrow_mut() = Some(SyncManifest {
                         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+                        min_cli_version: None,
                         cipher: edge_c.name().into(),
                         key_fingerprint: edge_c.key_fingerprint(),
                         latest_snapshot: Some(snap_id),
@@ -265,6 +266,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
                         let edge_c = test_sync_cipher();
                         *self.manifest.borrow_mut() = Some(SyncManifest {
                             protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+                            min_cli_version: None,
                             cipher: edge_c.name().into(),
                             key_fingerprint: edge_c.key_fingerprint(),
                             latest_snapshot: Some(snap_id),
@@ -519,6 +521,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .insert("e1-snap-mismatch.json.enc".into(), wrong_id_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: edge_cipher.name().into(),
         key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some("snap-mismatch".into()),
@@ -544,6 +547,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .insert("e1-snap-v99.json.enc".into(), future_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: edge_cipher.name().into(),
         key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some("snap-v99".into()),
@@ -567,6 +571,7 @@ fn git_orphan_commit_compaction_cas_retry_and_inflight_gc_fallback() -> Result<(
         .insert(first_ch_rname, tampered_chunk_wire);
     *edge_remote.manifest.borrow_mut() = Some(SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: edge_cipher.name().into(),
         key_fingerprint: edge_cipher.key_fingerprint(),
         latest_snapshot: Some(valid_snap_id),

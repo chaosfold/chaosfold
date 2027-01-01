@@ -35,7 +35,7 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
         "local_dp".into(),
         MountConfig {
             backend: "fs".into(),
-            root: dp_bucket.to_string_lossy().to_string(),
+            root: dp_bucket.to_string_lossy().to_string().into(),
             access_mode: "read_write".into(),
             ..MountConfig::default()
         },
@@ -43,8 +43,8 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "local_dp".into(),
-        root: dp_bucket.to_string_lossy().to_string(),
-        mount_sentinel: String::new(),
+        root: dp_bucket.to_string_lossy().to_string().into(),
+        mount_sentinel: String::new().into(),
         share_sync_opendal: false,
         sync_transcripts: true,
         transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
@@ -60,13 +60,13 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
             priority: 10,
             git_remotes: vec!["*git.corp.example*".into()],
             paths: vec![],
-            root_dir: work_space_dir.to_string_lossy().to_string(),
+            root_dir: work_space_dir.to_string_lossy().to_string().into(),
             ..Default::default()
         },
     );
     cfg.save(&home_dir).unwrap();
     write_key_file(
-        &resolve_key_path(&home_dir, "sync.key"),
+        &resolve_key_path(&home_dir, &"sync.key".into()).unwrap(),
         &generate_key_bytes(),
         true,
     )
@@ -568,7 +568,7 @@ async fn cursor_remote_ssh_detection_git_probe_fail_closed_and_remote_blob_purge
         .spaces
         .get_mut("corp-work")
         .unwrap()
-        .root_dir = restart_work_dir.to_string_lossy().to_string();
+        .root_dir = restart_work_dir.to_string_lossy().to_string().into();
     restart_cfg.save(restart_home.path()).unwrap();
     std::fs::create_dir_all(restart_home.path().join("run")).unwrap();
     let disk_cache_json = std::fs::read_to_string(home_dir.join("run/ssh_probe_cache.json"))

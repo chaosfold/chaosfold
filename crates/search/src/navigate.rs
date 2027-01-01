@@ -3,7 +3,6 @@ use crate::MAX_EXPANDED_CHILDREN_PER_ROUTER;
 use anyhow::Result;
 use chrono::Utc;
 use kernel_core::models::{assess_freshness, new_ulid, now_utc_rfc3339};
-use kernel_core::ops::{ActorRef, OpPayload};
 use kernel_core::scope::ScopeFilter;
 use kernel_store::graph::{GraphNodeSummary, MemoryGraph};
 use kernel_store::Store;
@@ -139,40 +138,36 @@ fn record_navigate_trace(
     store: &Store,
     req: &NavigateRequest,
     trace_id: &str,
+    resolved_scope: &ScopeFilter,
     is_init_mode: bool,
     max_depth: u8,
     returned_keys: Vec<String>,
 ) {
     if !is_init_mode || max_depth > 0 || req.question.is_some() || req.trace_id.is_some() {
-        let _ = store.commit_ops(
-            ActorRef {
-                kind: "system".into(),
-                client: "search".into(),
-                session_id: req.session_id.clone(),
-            },
-            None,
-            vec![OpPayload::RecallTraceUpsert {
-                trace_id: trace_id.to_string(),
-                session_id: req.session_id.clone(),
-                question: req.question.clone().unwrap_or_default(),
-                step: Some(json!({
-                    "kind": "navigate",
-                    "mode": if is_init_mode { "init_set" } else { "expand" },
-                    "start_ids": req.start_ids,
-                    "depth": max_depth,
-                    "returned": returned_keys,
-                })),
-                outcome: None,
-                notes: None,
-                missing_target: None,
-                timestamp: now_utc_rfc3339(),
-            }],
-        );
+        let now = now_utc_rfc3339();
+        let _ = store.record_local_recall_trace(kernel_store::LocalRecallTraceInput {
+            trace_id,
+            provenance: kernel_store::TraceProvenance::from_scope_filter(resolved_scope),
+            session_id: req.session_id.as_deref(),
+            question: req.question.as_deref().unwrap_or(""),
+            step: json!({
+                "kind": "navigate",
+                "mode": if is_init_mode { "init_set" } else { "expand" },
+                "start_ids": req.start_ids,
+                "depth": max_depth,
+                "returned": returned_keys,
+            }),
+            timestamp: &now,
+        });
     }
 }
 
-pub(crate) fn run_navigate(store: &Store, req: NavigateRequest) -> Result<NavigateResponse> {
-    let graph = store.graph();
+pub(crate) fn run_navigate(
+    store: &Store,
+    req: NavigateRequest,
+    policy: crate::TracePolicy,
+) -> Result<NavigateResponse> {
+    let graph = store.try_graph()?;
     let now = Utc::now();
     let trace_id = req
         .trace_id
@@ -180,7 +175,8 @@ pub(crate) fn run_navigate(store: &Store, req: NavigateRequest) -> Result<Naviga
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("trc_{}", new_ulid()));
 
-    let scope_filter = store.resolve_scope_filter(req.scope.clone().unwrap_or(ScopeFilter::All));
+    let scope_filter =
+        store.try_resolve_scope_filter(req.scope.clone().unwrap_or(ScopeFilter::All))?;
     let is_init_mode = req.start_ids.is_empty();
     let max_depth = req.depth.unwrap_or(if is_init_mode { 0 } else { 1 }).min(2);
     let (queue, visited, missing) =
@@ -216,7 +212,17 @@ pub(crate) fn run_navigate(store: &Store, req: NavigateRequest) -> Result<Naviga
     let folded_cold_count = bfs.folded_cold_count;
 
     let returned_keys: Vec<String> = nodes.iter().map(|n| n.key.clone()).collect();
-    record_navigate_trace(store, &req, &trace_id, is_init_mode, max_depth, returned_keys);
+    if policy == crate::TracePolicy::Record {
+        record_navigate_trace(
+            store,
+            &req,
+            &trace_id,
+            &scope_filter,
+            is_init_mode,
+            max_depth,
+            returned_keys,
+        );
+    }
 
     let next_hint = build_navigate_hint(&nodes, is_init_mode, folded_cold_count);
     Ok(NavigateResponse {

@@ -9,7 +9,7 @@ async fn data_plane_sweep_patch_preserves_concurrent_v2_and_skips_stale_or_missi
     cfg.mounts.insert("m_fs".into(), mk_mount("fs", "", "", ""));
     cfg.data_plane.mode = "opendal".into();
     cfg.data_plane.mount_name = "m_fs".into();
-    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string().into();
     cfg.data_plane.sync_transcripts = false;
     cfg.data_plane.sync_tables = true;
     cfg.data_plane.encrypt_tables = false;
@@ -173,7 +173,7 @@ async fn data_plane_sweep_patch_preserves_concurrent_v2_and_skips_stale_or_missi
                 sync_transcripts: Some(false),
                 sync_tables: Some(true),
                 sync_todo_images: Some(false),
-                rekey: false, verify_remote_budget: None
+                rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
             },
         )
         .await
@@ -189,7 +189,7 @@ fn wave1a_artifact_patch_guards_head_blake3_alignment() {
     cfg.mounts.insert("m_fs".into(), mk_mount("fs", "", "", ""));
     cfg.data_plane.mode = "opendal".into();
     cfg.data_plane.mount_name = "m_fs".into();
-    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string();
+    cfg.data_plane.root = dp_dir.path().to_string_lossy().to_string().into();
     write_config(home.path(), &cfg);
 
     let store = Store::open(home.path()).unwrap();

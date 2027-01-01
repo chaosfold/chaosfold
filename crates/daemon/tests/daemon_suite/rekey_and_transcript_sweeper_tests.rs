@@ -65,19 +65,20 @@ fn configure_encrypted_fs_data_plane(home: &Path, dp_root: &Path, raw_key: [u8; 
         "local_dp".into(),
         MountConfig {
             backend: "fs".into(),
-            root: String::new(),
+            root: String::new().into(),
+            access_mode: "read_write".into(),
             ..Default::default()
         },
     );
     cfg.sync = SyncConfig {
         encryption: SyncEncryptionMode::XChaCha20Poly1305,
-        key_file: key_path.to_string_lossy().to_string(),
+        key_file: key_path.to_string_lossy().to_string().into(),
         ..Default::default()
     };
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "local_dp".into(),
-        root: dp_root.to_string_lossy().to_string(),
+        root: dp_root.to_string_lossy().to_string().into(),
         sync_transcripts: true,
         transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
         sync_tables: true,
@@ -176,7 +177,7 @@ async fn r13_p0_02_ordinary_sync_keeps_other_key_and_sweeper_requires_live_survi
                 sync_transcripts: Some(false),
                 sync_tables: Some(false),
                 sync_todo_images: Some(false),
-                rekey: false, verify_remote_budget: None
+                rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
             },
         )
         .await
@@ -199,7 +200,7 @@ async fn r13_p0_02_ordinary_sync_keeps_other_key_and_sweeper_requires_live_survi
                 sync_transcripts: Some(false),
                 sync_tables: Some(false),
                 sync_todo_images: Some(false),
-                rekey: false, verify_remote_budget: None
+                rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
             },
         )
         .await
@@ -257,7 +258,7 @@ async fn r13_p1_01_rekey_rotates_managed_parquet_to_new_unique_key_and_fails_clo
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -290,7 +291,7 @@ async fn r13_p1_01_rekey_rotates_managed_parquet_to_new_unique_key_and_fails_clo
             sync_transcripts: Some(false),
             sync_tables: Some(true),
             sync_todo_images: Some(false),
-            rekey: true, verify_remote_budget: None
+            rekey: true, verify_remote_budget: None, expected_key_fingerprint: None
         },
     )
     .await
@@ -489,4 +490,147 @@ async fn r13_p1_14_and_p1_19_in_tx_receipts_and_workstream_linked_todos_cas() {
             }],
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn h1_seam_01_missing_session_defers_unconditionally_until_purged_tombstone() {
+    let home = tempdir().unwrap();
+    let dp_dir = tempdir().unwrap();
+    let key = [0x33u8; 32];
+    configure_encrypted_fs_data_plane(home.path(), dp_dir.path(), key);
+    let store = Arc::new(Store::open(home.path()).unwrap());
+
+    // Seed one probe session to discover the exact active Data Plane destination_id
+    let probe_log = home.path().join("dest_probe.jsonl");
+    fs::write(
+        &probe_log,
+        "{\"role\":\"user\",\"timestamp\":\"2026-02-14T09:00:00Z\",\"content\":\"probe dest\"}\n",
+    )
+    .unwrap();
+    store
+        .ingest_transcript_file(kernel_store::TranscriptIngestInput {
+            source_path: &probe_log,
+            host_hint: "generic",
+            session_id_override: Some("ses_dest_probe"),
+            workstream_id: None,
+            cwd: "/repo",
+            repo_root: "/repo",
+            actor: ActorRef::default(),
+        })
+        .unwrap();
+    let _ = sync_data_plane(&store, DataPlaneSyncRequest::default()).await.unwrap();
+    let dest_id = store
+        .list_transcript_remote_objects("ses_dest_probe")
+        .unwrap()[0]
+        .destination_id
+        .clone();
+
+    // Simulate a partial bootstrap where `transcript_remote_objects` has BOTH an intact uploaded
+    // surviving copy AND a `retiring` copy for `ses_missing_local`, while `transcript_sessions`
+    // has NO row (`None`) for `ses_missing_local`.
+    let remote_retiring_rel = "transcripts/ses_missing_local/chk_1_old.zst.enc";
+    let remote_uploaded_rel = "transcripts/ses_missing_local/chk_1_new.zst.enc";
+    fs::create_dir_all(dp_dir.path().join("transcripts/ses_missing_local")).unwrap();
+    fs::write(dp_dir.path().join(remote_retiring_rel), b"old-retiring-blob").unwrap();
+    fs::write(dp_dir.path().join(remote_uploaded_rel), b"new-uploaded-blob").unwrap();
+
+    store
+        .commit_ops(
+            ActorRef::default(),
+            None,
+            vec![
+                OpPayload::TranscriptRemoteObjectRecorded {
+                    session_id: "ses_missing_local".into(),
+                    chunk_id: "chk_1".into(),
+                    destination_id: dest_id.clone(),
+                    remote_key: remote_uploaded_rel.into(),
+                    blake3_hash: "1111111111111111".into(),
+                    encrypted: false,
+                    state: Some("uploaded".into()),
+                    key_fingerprint: Some(String::new()),
+                    timestamp: "2026-02-14T10:00:00Z".into(),
+                },
+                OpPayload::TranscriptRemoteObjectRecorded {
+                    session_id: "ses_missing_local".into(),
+                    chunk_id: "chk_1".into(),
+                    destination_id: dest_id,
+                    remote_key: remote_retiring_rel.into(),
+                    blake3_hash: "1111111111111111".into(),
+                    encrypted: false,
+                    state: Some(TX_OBJ_STATE_RETIRING.into()),
+                    key_fingerprint: Some(String::new()),
+                    timestamp: "2026-02-14T10:01:00Z".into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(store.get_transcript_session("ses_missing_local").unwrap().is_none());
+
+    let rt = DataPlaneRuntime::new();
+    let deferred = rt
+        .sync(
+            store.clone(),
+            DataPlaneSyncRequest {
+                sync_transcripts: Some(false),
+                sync_tables: Some(false),
+                sync_todo_images: Some(false),
+                rekey: false,
+                verify_remote_budget: None,
+                expected_key_fingerprint: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        deferred.incomplete,
+        "SEAM_01: missing transcript_sessions row must set incomplete=true"
+    );
+    assert!(
+        dp_dir.path().join(remote_retiring_rel).is_file(),
+        "SEAM_01: retiring remote blob MUST NOT be deleted while session row is absent"
+    );
+    assert!(
+        deferred
+            .notes
+            .iter()
+            .any(|n| n.contains("unresolved locally")),
+        "expected unresolved locally deferral note, got: {:?}",
+        deferred.notes
+    );
+
+    // Once explicit TranscriptSessionPurged tombstone arrives, sweeper deletes retiring copy cleanly!
+    store
+        .commit_ops(
+            ActorRef::default(),
+            None,
+            vec![OpPayload::TranscriptSessionPurged {
+                session_id: "ses_missing_local".into(),
+                timestamp: "2026-02-14T10:05:00Z".into(),
+            }],
+        )
+        .unwrap();
+    assert!(store
+        .get_transcript_session("ses_missing_local")
+        .unwrap()
+        .unwrap()
+        .purged);
+    let purged_rep = rt
+        .sync(
+            store.clone(),
+            DataPlaneSyncRequest {
+                sync_transcripts: Some(false),
+                sync_tables: Some(false),
+                sync_todo_images: Some(false),
+                rekey: false,
+                verify_remote_budget: None,
+                expected_key_fingerprint: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!purged_rep.incomplete);
+    assert!(
+        !dp_dir.path().join(remote_retiring_rel).is_file(),
+        "proven purged tombstone must allow retiring blob cleanup"
+    );
 }

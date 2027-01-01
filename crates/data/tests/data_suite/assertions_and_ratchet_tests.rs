@@ -173,13 +173,16 @@ async fn assertions_invariants_and_red_flip_ban_ratchet() {
     .unwrap_err();
     assert_eq!(rq_err.diagnostics[0].code, "ASSERTION_RATCHET_BLOCKED");
 
-    // Legitimate non-weakening column rename (`service` -> `svc`, `p99_ms` -> `ms`) + replacing passing `min2` with passing `sql_scalar_assert` succeeds!
+    // Legitimate non-weakening transition (`service` -> `svc` while preserving passing `p99_ms` + `ms`,
+    // and replacing passing `min2` with passing `sql_scalar_assert`) succeeds!
+    // (Dropping/renaming a failing `__result` column directly is explicitly blocked by S3_06;
+    // upstream input-table schema renames are verified separately on `target != "__result"`.)
     let rebind_spec = parse_spec(json!({
         "schema_v": 1,
         "inputs": { "v": "data://shared/ops/targets", "q": "data://shared/ops/samples" },
         "queries": {
             "main": {
-                "sql": "SELECT v.service, v.service AS svc, q.p99_ms AS ms, v.ts FROM v LEFT JOIN q ON v.service = q.service WHERE v.region = 'us-east' AND v.service IS NOT NULL",
+                "sql": "SELECT v.service, v.service AS svc, q.p99_ms, q.p99_ms AS ms, v.ts FROM v LEFT JOIN q ON v.service = q.service WHERE v.region = 'us-east' AND v.service IS NOT NULL",
                 "base_coverage": { "input": "v", "where_eq": { "region": "us-east" } },
                 "assertions": [
                     { "id": "in_min", "severity": "error", "target": "v", "rule": { "type": "min_rows", "value": 3 } },

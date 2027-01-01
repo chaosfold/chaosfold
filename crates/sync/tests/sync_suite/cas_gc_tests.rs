@@ -26,7 +26,7 @@ fn opendal_fs_hardening_atomic_writes_tmp_filtering_and_mountpoint_guards() -> R
     bad_cfg.enabled = true;
     bad_cfg.backend = "opendal".into();
     bad_cfg.opendal.provider = "fs".into();
-    bad_cfg.opendal.root = guarded_root.to_string_lossy().to_string();
+    bad_cfg.opendal.root = guarded_root.to_string_lossy().to_string().into();
     bad_cfg.opendal.mount_sentinel = ".root-sentinel".into();
     assert!(OpenDalControlPlaneRemote::from_configs(
         &Config::default(),
@@ -47,7 +47,7 @@ fn opendal_fs_hardening_atomic_writes_tmp_filtering_and_mountpoint_guards() -> R
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = guarded_root.to_string_lossy().to_string();
+    cfg.opendal.root = guarded_root.to_string_lossy().to_string().into();
     cfg.opendal.mount_sentinel = ".root-sentinel".into();
     cfg.opendal.single_writer = true;
 
@@ -98,7 +98,7 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-    cfg.key_file = shared_test_key_path(&home_a);
+    cfg.key_file = shared_test_key_path(&home_a).into();
     cfg.compact_gc_grace_secs = 3600;
     cfg.opendal.provider = "s3".into();
     cfg.opendal.bucket = "test-bkt".into();
@@ -135,6 +135,7 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
     state.lock().unwrap().race_on_manifest_create = true;
     let init_manifest = SyncManifest {
         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+        min_cli_version: None,
         cipher: cipher.name().into(),
         key_fingerprint: cipher.key_fingerprint(),
         latest_snapshot: None,
@@ -224,6 +225,7 @@ fn opendal_push_compaction_atomic_cas_if_match_if_not_exists_retry_and_grace_gc(
             let new_etag = format!("\"etag-peer-{}\"", *seq);
             let peer_manifest = SyncManifest {
                 protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+                min_cli_version: None,
                 cipher: peer_cipher_name,
                 key_fingerprint: peer_key_fp,
                 latest_snapshot: Some(snap1_id),
@@ -352,10 +354,10 @@ fn opendal_fs_non_cas_skips_remote_gc_even_with_prune_now() -> Result<()> {
     cfg.enabled = true;
     cfg.backend = "opendal".into();
     cfg.encryption = SyncEncryptionMode::XChaCha20Poly1305;
-    cfg.key_file = shared_test_key_path(&remote_root);
+    cfg.key_file = shared_test_key_path(&remote_root).into();
     cfg.compact_gc_grace_secs = 1;
     cfg.opendal.provider = "fs".into();
-    cfg.opendal.root = remote_root.to_string_lossy().to_string();
+    cfg.opendal.root = remote_root.to_string_lossy().to_string().into();
 
     upsert_memory(&store, "m_nc_1", "nc.one", "One", "Body one", None);
     let eng = SyncEngine::new(store.clone(), cfg.clone());

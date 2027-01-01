@@ -7,6 +7,7 @@ function VirtualFolderBar({
   asset,
   movingFolder,
   moveTargetPath,
+  moveBusy,
   onStartMove,
   onMoveTargetChange,
   onSaveMove,
@@ -15,6 +16,7 @@ function VirtualFolderBar({
   asset: AssetRecord;
   movingFolder: boolean;
   moveTargetPath: string;
+  moveBusy?: boolean;
   onStartMove: () => void;
   onMoveTargetChange: (val: string) => void;
   onSaveMove: () => void;
@@ -43,10 +45,11 @@ function VirtualFolderBar({
             className="w-52 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs"
           />
           <button
+            disabled={moveBusy}
             onClick={onSaveMove}
-            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >
-            Save Move
+            {moveBusy ? 'Saving…' : 'Save Move'}
           </button>
           <button
             onClick={onCancelMove}
@@ -71,6 +74,9 @@ export interface AssetIdentityHeaderProps {
   asset: AssetRecord;
   health?: AssetHealth;
   refreshingAsset: boolean;
+  lifecycleBusy?: boolean;
+  moveBusy?: boolean;
+  actionError?: string | null;
   movingFolder: boolean;
   moveTargetPath: string;
   onRefresh: () => void;
@@ -86,6 +92,9 @@ export function AssetIdentityHeader({
   asset,
   health,
   refreshingAsset,
+  lifecycleBusy,
+  moveBusy,
+  actionError,
   movingFolder,
   moveTargetPath,
   onRefresh,
@@ -152,22 +161,25 @@ export function AssetIdentityHeader({
           </button>
           {asset.verification_status === 'disabled' || asset.verification_status === 'deprecated' ? (
             <button
+              disabled={lifecycleBusy}
               onClick={() => onLifecycle('enable')}
-              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500"
+              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               Enable
             </button>
           ) : (
             <>
               <button
+                disabled={lifecycleBusy}
                 onClick={() => onLifecycle('disable')}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs font-medium hover:border-amber-400"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs font-medium hover:border-amber-400 disabled:opacity-50"
               >
                 Disable
               </button>
               <button
+                disabled={lifecycleBusy}
                 onClick={() => onLifecycle('deprecate')}
-                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs font-medium text-rose-600 hover:border-rose-400 dark:text-rose-400"
+                className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs font-medium text-rose-600 hover:border-rose-400 disabled:opacity-50 dark:text-rose-400"
               >
                 Deprecate
               </button>
@@ -181,10 +193,20 @@ export function AssetIdentityHeader({
         <p className="mt-1 text-xs text-[var(--ink-secondary)]">{asset.description}</p>
       )}
 
+      {actionError && (
+        <div
+          role="alert"
+          className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          {actionError}
+        </div>
+      )}
+
       <VirtualFolderBar
         asset={asset}
         movingFolder={movingFolder}
         moveTargetPath={moveTargetPath}
+        moveBusy={moveBusy}
         onStartMove={onStartMove}
         onMoveTargetChange={onMoveTargetChange}
         onSaveMove={onSaveMove}

@@ -108,7 +108,7 @@ describe('MemoryInspector', () => {
 
     expect(screen.getByText('Linked Skills (1)')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /quality-audit/ }));
-    expect(onOpenSkill).toHaveBeenCalledWith('quality-audit');
+    expect(onOpenSkill).toHaveBeenCalledWith('skill://workspace/quality-audit');
 
     fireEvent.click(screen.getByText('Normalized Telemetry Window Rule'));
     expect(onClose).not.toHaveBeenCalled();
@@ -187,7 +187,8 @@ describe('MemoryInspector', () => {
     expect(screen.queryByText('init_set')).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('mem.minimal');
     expect(screen.queryByText(/Description \(Graph-First/)).not.toBeInTheDocument();
-    expect(screen.getByText(/No search aliases yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/White-Box Search Aliases/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Graph Edges/)).not.toBeInTheDocument();
     expect(screen.queryByText('Grounding Anchors')).not.toBeInTheDocument();
 
     rerender(
@@ -248,7 +249,7 @@ describe('MemoryInspector', () => {
       title: 'Updated Title',
       layer: 'abstract',
       status: 'archived',
-      freshness_profile: 'volatile',
+      freshness_profile: 'code-env',
       is_init: false,
       description: 'Updated description',
       body: 'Updated markdown body',
@@ -295,7 +296,7 @@ describe('MemoryInspector', () => {
     const selects = container.querySelectorAll('select');
     fireEvent.change(selects[0], { target: { value: 'abstract' } });
     fireEvent.change(selects[1], { target: { value: 'archived' } });
-    fireEvent.change(selects[2], { target: { value: 'volatile' } });
+    fireEvent.change(selects[2], { target: { value: 'code-env' } });
 
     fireEvent.click(screen.getByRole('checkbox'));
 
@@ -319,7 +320,7 @@ describe('MemoryInspector', () => {
       body: 'Updated markdown body',
       layer: 'abstract',
       status: 'archived',
-      freshness_profile: 'volatile',
+      freshness_profile: 'code-env',
       is_init: false,
       expected_revision: initial.revision,
     });
@@ -375,10 +376,11 @@ describe('MemoryInspector', () => {
     expect(screen.getByDisplayValue('Remote Updated')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
-    getSpy.mockResolvedValueOnce(makeGetResponse(reloaded));
+    const reloadedV2 = { ...reloaded, revision: 'rev_new_2' };
+    getSpy.mockResolvedValueOnce(makeGetResponse(reloadedV2));
     upsertSpy.mockReset();
     upsertSpy
-      .mockRejectedValueOnce(new ApiError(409, 'Conflict again'))
+      .mockRejectedValueOnce(new ApiError(409, 'Revision conflict', { error: 'revision_conflict' }))
       .mockResolvedValueOnce(makeUpsertResponse(overwritten))
       .mockRejectedValueOnce(new ApiError(500, 'Internal error'))
       .mockRejectedValueOnce(new Error('Disk full'))
@@ -388,7 +390,7 @@ describe('MemoryInspector', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Overwrite with My Draft' })).not.toBeDisabled();
     });
     fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
     await waitFor(() => {
@@ -397,7 +399,7 @@ describe('MemoryInspector', () => {
     expect(upsertSpy).toHaveBeenNthCalledWith(
       2,
       initial.key,
-      expect.objectContaining({ title: 'My Local Draft', expected_revision: 'rev_new' })
+      expect.objectContaining({ title: 'My Local Draft', expected_revision: 'rev_new_2' })
     );
 
     fireEvent.click(screen.getByRole('button', { name: /Edit/i }));

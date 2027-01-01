@@ -26,7 +26,7 @@ struct CrossEntityFlags {
 impl CrossEntityFlags {
     fn from_request(req: &LocateRequest, hits_empty: bool, has_terms: bool) -> Self {
         let wants_all = req.scopes.iter().any(|s| s == "all");
-        let auto_cross = hits_empty && has_terms;
+        let auto_cross = (req.scopes.is_empty() || wants_all) && hits_empty && has_terms;
         let has = |names: &[&str]| req.scopes.iter().any(|s| names.contains(&s.as_str()));
         Self {
             ws: wants_all || auto_cross || has(&["workstreams"]),
@@ -52,9 +52,8 @@ impl CrossEntityFlags {
     }
 }
 
-pub(crate) fn collect_cross_entity_evidence(
-    store: &Store,
-    session: Option<&SearchReadSession>,
+pub(crate) fn collect_cross_entity_fts_evidence(
+    session: Option<&SearchReadSession<'_>>,
     req: &LocateRequest,
     parsed_terms: &[String],
     hits_empty: bool,
@@ -65,7 +64,7 @@ pub(crate) fn collect_cross_entity_evidence(
     let Some(session) = session else {
         return Ok(Vec::new());
     };
-    if parsed_terms.is_empty() || !flags.any() {
+    if parsed_terms.is_empty() || !(flags.ws || flags.refs || flags.lrns || flags.transcripts) {
         return Ok(Vec::new());
     }
 
@@ -77,28 +76,99 @@ pub(crate) fn collect_cross_entity_evidence(
 
     let mut ev = Vec::new();
     if flags.ws {
-        ev.extend(search_workstreams_fts(session, &and_expr, &or_expr, parsed_terms, scope_filter, time_window, cap).unwrap_or_default());
+        ev.extend(search_workstreams_fts(
+            session,
+            &and_expr,
+            &or_expr,
+            parsed_terms,
+            scope_filter,
+            time_window,
+            cap,
+        )?);
     }
     if flags.refs {
-        ev.extend(search_workstream_refs_fts(session, &and_expr, &or_expr, parsed_terms, scope_filter, time_window, cap).unwrap_or_default());
+        ev.extend(search_workstream_refs_fts(
+            session,
+            &and_expr,
+            &or_expr,
+            parsed_terms,
+            scope_filter,
+            time_window,
+            cap,
+        )?);
     }
     if flags.lrns {
-        ev.extend(search_learnings_fts(session, &and_expr, &or_expr, parsed_terms, scope_filter, time_window, cap).unwrap_or_default());
-    }
-    if flags.todos {
-        ev.extend(search_todos_catalog(store, parsed_terms, req.query.as_deref().unwrap_or(""), scope_filter, time_window, cap));
-    }
-    if flags.assets {
-        ev.extend(search_assets_catalog(store, parsed_terms, scope_filter, time_window, cap));
-    }
-    if flags.views {
-        ev.extend(search_views_catalog(store, parsed_terms, scope_filter, req.include_inactive, time_window, cap));
-    }
-    if flags.evals {
-        ev.extend(search_eval_cases_catalog(store, parsed_terms, scope_filter, time_window, cap));
+        ev.extend(search_learnings_fts(
+            session,
+            &and_expr,
+            &or_expr,
+            parsed_terms,
+            scope_filter,
+            time_window,
+            cap,
+        )?);
     }
     if flags.transcripts {
-        ev.extend(search_transcript_turns_fts(session, &and_expr, &or_expr, None, time_window, cap.max(8)).unwrap_or_default());
+        ev.extend(search_transcript_turns_fts(
+            session,
+            &and_expr,
+            &or_expr,
+            parsed_terms,
+            None,
+            scope_filter,
+            time_window,
+            cap.max(8),
+        )?);
+    }
+    Ok(ev)
+}
+
+/// Complete cross-entity evidence collection AFTER `SearchReadSession` has been dropped, so
+/// catalog queries opening independent `Store` read connections never nest inside a live
+/// `SearchReadSession` read guard (`S2_01`).
+pub(crate) fn finish_cross_entity_evidence(
+    store: &Store,
+    req: &LocateRequest,
+    parsed_terms: &[String],
+    hits_empty: bool,
+    filter: &LocateQueryFilter<'_>,
+    mut ev: Vec<CrossEntityHit>,
+) -> Result<Vec<CrossEntityHit>> {
+    let LocateQueryFilter { scope_filter, from_ts, to_ts, limit } = *filter;
+    let flags = CrossEntityFlags::from_request(req, hits_empty, !parsed_terms.is_empty());
+    if parsed_terms.is_empty() || !flags.any() {
+        return Ok(Vec::new());
+    }
+
+    let has_time_window = from_ts.is_some() || to_ts.is_some();
+    let time_window = (from_ts, to_ts);
+    let cap = if has_time_window { limit.max(30) } else { 6 };
+
+    if flags.todos {
+        ev.extend(search_todos_catalog(
+            store,
+            parsed_terms,
+            req.query.as_deref().unwrap_or(""),
+            scope_filter,
+            time_window,
+            cap,
+        )?);
+    }
+    if flags.assets {
+        ev.extend(search_assets_catalog(store, parsed_terms, scope_filter, time_window, cap)?);
+    }
+    if flags.views {
+        ev.extend(search_views_catalog(
+            store,
+            parsed_terms,
+            scope_filter,
+            req.include_inactive,
+            time_window,
+            cap,
+        )?);
+    }
+    if flags.evals {
+        ev.extend(search_eval_cases_catalog(store, parsed_terms, scope_filter, time_window, cap)?);
     }
     if has_time_window {
         ev.retain(|item| ts_in_window(&item.timestamp, from_ts, to_ts));

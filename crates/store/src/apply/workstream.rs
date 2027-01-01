@@ -1,26 +1,43 @@
 use super::{
-    attach_tombstone_natural_key, compute_todo_revision, load_tombstone,
-    load_tombstones_by_natural_key, map_string_col0, migrate_tombstone_alias,
-    recompute_todo_revisions_for_filter, resolve_scope_in_tx, sweep_deleted_workstream_rows,
-    upsert_tombstone, DirtyFts, TodoRevisionFields, TombstoneUpsert, KIND_TODO, KIND_WORKSTREAM,
+    attach_tombstone_natural_key, load_tombstone, load_tombstones_by_natural_key, map_string_col0,
+    migrate_tombstone_alias, recompute_todo_revisions_for_filter, resolve_scope_in_tx,
+    sweep_deleted_workstream_rows, upsert_tombstone, DirtyFts, TombstoneUpsert, KIND_WORKSTREAM,
 };
 use anyhow::Result;
 use kernel_core::models::compute_revision;
 use kernel_core::ops::{OpEnvelope, OpPayload};
 use rusqlite::{params, OptionalExtension, Transaction};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkstreamRefMutationOutcome {
+    pub op_id: String,
+    pub requested_ref_id: String,
+    pub ref_id: String,
+    pub canonical_workstream_id: String,
+    pub name: String,
+    pub suppressed_by_tombstone: bool,
+    pub changed: bool,
+}
+
 pub(crate) fn resolve_workstream_canonical_id(
-    tx: &Transaction<'_>,
+    conn: &rusqlite::Connection,
     raw_id: &str,
 ) -> rusqlite::Result<String> {
-    Ok(tx
-        .query_row(
-            "SELECT canonical_id FROM workstream_id_aliases WHERE alias_id = ?1",
-            [raw_id],
-            map_string_col0,
-        )
-        .optional()?
-        .unwrap_or_else(|| raw_id.to_string()))
+    let mut cur = raw_id.to_string();
+    for _ in 0..16 {
+        let next = conn
+            .query_row(
+                "SELECT canonical_id FROM workstream_id_aliases WHERE alias_id = ?1",
+                [&cur],
+                map_string_col0,
+            )
+            .optional()?;
+        match next {
+            Some(n) if n != cur => cur = n,
+            _ => break,
+        }
+    }
+    Ok(cur)
 }
 
 pub(crate) fn resolve_opt_workstream_id(
@@ -220,6 +237,15 @@ fn copy_workstream_row_to_canonical(
     Ok(())
 }
 
+/// Authoritative result of converging two colliding workstream IDs (`S2_12`).
+/// `migrated_live_row` forces every caller to schedule FTS reindexing for `canonical_id`
+/// whenever a live `workstreams` row moved out of a losing ID (even if the incoming op is suppressed).
+pub(crate) struct WorkstreamConvergeOutcome {
+    pub canonical_id: String,
+    pub moved_refs: Vec<(String, String)>,
+    pub migrated_live_row: bool,
+}
+
 /// Converge two distinct workstream IDs colliding on the same natural `slug` onto the
 /// deterministic lexicographically smallest canonical ID, recording the alias and migrating
 /// refs, todos, timeline events, learnings, transcripts, and active session bindings.
@@ -227,9 +253,13 @@ pub(crate) fn converge_workstream_id(
     tx: &Transaction<'_>,
     existing_id: &str,
     incoming_id: &str,
-) -> rusqlite::Result<(String, Vec<(String, String)>)> {
+) -> rusqlite::Result<WorkstreamConvergeOutcome> {
     if existing_id == incoming_id {
-        return Ok((existing_id.to_string(), Vec::new()));
+        return Ok(WorkstreamConvergeOutcome {
+            canonical_id: existing_id.to_string(),
+            moved_refs: Vec::new(),
+            migrated_live_row: false,
+        });
     }
     let (canonical, losing) = if incoming_id < existing_id {
         (incoming_id.to_string(), existing_id.to_string())
@@ -244,11 +274,12 @@ pub(crate) fn converge_workstream_id(
         .query_row("SELECT 1 FROM workstreams WHERE id = ?1", [&canonical], |_| Ok(true))
         .optional()?
         .unwrap_or(false);
-    if losing_has_live && !canon_has_live {
+    let migrated_live_row = losing_has_live && !canon_has_live;
+    if migrated_live_row {
         copy_workstream_row_to_canonical(tx, &losing, &canonical)?;
     }
     let moved_refs = migrate_workstream_refs(tx, &losing, &canonical)?;
-    if losing_has_live && !canon_has_live {
+    if migrated_live_row {
         tx.execute("DELETE FROM workstreams WHERE id = ?1", [&losing])?;
         tx.execute("DELETE FROM workstreams_fts WHERE workstream_id = ?1", [&losing])?;
     }
@@ -276,7 +307,11 @@ pub(crate) fn converge_workstream_id(
         }
     }
     super::reconcile_transcript_workstream_aliases(tx)?;
-    Ok((canonical, moved_refs))
+    Ok(WorkstreamConvergeOutcome {
+        canonical_id: canonical,
+        moved_refs,
+        migrated_live_row,
+    })
 }
 
 pub(crate) struct WorkstreamLwwOrder {
@@ -601,8 +636,11 @@ fn resolve_workstream_upsert_target(
     class_ids.dedup();
     let canonical_ws_id = class_ids[0].clone();
     for other_id in &class_ids[1..] {
-        let (_, moved_refs) = converge_workstream_id(tx, &canonical_ws_id, other_id)?;
-        dirty.workstream_refs.extend(moved_refs);
+        let out = converge_workstream_id(tx, &canonical_ws_id, other_id)?;
+        dirty.workstream_refs.extend(out.moved_refs);
+        if out.migrated_live_row {
+            dirty.workstreams.insert(out.canonical_id);
+        }
     }
     attach_tombstone_natural_key(tx, KIND_WORKSTREAM, &canonical_ws_id, slug)?;
     let ws_tomb = load_tombstone(tx, KIND_WORKSTREAM, &canonical_ws_id)?;
@@ -701,6 +739,86 @@ fn apply_workstream_upsert(
     Ok(())
 }
 
+struct IncomingRefUpsert<'a> {
+    ref_id: &'a str,
+    canonical_ws_id: &'a str,
+    name: &'a str,
+    description: &'a str,
+    kind: &'a str,
+    content_md: &'a str,
+    meta_json: &'a str,
+    hlc_sort: &'a str,
+    winner_op_id: &'a str,
+    timestamp: &'a str,
+    tomb_created: Option<&'a str>,
+}
+
+fn upsert_workstream_ref_row(
+    tx: &Transaction<'_>,
+    inc: &IncomingRefUpsert<'_>,
+) -> rusqlite::Result<(String, bool)> {
+    match load_ref_row(tx, inc.canonical_ws_id, inc.name)? {
+        None => {
+            let eff_created = inc.tomb_created.unwrap_or(inc.timestamp);
+            tx.execute(
+                "INSERT INTO workstream_refs(id, workstream_id, name, description, kind, content_md, metadata_json, hlc_sort, winner_op_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    inc.ref_id, inc.canonical_ws_id, inc.name, inc.description, inc.kind,
+                    inc.content_md, inc.meta_json, inc.hlc_sort, inc.winner_op_id, eff_created,
+                    inc.timestamp,
+                ],
+            )?;
+            Ok((inc.ref_id.to_string(), true))
+        }
+        Some(cur) => {
+            let min_created = inc.tomb_created.unwrap_or_else(|| {
+                if inc.timestamp < cur.created_at.as_str() {
+                    inc.timestamp
+                } else {
+                    cur.created_at.as_str()
+                }
+            });
+            let incoming = WorkstreamRefLwwFields {
+                id: inc.ref_id,
+                description: inc.description,
+                kind: inc.kind,
+                content_md: inc.content_md,
+                metadata_json: inc.meta_json,
+                hlc_sort: inc.hlc_sort,
+                winner_op_id: inc.winner_op_id,
+                updated_at: inc.timestamp,
+            };
+            if workstream_ref_lww_cmp(&incoming, &ref_row_lww_fields(&cur)).is_ge() {
+                if inc.ref_id != cur.id.as_str() {
+                    tx.execute("DELETE FROM workstream_refs_fts WHERE ref_id = ?1", [&cur.id])?;
+                }
+                tx.execute(
+                    "UPDATE workstream_refs
+                     SET id = ?2, description = ?3, kind = ?4, content_md = ?5,
+                         metadata_json = ?6, hlc_sort = ?7, winner_op_id = ?8, created_at = ?9, updated_at = ?10
+                     WHERE id = ?1",
+                    params![
+                        cur.id, inc.ref_id, inc.description, inc.kind, inc.content_md,
+                        inc.meta_json, inc.hlc_sort, inc.winner_op_id, min_created, inc.timestamp,
+                    ],
+                )?;
+                Ok((inc.ref_id.to_string(), true))
+            } else {
+                let mut created_changed = false;
+                if min_created != cur.created_at.as_str() {
+                    tx.execute(
+                        "UPDATE workstream_refs SET created_at = ?2 WHERE id = ?1",
+                        params![cur.id, min_created],
+                    )?;
+                    created_changed = true;
+                }
+                Ok((cur.id, created_changed))
+            }
+        }
+    }
+}
+
 fn apply_workstream_add_ref(
     tx: &Transaction<'_>,
     env: &OpEnvelope,
@@ -716,6 +834,18 @@ fn apply_workstream_add_ref(
     let canonical_ws_id = resolve_workstream_canonical_id(tx, workstream_id)?;
     let ws_tomb = load_tombstone(tx, KIND_WORKSTREAM, &canonical_ws_id)?;
     if ws_tomb.as_ref().is_some_and(|t| hlc_sort <= t.hlc_sort.as_str()) {
+        let surviving_ref_id = load_ref_row(tx, &canonical_ws_id, name)?
+            .map(|r| r.id)
+            .unwrap_or_default();
+        dirty.purge_plan.workstream_ref_outcomes.push(WorkstreamRefMutationOutcome {
+            op_id: env.op_id.clone(),
+            requested_ref_id: ref_id.clone(),
+            ref_id: surviving_ref_id,
+            canonical_workstream_id: canonical_ws_id,
+            name: name.clone(),
+            suppressed_by_tombstone: true,
+            changed: false,
+        });
         return Ok(());
     }
     let tomb_created = ws_tomb
@@ -723,128 +853,36 @@ fn apply_workstream_add_ref(
         .map(|t| t.updated_at.as_str())
         .filter(|s| !s.is_empty());
     let meta_json = serde_json::to_string(metadata)?;
-    match load_ref_row(tx, &canonical_ws_id, name)? {
-        None => {
-            let eff_created = tomb_created.unwrap_or(timestamp.as_str());
-            tx.execute(
-                "INSERT INTO workstream_refs(id, workstream_id, name, description, kind, content_md, metadata_json, hlc_sort, winner_op_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![ref_id, canonical_ws_id, name, description, kind, content_md, meta_json, hlc_sort, env.op_id, eff_created, timestamp],
-            )?;
-        }
-        Some(cur) => {
-            let min_created = tomb_created.unwrap_or_else(|| {
-                if timestamp.as_str() < cur.created_at.as_str() {
-                    timestamp.as_str()
-                } else {
-                    cur.created_at.as_str()
-                }
-            });
-            let incoming = WorkstreamRefLwwFields {
-                id: ref_id,
-                description,
-                kind,
-                content_md,
-                metadata_json: &meta_json,
-                hlc_sort,
-                winner_op_id: &env.op_id,
-                updated_at: timestamp,
-            };
-            if workstream_ref_lww_cmp(&incoming, &ref_row_lww_fields(&cur)).is_ge() {
-                if ref_id.as_str() != cur.id.as_str() {
-                    tx.execute("DELETE FROM workstream_refs_fts WHERE ref_id = ?1", [&cur.id])?;
-                }
-                tx.execute(
-                    "UPDATE workstream_refs
-                     SET id = ?2, description = ?3, kind = ?4, content_md = ?5,
-                         metadata_json = ?6, hlc_sort = ?7, winner_op_id = ?8, created_at = ?9, updated_at = ?10
-                     WHERE id = ?1",
-                    params![cur.id, ref_id, description, kind, content_md, meta_json, hlc_sort, env.op_id, min_created, timestamp],
-                )?;
-            } else if min_created != cur.created_at.as_str() {
-                tx.execute(
-                    "UPDATE workstream_refs SET created_at = ?2 WHERE id = ?1",
-                    params![cur.id, min_created],
-                )?;
-            }
-        }
-    }
+    let (effective_ref_id, changed) = upsert_workstream_ref_row(
+        tx,
+        &IncomingRefUpsert {
+            ref_id,
+            canonical_ws_id: &canonical_ws_id,
+            name,
+            description,
+            kind,
+            content_md,
+            meta_json: &meta_json,
+            hlc_sort,
+            winner_op_id: &env.op_id,
+            timestamp,
+            tomb_created,
+        },
+    )?;
+    dirty.purge_plan.workstream_ref_outcomes.push(WorkstreamRefMutationOutcome {
+        op_id: env.op_id.clone(),
+        requested_ref_id: ref_id.clone(),
+        ref_id: effective_ref_id,
+        canonical_workstream_id: canonical_ws_id.clone(),
+        name: name.clone(),
+        suppressed_by_tombstone: false,
+        changed,
+    });
     dirty.workstream_refs.insert((canonical_ws_id, name.clone()));
     Ok(())
 }
 
-fn apply_todo_upsert(tx: &Transaction<'_>, env: &OpEnvelope, hlc_sort: &str) -> Result<()> {
-    let OpPayload::TodoUpsert {
-        id, workstream_id, title, description, status, priority, due_at, source,
-        blocker_reason, tags, attachments, timestamp,
-    } = &env.payload
-    else {
-        unreachable!()
-    };
-    let todo_tomb = load_tombstone(tx, KIND_TODO, id)?;
-    if todo_tomb.as_ref().is_some_and(|t| hlc_sort <= t.hlc_sort.as_str()) {
-        return Ok(());
-    }
-    let eff_created = todo_tomb
-        .as_ref()
-        .map(|t| t.updated_at.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(timestamp.as_str());
-    let canon_ws_id = resolve_opt_workstream_id(tx, workstream_id.as_deref())?;
-    let canon_scope = resolve_scope_in_tx(tx, &env.scope_id)?;
-    let tags_json = serde_json::to_string(tags)?;
-    let mut clean_attachments = attachments.clone();
-    for att in &mut clean_attachments {
-        att.local_path.clear();
-    }
-    let attachments_json = serde_json::to_string(&clean_attachments)?;
-    let rev = compute_todo_revision(&TodoRevisionFields {
-        scope_id: &canon_scope,
-        workstream_id: canon_ws_id.as_deref(),
-        title,
-        description,
-        status,
-        priority: i64::from(*priority),
-        due_at: due_at.as_deref(),
-        source,
-        blocker_reason,
-        tags_json: &tags_json,
-        attachments_json: &attachments_json,
-    });
-    tx.execute(
-        "INSERT INTO todos(id, scope_id, raw_scope_id, workstream_id, title, description, status, priority,
-            due_at, source, blocker_reason, tags_json, attachments_json, revision, hlc_sort, winner_op_id,
-            created_at, updated_at, deleted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0)
-         ON CONFLICT(id) DO UPDATE SET
-            scope_id = excluded.scope_id, raw_scope_id = excluded.raw_scope_id,
-            workstream_id = excluded.workstream_id, title = excluded.title,
-            description = excluded.description, status = excluded.status, priority = excluded.priority,
-            due_at = excluded.due_at, source = excluded.source, blocker_reason = excluded.blocker_reason,
-            tags_json = excluded.tags_json, attachments_json = excluded.attachments_json,
-            revision = excluded.revision, hlc_sort = excluded.hlc_sort, winner_op_id = excluded.winner_op_id,
-            updated_at = excluded.updated_at, deleted = 0
-         WHERE (todos.hlc_sort, todos.winner_op_id) <= (excluded.hlc_sort, excluded.winner_op_id)",
-        params![
-            id, canon_scope, env.scope_id, canon_ws_id, title, description, status, priority, due_at, source,
-            blocker_reason, tags_json, attachments_json, rev, hlc_sort, env.op_id, eff_created, timestamp,
-        ],
-    )?;
-    if let Some(t) = todo_tomb.as_ref().filter(|t| !t.updated_at.is_empty()) {
-        tx.execute(
-            "UPDATE todos SET created_at = ?2 WHERE id = ?1",
-            params![id, &t.updated_at],
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE todos SET created_at = ?2 WHERE id = ?1 AND ?2 < created_at",
-            params![id, timestamp],
-        )?;
-    }
-    Ok(())
-}
-
-pub(super) fn apply_workstream_or_todo_op(
+pub(super) fn apply_workstream_op(
     tx: &Transaction<'_>,
     env: &OpEnvelope,
     hlc_sort: &str,
@@ -875,36 +913,6 @@ pub(super) fn apply_workstream_or_todo_op(
             )?;
             if let Some(t) = load_tombstone(tx, KIND_WORKSTREAM, &canon_id)? {
                 let _ = sweep_deleted_workstream_rows(tx, &canon_id, &t.hlc_sort, &t.updated_at)?;
-            }
-            Ok(())
-        }
-        OpPayload::TodoUpsert { .. } => apply_todo_upsert(tx, env, hlc_sort),
-        OpPayload::TodoDelete { id, timestamp } => {
-            upsert_tombstone(
-                tx,
-                &TombstoneUpsert {
-                    entity_kind: KIND_TODO,
-                    entity_id: id,
-                    natural_key: "",
-                    hlc_sort,
-                    source_op_id: &env.op_id,
-                    terminal_status: "deleted",
-                    pruned_through_hlc: hlc_sort,
-                    payload_json: "",
-                    updated_at: timestamp,
-                },
-            )?;
-            if let Some(t) = load_tombstone(tx, KIND_TODO, id)? {
-                let del = tx.execute(
-                    "DELETE FROM todos WHERE id = ?1 AND hlc_sort <= ?2",
-                    params![id, &t.hlc_sort],
-                )?;
-                if del == 0 && !t.updated_at.is_empty() {
-                    tx.execute(
-                        "UPDATE todos SET created_at = ?3 WHERE id = ?1 AND hlc_sort > ?2",
-                        params![id, &t.hlc_sort, &t.updated_at],
-                    )?;
-                }
             }
             Ok(())
         }

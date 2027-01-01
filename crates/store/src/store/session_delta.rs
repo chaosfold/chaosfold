@@ -5,11 +5,14 @@ use super::*;
 impl Store {
     /// Initialize or refresh the session's Graph Delta watermark and prompt timestamp (e.g. on `SessionStart`).
     pub fn init_session_graph_watermark(&self, session_id: &str, now_iso: &str) -> Result<()> {
-        let ws = self.writer.lock().expect("writer mutex");
-        let mut st = load_session_graph_state(&ws.conn, session_id)?.unwrap_or_default();
-        st.last_watermark_at = now_iso.to_string();
-        st.last_prompt_at = now_iso.to_string();
-        save_session_graph_state(&ws.conn, session_id, &st)
+        self.with_writer((session_id, now_iso), |shared, ws, (session_id, now_iso)| {
+            super::commit::ensure_projection_clean(ws)?;
+            shared.ensure_reads_clean()?;
+            let mut st = load_session_graph_state(&ws.conn, session_id)?.unwrap_or_default();
+            st.last_watermark_at = now_iso.to_string();
+            st.last_prompt_at = now_iso.to_string();
+            save_session_graph_state(&ws.conn, session_id, &st)
+        })
     }
 
     /// Record memories and routers inspected by the session (`chaosfold navigate`, `chaosfold locate`, `chaosfold memory get`)
@@ -24,31 +27,37 @@ impl Store {
         if read_keys.is_empty() && router_keys.is_empty() {
             return Ok(());
         }
-        let ws = self.writer.lock().expect("writer mutex");
-        let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
-        if sids.is_empty() {
-            return Ok(());
-        }
-        let g = self.graph_with_writer_locked(&ws);
-        for sid in sids {
-            let mut st = load_session_graph_state(&ws.conn, &sid)?.unwrap_or_default();
-            for k in read_keys {
-                if let Some(node) = g.nodes_by_key.get(k) {
-                    st.read_revisions
-                        .insert(node.key.clone(), node.revision.clone());
+        self.with_writer(
+            (session_id, cwd, read_keys, router_keys),
+            |shared, ws, (session_id, cwd, read_keys, router_keys)| {
+                super::commit::ensure_projection_clean(ws)?;
+                shared.ensure_reads_clean()?;
+                let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
+                if sids.is_empty() {
+                    return Ok(());
                 }
-            }
-            for rk in router_keys {
-                if let Some(rnode) = g.nodes_by_key.get(rk) {
-                    if MemoryGraph::is_router_node(rnode) {
-                        st.visited_routers
-                            .insert(rnode.key.clone(), active_router_children(&g, rnode));
+                let g = shared.try_graph_with_writer_locked(ws)?;
+                for sid in sids {
+                    let mut st = load_session_graph_state(&ws.conn, &sid)?.unwrap_or_default();
+                    for k in read_keys {
+                        if let Some(node) = g.nodes_by_key.get(k) {
+                            st.read_revisions
+                                .insert(node.key.clone(), node.revision.clone());
+                        }
                     }
+                    for rk in router_keys {
+                        if let Some(rnode) = g.nodes_by_key.get(rk) {
+                            if MemoryGraph::is_router_node(rnode) {
+                                st.visited_routers
+                                    .insert(rnode.key.clone(), active_router_children(&g, rnode));
+                            }
+                        }
+                    }
+                    save_session_graph_state(&ws.conn, &sid, &st)?;
                 }
-            }
-            save_session_graph_state(&ws.conn, &sid, &st)?;
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     /// Record a memory written by the current session so its own writes never echo back as external Graph Deltas.
@@ -58,38 +67,44 @@ impl Store {
         cwd: Option<&str>,
         written_key: &str,
     ) -> Result<()> {
-        let ws = self.writer.lock().expect("writer mutex");
-        let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
-        if sids.is_empty() {
-            return Ok(());
-        }
-        let g = self.graph_with_writer_locked(&ws);
-        let Some(node) = g.nodes_by_key.get(written_key) else {
-            return Ok(());
-        };
-        for sid in sids {
-            let mut st = load_session_graph_state(&ws.conn, &sid)?.unwrap_or_default();
-            st.self_revisions
-                .insert(node.key.clone(), node.revision.clone());
-            st.read_revisions
-                .insert(node.key.clone(), node.revision.clone());
-            if st.visited_routers.contains_key(&node.key) {
-                st.visited_routers
-                    .insert(node.key.clone(), active_router_children(&g, node));
-            }
-            for pnode in node
-                .reverse_load_next
-                .iter()
-                .filter_map(|pk| g.nodes_by_key.get(pk))
-            {
-                if st.visited_routers.contains_key(&pnode.key) {
-                    st.visited_routers
-                        .insert(pnode.key.clone(), active_router_children(&g, pnode));
+        self.with_writer(
+            (session_id, cwd, written_key),
+            |shared, ws, (session_id, cwd, written_key)| {
+                super::commit::ensure_projection_clean(ws)?;
+                shared.ensure_reads_clean()?;
+                let sids = collect_target_session_ids(&ws.conn, session_id, cwd)?;
+                if sids.is_empty() {
+                    return Ok(());
                 }
-            }
-            save_session_graph_state(&ws.conn, &sid, &st)?;
-        }
-        Ok(())
+                let g = shared.try_graph_with_writer_locked(ws)?;
+                let Some(node) = g.nodes_by_key.get(written_key) else {
+                    return Ok(());
+                };
+                for sid in sids {
+                    let mut st = load_session_graph_state(&ws.conn, &sid)?.unwrap_or_default();
+                    st.self_revisions
+                        .insert(node.key.clone(), node.revision.clone());
+                    st.read_revisions
+                        .insert(node.key.clone(), node.revision.clone());
+                    if st.visited_routers.contains_key(&node.key) {
+                        st.visited_routers
+                            .insert(node.key.clone(), active_router_children(&g, node));
+                    }
+                    for pnode in node
+                        .reverse_load_next
+                        .iter()
+                        .filter_map(|pk| g.nodes_by_key.get(pk))
+                    {
+                        if st.visited_routers.contains_key(&pnode.key) {
+                            st.visited_routers
+                                .insert(pnode.key.clone(), active_router_children(&g, pnode));
+                        }
+                    }
+                    save_session_graph_state(&ws.conn, &sid, &st)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Evaluate zero-noise mid-session Graph Delta triggers (Revision Drift, Visited Router Child Addition,
@@ -101,54 +116,60 @@ impl Store {
         now_utc: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<String>> {
         let now_iso = now_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let ws = self.writer.lock().expect("writer mutex");
-        let Some(mut st) = load_session_graph_state(&ws.conn, session_id)? else {
-            let init = SessionGraphState {
-                last_watermark_at: now_iso.clone(),
-                last_prompt_at: now_iso,
-                ..Default::default()
-            };
-            save_session_graph_state(&ws.conn, session_id, &init)?;
-            return Ok(None);
-        };
+        self.with_writer(
+            (session_id, scope_filter, now_utc, now_iso),
+            |shared, ws, (session_id, scope_filter, now_utc, now_iso)| {
+                super::commit::ensure_projection_clean(ws)?;
+                shared.ensure_reads_clean()?;
+                let Some(mut st) = load_session_graph_state(&ws.conn, session_id)? else {
+                    let init = SessionGraphState {
+                        last_watermark_at: now_iso.clone(),
+                        last_prompt_at: now_iso,
+                        ..Default::default()
+                    };
+                    save_session_graph_state(&ws.conn, session_id, &init)?;
+                    return Ok(None);
+                };
 
-        let g = self.graph_with_writer_locked(&ws);
-        let mut mentioned_keys: BTreeSet<String> = BTreeSet::new();
-        let mut lines: Vec<String> = Vec::new();
+                let g = shared.try_graph_with_writer_locked(ws)?;
+                let mut mentioned_keys: BTreeSet<String> = BTreeSet::new();
+                let mut lines: Vec<String> = Vec::new();
 
-        if let Some(line) =
-            collect_revision_drift_delta(&g, &mut st, scope_filter, &mut mentioned_keys)
-        {
-            lines.push(line);
-        }
-        lines.extend(collect_router_children_delta(
-            &g,
-            &mut st,
-            scope_filter,
-            &mut mentioned_keys,
-        ));
-        if let Some(line) = collect_idle_resume_delta(
-            &g,
-            &mut st,
-            scope_filter,
-            now_utc,
-            &now_iso,
-            &mentioned_keys,
-        ) {
-            lines.push(line);
-        }
+                if let Some(line) =
+                    collect_revision_drift_delta(&g, &mut st, scope_filter, &mut mentioned_keys)
+                {
+                    lines.push(line);
+                }
+                lines.extend(collect_router_children_delta(
+                    &g,
+                    &mut st,
+                    scope_filter,
+                    &mut mentioned_keys,
+                ));
+                if let Some(line) = collect_idle_resume_delta(
+                    &g,
+                    &mut st,
+                    scope_filter,
+                    now_utc,
+                    &now_iso,
+                    &mentioned_keys,
+                ) {
+                    lines.push(line);
+                }
 
-        st.last_prompt_at = now_iso.clone();
-        if !lines.is_empty() {
-            st.last_watermark_at = now_iso;
-        }
-        save_session_graph_state(&ws.conn, session_id, &st)?;
+                st.last_prompt_at = now_iso.clone();
+                if !lines.is_empty() {
+                    st.last_watermark_at = now_iso;
+                }
+                save_session_graph_state(&ws.conn, session_id, &st)?;
 
-        if lines.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(format!("[{} Graph Delta]\n{}", APP_NAME, lines.join("\n"))))
-        }
+                if lines.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(format!("[{} Graph Delta]\n{}", APP_NAME, lines.join("\n"))))
+                }
+            },
+        )
     }
 }
 
@@ -437,8 +458,8 @@ mod tests {
             .unwrap();
 
         // 1. record_session_graph_reads with graph_dirty == true must self-heal without deadlocking
-        store.graph.store(Arc::new(MemoryGraph::default()));
-        store.graph_dirty.store(true, Ordering::Release);
+        store.shared().graph.store(Arc::new(MemoryGraph::default()));
+        store.shared().graph_dirty.store(true, Ordering::Release);
         store
             .record_session_graph_reads(
                 Some(sid),
@@ -447,19 +468,19 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert!(!store.graph_dirty.load(Ordering::Acquire));
+        assert!(!store.shared().graph_dirty.load(Ordering::Acquire));
 
         // 2. record_session_graph_self_write with graph_dirty == true must self-heal without deadlocking
-        store.graph.store(Arc::new(MemoryGraph::default()));
-        store.graph_dirty.store(true, Ordering::Release);
+        store.shared().graph.store(Arc::new(MemoryGraph::default()));
+        store.shared().graph_dirty.store(true, Ordering::Release);
         store
             .record_session_graph_self_write(Some(sid), None, "demo.session-delta-dirty")
             .unwrap();
-        assert!(!store.graph_dirty.load(Ordering::Acquire));
+        assert!(!store.shared().graph_dirty.load(Ordering::Acquire));
 
         // 3. take_session_graph_delta_nudge with graph_dirty == true must self-heal without deadlocking
-        store.graph.store(Arc::new(MemoryGraph::default()));
-        store.graph_dirty.store(true, Ordering::Release);
+        store.shared().graph.store(Arc::new(MemoryGraph::default()));
+        store.shared().graph_dirty.store(true, Ordering::Release);
         let now = chrono::DateTime::parse_from_rfc3339("2026-02-12T10:30:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -467,7 +488,7 @@ mod tests {
             .take_session_graph_delta_nudge(sid, &ScopeFilter::All, now)
             .unwrap();
         assert!(nudge.is_none());
-        assert!(!store.graph_dirty.load(Ordering::Acquire));
+        assert!(!store.shared().graph_dirty.load(Ordering::Acquire));
     }
 }
 

@@ -14,6 +14,8 @@ pub enum CoreError {
     Conflict(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("validation error: {0}")]
     Validation(String),
     #[error("io error: {0}")]

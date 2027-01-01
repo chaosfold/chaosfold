@@ -117,7 +117,7 @@ Coding agents produce two kinds of durable work: **working context** (goals, dec
 ### 2. Cross-Agent Workstreams & Execution Continuity
 - **Seamless Compaction & Tool Handoff**: Track multi-step tasks in a **Workstream** shared across Claude Code, Codex, Cursor, and Antigravity. After a compaction—or when switching tools—your agent resumes with the exact status, decisions, and next steps.
 - **Pinned Pitfalls (`Cautions`)**: Pin hard guardrails directly onto a task so every future session and sub-task sees known landmines upfront instead of repeating yesterday's mistake.
-- **Sub-Tasks, Dependencies & Timeline Swimlane**: Break large projects into child workstreams with wave dependencies (`ws dag`), inspect stage durations (wall time, active time, blocked time) in the **Timeline Swimlane**, and browse everything chronologically in the **Daily Log**.
+- **Sub-Tasks, Dependencies & Chronological Timeline**: Break large projects into child workstreams with wave dependencies (`ws dag`), review active burst stats alongside a day-grouped chronological **Timeline Feed**, and browse everything across projects in the **Daily Log**.
 
 ### 3. Zero-Token Local Tables & Visual Views
 - **Keep Raw Data Out of Chat**: Save CSV, JSONL, or Parquet outputs to versioned local tables (`chaosfold data put`), register external files or S3/R2 buckets without copying them, and let agents run SQL queries locally instead of dumping raw rows into context.
@@ -156,7 +156,10 @@ chaosfold ws create checkout-v2 --title "Checkout Latency v2" --goal "Cut p99 be
 chaosfold todo create --workstream checkout-v2 --priority p1 "Benchmark batch ledger writes"
 
 # Save a local versioned table and scaffold a visual View
-chaosfold data put @ws/latency_bench --file bench.jsonl
+chaosfold data put @ws/latency_bench --format jsonl --file - <<'JSONL'
+{"stage":"baseline","p99_ms":215.4}
+{"stage":"batch_ledger","p99_ms":61.2}
+JSONL
 chaosfold view scaffold data://ws/checkout-v2/latency_bench --mount ws
 
 # Verify local storage integrity
@@ -171,6 +174,7 @@ chaosfold doctor
 - [docs/features.md](docs/features.md) — User & Agent Guide covering Memory, Workstreams, Data & Views, Multi-Space isolation, optional Multi-Device Sync, Tailscale mobile access, and Obsidian export/import.
 - [docs/config.example.toml](docs/config.example.toml) — Copy-ready annotated `config.toml` template with safe local-first defaults.
 - [docs/configuration.md](docs/configuration.md) — Full `config.toml`, `credentials.toml`, directory layout, and environment variable reference.
+- [docs/security.md](docs/security.md) — Cryptography and security model (`XChaCha20-Poly1305`, `OsRng` `sync.key`, Argon2id `cfge2_` config bundles, and `SecretGuard`).
 - [docs/architecture.md](docs/architecture.md) & [docs/architecture-map.md](docs/architecture-map.md) — Storage engine design, consistency invariants, and live compiler-verified 12-crate + Web UI architecture map.
 
 ---

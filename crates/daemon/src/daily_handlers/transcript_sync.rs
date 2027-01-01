@@ -5,7 +5,7 @@ use super::discover::{
     resolve_codex_sessions_dir, resolve_cursor_projects_dir, resolve_cursor_user_dir,
     LocalTranscriptCandidate,
 };
-use crate::handlers::actor_from_headers;
+use crate::handlers::DaemonRequestContext;
 use crate::state::{AppState, SpaceState};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -77,10 +77,11 @@ pub struct SyncLocalTranscriptsBody {
 /// CWD & git-remote isolation.
 pub async fn sync_local_transcripts(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     body: Option<Json<SyncLocalTranscriptsBody>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = req_ctx.actor("local_transcript_sync");
     let home = std::env::var("HOME").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let claude_home = std::env::var("CLAUDE_CONFIG_DIR").ok();
@@ -89,7 +90,7 @@ pub async fn sync_local_transcripts(
         .spawn_blocking_tracked(move || {
             run_sync_local_transcripts_status(
                 &state,
-                &headers,
+                actor,
                 req,
                 home.as_deref(),
                 codex_home.as_deref(),
@@ -114,14 +115,21 @@ pub fn run_sync_local_transcripts(
 
 fn run_sync_local_transcripts_status(
     state: &AppState,
-    headers: &HeaderMap,
+    actor: ActorRef,
     req: SyncLocalTranscriptsBody,
     home: Option<&str>,
     codex_home: Option<&str>,
     claude_home: Option<&str>,
 ) -> (axum::http::StatusCode, serde_json::Value) {
-    let result =
-        run_sync_local_transcripts_with_ssh_bin(state, headers, req, home, codex_home, claude_home, "ssh");
+    let result = run_sync_local_transcripts_with_actor(
+        state,
+        actor,
+        req,
+        home,
+        codex_home,
+        claude_home,
+        "ssh",
+    );
     let status = if result.get("config_error").and_then(|v| v.as_bool()) == Some(true) {
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     } else {
@@ -211,6 +219,7 @@ fn resolve_candidate_owner_space(
                 FsPath::new(cwd_str),
                 &cand.embedded_remotes,
             )
+            .ok()?
             .space;
             state.registry.record_session_route(cid, &resolved, cwd_str);
             Some(resolved)
@@ -219,15 +228,14 @@ fn resolve_candidate_owner_space(
         Some(known)
     } else if cand.embedded_cwd.is_some() || !cand.embedded_remotes.is_empty() {
         let cwd_path = FsPath::new(cand.embedded_cwd.as_deref().unwrap_or(""));
-        Some(
-            kernel_core::space::resolve_space_for_cwd_and_remotes(
-                state.registry.global_home(),
-                cfg,
-                cwd_path,
-                &cand.embedded_remotes,
-            )
-            .space,
+        kernel_core::space::resolve_space_for_cwd_and_remotes(
+            state.registry.global_home(),
+            cfg,
+            cwd_path,
+            &cand.embedded_remotes,
         )
+        .ok()
+        .map(|r| r.space)
     } else if cfg.spaces.is_empty() {
         Some(DEFAULT_SPACE_ID.to_string())
     } else {
@@ -311,6 +319,25 @@ pub fn run_sync_local_transcripts_with_ssh_bin(
     claude_home: Option<&str>,
     ssh_bin: &str,
 ) -> serde_json::Value {
+    let actor = DaemonRequestContext::from_headers(headers)
+        .map(|ctx| ctx.actor("local_transcript_sync"))
+        .unwrap_or_else(|_| ActorRef {
+            kind: "agent".into(),
+            client: "local_transcript_sync".into(),
+            session_id: None,
+        });
+    run_sync_local_transcripts_with_actor(state, actor, req, home, codex_home, claude_home, ssh_bin)
+}
+
+fn run_sync_local_transcripts_with_actor(
+    state: &AppState,
+    actor: ActorRef,
+    req: SyncLocalTranscriptsBody,
+    home: Option<&str>,
+    codex_home: Option<&str>,
+    claude_home: Option<&str>,
+    ssh_bin: &str,
+) -> serde_json::Value {
     // Isolate Sandbox Demo daemons strictly from host coding-agent chat directories so
     // clicking "Sync Chats" during a demo can never import private host transcripts.
     if state.registry.is_demo_mode() {
@@ -345,7 +372,6 @@ pub fn run_sync_local_transcripts_with_ssh_bin(
     };
     let (dirs, candidates) =
         collect_sync_candidates(state, &cfg, &req, home, codex_home, claude_home, ssh_bin);
-    let actor = actor_from_headers(headers, "local_transcript_sync");
     let mut stats = SyncIngestStats::default();
     for cand in &candidates {
         ingest_sync_candidate(state, &cfg, &actor, cand, &mut stats);

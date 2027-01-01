@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { NowDashboard } from '../NowDashboard';
-import { api, ApiError } from '../../lib/api';
+import { api } from '../../lib/api';
 import type { AssetRecord, GraphOverviewResponse } from '../../types';
 import {
   makeGraph,
@@ -20,7 +20,7 @@ describe('NowDashboard (SSE Preservation, Sorting, Grouping & Todo Modals)', () 
     spies = setupNowDashboardSpies();
   });
 
-  it('preserves unsaved todo draft and active filters across live SSE refreshTick bumps', async () => {
+  it('preserves unsaved milestone draft and active filters across live SSE refreshTick bumps and deletes todos cleanly', async () => {
     const { rerender } = render(
       <NowDashboard
         status={makeStatus()}
@@ -35,33 +35,13 @@ describe('NowDashboard (SSE Preservation, Sorting, Grouping & Todo Modals)', () 
       expect(screen.getByText('Next P2 task')).toBeInTheDocument();
     });
 
-    const todoInput = screen.getByPlaceholderText('Add an actionable next step or blocker…');
+    fireEvent.click(screen.getByRole('button', { name: /Log note/i }));
+    const milestoneInput = screen.getByPlaceholderText(/Log a milestone or decision/i);
     const wsSearch = screen.getByPlaceholderText(/Filter workstreams by title/);
-    fireEvent.change(todoInput, { target: { value: 'Unsaved draft todo' } });
-    fireEvent.change(screen.getByLabelText('New todo priority'), { target: { value: '1' } });
+    fireEvent.change(milestoneInput, { target: { value: 'Unsaved milestone draft' } });
     fireEvent.change(wsSearch, { target: { value: 'Alpha' } });
     fireEvent.click(screen.getAllByRole('button', { name: 'done' })[1]);
     expect(screen.getByText('Done P2 task')).toBeInTheDocument();
-
-    // Simulate live background SSE mutation arriving while user is typing/filtering AND editing an existing Todo inline
-    fireEvent.click(screen.getAllByRole('button', { name: 'open' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Edit todo Next P2 task' }));
-    fireEvent.change(screen.getByLabelText('Edit todo title'), { target: { value: '   ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
-    expect(spies.manageTodoSpy).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByLabelText('Edit todo title')).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Edit todo Next P2 task' }));
-    fireEvent.change(screen.getByLabelText('Edit todo title'), {
-      target: { value: 'Unsaved inline edited title' },
-    });
-    fireEvent.change(screen.getByLabelText('Edit todo description'), {
-      target: { value: 'Inline note preserved across SSE' },
-    });
-    fireEvent.change(screen.getByLabelText('Edit todo priority'), {
-      target: { value: '1' },
-    });
     fireEvent.click(screen.getAllByRole('button', { name: 'all' })[1]);
 
     spies.listTodosSpy.mockResolvedValueOnce({
@@ -105,30 +85,8 @@ describe('NowDashboard (SSE Preservation, Sorting, Grouping & Todo Modals)', () 
     expect(screen.queryByText('Open expandable note')).not.toBeInTheDocument();
     fireEvent.click(screen.getByText('Fresh SSE done task'));
     expect(screen.getByText('Rendered todo description')).toBeInTheDocument();
-    expect(todoInput).toHaveValue('Unsaved draft todo');
-    expect(screen.getByLabelText('New todo priority')).toHaveDisplayValue('Priority: P1 Urgent');
+    expect(milestoneInput).toHaveValue('Unsaved milestone draft');
     expect(wsSearch).toHaveValue('Alpha');
-    expect(screen.getByLabelText('Edit todo title')).toHaveValue('Unsaved inline edited title');
-
-    // Save inline edit hits 409 once -> triggers onConflictReload without closing modal, then succeeds on Overwrite
-    spies.manageTodoSpy.mockRejectedValueOnce(new ApiError(409, 'Revision mismatch'));
-    fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/409 Conflict/i);
-    });
-    expect(screen.getByLabelText('Edit todo title')).toHaveValue('Unsaved inline edited title');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Overwrite with My Draft' }));
-    await waitFor(() => {
-      expect(spies.manageTodoSpy).toHaveBeenLastCalledWith({
-        action: 'update',
-        id: 't-next',
-        title: 'Unsaved inline edited title',
-        description: 'Inline note preserved across SSE',
-        priority: 1,
-        expected_revision: 'r2',
-      });
-    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete todo Cancelled P3 task' }));
     await waitFor(() => {
@@ -476,40 +434,55 @@ describe('NowDashboard (SSE Preservation, Sorting, Grouping & Todo Modals)', () 
     expect(onOpenWorkstream).toHaveBeenCalledWith('now-md-stream', 'overview');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    const manageTodoSpy = vi.spyOn(api, 'manageTodo').mockResolvedValue({
-      todo: makeTodo({ id: 'tod_now_unlinked' }),
-    });
-    const att = {
-      blob_file: 'now-edit-att.png',
-      filename: 'now-edit-att.png',
-      mime_type: 'image/png',
-      byte_size: 96,
-    };
-    vi.spyOn(api, 'uploadTodoImage').mockResolvedValueOnce({ attachment: att });
     fireEvent.click(screen.getByRole('button', { name: 'Standalone Markdown Task' }));
     fireEvent.click(
       screen.getByRole('button', { name: 'View markdown document for Standalone Markdown Task' })
     );
     expect(screen.getByRole('heading', { name: 'Standalone Notes' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Edit todo from document modal' }));
-    expect(screen.getByText('Live Preview')).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Upload edited todo image'), {
-      target: {
-        files: [new File([new Uint8Array([1])], 'now-edit-att.png', { type: 'image/png' })],
-      },
-    });
+    // Inspect-only on Now: no Edit button inside modal or on TodoCard
+    expect(
+      screen.queryByRole('button', { name: 'Edit todo from document modal' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /Edit todo /i })
+    ).not.toBeInTheDocument();
+
+    // Evicting the inspected todo via SSE closes modal cleanly and prevents ghost reopen
+    listTodosSpy.mockResolvedValueOnce({ todos: [] });
+    rerender(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={2}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={onOpenWorkstream}
+        onOpenMemory={vi.fn()}
+      />
+    );
     await waitFor(() => {
-      expect(screen.getByText('now-edit-att.png')).toBeInTheDocument();
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save todo changes' }));
-    await waitFor(() => {
-      expect(manageTodoSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: 'update',
+    // If the todo later reappears, the cleared modalTodoId does NOT ghost-reopen
+    listTodosSpy.mockResolvedValueOnce({
+      todos: [
+        makeTodo({
           id: 'tod_now_unlinked',
-          attachments: [att],
-        })
-      );
+          workstream_id: '',
+          title: 'Standalone Markdown Task',
+          description: '## Standalone Notes\nSimple standalone markdown.',
+        }),
+      ],
+    });
+    rerender(
+      <NowDashboard
+        status={makeStatus()}
+        refreshTick={3}
+        onNavigateTab={vi.fn()}
+        onOpenWorkstream={onOpenWorkstream}
+        onOpenMemory={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText('Standalone Markdown Task')).toBeInTheDocument();
     });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });

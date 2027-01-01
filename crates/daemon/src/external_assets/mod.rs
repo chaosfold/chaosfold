@@ -15,7 +15,7 @@ pub use kernel_remote::ReadOnlyCloudAsset;
 pub use health::inspect_asset_health;
 pub use local::{
     guess_mime, read_bounded_local_file, resolve_confined_local_path, validate_relative_subpath,
-    walk_dir_bounded,
+    walk_dir_bounded, ConfinedCloudKey,
 };
 pub use objects::list_asset_objects;
 pub use preview::{read_asset_content_preview, read_asset_content_preview_with_cache};

@@ -1,26 +1,51 @@
-use super::request_ctx::{
-    control_plane_err_resp, cwd_from_headers, err_resp, extract_request_facts,
-};
+use super::request_ctx::{control_plane_err_resp, err_resp, DaemonRequestContext};
 use super::workstream_refs::ws_action_ref_or_compact;
 use super::workstream_upsert::ws_action_upsert;
 use crate::state::{AppState, SpaceState};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_app::common::ScopePreset;
 use kernel_app::workstream::{
-    bind_workstream_session, build_workstream_swimlane, compute_status_drift_warnings,
-    pending_correction_summaries, resolve_bound_and_cwd_hint, resolve_status_hint,
-    resolve_workstream_action_ctx, WorkstreamActionContext,
+    bind_workstream_session, compute_status_drift_warnings, pending_correction_summaries_scoped,
+    resolve_bound_and_cwd_hint, resolve_status_hint, resolve_workstream_action_ctx_from_cap,
+    WorkstreamActionContext,
 };
 pub use kernel_app::workstream::WorkstreamManageBody;
-use kernel_core::scope::ScopeFilter;
 use serde_json::json;
 
-fn ws_action_get(
+fn load_workstream_or_resp(
+    state: &AppState,
+    key: &str,
+) -> std::result::Result<kernel_core::models::Workstream, Box<Response>> {
+    match state.store.get_workstream_by_id_or_slug(key) {
+        Ok(Some(ws)) => Ok(ws),
+        Ok(None) => Err(Box::new(err_resp(
+            StatusCode::NOT_FOUND,
+            format!("workstream not found: {}", key),
+        ))),
+        Err(e) => Err(Box::new(err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            e.to_string(),
+        ))),
+    }
+}
+
+fn ensure_workstream_visible(
+    state: &AppState,
+    ctx: &WorkstreamActionContext,
+    ws: &kernel_core::models::Workstream,
+) -> std::result::Result<(), Box<Response>> {
+    ctx.read_cap
+        .ensure_entity_in_scope(&state.store, "workstream", &ws.slug, &ws.scope_id)
+        .map_err(|e| Box::new(control_plane_err_resp(e)))
+}
+
+fn resolve_visible_ws_for_get(
     state: &AppState,
     ctx: &WorkstreamActionContext,
     req: &WorkstreamManageBody,
-) -> Response {
+) -> Result<kernel_core::models::Workstream, Box<Response>> {
     let target_key = req
         .slug
         .as_deref()
@@ -29,16 +54,24 @@ fn ws_action_get(
         .map(ToString::to_string)
         .or_else(|| ctx.sess.as_ref().and_then(|s| s.bound_workstream_id.clone()));
     let Some(key) = target_key else {
-        return err_resp(
+        return Err(Box::new(err_resp(
             StatusCode::BAD_REQUEST,
             "slug or bound workstream required for get",
-        );
+        )));
     };
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(&key).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", key),
-        );
+    let ws = load_workstream_or_resp(state, &key)?;
+    ensure_workstream_visible(state, ctx, &ws)?;
+    Ok(ws)
+}
+
+fn ws_action_get(
+    state: &AppState,
+    ctx: &WorkstreamActionContext,
+    req: &WorkstreamManageBody,
+) -> Response {
+    let mut ws = match resolve_visible_ws_for_get(state, ctx, req) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
     };
     let (refs, refs_total) = state
         .store
@@ -46,24 +79,35 @@ fn ws_action_get(
         .unwrap_or_default();
     let open_todos = state
         .store
-        .list_todos(Some(&ws.id), Some("open"), 25, &ScopeFilter::All)
+        .list_todos(Some(&ws.id), Some("open"), 25, &ctx.scope_filter)
         .unwrap_or_default();
     let (learnings, learnings_total, _) = state
         .store
         .search_learnings(
             &kernel_store::LearningSearchFilter { query: None, status: None, learning_type: None, source_slug: Some(&ws.slug), limit: 30, offset: 0 },
-            &ScopeFilter::All,
+            &ctx.scope_filter,
         )
         .unwrap_or_default();
     let timeline = state
         .store
-        .list_timeline(Some(&ws.id), 50, &ScopeFilter::All)
+        .list_timeline(Some(&ws.id), 50, &ctx.scope_filter)
         .unwrap_or_default();
-    let pending_corrections = pending_correction_summaries(&state.store, &ws);
-    let structured_artifacts =
-        crate::data_handlers::list_workstream_structured_artifacts(&state.store, &ws);
-    let linked_assets = crate::data_handlers::list_workstream_linked_assets(&state.store, &ws);
-    let roadmap = crate::workstream_dag::build_roadmap_context(&state.store, &ws);
+    let pending_corrections =
+        pending_correction_summaries_scoped(&state.store, &ws, &ctx.scope_filter);
+    let structured_artifacts = crate::data_handlers::list_workstream_structured_artifacts(
+        &state.store,
+        &ws,
+        &ctx.scope_filter,
+    );
+    let linked_assets =
+        crate::data_handlers::list_workstream_linked_assets(&state.store, &ws, &ctx.scope_filter);
+    crate::data_handlers::filter_workstream_linked_asset_uris(
+        &state.store,
+        &mut ws,
+        &ctx.scope_filter,
+    );
+    let roadmap =
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, &ws, &ctx.scope_filter);
     Json(json!({
         "read_only": true,
         "session_id": ctx.sid,
@@ -105,13 +149,16 @@ fn ws_action_dag(
             "slug or bound workstream required for dag",
         );
     };
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(&key).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", key),
-        );
+    let mut ws = match load_workstream_or_resp(state, &key) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
     };
-    let roadmap = crate::workstream_dag::build_roadmap_context(&state.store, &ws);
+    if let Err(resp) = ensure_workstream_visible(state, ctx, &ws) {
+        return *resp;
+    }
+    crate::data_handlers::filter_workstream_linked_asset_uris(&state.store, &mut ws, &ctx.scope_filter);
+    let roadmap =
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, &ws, &ctx.scope_filter);
     Json(json!({
         "read_only": true,
         "session_id": ctx.sid,
@@ -125,69 +172,43 @@ fn ws_action_dag(
     .into_response()
 }
 
-fn ws_action_swimlane(
-    state: &AppState,
-    ctx: &WorkstreamActionContext,
-    req: &WorkstreamManageBody,
-) -> Response {
-    let target_key = req
-        .slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| ctx.sess.as_ref().and_then(|s| s.bound_workstream_id.clone()));
-    let Some(key) = target_key else {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "slug or bound workstream required for swimlane",
-        );
-    };
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(&key).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", key),
-        );
-    };
-    let swimlane = build_workstream_swimlane(&state.store, &ws, chrono::Utc::now().timestamp_millis());
-    Json(json!({
-        "read_only": true,
-        "session_id": ctx.sid,
-        "workstream": ws,
-        "swimlane": swimlane,
-    }))
-    .into_response()
-}
-
 fn ws_action_status_slug(
     state: &AppState,
     ctx: &WorkstreamActionContext,
     slug: &str,
 ) -> Response {
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(slug).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", slug),
-        );
+    let mut ws = match load_workstream_or_resp(state, slug) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
     };
+    if let Err(resp) = ensure_workstream_visible(state, ctx, &ws) {
+        return *resp;
+    }
     let (refs, refs_total) = state
         .store
         .search_workstream_refs(&ws.id, None, 25, 0)
         .unwrap_or_default();
     let open_todos = state
         .store
-        .list_todos(Some(&ws.id), Some("open"), 15, &ScopeFilter::All)
+        .list_todos(Some(&ws.id), Some("open"), 15, &ctx.scope_filter)
         .unwrap_or_default();
     let timeline = state
         .store
-        .list_timeline(Some(&ws.id), 30, &ScopeFilter::All)
+        .list_timeline(Some(&ws.id), 30, &ctx.scope_filter)
         .unwrap_or_default();
-    let pending_corrections = pending_correction_summaries(&state.store, &ws);
-    let structured_artifacts =
-        crate::data_handlers::list_workstream_structured_artifacts(&state.store, &ws);
-    let active_views = crate::view_handlers::list_workstream_active_views(&state.store, &ws);
+    let pending_corrections =
+        pending_correction_summaries_scoped(&state.store, &ws, &ctx.scope_filter);
+    let structured_artifacts = crate::data_handlers::list_workstream_structured_artifacts(
+        &state.store,
+        &ws,
+        &ctx.scope_filter,
+    );
+    let active_views =
+        crate::view_handlers::list_workstream_active_views(&state.store, &ws, &ctx.scope_filter);
     let nav_views = crate::view_handlers::list_active_nav_views(&state.store, &ctx.scope_filter);
-    let roadmap = crate::workstream_dag::build_roadmap_context(&state.store, &ws);
+    crate::data_handlers::filter_workstream_linked_asset_uris(&state.store, &mut ws, &ctx.scope_filter);
+    let roadmap =
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, &ws, &ctx.scope_filter);
     Json(json!({
         "read_only": true,
         "session_id": ctx.sid,
@@ -211,16 +232,33 @@ fn ws_action_status_slug(
     .into_response()
 }
 
+fn collect_primary_ws_artifacts_and_views(
+    store: &kernel_store::Store,
+    primary_ws: Option<&kernel_core::models::Workstream>,
+    scope_filter: &kernel_core::scope::ScopeFilter,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let Some(ws) = primary_ws else {
+        return (Vec::new(), Vec::new());
+    };
+    (
+        crate::data_handlers::list_workstream_structured_artifacts(store, ws, scope_filter),
+        crate::view_handlers::list_workstream_active_views(store, ws, scope_filter),
+    )
+}
+
 fn ws_action_status(
     state: &AppState,
-    headers: &HeaderMap,
+    req_ctx: &DaemonRequestContext,
     ctx: &WorkstreamActionContext,
     req: &WorkstreamManageBody,
 ) -> Response {
     if let Some(slug) = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return ws_action_status_slug(state, ctx, slug);
     }
-    let (bound, cwd_hint) = resolve_bound_and_cwd_hint(&state.store, ctx);
+    let (mut bound, mut cwd_hint) = resolve_bound_and_cwd_hint(&state.store, ctx);
+    for ws in [&mut bound, &mut cwd_hint].into_iter().flatten() {
+        crate::data_handlers::filter_workstream_linked_asset_uris(&state.store, ws, &ctx.scope_filter);
+    }
     let (refs, refs_total) = bound
         .as_ref()
         .and_then(|w| state.store.search_workstream_refs(&w.id, None, 25, 0).ok())
@@ -230,7 +268,7 @@ fn ws_action_status(
         .and_then(|w| {
             state
                 .store
-                .list_todos(Some(&w.id), Some("open"), 15, &ScopeFilter::All)
+                .list_todos(Some(&w.id), Some("open"), 15, &ctx.scope_filter)
                 .ok()
         })
         .unwrap_or_default();
@@ -239,25 +277,21 @@ fn ws_action_status(
     let hint = resolve_status_hint(bound.as_ref(), cwd_hint.as_ref());
     let pending_corrections = bound
         .as_ref()
-        .map(|w| pending_correction_summaries(&state.store, w))
+        .map(|w| pending_correction_summaries_scoped(&state.store, w, &ctx.scope_filter))
         .unwrap_or_default();
     let primary_ws = bound.as_ref().or(cwd_hint.as_ref());
-    let structured_artifacts = primary_ws
-        .map(|w| crate::data_handlers::list_workstream_structured_artifacts(&state.store, w))
-        .unwrap_or_default();
-    let active_views = primary_ws
-        .map(|w| crate::view_handlers::list_workstream_active_views(&state.store, w))
-        .unwrap_or_default();
+    let (structured_artifacts, active_views) =
+        collect_primary_ws_artifacts_and_views(&state.store, primary_ws, &ctx.scope_filter);
     let nav_views = crate::view_handlers::list_active_nav_views(&state.store, &ctx.scope_filter);
     let raw_unlinked = state
         .store
-        .list_session_unlinked_datasets(Some(&ctx.sid), cwd_from_headers(headers).as_deref())
+        .list_session_unlinked_datasets(Some(&ctx.sid), req_ctx.cwd())
         .unwrap_or_default();
     let unlinked_session_datasets =
         crate::view_handlers::filter_unlinked_dataset_uris(&state.store, raw_unlinked);
-    let roadmap = bound
-        .as_ref()
-        .map(|w| crate::workstream_dag::build_roadmap_context(&state.store, w));
+    let roadmap = bound.as_ref().map(|w| {
+        crate::workstream_dag::build_roadmap_context_scoped(&state.store, w, &ctx.scope_filter)
+    });
     Json(json!({
         "session_id": ctx.sid,
         "active_scope": ctx.active_scope,
@@ -284,11 +318,23 @@ fn ws_action_status(
 
 fn ws_action_bind(
     state: &AppState,
+    req_ctx: &DaemonRequestContext,
     ctx: &WorkstreamActionContext,
     req: &WorkstreamManageBody,
 ) -> Response {
+    if let Err(r) = req_ctx.reject_explicit_precondition(
+        req.expected_revision.as_deref(),
+        "expected_revision / If-Match is not supported on workstream bind",
+    ) {
+        return *r;
+    }
     match bind_workstream_session(&state.store, ctx, req.slug.as_deref()) {
-        Ok(res) => {
+        Ok(mut res) => {
+            crate::data_handlers::filter_workstream_linked_asset_uris(
+                &state.store,
+                &mut res.workstream,
+                &ctx.scope_filter,
+            );
             state.emit(
                 "session_bound",
                 &res.session_id,
@@ -323,12 +369,13 @@ fn ws_action_search_refs(
             "slug or bound workstream required for search_refs",
         );
     };
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(&key).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", key),
-        );
+    let ws = match load_workstream_or_resp(state, &key) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
     };
+    if let Err(resp) = ensure_workstream_visible(state, ctx, &ws) {
+        return *resp;
+    }
     match state
         .store
         .search_workstream_refs(&ws.id, req.query.as_deref(), 40, 0)
@@ -358,8 +405,26 @@ fn ws_action_get_ref(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if explicit_slug.is_none() {
-        if let Ok(Some((ws_slug, r))) = state.store.get_workstream_ref_by_id(ref_key) {
-            return Json(json!({ "workstream_slug": ws_slug, "ref": r })).into_response();
+        match state.store.get_workstream_ref_by_id(ref_key) {
+            Ok(Some((ws_slug, r))) => {
+                match state.store.get_workstream_by_id_or_slug(&ws_slug) {
+                    Ok(Some(ws)) => {
+                        if let Err(resp) = ensure_workstream_visible(state, ctx, &ws) {
+                            return *resp;
+                        }
+                    }
+                    Ok(None) => {
+                        return err_resp(
+                            StatusCode::NOT_FOUND,
+                            format!("reference not found: {}", ref_key),
+                        );
+                    }
+                    Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+                return Json(json!({ "workstream_slug": ws_slug, "ref": r })).into_response();
+            }
+            Ok(None) => {}
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     }
     let target_key = explicit_slug
@@ -371,12 +436,13 @@ fn ws_action_get_ref(
             "slug or bound workstream required for get_ref",
         );
     };
-    let Some(ws) = state.store.get_workstream_by_id_or_slug(&key).ok().flatten() else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            format!("workstream not found: {}", key),
-        );
+    let ws = match load_workstream_or_resp(state, &key) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
     };
+    if let Err(resp) = ensure_workstream_visible(state, ctx, &ws) {
+        return *resp;
+    }
     match state.store.get_workstream_ref(&ws.id, ref_key) {
         Ok(Some(r)) => Json(json!({ "workstream_slug": ws.slug, "ref": r })).into_response(),
         Ok(None) => err_resp(
@@ -389,30 +455,46 @@ fn ws_action_get_ref(
 
 pub async fn workstream_manage(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
+    req_ctx: DaemonRequestContext,
     Json(req): Json<WorkstreamManageBody>,
 ) -> Response {
-    let facts = extract_request_facts(&headers, "api");
-    let ctx = resolve_workstream_action_ctx(&state.store, &facts, &req);
+    let facts = req_ctx.request_facts("api");
+    let cap = match req_ctx
+        .resolve_scope_cap(
+            &state,
+            ScopePreset::WorkstreamAction {
+                body_cwd: req.cwd.as_deref(),
+            },
+            req.scope.as_deref(),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ctx = match resolve_workstream_action_ctx_from_cap(&state.store, &facts, cap) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
     match req.action.as_str() {
         "get" => ws_action_get(&state, &ctx, &req),
         "dag" => ws_action_dag(&state, &ctx, &req),
-        "swimlane" => ws_action_swimlane(&state, &ctx, &req),
-        "status" => ws_action_status(&state, &headers, &ctx, &req),
-        "list" => {
-            let list = state
-                .store
-                .list_workstream_summaries(req.status.as_deref(), &ctx.scope_filter)
-                .unwrap_or_default();
-            Json(json!({ "workstreams": list, "active_scope": ctx.active_scope })).into_response()
-        }
-        "bind" => ws_action_bind(&state, &ctx, &req),
+        "status" => ws_action_status(&state, &req_ctx, &ctx, &req),
+        "list" => match state
+            .store
+            .list_workstream_summaries(req.status.as_deref(), &ctx.scope_filter)
+        {
+            Ok(list) => Json(json!({ "workstreams": list, "active_scope": ctx.active_scope }))
+                .into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
+        "bind" => ws_action_bind(&state, &req_ctx, &ctx, &req),
         "search_refs" => ws_action_search_refs(&state, &ctx, &req),
         "get_ref" => ws_action_get_ref(&state, &ctx, &req),
         "create" | "update" | "pin" | "unpin" => {
-            ws_action_upsert(&state, &headers, &ctx, req).await
+            ws_action_upsert(&state, &req_ctx, &ctx, req).await
         }
-        "add_ref" | "compact" => ws_action_ref_or_compact(&state, &headers, &ctx, req).await,
+        "add_ref" | "compact" => ws_action_ref_or_compact(&state, &req_ctx, &ctx, req).await,
         other => err_resp(
             StatusCode::BAD_REQUEST,
             format!("unknown workstream action: {}", other),

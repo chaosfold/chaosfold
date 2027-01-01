@@ -24,7 +24,6 @@ pub struct RemoteCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CasWriteOutcome {
     SwitchedWithCas,
-    SwitchedWithoutCas,
     Conflict,
 }
 

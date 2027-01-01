@@ -95,9 +95,11 @@ describe('useEvalsState (P2-12 draft guard, latest filters, ID-derived selection
     // Newer draft edits MUST survive (form stays open and preserves Q2)
     expect(result.current.newEvalForm.newEvalOpen).toBe(true);
     expect(result.current.newEvalForm.draft.question).toBe('Q2 next draft');
-    // Post-create reload MUST use latest filter ref ('filtered-term'), not stale ''
-    const lastCall = listSpy.mock.calls[listSpy.mock.calls.length - 1]?.[0];
-    expect(lastCall?.q).toBe('filtered-term');
+    // Post-create list reload MUST use latest filter ref ('filtered-term'), not stale '',
+    // while unfiltered badge count refreshes via limit: 1 so the tab badge stays truthful.
+    const listCalls = listSpy.mock.calls.map(([p]) => p).filter((p) => p?.limit === 30);
+    expect(listCalls[listCalls.length - 1]?.q).toBe('filtered-term');
+    expect(listSpy.mock.calls.some(([p]) => p?.limit === 1 && p?.offset === 0)).toBe(true);
   });
 
   it('drops stale in-flight listEvals response after space switch', async () => {

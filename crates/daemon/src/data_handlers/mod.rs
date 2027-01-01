@@ -6,29 +6,29 @@ mod runtime;
 mod uri;
 mod workstream;
 
-pub use materialize::{
-    materialize_data_artifact_version, materialize_data_artifact_version_with_mime,
-};
+pub use materialize::materialize_data_artifact_version;
 pub(crate) use materialize::{
-    existing_local_artifact_path, is_artifact_locally_available,
-    resolve_artifact_publication_identity,
+    existing_local_artifact_path, is_artifact_locally_available, is_managed_versioned_dataset,
+    materialize_data_artifact_version_resolved, resolve_artifact_publication_identity,
 };
-pub(crate) use queries::resolve_single_put_precondition;
 pub(crate) use runtime::DaemonDatasetRuntime;
 pub(crate) use uri::resolve_context_workstream;
 pub use uri::{parse_data_uri, ParsedDataUri};
 pub use workstream::{
-    format_artifact_summary, list_workstream_linked_assets, list_workstream_structured_artifacts,
+    filter_workstream_linked_asset_uris, format_artifact_summary, list_workstream_linked_assets,
+    list_workstream_structured_artifacts,
 };
 
-use crate::handlers::{cwd_from_headers, err_resp, resolve_read_scope};
+use crate::handlers::{
+    control_plane_err_resp, err_resp, reconcile_scope_aliases, DaemonRequestContext,
+};
 use crate::state::SpaceState;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use kernel_app::common::ScopePreset;
 use kernel_app::dataset::PutDatasetItem;
 use serde::Deserialize;
-use std::path::Path;
 
 pub(super) type HandlerResult<T> = std::result::Result<T, Box<Response>>;
 
@@ -47,12 +47,13 @@ pub struct DataPutItemReq {
     pub description: Option<String>,
     pub note: Option<String>,
     #[serde(default)]
-    pub derived_from: Vec<String>,
+    pub derived_from: Option<Vec<String>>,
     pub workstream: Option<String>,
     #[serde(default)]
     pub encrypt: bool,
-    #[serde(alias = "scope_id")]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
     pub role: Option<String>,
     pub expected_revision: Option<String>,
     pub expected_version: Option<String>,
@@ -61,8 +62,9 @@ pub struct DataPutItemReq {
 }
 
 impl DataPutItemReq {
-    pub(super) fn to_app_item(&self) -> PutDatasetItem {
-        PutDatasetItem {
+    pub(super) fn to_app_item(&self) -> HandlerResult<PutDatasetItem> {
+        let scope = reconcile_scope_aliases(self.scope.clone(), self.scope_id.clone())?;
+        Ok(PutDatasetItem {
             target: self.target.clone(),
             path: self.path.clone(),
             content: self.content.clone(),
@@ -76,12 +78,12 @@ impl DataPutItemReq {
             derived_from: self.derived_from.clone(),
             workstream: self.workstream.clone(),
             encrypt: self.encrypt,
-            scope: self.scope.clone(),
+            scope,
             role: self.role.clone(),
             expected_revision: self.expected_revision.clone(),
             expected_version: self.expected_version.clone(),
             resolve_conflicts: self.resolve_conflicts.clone(),
-        }
+        })
     }
 }
 
@@ -103,14 +105,15 @@ pub struct DataManageBody {
     pub description: Option<String>,
     pub note: Option<String>,
     #[serde(default)]
-    pub derived_from: Vec<String>,
+    pub derived_from: Option<Vec<String>>,
     pub workstream: Option<String>,
     pub version: Option<String>,
     pub limit: Option<usize>,
     #[serde(default)]
     pub encrypt: bool,
-    #[serde(alias = "scope_id")]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
     pub role: Option<String>,
     pub expected_revision: Option<String>,
     pub expected_version: Option<String>,
@@ -123,49 +126,53 @@ pub struct DataManageBody {
 
 pub async fn data_manage(
     SpaceState(state): SpaceState,
-    headers: HeaderMap,
-    Json(req): Json<DataManageBody>,
+    req_ctx: DaemonRequestContext,
+    Json(mut req): Json<DataManageBody>,
 ) -> Response {
-    let (mut active_scope, mut scope_filter) =
-        resolve_read_scope(&state, &headers, req.scope.as_deref(), false);
-    if req
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
+    let req_scope = match reconcile_scope_aliases(req.scope.take(), req.scope_id.take()) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    req.scope = req_scope;
+    let cap = match req_ctx
+        .resolve_scope_cap(&state, ScopePreset::CollectionRead, req.scope.as_deref())
+        .await
     {
-        if let Some(cwd_str) = cwd_from_headers(&headers) {
-            let raw_scope =
-                kernel_core::scope::resolve_project_scope(Path::new(&cwd_str), None).scope_id;
-            active_scope = state.store.resolve_canonical_scope(&raw_scope);
-            scope_filter = state.store.resolve_scope_filter(
-                kernel_core::scope::build_scope_filter(
-                    &active_scope,
-                    state.store.live_config().scope_mode,
-                    None,
-                ),
-            );
-        }
-    }
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    let ambient_cap = match cap.ambient_read_cap(&state.store, true) {
+        Ok(c) => c,
+        Err(err) => return control_plane_err_resp(err),
+    };
+    let active_scope = cap.active_scope();
+    let scope_filter = cap.read_filter();
     let ctx_ws = resolve_context_workstream(
         &state,
-        &headers,
+        &req_ctx,
         req.workstream.as_deref(),
-        &active_scope,
-        &scope_filter,
+        active_scope,
+        ambient_cap.filter(),
     );
     let bound_slug = ctx_ws.as_ref().map(|w| w.slug.as_str());
 
     match req.action.as_str() {
-        "ls" | "list" => queries::handle_ls(&state, &req, bound_slug, &scope_filter),
-        "put" => queries::handle_put(&state, &headers, req, bound_slug).await,
-        "put_batch" => queries::handle_put_batch(&state, &headers, &req, bound_slug).await,
-        "resolve" => resolve::handle_resolve(&state, &headers, req, bound_slug).await,
-        "stat" => queries::handle_stat(&state, &req, bound_slug),
-        "head" => queries::handle_head(&state, &req, bound_slug).await,
-        "get" | "materialize" => queries::handle_get(&state, &req, bound_slug).await,
-        "diff" => queries::handle_diff(&state, &req, bound_slug).await,
+        "ls" | "list" => queries::handle_ls(&state, &req, bound_slug, scope_filter),
+        "put" => queries::handle_put(&state, &req_ctx, req, bound_slug, ambient_cap).await,
+        "put_batch" => {
+            queries::handle_put_batch(&state, &req_ctx, &req, bound_slug, ambient_cap).await
+        }
+        "resolve" => {
+            let resolve_cap = match cap.monotonic_mutation_read_cap(&state.store, true) {
+                Ok(c) => c,
+                Err(err) => return control_plane_err_resp(err),
+            };
+            resolve::handle_resolve(&state, &req_ctx, req, bound_slug, resolve_cap).await
+        }
+        "stat" => queries::handle_stat(&state, &req, bound_slug, scope_filter),
+        "head" => queries::handle_head(&state, &req, bound_slug, scope_filter).await,
+        "get" | "materialize" => queries::handle_get(&state, &req, bound_slug, scope_filter).await,
+        "diff" => queries::handle_diff(&state, &req, bound_slug, scope_filter).await,
         other => err_resp(
             StatusCode::BAD_REQUEST,
             format!("unknown data action: {}", other),

@@ -336,11 +336,11 @@ fn build_publish_provenance(
     Value::Object(prov)
 }
 
-pub(super) fn compile_publish(
+fn prepare_publish_versions(
     existing: Option<&AssetRecord>,
-    p: NewDatasetPublication,
+    p: &NewDatasetPublication,
     now: &str,
-) -> OpPayload {
+) -> anyhow::Result<(Vec<Value>, bool)> {
     let mut versions: Vec<Value> = match existing {
         Some(a) => a
             .provenance
@@ -350,12 +350,72 @@ pub(super) fn compile_publish(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    let matching_entry = versions.iter().find(|item| {
+        item.get("publication_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(p.publication_id.as_str())
+    });
+    if p.content_changed && matching_entry.is_some() {
+        anyhow::bail!(
+            "cannot author a new changed publication reusing existing publication_id '{}'",
+            p.publication_id
+        );
+    }
+    if !p.content_changed && !versions.is_empty() {
+        let Some(existing_entry) = matching_entry else {
+            anyhow::bail!(
+                "cannot refresh unchanged publication_id '{}' that does not exist in versions",
+                p.publication_id
+            );
+        };
+        let existing_hash = existing_entry
+            .get("blake3")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing_entry
+                    .get("local_blob_sha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(existing_h) = existing_hash {
+            let incoming_h = if existing_entry
+                .get("blake3")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                p.blake3.as_str()
+            } else {
+                p.local_blob_sha256.trim()
+            };
+            if existing_h != incoming_h {
+                anyhow::bail!(
+                    "cannot refresh publication_id '{}' with mismatched content blake3 '{}' != '{}'",
+                    p.publication_id,
+                    incoming_h,
+                    existing_h
+                );
+            }
+        }
+    }
     let eff_encrypted = if p.content_changed || versions.is_empty() {
-        versions.push(build_new_publish_version_entry(&p, now));
+        versions.push(build_new_publish_version_entry(p, now));
         p.encrypted
     } else {
-        update_unchanged_publish_entries(&p, &mut versions)
+        update_unchanged_publish_entries(p, &mut versions)
     };
+    Ok((versions, eff_encrypted))
+}
+
+pub(super) fn compile_publish(
+    existing: Option<&AssetRecord>,
+    p: NewDatasetPublication,
+    now: &str,
+) -> anyhow::Result<OpPayload> {
+    let (versions, eff_encrypted) = prepare_publish_versions(existing, &p, now)?;
     let provenance = build_publish_provenance(existing, &p, versions, eff_encrypted);
     let verification_status = match &p.crystallized {
         Some(c) => c.verification_status.clone(),
@@ -377,7 +437,7 @@ pub(super) fn compile_publish(
             }
         }
     }
-    OpPayload::AssetUpsert {
+    Ok(OpPayload::AssetUpsert {
         id: p.id,
         uri: p.uri,
         title: p.title,
@@ -400,7 +460,7 @@ pub(super) fn compile_publish(
         provenance,
         verification_status,
         timestamp: now.to_string(),
-    }
+    })
 }
 
 fn build_promoted_version_entry(p: &ObservedBranchPromotion, now: &str) -> Value {
@@ -453,13 +513,25 @@ fn build_promoted_provenance(
     ast: &AssetRecord,
     p: &ObservedBranchPromotion,
     now: &str,
-) -> Value {
+) -> anyhow::Result<Value> {
     let mut prov = ast.provenance.as_object().cloned().unwrap_or_default();
     let mut versions = prov
         .get("versions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let pid_exists = versions.iter().any(|item| {
+        item.get("publication_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(p.new_publication_id.as_str())
+    });
+    if pid_exists {
+        anyhow::bail!(
+            "cannot promote branch reusing existing publication_id '{}'",
+            p.new_publication_id
+        );
+    }
     versions.push(build_promoted_version_entry(p, now));
     let all_resolved: Vec<String> = collect_resolved_wire_set(Some(ast), &p.resolved_acks)
         .into_iter()
@@ -502,7 +574,7 @@ fn build_promoted_provenance(
     prov.insert("resolved_conflict_ids".into(), json!(all_resolved));
     preserve_ack_watermarks(Some(ast), &p.resolved_acks, &mut prov);
     prov.remove("conflict_branches");
-    Value::Object(prov)
+    Ok(Value::Object(prov))
 }
 
 fn build_promoted_descriptor(ast: &AssetRecord, p: &ObservedBranchPromotion) -> AssetDescriptor {
@@ -527,8 +599,8 @@ pub(super) fn compile_promote(
     ast: &AssetRecord,
     p: ObservedBranchPromotion,
     now: &str,
-) -> OpPayload {
-    let provenance = build_promoted_provenance(ast, &p, now);
+) -> anyhow::Result<OpPayload> {
+    let provenance = build_promoted_provenance(ast, &p, now)?;
     let descriptor = build_promoted_descriptor(ast, &p);
     let verification_status = if p.kind == DatasetKind::Crystallized {
         "unverified".into()
@@ -540,7 +612,7 @@ pub(super) fn compile_promote(
         .etag_prefix()
         .unwrap_or(p.blake3.as_str())
         .to_string();
-    OpPayload::AssetUpsert {
+    Ok(OpPayload::AssetUpsert {
         id: ast.id.clone(),
         uri: ast.uri.clone(),
         title: ast.title.clone(),
@@ -563,5 +635,5 @@ pub(super) fn compile_promote(
         provenance,
         verification_status,
         timestamp: now.to_string(),
-    }
+    })
 }

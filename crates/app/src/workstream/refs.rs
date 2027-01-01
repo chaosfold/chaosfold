@@ -91,6 +91,84 @@ fn build_add_ref_op(
     Ok((op, ref_warnings))
 }
 
+fn attempt_ref_or_compact_once(
+    store: &Store,
+    facts: &RequestFacts,
+    ctx: &WorkstreamActionContext,
+    key: &str,
+    req: &WorkstreamManageBody,
+    exp: Option<&str>,
+    has_structured_artifacts: &impl Fn(&Workstream) -> bool,
+) -> anyhow::Result<Result<(String, Option<Workstream>, Vec<String>, bool), ControlPlaneError>> {
+    let Some(ws) = store.get_workstream_by_id_or_slug(key)? else {
+        return Ok(Err(ControlPlaneError::NotFound(format!(
+            "workstream not found: {}",
+            key
+        ))));
+    };
+    if let Err(err) = ctx
+        .read_cap
+        .ensure_entity_in_scope(store, "workstream", &ws.slug, &ws.scope_id)
+    {
+        return Ok(Err(err));
+    }
+    let ws_id = ws.id.clone();
+    let ws_scope_id = ws.scope_id.clone();
+    let before_rev = ws.revision.clone();
+    let expected_revision = exp.map(str::to_string).unwrap_or_else(|| ws.revision.clone());
+    let now = now_utc_rfc3339();
+    let is_compact = req.action == "compact";
+    let (ops, ref_warnings) = if is_compact {
+        match build_compact_ops(ws, req.clone(), now) {
+            Ok(ops) => (ops, Vec::new()),
+            Err(err) => return Ok(Err(err)),
+        }
+    } else {
+        let has_arts = has_structured_artifacts(&ws);
+        match build_add_ref_op(&ws, req.clone(), now, has_arts) {
+            Ok((op, warnings)) => (vec![op], warnings),
+            Err(err) => return Ok(Err(err)),
+        }
+    };
+    let chk = RevisionCheck {
+        target: RevisionTarget::Workstream(ws_id.clone()),
+        expected_revision,
+    };
+    let outcome = store.commit_ops_checked_with_outcome(
+        facts.actor.clone(),
+        Some(ws_scope_id.as_str()),
+        ops,
+        &chk,
+    )?;
+    if outcome
+        .workstream_refs
+        .iter()
+        .any(|r| r.suppressed_by_tombstone)
+    {
+        return Ok(Err(ControlPlaneError::ConflictMessage(format!(
+            "workstream ref write for '{}' was suppressed by a newer tombstone",
+            ws_id
+        ))));
+    }
+    let committed_ws = outcome.workstreams.get(&ws_id).cloned();
+    let canonical_ws_id = committed_ws
+        .as_ref()
+        .map(|w| w.id.clone())
+        .or_else(|| {
+            outcome
+                .workstream_refs
+                .first()
+                .map(|r| r.canonical_workstream_id.clone())
+        })
+        .unwrap_or(ws_id);
+    let ref_changed = outcome.workstream_refs.iter().any(|r| r.changed);
+    let ws_changed = committed_ws
+        .as_ref()
+        .is_some_and(|w| w.revision != before_rev);
+    let changed = ref_changed || (is_compact && ws_changed);
+    Ok(Ok((canonical_ws_id, committed_ws, ref_warnings, changed)))
+}
+
 pub fn add_ref_or_compact_workstream(
     store: &Store,
     _permit: WorkstreamWritePermit<'_>,
@@ -110,55 +188,23 @@ pub fn add_ref_or_compact_workstream(
     };
     guard_workstream_ref_req(store, &mut req)?;
     let explicit_rev = facts
-        .if_match_revision
-        .clone()
-        .or_else(|| req.expected_revision.clone());
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
     let committed = commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
-        let Some(ws) = store.get_workstream_by_id_or_slug(&key)? else {
-            return Ok(Err(ControlPlaneError::NotFound(format!(
-                "workstream not found: {}",
-                key
-            ))));
-        };
-        let ws_id = ws.id.clone();
-        let ws_scope_id = ws.scope_id.clone();
-        let expected_revision = exp.map(str::to_string).unwrap_or_else(|| ws.revision.clone());
-        let now = now_utc_rfc3339();
-        let (ops, ref_warnings) = if req.action == "compact" {
-            match build_compact_ops(ws, req.clone(), now) {
-                Ok(ops) => (ops, Vec::new()),
-                Err(err) => return Ok(Err(err)),
-            }
-        } else {
-            let has_arts = has_structured_artifacts(&ws);
-            match build_add_ref_op(&ws, req.clone(), now, has_arts) {
-                Ok((op, warnings)) => (vec![op], warnings),
-                Err(err) => return Ok(Err(err)),
-            }
-        };
-        let chk = RevisionCheck {
-            target: RevisionTarget::Workstream(ws_id.clone()),
-            expected_revision,
-        };
-        store.commit_ops_checked(
-            facts.actor.clone(),
-            Some(ws_scope_id.as_str()),
-            ops,
-            Some(&chk),
-        )?;
-        Ok(Ok((ws_id, ref_warnings)))
+        attempt_ref_or_compact_once(store, facts, ctx, &key, &req, exp, &has_structured_artifacts)
     });
-    let (ws_id, warnings) = match committed {
+    let (ws_id, workstream, warnings, changed) = match committed {
         Ok(Ok(v)) => v,
         Ok(Err(err)) => return Err(err),
         Err(e) => {
-            return Err(ControlPlaneError::from_revision_or_internal(
-                e,
-                json!(store.get_workstream_by_id_or_slug(&key).ok().flatten()),
-            ));
+            let current = store
+                .get_workstream_by_id_or_slug(&key)
+                .ok()
+                .flatten()
+                .filter(|w| ctx.read_cap.matches(&store.resolve_canonical_scope(&w.scope_id)));
+            return Err(ControlPlaneError::from_revision_or_internal(e, json!(current)));
         }
     };
-    let workstream = store.get_workstream_by_id_or_slug(&ws_id).ok().flatten();
     let (refs, refs_total) = store
         .search_workstream_refs(&ws_id, None, 25, 0)
         .unwrap_or_default();
@@ -168,5 +214,6 @@ pub fn add_ref_or_compact_workstream(
         refs,
         refs_total,
         warnings,
+        changed,
     })
 }

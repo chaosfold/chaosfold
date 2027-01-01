@@ -14,9 +14,12 @@ import {
 
 interface MemoryInspectorProps {
   memoryKey: string | null;
+  highlightQuery?: string | null;
+  scopeGen?: number;
   canGoBack?: boolean;
   onBack?: () => void;
   onClose: () => void;
+  onClearHighlight?: () => void;
   onOpenMemory: (key: string) => void;
   onOpenSkill?: (slug: string) => void;
   onUpdated?: () => void;
@@ -24,14 +27,17 @@ interface MemoryInspectorProps {
 
 export function MemoryInspector({
   memoryKey,
+  highlightQuery = null,
+  scopeGen = 0,
   canGoBack = false,
   onBack,
   onClose,
+  onClearHighlight,
   onOpenMemory,
   onOpenSkill,
   onUpdated,
 }: MemoryInspectorProps) {
-  const ctrl = useMemoryInspector(memoryKey, onUpdated);
+  const ctrl = useMemoryInspector(memoryKey, onUpdated, scopeGen);
 
   if (!memoryKey) return null;
 
@@ -53,6 +59,7 @@ export function MemoryInspector({
           loading={ctrl.loading}
           editing={ctrl.editing}
           saving={ctrl.saving}
+          saveDisabled={ctrl.reloadingConflict || Boolean(ctrl.saveConflict)}
           savedToast={ctrl.savedToast}
           activationScore={meta.activationScore}
           citationDays={meta.citationDays}
@@ -66,7 +73,10 @@ export function MemoryInspector({
 
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {ctrl.error && (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span>{ctrl.error}</span>
             </div>
@@ -77,16 +87,25 @@ export function MemoryInspector({
               Loading node details…
             </div>
           ) : activeMemory && ctrl.editing ? (
-            <InspectorEditForm
-              activeMemory={activeMemory}
-              draft={ctrl.draft}
-              saving={ctrl.saving}
-              saveConflict={ctrl.saveConflict}
-              onPatchDraft={ctrl.patchDraft}
-              onReloadLatest={ctrl.syncDraftsFromMemory}
-              onSave={(m, force) => void ctrl.handleSave(m, force)}
-              onCancel={ctrl.closeEditor}
-            />
+            <>
+              <InspectorConflictBranches
+                activeMemory={activeMemory}
+                editing={true}
+                onAppendConflict={ctrl.beginConflictAppend}
+              />
+              <InspectorEditForm
+                activeMemory={activeMemory}
+                draft={ctrl.draft}
+                saving={ctrl.saving}
+                reloadingConflict={ctrl.reloadingConflict}
+                canOverwriteConflict={ctrl.canOverwriteConflict}
+                saveConflict={ctrl.saveConflict}
+                onPatchDraft={ctrl.patchDraft}
+                onReloadLatest={(m) => void ctrl.handleReloadLatest(m)}
+                onSave={(m, force) => void ctrl.handleSave(m, force)}
+                onCancel={ctrl.closeEditor}
+              />
+            </>
           ) : activeMemory ? (
             <>
               <InspectorGuardBanners
@@ -107,26 +126,14 @@ export function MemoryInspector({
                 onAppendConflict={ctrl.beginConflictAppend}
               />
 
-              <InspectorAliasesCard
-                activeMemory={activeMemory}
-                newAlias={ctrl.newAlias}
-                aliasBusy={ctrl.aliasBusy}
-                onNewAliasChange={ctrl.setNewAlias}
-                onAddAlias={(m) => void ctrl.handleAddAlias(m)}
-                onRemoveAlias={(m, a) => void ctrl.handleRemoveAlias(m, a)}
-              />
+              <InspectorAliasesCard activeMemory={activeMemory} />
 
               <InspectorEdgesCard
                 activeMemory={activeMemory}
                 parents={meta.parents}
                 groupedEdges={groupedEdges}
-                newEdgeKind={ctrl.newEdgeKind}
-                newEdgeDst={ctrl.newEdgeDst}
-                onEdgeKindChange={ctrl.setNewEdgeKind}
-                onEdgeDstChange={ctrl.setNewEdgeDst}
-                onAddEdge={(m) => void ctrl.handleAddEdge(m)}
-                onDetachParent={(m, p) => void ctrl.handleDetachParent(m, p)}
                 onOpenMemory={onOpenMemory}
+                onOpenSkill={onOpenSkill}
               />
 
               <InspectorLinksAndAnchors
@@ -136,7 +143,12 @@ export function MemoryInspector({
               />
 
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4">
-                <MarkdownView content={activeMemory.body} />
+                <MarkdownView
+                  content={activeMemory.body}
+                  highlightQuery={highlightQuery}
+                  highlightDocId={activeMemory.key}
+                  onClearHighlight={onClearHighlight}
+                />
               </div>
             </>
           ) : null}

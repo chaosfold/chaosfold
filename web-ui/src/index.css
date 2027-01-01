@@ -3,10 +3,11 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg-canvas: #f6f4ef;
+  --bg-chrome: #edeae1;
+  --bg-canvas: #f7f5f0;
   --bg-surface: #ffffff;
-  --bg-subtle: #efece5;
-  --border-hairline: #e4dfd4;
+  --bg-subtle: #eae6dc;
+  --border-hairline: #e2ddd2;
   --ink-primary: #1a1916;
   --ink-secondary: #5c584f;
   --ink-muted: #8a8478;
@@ -14,10 +15,11 @@
 }
 
 .dark {
-  --bg-canvas: #0f1115;
-  --bg-surface: #171a21;
-  --bg-subtle: #1e222b;
-  --border-hairline: #282d38;
+  --bg-chrome: #0a0c10;
+  --bg-canvas: #101319;
+  --bg-surface: #161a22;
+  --bg-subtle: #1e232e;
+  --border-hairline: #252b36;
   --ink-primary: #f1f3f5;
   --ink-secondary: #a7b0c0;
   --ink-muted: #6e7788;
@@ -135,6 +137,28 @@ html, body, #root {
   width: 100%;
   height: auto;
   display: block;
+}
+
+/* Search highlight marks (Markdown & Raw Source) */
+mark.wb-search-hit {
+  background-color: rgba(250, 204, 21, 0.38);
+  color: inherit;
+  border-radius: 0.2rem;
+  padding: 0.04rem 0.12rem;
+}
+.dark mark.wb-search-hit {
+  background-color: rgba(250, 204, 21, 0.28);
+  color: #fef08a;
+}
+mark.wb-search-hit[data-hit-active="true"] {
+  background-color: #f59e0b;
+  color: #111827;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.45);
+}
+.dark mark.wb-search-hit[data-hit-active="true"] {
+  background-color: #fbbf24;
+  color: #111827;
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.45);
 }
 
 /* Custom thin scrollbars */

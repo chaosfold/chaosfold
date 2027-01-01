@@ -8,7 +8,7 @@ export function AssetLineageLens({
   recipes,
   onInspectAsset,
   onOpenMemory,
-  onOpenRecipeSql,
+  onOpenRecipe,
 }: {
   upstreamSources: string[];
   visibleAssets: AssetRecord[];
@@ -16,7 +16,7 @@ export function AssetLineageLens({
   recipes: RecipeRecord[];
   onInspectAsset: (a: AssetRecord) => void;
   onOpenMemory: (key: string) => void;
-  onOpenRecipeSql: (sql: string) => void;
+  onOpenRecipe: (recipe: RecipeRecord) => void;
 }) {
   return (
     <div className="flex-1 overflow-y-auto p-6">
@@ -108,7 +108,7 @@ export function AssetLineageLens({
               recipes.map((r) => (
                 <button
                   key={r.id}
-                  onClick={() => onOpenRecipeSql(r.body)}
+                  onClick={() => onOpenRecipe(r)}
                   className="w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 text-left text-xs hover:border-indigo-400"
                 >
                   <div className="font-semibold">{r.title}</div>

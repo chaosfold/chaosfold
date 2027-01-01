@@ -68,8 +68,8 @@ async fn r12_p0_01_registry_rejects_hot_layout_rebind_and_duplicate_memory_dir_w
 
     let mut cfg = Config::default();
     let mut sp = SpaceConfig::default();
-    sp.memory_dir = mem_dir.to_string_lossy().to_string();
-    sp.data_dir = data_dir_1.to_string_lossy().to_string();
+    sp.memory_dir = mem_dir.to_string_lossy().to_string().into();
+    sp.data_dir = data_dir_1.to_string_lossy().to_string().into();
     cfg.spaces.insert("team-alpha".into(), sp);
     cfg.save(&global_home).unwrap();
 
@@ -81,7 +81,7 @@ async fn r12_p0_01_registry_rejects_hot_layout_rebind_and_duplicate_memory_dir_w
     assert_eq!(resolved1.store.data_dir(), data_dir_1);
 
     // Mutate `data_dir` in `config.toml` while daemon is live -> MUST fail closed with 409!
-    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_2.to_string_lossy().to_string();
+    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_2.to_string_lossy().to_string().into();
     cfg.save(&global_home).unwrap();
 
     let (status, msg) = state
@@ -94,10 +94,10 @@ async fn r12_p0_01_registry_rejects_hot_layout_rebind_and_duplicate_memory_dir_w
 
     // Revert team-alpha and bind a DIFFERENT space name to the SAME physical `memory_dir` ->
     // MUST also fail closed with 409 (never two Store writers on the same WAL)!
-    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_1.to_string_lossy().to_string();
+    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_1.to_string_lossy().to_string().into();
     let mut dup_sp = SpaceConfig::default();
-    dup_sp.memory_dir = mem_dir.to_string_lossy().to_string();
-    dup_sp.data_dir = data_dir_2.to_string_lossy().to_string();
+    dup_sp.memory_dir = mem_dir.to_string_lossy().to_string().into();
+    dup_sp.data_dir = data_dir_2.to_string_lossy().to_string().into();
     cfg.spaces.insert("team-beta".into(), dup_sp);
     cfg.save(&global_home).unwrap();
 
@@ -118,10 +118,10 @@ async fn r12_p0_01_registry_rejects_hot_layout_rebind_and_duplicate_memory_dir_w
     let mem_dir_2 = root.path().join("demo_mem");
     fs::create_dir_all(&mem_dir_2).unwrap();
     cfg.spaces.remove("team-beta");
-    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_2.to_string_lossy().to_string();
+    cfg.spaces.get_mut("team-alpha").unwrap().data_dir = data_dir_2.to_string_lossy().to_string().into();
     let mut demo_sp = SpaceConfig::default();
-    demo_sp.memory_dir = mem_dir_2.to_string_lossy().to_string();
-    demo_sp.data_dir = data_dir_1.to_string_lossy().to_string();
+    demo_sp.memory_dir = mem_dir_2.to_string_lossy().to_string().into();
+    demo_sp.data_dir = data_dir_1.to_string_lossy().to_string().into();
     cfg.spaces.insert("demo-lab".into(), demo_sp);
     cfg.save(&global_home).unwrap();
 
@@ -287,13 +287,14 @@ async fn r12_p1_13_and_p1_14_same_replica_crashed_intent_and_atomic_rekey_retire
         "m_fs".into(),
         MountConfig {
             backend: "fs".into(),
+            access_mode: "read_write".into(),
             ..Default::default()
         },
     );
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "m_fs".into(),
-        root: dp_dir.path().to_string_lossy().to_string(),
+        root: dp_dir.path().to_string_lossy().to_string().into(),
         sync_transcripts: true,
         transcript_encryption: TranscriptEncryptionMode::None,
         sync_tables: false,
@@ -344,7 +345,7 @@ async fn r12_p1_13_and_p1_14_same_replica_crashed_intent_and_atomic_rekey_retire
     fs::write(&key_path, base64::engine::general_purpose::STANDARD.encode(raw_key)).unwrap();
     cfg.sync = SyncConfig {
         encryption: SyncEncryptionMode::XChaCha20Poly1305,
-        key_file: key_path.to_string_lossy().to_string(),
+        key_file: key_path.to_string_lossy().to_string().into(),
         ..Default::default()
     };
     cfg.data_plane.transcript_encryption = TranscriptEncryptionMode::XChaCha20Poly1305;
@@ -435,7 +436,7 @@ async fn r12_p1_13_and_p1_14_same_replica_crashed_intent_and_atomic_rekey_retire
                 sync_transcripts: Some(false),
                 sync_tables: Some(false),
                 sync_todo_images: Some(false),
-                rekey: false, verify_remote_budget: None
+                rekey: false, verify_remote_budget: None, expected_key_fingerprint: None
             },
         )
         .await

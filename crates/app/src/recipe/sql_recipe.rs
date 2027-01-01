@@ -161,11 +161,17 @@ pub fn save_sql_recipe(
                 target: RevisionTarget::Recipe(canonical_uri.clone()),
                 expected_revision,
             };
+            // S7_12: Preserve an existing SQL recipe's canonical `scope_id` so saving from a
+            // different Workbench scope filter never silently migrates the recipe across scopes.
+            let effective_scope = existing
+                .as_ref()
+                .map(|r| r.scope_id.as_str())
+                .unwrap_or(target_scope);
             let outcome = store.commit_ops_checked_with_outcome(
                 actor.clone(),
-                Some(target_scope),
+                Some(effective_scope),
                 vec![op],
-                Some(&chk),
+                &chk,
             )?;
             Ok(Ok((candidate_id, canonical_uri, next_version, outcome)))
         })

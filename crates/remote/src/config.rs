@@ -1,61 +1,16 @@
 use anyhow::{anyhow, Result};
-use kernel_core::config::{Config, MountConfig, OpenDalSyncConfig};
+use kernel_core::config::{Config, ConfigPath, OpenDalSyncConfig, ResolvedOpenDalSyncTarget};
 use opendal::{services, Operator};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 /// Effective `[sync.opendal]` mount parameters resolved against `[mounts.<name>]` when configured.
-/// Shared single semantic authority used by both Control Plane (`ControlPlaneObjectStore`) and
-/// Data Plane (`share_sync_opendal = true`) so named mounts work identically across both planes.
-pub(crate) struct ResolvedSyncOpenDalMount {
-    pub provider: String,
-    pub mount_name: String,
-    pub bucket: String,
-    pub region: String,
-    pub endpoint: String,
-    pub ak_env: String,
-    pub sk_env: String,
-    pub virtual_host_style: bool,
-    pub disable_if_match: bool,
-}
-
+/// Delegates to `OpenDalSyncConfig::resolve_with_mounts` (single semantic authority).
 pub(crate) fn resolve_sync_opendal_mount(
     full_cfg: &Config,
     od: &OpenDalSyncConfig,
-) -> Result<ResolvedSyncOpenDalMount> {
-    let mount_ref = od.mount_name.trim();
-    let default_mount = MountConfig::default();
-    let mount_cfg = if !mount_ref.is_empty() {
-        full_cfg.mounts.get(mount_ref).ok_or_else(|| {
-            anyhow!(
-                "sync.opendal.mount_name '{}' not found in [mounts]",
-                mount_ref
-            )
-        })?
-    } else {
-        &default_mount
-    };
-    let provider =
-        non_empty(&[od.provider.as_str(), mount_cfg.backend.as_str()]).to_ascii_lowercase();
-    let bucket = non_empty(&[od.bucket.as_str(), mount_cfg.bucket.as_str()]);
-    let region = non_empty(&[od.region.as_str(), mount_cfg.region.as_str()]);
-    let endpoint = non_empty(&[od.endpoint.as_str(), mount_cfg.endpoint.as_str()]);
-    let ak_env = non_empty(&[od.access_key_id_env.as_str(), mount_cfg.access_key_id_env.as_str()]);
-    let sk_env = non_empty(&[
-        od.secret_access_key_env.as_str(),
-        mount_cfg.secret_access_key_env.as_str(),
-    ]);
-    Ok(ResolvedSyncOpenDalMount {
-        provider,
-        mount_name: mount_ref.to_string(),
-        bucket,
-        region,
-        endpoint,
-        ak_env,
-        sk_env,
-        virtual_host_style: od.virtual_host_style || mount_cfg.virtual_host_style,
-        disable_if_match: od.disable_write_with_if_match || mount_cfg.disable_write_with_if_match,
-    })
+) -> Result<ResolvedOpenDalSyncTarget> {
+    od.resolve_with_mounts(&full_cfg.mounts).map_err(Into::into)
 }
 
 /// Return the first candidate whose trimmed string is non-empty.
@@ -69,14 +24,9 @@ pub fn non_empty(candidates: &[&str]) -> String {
     String::new()
 }
 
-/// Normalize an object-storage root prefix (`""` or `"prefix/"`).
+/// Normalize an object-storage root prefix (`""` or `"prefix/"`) via `ConfigPath` (single owner).
 pub fn normalize_key_prefix(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('/');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", trimmed)
-    }
+    ConfigPath::from(raw).to_object_prefix()
 }
 
 fn read_non_empty_env(name: &str) -> Option<String> {
@@ -146,12 +96,11 @@ pub fn detect_volume_mountpoint(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn validate_fs_mount_sentinel(root_path: &Path, sentinel: &str) -> Result<()> {
-    let trimmed = sentinel.trim();
-    if trimmed.is_empty() {
+fn validate_fs_mount_sentinel(root_path: &Path, sentinel: &ConfigPath) -> Result<()> {
+    if sentinel.is_empty() {
         return Ok(());
     }
-    let sp = kernel_core::space::expand_tilde(trimmed);
+    let sp = sentinel.try_expand_tilde()?;
     let ok = if sp.is_absolute() {
         sp.exists()
     } else {
@@ -167,40 +116,39 @@ fn validate_fs_mount_sentinel(root_path: &Path, sentinel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Canonicalize an OpenDAL `fs` root path string by trimming whitespace, expanding leading `~`,
-/// and stripping trailing path separators (while preserving `/`). Shared by both operator
-/// construction and `DataPlaneObjectStore::destination_id()` so equivalent spellings
-/// (`~/Dropbox/sync`, `~/Dropbox/sync/`, `/Users/demo/Dropbox/sync`) produce one stable identity.
+/// Canonicalize an OpenDAL `fs` root path string via `ConfigPath` (trimming whitespace, expanding
+/// leading `~`, stripping trailing `/` while preserving `/`).
+#[cfg(test)]
 pub(crate) fn canonicalize_fs_root_str(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let expanded = kernel_core::space::expand_tilde(trimmed);
-    let s = expanded.to_string_lossy();
-    let stripped = s.trim_end_matches('/');
-    if stripped.is_empty() && s.starts_with('/') {
-        "/".to_string()
-    } else {
-        stripped.to_string()
-    }
+    ConfigPath::from(raw).to_fs_root_canonical_display()
 }
 
 /// Builds a hardened OpenDAL `fs` operator for shared SMB/NAS/mounted cloud drives and returns
 /// `(operator, canonical_root)` from a single canonicalization pass:
-/// 1. Expands leading `~` via `canonicalize_fs_root_str` / `expand_tilde` on both `root` and `mount_sentinel`.
+/// 1. Expands leading `~` fail-closed via `ConfigPath` on both `root` and `mount_sentinel`.
 /// 2. Fails closed when a standard volume mountpoint, optional `mount_sentinel`, or the root's
 ///    immediate parent directory is missing (preventing local shadow-directory creation).
 /// 3. Configures `.atomic_write_dir("<root>/.tmp")` so every write uses temp-file + atomic rename.
+/// Hardened local-FS OpenDAL operator builder (`ARCH-E015`) parameterized by `require_writable`:
+/// - `require_writable == true`: creates `<root>` (if parent exists) and `<root>/.tmp` for atomic staging.
+/// - `require_writable == false` (`ReadDataPlane`): never mutates disk (`create_dir` / `.tmp`),
+///   enabling OS-enforced read-only mounts (`0555`, `ro` NFS/SMB) to hydrate cleanly.
 pub(crate) fn build_hardened_fs_operator(
-    root: &str,
-    mount_sentinel: &str,
+    root: &ConfigPath,
+    mount_sentinel: &ConfigPath,
+    require_writable: bool,
 ) -> Result<(Operator, String)> {
-    let canonical = canonicalize_fs_root_str(root);
+    let canonical = root.try_to_fs_root_canonical()?;
     if canonical.is_empty() {
         return Err(anyhow!("fs backend requires non-empty root directory"));
     }
     let expanded_root = PathBuf::from(&canonical);
+    if !expanded_root.is_absolute() {
+        return Err(anyhow!(
+            "fs root '{}' must be an absolute path (or start with '~/')",
+            root.trimmed()
+        ));
+    }
     let root_path = expanded_root.as_path();
     match detect_volume_mountpoint(root_path) {
         Some(vol) if !vol.is_dir() => {
@@ -220,6 +168,11 @@ pub(crate) fn build_hardened_fs_operator(
                 root_path.display()
             ));
         }
+    } else if !require_writable {
+        return Err(anyhow!(
+            "read-only fs root '{}' does not exist",
+            root_path.display()
+        ));
     } else {
         match root_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(p) if !p.is_dir() => {
@@ -233,11 +186,12 @@ pub(crate) fn build_hardened_fs_operator(
         }
         fs::create_dir(root_path)?;
     }
-    let atomic_dir = root_path.join(".tmp");
-    fs::create_dir_all(&atomic_dir)?;
-    let builder = services::Fs::default()
-        .root(&canonical)
-        .atomic_write_dir(&atomic_dir.to_string_lossy());
+    let mut builder = services::Fs::default().root(&canonical);
+    if require_writable {
+        let atomic_dir = root_path.join(".tmp");
+        fs::create_dir_all(&atomic_dir)?;
+        builder = builder.atomic_write_dir(&atomic_dir.to_string_lossy());
+    }
     Ok((Operator::new(builder)?.finish(), canonical))
 }
 
@@ -298,64 +252,81 @@ mod tests {
         );
 
         let tmp = tempdir()?;
-        assert!(build_hardened_fs_operator("   ", "").is_err());
+        let empty = ConfigPath::default();
+        assert!(build_hardened_fs_operator(&ConfigPath::from("   "), &empty, true).is_err());
         let unmounted = "/Volumes/__cf_definitely_unmounted_test_vol_999__/cp";
-        let err_vol = build_hardened_fs_operator(unmounted, "").unwrap_err();
+        let err_vol =
+            build_hardened_fs_operator(&ConfigPath::from(unmounted), &empty, true).unwrap_err();
         assert!(err_vol.to_string().contains("unmounted volume"));
 
         let file_as_root = tmp.path().join("not_a_dir");
         fs::write(&file_as_root, b"occupied")?;
-        assert!(build_hardened_fs_operator(&file_as_root.to_string_lossy(), "")
+        assert!(
+            build_hardened_fs_operator(
+                &ConfigPath::from(file_as_root.to_string_lossy().as_ref()),
+                &empty,
+                true,
+            )
             .unwrap_err()
             .to_string()
-            .contains("not a directory"));
+            .contains("not a directory")
+        );
 
         let missing_ancestor = tmp.path().join("disconnected_nas").join("cp");
-        assert!(build_hardened_fs_operator(&missing_ancestor.to_string_lossy(), "")
+        assert!(
+            build_hardened_fs_operator(
+                &ConfigPath::from(missing_ancestor.to_string_lossy().as_ref()),
+                &empty,
+                true,
+            )
             .unwrap_err()
             .to_string()
-            .contains("parent directory"));
+            .contains("parent directory")
+        );
 
         let guarded_root = tmp.path().join("guarded-cp");
+        let guarded_cp = ConfigPath::from(guarded_root.to_string_lossy().as_ref());
         let abs_sentinel = tmp.path().join("nas-online.flag");
-        assert!(build_hardened_fs_operator(
-            &guarded_root.to_string_lossy(),
-            &abs_sentinel.to_string_lossy()
-        )
-        .is_err());
+        let abs_sent_cp = ConfigPath::from(abs_sentinel.to_string_lossy().as_ref());
+        assert!(build_hardened_fs_operator(&guarded_cp, &abs_sent_cp, true).is_err());
         assert!(!guarded_root.exists());
-        assert!(build_hardened_fs_operator(&guarded_root.to_string_lossy(), ".mounted").is_err());
+        assert!(build_hardened_fs_operator(&guarded_cp, &ConfigPath::from(".mounted"), true).is_err());
 
         fs::write(&abs_sentinel, b"online")?;
-        let _op_abs = build_hardened_fs_operator(
-            &guarded_root.to_string_lossy(),
-            &abs_sentinel.to_string_lossy(),
-        )?;
+        // Read-only lookup on a missing root fails closed without creating the directory.
+        assert!(build_hardened_fs_operator(&guarded_cp, &abs_sent_cp, false).is_err());
+        assert!(!guarded_root.exists());
+
+        let _op_abs = build_hardened_fs_operator(&guarded_cp, &abs_sent_cp, true)?;
         assert!(guarded_root.join(".tmp").is_dir());
 
         fs::write(tmp.path().join(".parent-sentinel"), b"ok")?;
         let _op_rel_parent =
-            build_hardened_fs_operator(&guarded_root.to_string_lossy(), ".parent-sentinel")?;
+            build_hardened_fs_operator(&guarded_cp, &ConfigPath::from(".parent-sentinel"), true)?;
         fs::write(guarded_root.join(".root-sentinel"), b"ok")?;
         let _op_rel_root =
-            build_hardened_fs_operator(&guarded_root.to_string_lossy(), ".root-sentinel")?;
+            build_hardened_fs_operator(&guarded_cp, &ConfigPath::from(".root-sentinel"), true)?;
 
         // Leading `~` expands against HOME for both `root` and `mount_sentinel`
         if let Ok(home_env) = std::env::var("HOME") {
             let home_base = PathBuf::from(&home_env);
             let expected_parent = home_base.join("__cf_nonexistent_parent_xyz__");
-            let tilde_root_err =
-                build_hardened_fs_operator("~/__cf_nonexistent_parent_xyz__/cp", "")
-                    .unwrap_err()
-                    .to_string();
+            let tilde_root_err = build_hardened_fs_operator(
+                &ConfigPath::from("~/__cf_nonexistent_parent_xyz__/cp"),
+                &empty,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 tilde_root_err.contains(&expected_parent.to_string_lossy().to_string()),
                 "expected tilde-expanded HOME path in error, got: {tilde_root_err}"
             );
             let expected_sentinel = home_base.join("__cf_nonexistent_sentinel_xyz__.flag");
             let tilde_sent_err = build_hardened_fs_operator(
-                &guarded_root.to_string_lossy(),
-                "~/__cf_nonexistent_sentinel_xyz__.flag",
+                &guarded_cp,
+                &ConfigPath::from("~/__cf_nonexistent_sentinel_xyz__.flag"),
+                true,
             )
             .unwrap_err()
             .to_string();

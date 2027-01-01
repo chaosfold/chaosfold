@@ -4,8 +4,16 @@ use crate::state::SpaceState;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kernel_core::upgrade::find_upgrade_required_error;
 use serde::Deserialize;
 use serde_json::json;
+
+fn upgrade_required_or_err_resp(fallback: StatusCode, err: &anyhow::Error) -> Response {
+    if let Some(upg) = find_upgrade_required_error(err.as_ref()) {
+        return (StatusCode::CONFLICT, Json(upg.info.http_409_body())).into_response();
+    }
+    err_resp(fallback, err.to_string())
+}
 
 pub async fn sync_status(SpaceState(state): SpaceState) -> Response {
     Json(state.sync.snapshot(&state.store)).into_response()
@@ -15,68 +23,111 @@ pub async fn sync_status(SpaceState(state): SpaceState) -> Response {
 pub struct SyncNowBody {
     #[serde(default = "default_sync_force")]
     pub force: bool,
+    #[serde(default)]
+    pub expected_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub expected_sync_target: Option<String>,
 }
 
 fn default_sync_force() -> bool {
     true
 }
 
+async fn run_post_sync_data_plane(
+    state: &crate::state::AppState,
+    cp_receipt_1: Option<&kernel_sync::PublicationReceipt>,
+    expected_fp: Option<String>,
+    expected_target: Option<String>,
+) -> crate::data_plane::OrchestratedDataPlaneOutcome {
+    let cfg = state.store.live_config();
+    let dp_req = crate::data_plane::explicit_sync_now_data_plane_request(&state.store, &cfg);
+    let cp_enabled = crate::data_plane::cp_sync_is_enabled(&cfg);
+    let out = crate::data_plane::orchestrate_post_cp_data_plane(
+        state.store.clone(),
+        Some(&state.data_plane),
+        dp_req,
+        cp_receipt_1,
+        expected_fp.clone(),
+        cp_enabled,
+        || async move {
+            let post_rep = state
+                .trigger_sync_with_options(false, expected_fp, expected_target)
+                .await?;
+            Ok(post_rep.publication_receipt)
+        },
+    )
+    .await;
+    if let Some(ref err) = out.data_plane_error {
+        tracing::warn!("sync_now data_plane sync failed: {}", err);
+    }
+    if let Some(ref err) = out.post_dp_sync_error {
+        tracing::warn!(
+            "sync_now post-data-plane control plane publish failed: {}",
+            err
+        );
+    }
+    out
+}
+
 pub async fn sync_now(
     SpaceState(state): SpaceState,
     body: Option<Json<SyncNowBody>>,
 ) -> Response {
-    let force = body.map(|b| b.force).unwrap_or(true);
+    let (force, expected_fp, expected_target) = match body {
+        Some(Json(b)) => (b.force, b.expected_key_fingerprint, b.expected_sync_target),
+        None => (true, None, None),
+    };
+    if let Some(ref fp) = expected_fp {
+        if fp.trim().is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "expected_key_fingerprint must not be empty",
+            );
+        }
+    }
+    if let Some(ref target) = expected_target {
+        if target.trim().is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "expected_sync_target must not be empty",
+            );
+        }
+    }
     if force {
         let _ = state.citations.flush(&state.store);
     }
-    match state.trigger_sync(force).await {
+    match state
+        .trigger_sync_with_options(force, expected_fp.clone(), expected_target.clone())
+        .await
+    {
         Ok(report) => {
-            let cfg = state.store.live_config();
-            let (dp_report, dp_error, post_dp_sync_error) = match crate::data_plane::auto_data_plane_sync_request_for_store(
-                &state.store,
-                &cfg,
-            ) {
-                Some(dp_req) => match state.data_plane.sync(state.store.clone(), dp_req).await {
-                    Ok(rep) => {
-                        let dp_wrote_ops = state.store.wal_op_count() > 0
-                            || rep.transcripts_pushed > 0
-                            || rep.tables_pushed > 0
-                            || rep.todo_images_pushed > 0
-                            || rep.bytes_uploaded > 0;
-                        let post_err = if dp_wrote_ops {
-                            state.trigger_sync(false).await.err().map(|err| {
-                                tracing::warn!(
-                                    "sync_now post-data-plane control plane publish failed: {}",
-                                    err
-                                );
-                                err.to_string()
-                            })
-                        } else {
-                            None
-                        };
-                        (Some(rep), None, post_err)
-                    }
-                    Err(err) => {
-                        tracing::warn!("sync_now data_plane sync failed: {}", err);
-                        (None, Some(err.to_string()), None)
-                    }
-                },
-                None => (None, None, None),
-            };
-            let dp_incomplete = dp_report.as_ref().is_some_and(|r| r.incomplete);
-            let combined_error = dp_error.or(post_dp_sync_error);
+            let dp_out = run_post_sync_data_plane(
+                &state,
+                report.publication_receipt.as_ref(),
+                expected_fp,
+                expected_target,
+            )
+            .await;
+            if let Some(info) = dp_out.upgrade_required {
+                return (StatusCode::CONFLICT, Json(info.http_409_body())).into_response();
+            }
+            let dp_incomplete = dp_out
+                .data_plane_report
+                .as_ref()
+                .is_some_and(|r| r.incomplete);
+            let combined_error = dp_out.combined_error();
             let partial = combined_error.is_some() || dp_incomplete;
             Json(json!({
                 "ok": !partial,
                 "partial_success": partial,
                 "report": report,
-                "data_plane": dp_report,
+                "data_plane": dp_out.data_plane_report,
                 "data_plane_error": combined_error,
                 "status": state.sync.snapshot(&state.store),
             }))
             .into_response()
         }
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => upgrade_required_or_err_resp(StatusCode::BAD_REQUEST, &e),
     }
 }
 
@@ -86,6 +137,8 @@ pub struct SyncCompactBody {
     pub local_only: bool,
     #[serde(default)]
     pub prune_now: bool,
+    #[serde(default)]
+    pub expected_key_fingerprint: Option<String>,
 }
 
 fn classify_sync_compact_error_status(msg: &str) -> StatusCode {
@@ -116,7 +169,22 @@ pub async fn sync_compact(SpaceState(state): SpaceState, body: axum::body::Bytes
             }
         }
     };
-    match state.trigger_compact(req.local_only, req.prune_now).await {
+    if let Some(ref fp) = req.expected_key_fingerprint {
+        if fp.trim().is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "expected_key_fingerprint must not be empty",
+            );
+        }
+    }
+    match state
+        .trigger_compact_with_expected_key(
+            req.local_only,
+            req.prune_now,
+            req.expected_key_fingerprint,
+        )
+        .await
+    {
         Ok(report) => Json(json!({
             "ok": true,
             "report": report,
@@ -124,8 +192,8 @@ pub async fn sync_compact(SpaceState(state): SpaceState, body: axum::body::Bytes
         }))
         .into_response(),
         Err(e) => {
-            let msg = e.to_string();
-            err_resp(classify_sync_compact_error_status(&msg), msg)
+            let status = classify_sync_compact_error_status(&e.to_string());
+            upgrade_required_or_err_resp(status, &e)
         }
     }
 }
@@ -190,6 +258,14 @@ pub async fn data_plane_sync(
     body: Option<Json<DataPlaneSyncRequest>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
+    if let Some(ref fp) = req.expected_key_fingerprint {
+        if fp.trim().is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "expected_key_fingerprint must not be empty",
+            );
+        }
+    }
     match state.data_plane.sync(state.store.clone(), req).await {
         Ok(report) => {
             if report.transcripts_pushed > 0
@@ -215,6 +291,6 @@ pub async fn data_plane_sync(
             }))
             .into_response()
         }
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => upgrade_required_or_err_resp(StatusCode::BAD_REQUEST, &e),
     }
 }

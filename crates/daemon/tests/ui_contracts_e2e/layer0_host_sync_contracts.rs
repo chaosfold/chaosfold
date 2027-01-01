@@ -117,7 +117,7 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
             "personal_store".into(),
             MountConfig {
                 backend: "fs".into(),
-                root: bucket_def_dp.to_string_lossy().to_string(),
+                root: bucket_def_dp.to_string_lossy().to_string().into(),
                 access_mode: "read_write".into(),
                 ..MountConfig::default()
             },
@@ -127,11 +127,11 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
             backend: "opendal".into(),
             interval_secs: 60,
             encryption: SyncEncryptionMode::XChaCha20Poly1305,
-            key_file: key_file.to_string_lossy().to_string(),
+            key_file: key_file.to_string_lossy().to_string().into(),
             opendal: OpenDalSyncConfig {
                 mount_name: "personal_store".into(),
                 provider: "fs".into(),
-                root: bucket_def_cp.to_string_lossy().to_string(),
+                root: bucket_def_cp.to_string_lossy().to_string().into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -139,7 +139,7 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
         cfg.data_plane = DataPlaneConfig {
             mode: "opendal".into(),
             mount_name: "personal_store".into(),
-            root: bucket_def_dp.to_string_lossy().to_string(),
+            root: bucket_def_dp.to_string_lossy().to_string().into(),
             sync_transcripts: true,
             transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
             sync_tables: true,
@@ -151,7 +151,7 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
             "corp_store".into(),
             MountConfig {
                 backend: "fs".into(),
-                root: bucket_corp_dp.to_string_lossy().to_string(),
+                root: bucket_corp_dp.to_string_lossy().to_string().into(),
                 access_mode: "read_write".into(),
                 ..MountConfig::default()
             },
@@ -161,17 +161,17 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
             SpaceConfig {
                 label: "Corp Work".into(),
                 git_remotes: vec!["*git.corp.example*".into()],
-                root_dir: ns_root.to_string_lossy().to_string(),
+                root_dir: ns_root.to_string_lossy().to_string().into(),
                 mounts: corp_mounts,
                 sync: SyncConfig {
                     enabled: true,
                     backend: "opendal".into(),
                     encryption: SyncEncryptionMode::XChaCha20Poly1305,
-                    key_file: key_file.to_string_lossy().to_string(),
+                    key_file: key_file.to_string_lossy().to_string().into(),
                     opendal: OpenDalSyncConfig {
                         mount_name: "corp_store".into(),
                         provider: "fs".into(),
-                        root: bucket_corp_cp.to_string_lossy().to_string(),
+                        root: bucket_corp_cp.to_string_lossy().to_string().into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -179,7 +179,7 @@ async fn e2e_codex_and_claude_layer0_sync_and_namespace_isolation() {
                 data_plane: DataPlaneConfig {
                     mode: "opendal".into(),
                     mount_name: "corp_store".into(),
-                    root: bucket_corp_dp.to_string_lossy().to_string(),
+                    root: bucket_corp_dp.to_string_lossy().to_string().into(),
                     sync_transcripts: true,
                     transcript_encryption: TranscriptEncryptionMode::XChaCha20Poly1305,
                     sync_tables: true,

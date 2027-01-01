@@ -3,10 +3,10 @@
 use super::dto::{TodoDeleteResult, TodoManageBody, TodoWriteResult};
 use crate::common::{
     commit_with_implicit_cas, guard_opt_mut, guard_opt_vec_mut, resolve_optional_workstream_id,
-    ControlPlaneError, RequestFacts,
+    resolve_todo_blocker_reason, CallerReadCap, CallerScopeCap, ControlPlaneError, RequestFacts,
+    ScopePreset,
 };
 use crate::workstream::ops::build_reopen_closed_workstream_op;
-use crate::workstream::swimlane::{build_todo_transition_op, TodoTransitionSpec};
 use crate::workstream::WorkstreamWritePermit;
 use kernel_core::models::{new_ulid, now_utc_rfc3339, Todo, Workstream};
 use kernel_core::ops::OpPayload;
@@ -30,7 +30,7 @@ fn resolve_todo_target_scope(
 ) -> String {
     req_scope
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "all" && *s != "default")
+        .filter(|s| !s.is_empty() && !kernel_core::scope::is_scope_filter_keyword(s))
         .map(ToString::to_string)
         .or_else(|| ws_binding_changed.then(|| linked_ws.map(|w| w.scope_id.clone())).flatten())
         .or_else(|| existing.map(|w| w.scope_id.clone()))
@@ -40,36 +40,15 @@ fn resolve_todo_target_scope(
 
 type TodoUpsertOpsResult = (Vec<(String, OpPayload)>, Option<(String, String)>);
 
-struct TodoSideEffectInput<'a> {
-    target_scope: String,
-    existing: Option<&'a Todo>,
-    id: &'a str,
-    title: &'a str,
-    ws_id: Option<&'a str>,
-    final_status: &'a str,
-    linked_ws: Option<&'a Workstream>,
-    now_ts: String,
-}
-
-fn append_todo_transition_and_reopen(
+fn append_todo_reopen_if_needed(
     scoped_ops: &mut Vec<(String, OpPayload)>,
-    input: TodoSideEffectInput<'_>,
+    final_status: &str,
+    linked_ws: Option<&Workstream>,
+    now_ts: String,
 ) -> Option<(String, String)> {
-    if let (Some(prev), Some(wid)) = (input.existing, input.ws_id) {
-        if let Some(tx_op) = build_todo_transition_op(TodoTransitionSpec {
-            todo_id: input.id,
-            ws_id: wid,
-            title: input.title,
-            prev_status: &prev.status,
-            next_status: input.final_status,
-            now_ts: &input.now_ts,
-        }) {
-            scoped_ops.push((input.target_scope, tx_op));
-        }
-    }
-    let is_live_todo = input.final_status != "done" && input.final_status != "cancelled";
+    let is_live_todo = final_status != "done" && final_status != "cancelled";
     if let Some((scope, ws_op, rw_id, rw_rev)) =
-        build_reopen_closed_workstream_op(is_live_todo, input.linked_ws, input.now_ts)
+        build_reopen_closed_workstream_op(is_live_todo, linked_ws, now_ts)
     {
         scoped_ops.push((scope, ws_op));
         return Some((rw_id, rw_rev));
@@ -89,10 +68,18 @@ fn build_todo_upsert_ops(
     let attachments = req
         .attachments
         .unwrap_or_else(|| existing.map(|t| t.attachments.clone()).unwrap_or_default());
-    let final_status = req
+    let raw_status = req
         .status
-        .or_else(|| existing.map(|t| t.status.clone()))
-        .unwrap_or_else(|| "inbox".into());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| existing.map(|t| t.status.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or("inbox");
+    let final_status = if raw_status.eq_ignore_ascii_case("blocked") {
+        "blocked".to_string()
+    } else {
+        raw_status.to_string()
+    };
     let ws_binding_changed =
         existing.is_none() || existing.and_then(|t| t.workstream_id.as_deref()) != ws_id.as_deref();
     let target_scope = resolve_todo_target_scope(
@@ -103,8 +90,6 @@ fn build_todo_upsert_ops(
         active_scope,
     );
     let now_ts = now_utc_rfc3339();
-    let transition_title = title.clone();
-    let transition_ws_id = ws_id.clone();
     let op = OpPayload::TodoUpsert {
         id: id.to_string(),
         workstream_id: ws_id,
@@ -125,10 +110,7 @@ fn build_todo_upsert_ops(
             .source
             .or_else(|| existing.map(|t| t.source.clone()))
             .unwrap_or_else(|| "agent_extracted".into()),
-        blocker_reason: req
-            .blocker_reason
-            .or_else(|| existing.map(|t| t.blocker_reason.clone()))
-            .unwrap_or_default(),
+        blocker_reason: resolve_todo_blocker_reason(existing, &final_status, req.blocker_reason),
         tags: req
             .tags
             .or_else(|| existing.map(|t| t.tags.clone()))
@@ -136,20 +118,8 @@ fn build_todo_upsert_ops(
         attachments,
         timestamp: now_ts.clone(),
     };
-    let mut scoped_ops = vec![(target_scope.clone(), op)];
-    let reopened_ws = append_todo_transition_and_reopen(
-        &mut scoped_ops,
-        TodoSideEffectInput {
-            target_scope,
-            existing,
-            id,
-            title: &transition_title,
-            ws_id: transition_ws_id.as_deref(),
-            final_status: &final_status,
-            linked_ws,
-            now_ts,
-        },
-    );
+    let mut scoped_ops = vec![(target_scope, op)];
+    let reopened_ws = append_todo_reopen_if_needed(&mut scoped_ops, &final_status, linked_ws, now_ts);
     (scoped_ops, reopened_ws)
 }
 
@@ -160,16 +130,14 @@ fn build_todo_rev_checks(
     linked_ws: Option<&Workstream>,
     reopened_ws: Option<(String, String)>,
 ) -> (Vec<RevisionCheck>, Option<String>) {
-    let mut rev_checks = Vec::new();
-    if let Some(expected_revision) = explicit_rev
+    let expected_revision = explicit_rev
         .map(str::to_string)
         .or_else(|| existing.map(|t| t.revision.clone()))
-    {
-        rev_checks.push(RevisionCheck {
-            target: RevisionTarget::Todo(id.to_string()),
-            expected_revision,
-        });
-    }
+        .unwrap_or_default();
+    let mut rev_checks = vec![RevisionCheck {
+        target: RevisionTarget::Todo(id.to_string()),
+        expected_revision,
+    }];
     let reopened_workstream_id = reopened_ws.map(|(rw_id, rw_rev)| {
         rev_checks.push(RevisionCheck {
             target: RevisionTarget::Workstream(rw_id.clone()),
@@ -212,18 +180,47 @@ fn resolve_existing_todo_for_upsert(
     Ok(Ok(existing))
 }
 
-fn try_commit_todo_upsert_once(
+fn authorize_todo_upsert_scope(
     store: &Store,
-    facts: &RequestFacts,
-    mut req: TodoManageBody,
+    auth_cap: &CallerReadCap,
+    existing: Option<&Todo>,
+    linked_ws: Option<&Workstream>,
+    target_scope: &str,
+) -> Result<(), ControlPlaneError> {
+    if let Some(ex) = existing {
+        auth_cap.ensure_entity_in_scope(store, "todo", &ex.id, &ex.scope_id)?;
+    }
+    if let Some(ws) = linked_ws {
+        auth_cap.ensure_entity_in_scope(store, "workstream", &ws.slug, &ws.scope_id)?;
+    }
+    let todo_label = existing.map(|t| t.id.as_str()).unwrap_or("todo");
+    auth_cap.ensure_entity_in_scope(store, "todo", todo_label, target_scope)?;
+    Ok(())
+}
+
+struct ResolvedTodoUpsertTargets {
+    existing: Option<Todo>,
+    id: String,
+    title: String,
+    ws_id: Option<String>,
+    linked_ws: Option<Workstream>,
+}
+
+fn prepare_todo_upsert_targets(
+    store: &Store,
+    auth_cap: &CallerReadCap,
+    req: &mut TodoManageBody,
     sess_ws: Option<String>,
-    active_scope: &str,
-    explicit_rev: Option<&str>,
-) -> anyhow::Result<Result<TodoWriteResult, ControlPlaneError>> {
-    let existing = match resolve_existing_todo_for_upsert(store, &req)? {
+) -> anyhow::Result<Result<ResolvedTodoUpsertTargets, ControlPlaneError>> {
+    let existing = match resolve_existing_todo_for_upsert(store, req)? {
         Ok(v) => v,
         Err(err) => return Ok(Err(err)),
     };
+    if let Some(ref ex) = existing {
+        if let Err(err) = auth_cap.ensure_entity_in_scope(store, "todo", &ex.id, &ex.scope_id) {
+            return Ok(Err(err));
+        }
+    }
     let explicit_ws = match resolve_optional_workstream_id(store, req.workstream_id.as_deref()) {
         Ok(v) => v,
         Err(err) => return Ok(Err(err)),
@@ -251,20 +248,52 @@ fn try_commit_todo_upsert_once(
         Some(wid) => store.get_workstream_by_id_or_slug(wid)?,
         None => None,
     };
+    Ok(Ok(ResolvedTodoUpsertTargets {
+        existing,
+        id,
+        title,
+        ws_id,
+        linked_ws,
+    }))
+}
+
+fn try_commit_todo_upsert_once(
+    store: &Store,
+    facts: &RequestFacts,
+    mut req: TodoManageBody,
+    sess_ws: Option<String>,
+    active_scope: &str,
+    auth_cap: &CallerReadCap,
+    explicit_rev: Option<&str>,
+) -> anyhow::Result<Result<TodoWriteResult, ControlPlaneError>> {
+    let targets = match prepare_todo_upsert_targets(store, auth_cap, &mut req, sess_ws)? {
+        Ok(v) => v,
+        Err(err) => return Ok(Err(err)),
+    };
     let (scoped_ops, reopened_ws) = build_todo_upsert_ops(
         req,
-        existing.as_ref(),
-        &id,
-        title,
-        ws_id.clone(),
-        linked_ws.as_ref(),
+        targets.existing.as_ref(),
+        &targets.id,
+        targets.title,
+        targets.ws_id.clone(),
+        targets.linked_ws.as_ref(),
         active_scope,
     );
+    let target_scope = scoped_ops.first().map(|(s, _)| s.as_str()).unwrap_or(active_scope);
+    if let Err(err) = authorize_todo_upsert_scope(
+        store,
+        auth_cap,
+        targets.existing.as_ref(),
+        targets.linked_ws.as_ref(),
+        target_scope,
+    ) {
+        return Ok(Err(err));
+    }
     let (rev_checks, reopened_workstream_id) = build_todo_rev_checks(
-        &id,
-        existing.as_ref(),
+        &targets.id,
+        targets.existing.as_ref(),
         explicit_rev,
-        linked_ws.as_ref(),
+        targets.linked_ws.as_ref(),
         reopened_ws,
     );
     let outcome = store.commit_scoped_ops_checked_many_with_outcome(
@@ -272,35 +301,43 @@ fn try_commit_todo_upsert_once(
         scoped_ops,
         &rev_checks,
     )?;
-    let todo = outcome.todos.get(&id).cloned();
+    let todo = outcome.todos.get(&targets.id).cloned();
     let committed_attachments = todo
         .as_ref()
         .map(|t| t.attachments.clone())
         .unwrap_or_default();
     Ok(Ok(TodoWriteResult {
-        id,
-        workstream_id: ws_id,
+        id: targets.id,
+        workstream_id: targets.ws_id,
         reopened_workstream_id,
         todo,
         committed_attachments,
     }))
 }
 
-pub fn upsert_todo(
+pub fn upsert_todo_with_cap(
     store: &Store,
     _permit: WorkstreamWritePermit<'_>,
     facts: &RequestFacts,
     mut req: TodoManageBody,
     sess_ws: Option<String>,
     active_scope: &str,
+    auth_cap: &CallerReadCap,
 ) -> Result<TodoWriteResult, ControlPlaneError> {
     guard_todo_upsert_req(store, &mut req)?;
     let explicit_rev = facts
-        .if_match_revision
-        .clone()
-        .or_else(|| req.expected_revision.clone());
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
     match commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
-        try_commit_todo_upsert_once(store, facts, req.clone(), sess_ws.clone(), active_scope, exp)
+        try_commit_todo_upsert_once(
+            store,
+            facts,
+            req.clone(),
+            sess_ws.clone(),
+            active_scope,
+            auth_cap,
+            exp,
+        )
     }) {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(err)) => Err(err),
@@ -308,17 +345,34 @@ pub fn upsert_todo(
             let current = req
                 .id
                 .as_deref()
-                .and_then(|id| store.get_todo(id).ok().flatten());
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|id| store.get_todo(id).ok().flatten())
+                .filter(|t| auth_cap.matches(&store.resolve_canonical_scope(&t.scope_id)));
             Err(ControlPlaneError::from_revision_or_internal(e, json!(current)))
         }
     }
 }
 
-pub fn delete_todo(
+pub fn upsert_todo(
+    store: &Store,
+    permit: WorkstreamWritePermit<'_>,
+    facts: &RequestFacts,
+    req: TodoManageBody,
+    sess_ws: Option<String>,
+    active_scope: &str,
+) -> Result<TodoWriteResult, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, req.scope.as_deref())?;
+    let auth_cap = cap.ambient_read_cap(store, true)?;
+    upsert_todo_with_cap(store, permit, facts, req, sess_ws, active_scope, &auth_cap)
+}
+
+pub fn delete_todo_with_cap(
     store: &Store,
     _permit: WorkstreamWritePermit<'_>,
     facts: &RequestFacts,
     req: TodoManageBody,
+    auth_cap: &CallerReadCap,
 ) -> Result<TodoDeleteResult, ControlPlaneError> {
     let Some(id) = req
         .id
@@ -332,9 +386,8 @@ pub fn delete_todo(
         ));
     };
     let explicit_rev = facts
-        .if_match_revision
-        .clone()
-        .or_else(|| req.expected_revision.clone());
+        .resolve_precondition(req.expected_revision.as_deref())?
+        .to_optional_revision();
     match commit_with_implicit_cas(explicit_rev.as_deref(), |exp| {
         let Some(cur) = store.get_todo(&id)? else {
             return Ok(Err(ControlPlaneError::NotFound(format!(
@@ -342,6 +395,9 @@ pub fn delete_todo(
                 id
             ))));
         };
+        if let Err(err) = auth_cap.ensure_entity_in_scope(store, "todo", &cur.id, &cur.scope_id) {
+            return Ok(Err(err));
+        }
         let chk = RevisionCheck {
             target: RevisionTarget::Todo(cur.id.clone()),
             expected_revision: exp.map(str::to_string).unwrap_or_else(|| cur.revision.clone()),
@@ -350,22 +406,45 @@ pub fn delete_todo(
             id: cur.id.clone(),
             timestamp: now_utc_rfc3339(),
         };
-        store.commit_ops_checked(
+        let outcome = store.commit_ops_checked_with_outcome(
             facts.actor.clone(),
             Some(&cur.scope_id),
             vec![op],
-            Some(&chk),
+            &chk,
         )?;
+        let deleted = outcome.todo_deletes.iter().any(|d| d.deleted);
+        if !deleted {
+            return Ok(Err(ControlPlaneError::ConflictMessage(format!(
+                "todo delete for '{}' was superseded by a newer revision",
+                cur.id
+            ))));
+        }
         Ok(Ok(TodoDeleteResult {
             id: cur.id,
             workstream_id: cur.workstream_id,
+            deleted,
         }))
     }) {
         Ok(Ok(res)) => Ok(res),
         Ok(Err(err)) => Err(err),
-        Err(e) => Err(ControlPlaneError::from_revision_or_internal(
-            e,
-            json!(store.get_todo(&id).ok().flatten()),
-        )),
+        Err(e) => {
+            let current = store
+                .get_todo(&id)
+                .ok()
+                .flatten()
+                .filter(|t| auth_cap.matches(&store.resolve_canonical_scope(&t.scope_id)));
+            Err(ControlPlaneError::from_revision_or_internal(e, json!(current)))
+        }
     }
+}
+
+pub fn delete_todo(
+    store: &Store,
+    permit: WorkstreamWritePermit<'_>,
+    facts: &RequestFacts,
+    req: TodoManageBody,
+) -> Result<TodoDeleteResult, ControlPlaneError> {
+    let cap = CallerScopeCap::derive(store, facts, ScopePreset::ScopedAction, req.scope.as_deref())?;
+    let auth_cap = cap.effective_authority_cap(store)?;
+    delete_todo_with_cap(store, permit, facts, req, &auth_cap)
 }

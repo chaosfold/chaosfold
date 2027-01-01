@@ -601,7 +601,7 @@ fn a04_commit_outcome_reports_canonical_id_and_alias_resolves_get_and_occ() {
             ActorRef::default(),
             Some("personal"),
             vec![mk_asset("z", 0, "r", "personal", "ast_999", "data://shared/a04/item", "OCC Passed", "2026-02-01T10:10:00Z").payload],
-            Some(&rev_chk),
+            &rev_chk,
         )
         .unwrap();
     assert_eq!(third.canonical_asset_id("ast_999"), Some("ast_001"));

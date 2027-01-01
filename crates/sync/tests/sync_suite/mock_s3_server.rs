@@ -30,6 +30,12 @@ pub(crate) struct MockS3State {
     pub(crate) race_on_manifest_create: bool,
     pub(crate) fail_head_manifest_500: bool,
     pub(crate) fail_put_manifest_500: bool,
+    /// When true, omits the `ETag` response header for `meta/manifest.json` (`S1_06` test hook).
+    pub(crate) omit_manifest_etag: bool,
+    /// Optional one-shot hook invoked BEFORE answering `LIST` on `ops/` (`S1_07` torn-read hook).
+    pub(crate) before_ops_list_hook: Option<RaceHook>,
+    /// Number of remaining `HEAD meta/manifest.json` requests that mutate ETag to test bounded retry.
+    pub(crate) churn_manifest_etag_reads: u32,
     /// Optional one-shot barrier invoked AFTER releasing `MockS3State` lock when `PUT meta/manifest.json`
     /// succeeds, enabling true concurrent CAS -> post-CAS GC interleavings without lock deadlocks.
     pub(crate) after_manifest_put_barrier: Option<BarrierHook>,
@@ -50,6 +56,9 @@ impl Default for MockS3State {
             race_on_manifest_create: false,
             fail_head_manifest_500: false,
             fail_put_manifest_500: false,
+            omit_manifest_etag: false,
+            before_ops_list_hook: None,
+            churn_manifest_etag_reads: 0,
             after_manifest_put_barrier: None,
             before_delete_barrier: None,
         }
@@ -231,10 +240,24 @@ fn execute_mock_s3_op(
         "HEAD" => {
             if st.fail_head_manifest_500 && key.ends_with("meta/manifest.json") {
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-            } else if let Some(obj) = st.objects.get(key) {
+            } else if st.objects.contains_key(key) {
+                if st.churn_manifest_etag_reads > 0 && key.ends_with("meta/manifest.json") {
+                    st.churn_manifest_etag_reads -= 1;
+                    st.etag_seq += 1;
+                    let next_etag = format!("\"etag-churn-{}\"", st.etag_seq);
+                    if let Some(obj) = st.objects.get_mut(key) {
+                        obj.etag = next_etag;
+                    }
+                }
+                let obj = st.objects.get(key).unwrap();
+                let etag_hdr = if st.omit_manifest_etag && key.ends_with("meta/manifest.json") {
+                    String::new()
+                } else {
+                    format!("ETag: {}\r\n", obj.etag)
+                };
                 format!(
-                    "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
-                    obj.etag,
+                    "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
+                    etag_hdr,
                     obj.bytes.len(),
                     obj.last_modified_http
                 )
@@ -249,6 +272,13 @@ fn execute_mock_s3_op(
                 .find_map(|kv| kv.strip_prefix("prefix="))
                 .map(percent_decode)
                 .unwrap_or_default();
+            if prefix.ends_with("ops/") {
+                if let Some(hook) = st.before_ops_list_hook.take() {
+                    let mut seq = st.etag_seq;
+                    hook(&mut st.objects, &mut seq);
+                    st.etag_seq = seq;
+                }
+            }
             let mut xml = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>test-bkt</Name><IsTruncated>false</IsTruncated>",
             );
@@ -273,9 +303,14 @@ fn execute_mock_s3_op(
         }
         "GET" => {
             if let Some(obj) = st.objects.get(key) {
+                let etag_hdr = if st.omit_manifest_etag && key.ends_with("meta/manifest.json") {
+                    String::new()
+                } else {
+                    format!("ETag: {}\r\n", obj.etag)
+                };
                 let mut out = format!(
-                    "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
-                    obj.etag,
+                    "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
+                    etag_hdr,
                     obj.bytes.len(),
                     obj.last_modified_http
                 )
@@ -299,6 +334,7 @@ fn execute_mock_s3_op(
                     let (lm_http, lm_iso) = http_now();
                     let raced_m = SyncManifest {
                         protocol_v: kernel_sync::transport::SYNC_PROTOCOL_VERSION,
+                        min_cli_version: None,
                         cipher: "none".into(),
                         key_fingerprint: None,
                         latest_snapshot: None,

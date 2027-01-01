@@ -73,10 +73,7 @@ impl OpenDalControlPlaneRemote {
         sync_cfg: &SyncConfig,
     ) -> Result<Self> {
         let object_store = ControlPlaneObjectStore::from_configs(full_cfg, creds, sync_cfg)?;
-        let mut display_cfg = sync_cfg.clone();
-        display_cfg.opendal.provider = object_store.provider().to_string();
-        display_cfg.opendal.bucket = object_store.bucket().to_string();
-        let (remote_url, branch) = display_cfg.display_target();
+        let (remote_url, branch) = sync_cfg.display_target_with_mounts(&full_cfg.mounts);
         let key_prefix = object_store.key_prefix().to_string();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -191,40 +188,65 @@ impl OpenDalControlPlaneRemote {
         })
     }
 
-    pub(super) fn fetch_manifest_with_etag_uncached(
+    fn try_fetch_manifest_with_etag_once(
         &self,
-    ) -> Result<(Option<SyncManifest>, Option<String>)> {
+    ) -> Result<Option<(Option<SyncManifest>, Option<String>)>> {
         let key = self.manifest_key();
         let store = self.object_store.clone();
         self.run_async(async move {
-            for _ in 0..3 {
-                let Some(meta1) = store.stat_optional(&key).await? else {
-                    return Ok((None, None));
+            let Some(meta1) = store.stat_optional(&key).await? else {
+                return Ok(Some((None, None)));
+            };
+            let etag1 = meta1.etag;
+            let Some(buf) = store
+                .read_optional(&key)
+                .await
+                .context("read remote meta/manifest.json")?
+            else {
+                return Ok(Some((None, None)));
+            };
+            if etag1.is_some() {
+                let Some(meta2) = store.stat_optional(&key).await? else {
+                    return Ok(Some((None, None)));
                 };
-                let etag1 = meta1.etag;
-                let Some(buf) = store
-                    .read_optional(&key)
-                    .await
-                    .context("read remote meta/manifest.json")?
-                else {
-                    return Ok((None, None));
-                };
-                if etag1.is_some() {
-                    let Some(meta2) = store.stat_optional(&key).await? else {
-                        return Ok((None, None));
-                    };
-                    if meta2.etag != etag1 {
-                        continue;
-                    }
+                if meta2.etag != etag1 {
+                    return Ok(None);
                 }
-                let parsed: SyncManifest = serde_json::from_slice(&buf)
-                    .context("parse remote meta/manifest.json")?;
-                return Ok((Some(parsed), etag1));
             }
-            Err(anyhow!(
-                "remote meta/manifest.json ETag changed continuously during read"
-            ))
+            let parsed = crate::transport::parse_sync_manifest_checked(&buf)?;
+            Ok(Some((Some(parsed), etag1)))
         })
+    }
+
+    pub(super) fn fetch_manifest_with_etag_uncached(
+        &self,
+    ) -> Result<(Option<SyncManifest>, Option<String>)> {
+        for _ in 0..3 {
+            if let Some(stable) = self.try_fetch_manifest_with_etag_once()? {
+                return Ok(stable);
+            }
+        }
+        Err(anyhow!(
+            "remote meta/manifest.json ETag changed continuously during read"
+        ))
+    }
+
+    /// Reads remote `ops/` strictly BEFORE `meta/manifest.json` (`S1_07`) so concurrent
+    /// compaction+GC (which publishes the new manifest before deleting covered segments) can never
+    /// yield a torn `(stale_manifest, post_gc_empty_ops)` observation. Retries boundedly if
+    /// `meta/manifest.json` ETag mutates mid-read.
+    pub(super) fn fetch_consistent_remote_state(
+        &self,
+    ) -> Result<(Option<SyncManifest>, Option<String>, Vec<RemoteSegmentEntry>)> {
+        for _ in 0..3 {
+            let segs = self.fetch_segments_uncached()?;
+            if let Some((manifest, etag)) = self.try_fetch_manifest_with_etag_once()? {
+                return Ok((manifest, etag, segs));
+            }
+        }
+        Err(anyhow!(
+            "remote meta/manifest.json ETag changed continuously during consistent state fetch"
+        ))
     }
 
     fn list_entries_recursive(&self, prefix: &str) -> Result<Vec<RemoteListEntry>> {
@@ -305,14 +327,12 @@ impl ControlPlaneRemote for OpenDalControlPlaneRemote {
     }
 
     fn probe_remote_head(&self) -> Result<Option<String>> {
-        let (manifest, _) = self.fetch_manifest_with_etag_uncached()?;
-        let segs = self.fetch_segments_uncached()?;
+        let (manifest, _, segs) = self.fetch_consistent_remote_state()?;
         Ok(compute_remote_head(manifest.as_ref(), &segs))
     }
 
     fn fetch_and_reset(&self) -> Result<Option<String>> {
-        let (manifest, _) = self.fetch_manifest_with_etag_uncached()?;
-        let segs = self.fetch_segments_uncached()?;
+        let (manifest, _, segs) = self.fetch_consistent_remote_state()?;
         let head = compute_remote_head(manifest.as_ref(), &segs);
         *self.cached_manifest.borrow_mut() = manifest;
         *self.cached_segments.borrow_mut() = Some(segs);

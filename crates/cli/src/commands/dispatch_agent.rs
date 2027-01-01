@@ -1,6 +1,6 @@
 use super::args::Commands;
 use super::context::{print_pretty_json, CliCtx};
-use crate::agent_cmds::{self, print_stdout_line};
+use crate::agent_cmds::{self, try_print_stdout_line};
 use anyhow::Result;
 
 pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
@@ -26,9 +26,9 @@ pub(crate) async fn dispatch(ctx: &CliCtx, cmd: Commands) -> Result<i32> {
             let compact = matches!(&action, agent_cmds::WsAction::Status { full: false, .. });
             let out = agent_cmds::run_ws_action(home, ns, sid, action).await?;
             if compact {
-                print_stdout_line(&serde_json::to_string(&agent_cmds::compact_ws_status_value(
+                try_print_stdout_line(&serde_json::to_string(&agent_cmds::compact_ws_status_value(
                     out,
-                ))?);
+                ))?)?;
             } else {
                 print_pretty_json(&out)?;
             }

@@ -8,8 +8,17 @@ use super::row_mappers::push_scope_sql;
 use super::*;
 
 /// Opaque read-only SQLite session for cross-entity FTS5 search queries.
-pub struct SearchReadSession {
-    conn: Connection,
+/// Bound to the originating [`Store`] lifetime so it can never outlive the store's
+/// writer lock or swap drain gate (`S2_01`).
+pub struct SearchReadSession<'a> {
+    conn: super::read_gate::ReadConnGuard,
+    _store: std::marker::PhantomData<&'a Store>,
+}
+
+// Explicit Drop enforces Rust dropck on `'a`, guaranteeing the SQLite connection inside `conn`
+// is closed before the originating `Store` (and its writer lock / swap gate) can be dropped.
+impl Drop for SearchReadSession<'_> {
+    fn drop(&mut self) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,14 +180,15 @@ where
 
 impl Store {
     /// Open an opaque read-only FTS5 search session reusing one SQLite connection.
-    pub fn open_search_session(&self) -> Result<SearchReadSession> {
+    pub fn open_search_session(&self) -> Result<SearchReadSession<'_>> {
         Ok(SearchReadSession {
             conn: self.open_read_conn()?,
+            _store: std::marker::PhantomData,
         })
     }
 }
 
-impl SearchReadSession {
+impl SearchReadSession<'_> {
     pub fn count_memory_fts_term(&self, fts_expr: &str) -> Result<usize> {
         let freq: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1",
@@ -213,7 +223,7 @@ impl SearchReadSession {
         params_v.push((limit as i64).into());
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params_v.iter()), map_fts_rank_row)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     pub fn count_other_scope_memory_fts(
@@ -281,7 +291,7 @@ impl SearchReadSession {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows =
                 stmt.query_map(rusqlite::params_from_iter(params_v), map_workstream_fts_row)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
     }
 
@@ -311,7 +321,7 @@ impl SearchReadSession {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows =
                 stmt.query_map(rusqlite::params_from_iter(params_v), map_workstream_ref_fts_row)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
     }
 
@@ -340,7 +350,7 @@ impl SearchReadSession {
             let mut stmt = self.conn.prepare(&sql)?;
             let rows =
                 stmt.query_map(rusqlite::params_from_iter(params_v), map_learning_fts_row)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
     }
 
@@ -348,6 +358,7 @@ impl SearchReadSession {
         &self,
         and_expr: &str,
         or_expr: &str,
+        scope: &ScopeFilter,
         session_id: Option<&str>,
         time_window: (Option<&str>, Option<&str>),
         limit: usize,
@@ -363,6 +374,7 @@ impl SearchReadSession {
                  WHERE transcript_turns_fts MATCH ? AND s.purged = 0",
             );
             let mut params_v: Vec<rusqlite::types::Value> = vec![expr.to_string().into()];
+            push_scope_sql(&mut sql, &mut params_v, "s.scope_id", scope);
             if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
                 sql.push_str(" AND t.session_id = ?");
                 params_v.push(sid.to_string().into());
@@ -375,7 +387,7 @@ impl SearchReadSession {
                 rusqlite::params_from_iter(params_v),
                 map_transcript_turn_fts_row,
             )?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
     }
 }
@@ -386,8 +398,13 @@ mod tests {
 
     #[test]
     fn fts_queries_propagate_sql_errors_when_schema_missing_and_handle_empty_allowed_scopes() {
+        let gate = Arc::new(super::super::read_gate::SwapDrainGate::new());
         let session = SearchReadSession {
-            conn: Connection::open_in_memory().unwrap(),
+            conn: super::super::read_gate::ReadConnGuard::from_parts(
+                Connection::open_in_memory().unwrap(),
+                gate.acquire_read(),
+            ),
+            _store: std::marker::PhantomData,
         };
         let filter = MemoryFtsFilter {
             scope: &ScopeFilter::All,
@@ -414,10 +431,84 @@ mod tests {
             .search_learnings_fts("\"a\"", "\"a\"", &ScopeFilter::All, (None, None), 5)
             .is_err());
         assert!(session
-            .search_transcript_turns_fts("\"a\"", "\"a\"", None, (None, None), 5)
+            .search_transcript_turns_fts("\"a\"", "\"a\"", &ScopeFilter::All, None, (None, None), 5)
             .is_err());
         assert!(session
-            .search_transcript_turns_fts("\"a\"", "\"a\"", Some("s1"), (None, None), 5)
+            .search_transcript_turns_fts(
+                "\"a\"",
+                "\"a\"",
+                &ScopeFilter::All,
+                Some("s1"),
+                (None, None),
+                5
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn s2_17_fts_queries_propagate_row_decode_errors_instead_of_dropping_rows() {
+        let gate = Arc::new(super::super::read_gate::SwapDrainGate::new());
+        let conn = Connection::open_in_memory().unwrap();
+        // Create schema where mapped non-nullable columns contain NULL so `query_map` yields
+        // `Err(InvalidColumnType)` on row decoding rather than SQL prepare failure.
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, key_tok, title_tok, pattern_tok, aliases_tok, symbols_tok, desc_tok, body_tok);
+             CREATE TABLE memories (id TEXT, scope_id TEXT, status TEXT, last_updated_at TEXT, key TEXT);
+             INSERT INTO memories_fts VALUES (X'deadbeef', 'demo', 'demo', '', '', '', '', '');
+             INSERT INTO memories VALUES (X'deadbeef', 'personal', 'active', '2026-01-15T00:00:00Z', 'demo');
+
+             CREATE VIRTUAL TABLE workstreams_fts USING fts5(workstream_id UNINDEXED, slug_tok, title_tok, goal_tok, structured_tok, state_tok);
+             CREATE TABLE workstreams (id TEXT, scope_id TEXT, slug TEXT, title TEXT, goal TEXT, current_state TEXT, updated_at TEXT, deleted INTEGER);
+             INSERT INTO workstreams_fts VALUES ('ws1', 'demo', 'demo', '', '', '');
+             INSERT INTO workstreams VALUES ('ws1', 'personal', NULL, 't', 'g', 's', '2026-01-15T00:00:00Z', 0);
+
+             CREATE VIRTUAL TABLE workstream_refs_fts USING fts5(ref_id UNINDEXED, workstream_id UNINDEXED, name_tok, desc_tok, body_tok);
+             CREATE TABLE workstream_refs (id TEXT, workstream_id TEXT, name TEXT, description TEXT, content_md TEXT, updated_at TEXT);
+             INSERT INTO workstream_refs_fts VALUES ('ref1', 'ws1', 'demo', '', '');
+             INSERT INTO workstream_refs VALUES ('ref1', 'ws1', NULL, '', '', '2026-01-15T00:00:00Z');
+
+             CREATE VIRTUAL TABLE learnings_fts USING fts5(learning_id UNINDEXED, dl_id_tok, pattern_tok, slug_tok, summary_tok, details_tok);
+             CREATE TABLE learnings (id TEXT, scope_id TEXT, external_dl_id TEXT, source_slug TEXT, summary TEXT, details TEXT, timestamp TEXT);
+             INSERT INTO learnings_fts VALUES ('lrn1', 'demo', '', '', 'demo', '');
+             INSERT INTO learnings VALUES ('lrn1', 'personal', 'DL-1', NULL, 's', 'd', '2026-01-15T00:00:00Z');
+
+             CREATE VIRTUAL TABLE transcript_turns_fts USING fts5(turn_id UNINDEXED, session_id UNINDEXED, role UNINDEXED, content_tok, signal_tok);
+             CREATE TABLE transcript_turns (turn_id TEXT, session_id TEXT, workstream_id TEXT, host TEXT, turn_index TEXT, role TEXT, content TEXT, timestamp TEXT);
+             CREATE TABLE transcript_sessions (session_id TEXT, scope_id TEXT, purged INTEGER);
+             INSERT INTO transcript_turns_fts VALUES ('t1', 's1', 'user', 'demo', '');
+             INSERT INTO transcript_turns VALUES ('t1', 's1', NULL, 'codex', 'not_an_int', 'user', 'demo', '2026-01-15T00:00:00Z');
+             INSERT INTO transcript_sessions VALUES ('s1', 'personal', 0);",
+        )
+        .unwrap();
+        let session = SearchReadSession {
+            conn: super::super::read_gate::ReadConnGuard::from_parts(conn, gate.acquire_read()),
+            _store: std::marker::PhantomData,
+        };
+        let filter = MemoryFtsFilter {
+            scope: &ScopeFilter::All,
+            include_inactive: true,
+            from_ts: None,
+            to_ts: None,
+        };
+        assert!(session.query_memory_fts("\"demo\"", &filter, 5).is_err());
+        assert!(session
+            .search_workstreams_fts("\"demo\"", "\"demo\"", &ScopeFilter::All, (None, None), 5)
+            .is_err());
+        assert!(session
+            .search_workstream_refs_fts("\"demo\"", "\"demo\"", &ScopeFilter::All, (None, None), 5)
+            .is_err());
+        assert!(session
+            .search_learnings_fts("\"demo\"", "\"demo\"", &ScopeFilter::All, (None, None), 5)
+            .is_err());
+        assert!(session
+            .search_transcript_turns_fts(
+                "\"demo\"",
+                "\"demo\"",
+                &ScopeFilter::All,
+                None,
+                (None, None),
+                5
+            )
             .is_err());
     }
 }

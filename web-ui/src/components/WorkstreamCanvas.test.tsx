@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { WorkstreamCanvas } from './WorkstreamCanvas';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import type { CanvasCard, CanvasLayout, Todo } from '../types';
 import { makeWorkstream, makeRefMeta, makeTodo, makeGraphNode, firePointer } from '../test/workstreams/canvasFixtures';
 
@@ -539,5 +539,87 @@ describe('WorkstreamCanvas', () => {
     const remainingRemoveBtns = screen.getAllByTitle('Remove card');
     fireEvent.click(remainingRemoveBtns[remainingRemoveBtns.length - 1]);
     expect(screen.queryByDisplayValue('Updated Note Title')).not.toBeInTheDocument();
+  });
+
+  it('S7_05: handles 409 Conflict with Reload Latest and Overwrite recovery paths', async () => {
+    const ws = makeWorkstream({
+      id: 'ws-409',
+      revision: 'rev-1',
+      canvas_layout: {
+        cards: [{ id: 'c1', kind: 'goal', x: 50, y: 50, w: 300, h: 140, title: 'Server Goal v1' }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+    });
+    const onSaveLayout = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, 'revision_conflict', { actual: 'rev-2' }))
+      .mockResolvedValueOnce('rev-3')
+      .mockRejectedValueOnce(new ApiError(409, 'revision_conflict', { current: { revision: 'rev-4' } }));
+    const onReloadLatest = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <WorkstreamCanvas
+        workstream={ws}
+        refsPreview={[]}
+        todos={[]}
+        onSaveLayout={onSaveLayout}
+        onReloadLatest={onReloadLatest}
+        onOpenMemory={vi.fn()}
+        onOpenRef={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('Server Goal v1')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Canvas*' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/409 Conflict/);
+      expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Overwrite' })).toBeInTheDocument();
+    });
+    expect(onSaveLayout).toHaveBeenNthCalledWith(1, expect.anything(), 'rev-1');
+
+    // Overwrite retries strictly with the server's latest conflict revision ('rev-2')
+    fireEvent.click(screen.getByRole('button', { name: 'Overwrite' }));
+    await waitFor(() => {
+      expect(onSaveLayout).toHaveBeenNthCalledWith(2, expect.anything(), 'rev-2');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    // Trigger another 409 and choose Reload Latest -> clears dirty & re-syncs server cards
+    fireEvent.click(screen.getByRole('button', { name: /Sticky Note/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Canvas*' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Reload Latest' })).toBeInTheDocument());
+
+    const wsV4 = makeWorkstream({
+      id: 'ws-409',
+      revision: 'rev-4',
+      canvas_layout: {
+        cards: [{ id: 'c-new', kind: 'goal', x: 50, y: 50, w: 300, h: 140, title: 'Server Goal v4' }],
+        edges: [],
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+    });
+    rerender(
+      <WorkstreamCanvas
+        workstream={wsV4}
+        refsPreview={[]}
+        todos={[]}
+        onSaveLayout={onSaveLayout}
+        onReloadLatest={onReloadLatest}
+        onOpenMemory={vi.fn()}
+        onOpenRef={vi.fn()}
+      />
+    );
+    // While still dirty, server update v4 has NOT clobbered local draft yet
+    expect(screen.queryByText('Server Goal v4')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload Latest' }));
+    await waitFor(() => {
+      expect(screen.getByText('Server Goal v4')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 });

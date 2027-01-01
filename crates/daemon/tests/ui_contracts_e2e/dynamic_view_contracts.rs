@@ -505,7 +505,26 @@ async fn dynamic_view_v1_end_to_end_contracts_pre_commit_gates_and_browser_escap
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ws_view_put["warnings"][0]["code"], "DUPLICATE_PRIMARY_INPUT_VIEW");
 
-    // Reverse cross-mount mirror guard: mirroring `@ws/board`'s exact 3-input set into `@shared/*` also returns 422 `CROSS_MOUNT_MIRROR_VIEW`
+    // Cross-scope guard: a default `personal` `@shared/*` view MUST NOT bind project-scoped `@ws/board_extra`
+    let (st, cross_scope_block) = call_json(
+        &uds_app,
+        Method::POST,
+        "/api/v1/views/manage",
+        Some(json!({
+            "action": "put",
+            "target": "@shared/ops/board_dup",
+            "content": serde_json::to_string(&ws_board_spec).unwrap()
+        })),
+        &[("x-session-id", "ses_view_e2e")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        cross_scope_block["diagnostics"][0]["code"],
+        "INPUT_SCOPE_FORBIDDEN"
+    );
+
+    // Reverse cross-mount mirror guard (same project scope): mirroring `@ws/board`'s exact 3-input set into `@shared/*` returns 422 `CROSS_MOUNT_MIRROR_VIEW`
     let (st, rev_mirror_block) = call_json(
         &uds_app,
         Method::POST,
@@ -513,6 +532,7 @@ async fn dynamic_view_v1_end_to_end_contracts_pre_commit_gates_and_browser_escap
         Some(json!({
             "action": "put",
             "target": "@shared/ops/board_dup",
+            "scope": "project:local/demo-lab",
             "content": serde_json::to_string(&ws_board_spec).unwrap()
         })),
         &[("x-session-id", "ses_view_e2e")],

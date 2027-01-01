@@ -1,4 +1,5 @@
 mod asset_actions;
+mod asset_commands;
 mod asset_refresh;
 mod asset_register;
 mod asset_routes;
@@ -33,12 +34,14 @@ pub use asset_routes::{
 pub use assets::{
     AssetClassifyBody, AssetClassifyItem, AssetManageBody, DismissCandidateBody, RenameFolderSpec,
 };
-pub(crate) use assets::{apply_asset_lifecycle_transition, inactive_asset_error_message};
+pub(crate) use assets::{
+    apply_asset_lifecycle_transition, inactive_asset_error_message, AssetLifecycleParams,
+};
+pub use request_ctx::DaemonRequestContext;
 pub(crate) use request_ctx::{
-    actor_from_headers, commit_with_implicit_cas, control_plane_err_resp, cwd_from_headers,
-    err_resp, extract_request_facts, guard_fields_mut, guard_json_value, guard_skill_bundle_mut,
-    mark_persisted_from_headers, resolve_active_scope, resolve_effective_session_id,
-    resolve_read_scope, revision_conflict_resp, session_id_from_headers, workstream_matches_cwd,
+    commit_with_implicit_cas, control_plane_err_resp, err_resp, guard_fields_mut, guard_json_value,
+    guard_skill_bundle_mut, reconcile_scope_aliases, validate_context_headers_middleware,
+    workstream_matches_cwd,
 };
 pub use evals::{eval_manage, get_eval_case, list_evals, EvalManageBody};
 pub use hooks::handle_hook;
@@ -85,6 +88,6 @@ pub use transcripts_dream::{
 };
 pub use workstream_manage::{workstream_manage, WorkstreamManageBody};
 pub use workstreams::{
-    get_workstream_dag, get_workstream_detail, get_workstream_ref, get_workstream_swimlane,
-    list_workstream_refs, list_workstreams,
+    get_workstream_dag, get_workstream_detail, get_workstream_ref, list_workstream_refs,
+    list_workstreams,
 };

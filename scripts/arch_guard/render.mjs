@@ -1,6 +1,7 @@
 // Deterministic architecture map Markdown generator, interactive HTML cockpit renderer,
 // and compact agent `inspect` formatter. Renders OBSERVED Cargo metadata edges,
 // derives cockpit nodes dynamically from inventory, and labels contract-verified counts explicitly.
+import { matchBehavioralBindingPath } from '../workspace-inventory.mjs';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -83,14 +84,13 @@ export function renderArchitectureMap(inventory, ast, tsStats, contract) {
   lines.push('');
   lines.push('## 1. Global Snapshot');
   lines.push('');
-  lines.push('| Dimension | Verified Count | Authority / Gate |');
+  lines.push('| Dimension | Status / Count | Provenance & Authority Gate |');
   lines.push('|---|---:|---|');
-  lines.push(`| Workspace packages | ${inventory.packages.length} (${inventory.packages.filter((p) => p.kind === 'prod').length} prod, ${inventory.packages.filter((p) => p.kind !== 'prod').length} tooling) | \`cargo metadata --locked\` via \`scripts/workspace-inventory.mjs\` |`);
-  lines.push(`| Rust production files / AST items | ${ast.files_scanned} files / ${ast.items.length} items | \`tools/arch-check\` (\`syn\` AST) |`);
-  lines.push(`| Contract-verified capability call sites | ${totalCapSites} declared (${totalLegacySites} legacy debt) | \`clippy.toml\` + \`--force-warn clippy::disallowed_methods\` |`);
-  lines.push(`| Intra-crate cyclic module edges (observed) | ${totalCyclicEdges} | \`tools/arch-check\` Tarjan SCC exact edge set |`);
-  lines.push(`| Web UI production modules | ${tsStats.prodFiles} (${tsStats.valueCycles} cycles, ${tsStats.legacyTsxApiCallers.length} legacy TSX API callers) | TypeScript ${tsStats.tsVersion} \`TypeChecker\` |`);
-  lines.push(`| Production lint escapes / exhaustiveness gaps | ${(ast.lint_escapes || []).length} / ${(ast.exhaustiveness_violations || []).length} | \`tools/arch-check\` (\`cfg_eval\` + \`exhaustiveness\`) |`);
+  lines.push(`| Workspace packages | ${inventory.packages.length} (${inventory.packages.filter((p) => p.kind === 'prod').length} prod, ${inventory.packages.filter((p) => p.kind !== 'prod').length} tooling) | **[Observed]** \`cargo metadata --locked\` via \`scripts/workspace-inventory.mjs\` |`);
+  lines.push(`| Contract capability call sites | ${totalCapSites} declared (${totalLegacySites} legacy debt) | **[Declared]** verified in \`arch-guard check\` via \`clippy.toml\` + \`--force-warn clippy::disallowed_methods\` |`);
+  lines.push(`| Intra-crate cyclic module edges | ${totalCyclicEdges} | **[Observed]** \`tools/arch-check\` Tarjan SCC exact edge set |`);
+  lines.push(`| Web UI static boundary graph | ${tsStats.valueCycles} cycles, ${tsStats.reverseLayerEdges ?? 0} reverse edges, ${tsStats.prodToTestImports ?? 0} prod->test, ${tsStats.featureCrossImports ?? 0} cross-feature, ${tsStats.legacyTsxApiCallers.length} legacy TSX | **[Observed]** TypeScript \`TypeChecker\` |`);
+  lines.push(`| Production lint escapes / exhaustiveness gaps | ${(ast.lint_escapes || []).length} / ${(ast.exhaustiveness_violations || []).length} | **[Observed]** \`tools/arch-check\` (\`cfg_eval\` + \`exhaustiveness\`) |`);
   lines.push('');
 
   lines.push('## 2. Observed Rust Workspace Topology (`[compiler-confirmed]` from Cargo metadata)');
@@ -144,7 +144,7 @@ export function renderArchitectureMap(inventory, ast, tsStats, contract) {
     lines.push('');
   }
 
-  lines.push('## 3. Single-Owner Capability Matrix (`[contract-declared, Clippy-verified in check]`)');
+  lines.push('## 3. Single-Owner Capability Matrix (`[contract-declared, Clippy & syn-AST verified in check]`)');
   lines.push('');
   lines.push('| Rule | Capability | Sole Authoritative Owner | Owners | Ephemeral | Legacy Debt |');
   lines.push('|---|---|---|---:|---:|---:|');
@@ -154,6 +154,36 @@ export function renderArchitectureMap(inventory, ast, tsStats, contract) {
   for (const [variant, spec] of Object.entries(contract.closed_variant_factories || {})) {
     const sites = (spec.allowed_factories || []).reduce((acc, x) => acc + (x.expected_sites || 0), 0);
     lines.push(`| \`${spec.rule || 'ARCH-E028'}\` | ${spec.title || variant} | ${spec.sole_owner} | ${sites} | 0 | 0 |`);
+  }
+  if (contract.unchecked_commit_ops) {
+    const spec = contract.unchecked_commit_ops;
+    const allowedCount = Object.keys(spec.allowed_files || {}).length;
+    lines.push(
+      `| \`${spec.rule || 'ARCH-E029'}\` | ${spec.title || 'Unchecked Store::commit_* CAS Guard'} (syn-AST) | ${spec.sole_owner} | ${allowedCount} | 0 | 0 |`
+    );
+  }
+  if (contract.op_payload_classification) {
+    const spec = contract.op_payload_classification;
+    const totalClassified =
+      Object.keys(contract.closed_variant_factories || {}).length +
+      Object.keys(spec.unrestricted_variants || {}).length;
+    lines.push(
+      `| \`${spec.rule || 'ARCH-E045'}\` | ${spec.title || 'Exhaustive OpPayload Variant Classification'} (syn-AST) | ${spec.sole_owner} | ${totalClassified} | 0 | 0 |`
+    );
+  }
+  if (contract.raw_covered_frontier_reads) {
+    const spec = contract.raw_covered_frontier_reads;
+    const allowedCount = Object.keys(spec.allowed_files || {}).length;
+    lines.push(
+      `| \`${spec.rule || 'ARCH-E046'}\` | ${spec.title || 'Raw covered_frontier Read/Destructure Guard'} (syn-AST) | ${spec.sole_owner} | ${allowedCount} | 0 | 0 |`
+    );
+  }
+  if (contract.raw_fs_rename_source_guard) {
+    const spec = contract.raw_fs_rename_source_guard;
+    const allowedCount = Object.keys(spec.allowed_files || {}).length;
+    lines.push(
+      `| \`${spec.rule || 'ARCH-E047'}\` | ${spec.title || 'Source-Level fs::rename Cross-Platform Guard'} (syn-AST) | ${spec.sole_owner} | ${allowedCount} | 0 | 0 |`
+    );
   }
   lines.push('');
   lines.push('### Legacy Capability Debt Ledger (Ratcheted to Shrink Only)');
@@ -182,21 +212,24 @@ export function renderArchitectureMap(inventory, ast, tsStats, contract) {
   }
   lines.push('');
 
-  lines.push('## 5. Web UI 5-Layer Topology (`[compiler-confirmed]` via TypeScript `TypeChecker`)');
+  lines.push('## 5. Web UI 5-Layer Topology (`[observed]` via TypeScript `TypeChecker`)');
   lines.push('');
-  lines.push(`Strict unidirectional value-import order: \`${(contract.webui_boundaries?.layer_order || []).join(' -> ')}\` (0 cycles, 0 reverse edges, 0 prod->test imports).`);
+  lines.push(
+    `Strict unidirectional value-import order: \`${(contract.webui_boundaries?.layer_order || []).join(' -> ')}\` ` +
+      `(observed: ${tsStats.valueCycles} cycles, ${tsStats.reverseLayerEdges ?? 0} reverse edges, ${tsStats.prodToTestImports ?? 0} prod->test imports, ${tsStats.featureCrossImports ?? 0} cross-feature imports; shared component domains: \`${(contract.webui_boundaries?.shared_component_domains || []).join(', ') || 'none'}\`; independent \`.tsx\` raw-API ban enforced).`
+  );
   lines.push('');
-  lines.push('| Layer | Prod Files | Boundary Owners / Policy |');
-  lines.push('|---|---:|---|');
+  lines.push('| Layer | Boundary Owners / Policy |');
+  lines.push('|---|---|');
   const layerNotes = {
     types: 'Pure TypeScript domain contracts (`web-ui/src/types.ts`, `web-ui/src/types/`).',
     lib: 'Pure UI utilities & race/draft guards (`useDraftSaveGuard`, `useLatestRequest`).',
     api: `Sole owners of \`fetch\` (${(contract.webui_boundaries.fetch_owners || []).map((f) => `\`${f}\``).join(', ')}) and \`EventSource\` (${(contract.webui_boundaries.sse_owners || []).map((f) => `\`${f}\``).join(', ')}); external callers must import \`${contract.webui_boundaries.api_barrel}\`.`,
-    components: `React views & guarded feature hooks (${(contract.webui_boundaries.raw_api_owners || []).length} registered API hooks; ${(contract.webui_boundaries.legacy_tsx_api_callers || []).length} grandfathered TSX callers).`,
+    components: `React views & guarded feature hooks (${(contract.webui_boundaries.raw_api_owners || []).length} registered \`.ts\` API hooks; \`.tsx\` views permanently banned from raw \`api\`; sibling feature slices isolated under \`ARCH-E048\`).`,
     app: 'Top-level application shell, daemon session orchestration, and entrypoint (`App.tsx`, `main.tsx`, `web-ui/src/app/`).',
   };
   for (const layer of contract.webui_boundaries?.layer_order || []) {
-    lines.push(`| \`${layer}\` | ${tsStats.layers?.[layer] || 0} | ${layerNotes[layer] || ''} |`);
+    lines.push(`| \`${layer}\` | ${layerNotes[layer] || ''} |`);
   }
   lines.push('');
 
@@ -249,9 +282,61 @@ export function formatInspectReport(target, inventory, ast, tsStats, contract) {
     return lines.join('\n');
   }
 
-  const pkgEntry = active[target]
-    ? [target, active[target]]
-    : Object.entries(active).find(([, v]) => target.startsWith(`${v.dir_rel}/`) || target === v.dir_rel);
+  for (const [keyName, defaultRule] of [
+    ['unchecked_commit_ops', 'ARCH-E029'],
+    ['raw_covered_frontier_reads', 'ARCH-E046'],
+    ['raw_fs_rename_source_guard', 'ARCH-E047'],
+  ]) {
+    const spec = contract[keyName];
+    if (spec && ((spec.rule || defaultRule) === target || target === keyName)) {
+      lines.push(`=== INSPECT RULE ${spec.rule || defaultRule}: ${spec.title} [syn-AST confirmed] ===`);
+      lines.push(`Sole Owner:   ${spec.sole_owner}`);
+      lines.push(`Replace With: ${spec.replacement}`);
+      lines.push(`Scan Roots:   ${(spec.scan_roots || []).join(', ')}`);
+      const allowed = Object.entries(spec.allowed_files || {});
+      lines.push(`Allowed Files (${allowed.length}):`);
+      for (const [file, reason] of allowed) {
+        lines.push(`  - ${file} — ${reason}`);
+      }
+      return lines.join('\n');
+    }
+  }
+  if (
+    contract.op_payload_classification &&
+    ((contract.op_payload_classification.rule || 'ARCH-E045') === target || target === 'op_payload_classification')
+  ) {
+    const spec = contract.op_payload_classification;
+    lines.push(`=== INSPECT RULE ${spec.rule || 'ARCH-E045'}: ${spec.title} [syn-AST confirmed] ===`);
+    lines.push(`Sole Owner:   ${spec.sole_owner}`);
+    lines.push(`Replace With: ${spec.replacement}`);
+    lines.push(`Closed Variants (${Object.keys(contract.closed_variant_factories || {}).length}): ${Object.keys(contract.closed_variant_factories || {}).sort().join(', ')}`);
+    const unres = Object.entries(spec.unrestricted_variants || {});
+    lines.push(`Unrestricted Variants (${unres.length}):`);
+    for (const [v, reason] of unres) {
+      lines.push(`  - ${v} — ${reason}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (target === 'ARCH-E048' || target === 'shared_component_domains') {
+    const wb = contract.webui_boundaries || {};
+    lines.push('=== INSPECT RULE ARCH-E048: Web UI Feature Slice Horizontal Isolation [compiler-confirmed] ===');
+    lines.push(`Shared Domains: [${(wb.shared_component_domains || []).join(', ') || 'none'}]`);
+    lines.push(`Cross-Feature:  ${tsStats.featureCrossImports ?? 0} observed violation(s)`);
+    lines.push('Policy:         Sibling web-ui/src/components/<domain>/ feature slices may not runtime-import each other unless target domain is listed in shared_component_domains.');
+    lines.push('Replace With:   Move shared pure helpers to web-ui/src/lib/ or shared types to web-ui/src/types/ (or use import type).');
+    return lines.join('\n');
+  }
+
+  const normTarget = String(target || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+
+  const pkgEntry = active[normTarget]
+    ? [normTarget, active[normTarget]]
+    : Object.entries(active).find(([, v]) => normTarget.startsWith(`${v.dir_rel}/`) || normTarget === v.dir_rel);
 
   if (pkgEntry) {
     const [pkgName, pkgInfo] = pkgEntry;
@@ -269,19 +354,38 @@ export function formatInspectReport(target, inventory, ast, tsStats, contract) {
         ['legacy', spec.legacy_sites || []],
       ]) {
         for (const e of arr) {
-          if (e.package === pkgName && (target === pkgName || target === pkgInfo.dir_rel || e.file === target)) {
+          if (e.package === pkgName && (normTarget === pkgName || normTarget === pkgInfo.dir_rel || e.file === normTarget)) {
             capHits.push(`[${rule}:${tier}] ${e.file} :: ${e.item} (${e.callee} x${e.expected_sites})`);
           }
         }
       }
     }
 
-    lines.push(`=== INSPECT ${target} -> crate '${pkgName}' (${pkgInfo.layer}) ===`);
+    lines.push(`=== INSPECT ${normTarget} -> crate '${pkgName}' (${pkgInfo.layer}) ===`);
     lines.push(`Role:            ${pkgInfo.role}`);
     lines.push(`[compiler-confirmed] Observed normal deps: [${obs.normal.join(', ') || 'none'}]`);
     lines.push(`[compiler-confirmed] Observed dev deps:    [${obs.dev.join(', ') || 'none'}]`);
     lines.push(`[compiler-confirmed] Exclusive ext deps:   [${exts.join(', ') || 'none'}]`);
     lines.push(`[source-inferred]    Intra-crate cycles:   ${(mg?.cyclic_edges || []).length} edge(s), ${(mg?.sccs || []).length} SCC(s)`);
+    if (mg && (mg.cyclic_edges || []).length > 0 && mg.edge_sites) {
+      const relevantCycles = mg.cyclic_edges.filter((edge) => {
+        if (normTarget === pkgName || normTarget === pkgInfo.dir_rel) return true;
+        return (mg.edge_sites[edge] || []).some((s) => s.file === normTarget);
+      });
+      for (const edge of relevantCycles.slice(0, 6)) {
+        const sites = mg.edge_sites[edge] || [];
+        const matched =
+          normTarget === pkgName || normTarget === pkgInfo.dir_rel
+            ? sites[0]
+            : sites.find((s) => s.file === normTarget) || sites[0];
+        if (matched) {
+          lines.push(`  - [cycle] ${edge} @ ${matched.file}:${matched.line} (${matched.raw_path})`);
+        }
+      }
+      if (relevantCycles.length > 6) {
+        lines.push(`  ... (+${relevantCycles.length - 6} more cyclic edges)`);
+      }
+    }
     if (capHits.length > 0) {
       lines.push(`[contract-verified]  Authorized capability sites (${capHits.length}):`);
       for (const h of capHits.slice(0, 12)) lines.push(`  - ${h}`);
@@ -289,21 +393,63 @@ export function formatInspectReport(target, inventory, ast, tsStats, contract) {
     } else {
       lines.push('[contract-verified]  Authorized capability sites: 0 (use kernel_core::atomic_fs / limits / Store)');
     }
+    const bindings = (contract.behavioral_test_bindings || []).filter((b) =>
+      (b.match_paths || []).some((mp) =>
+        normTarget === pkgName || normTarget === pkgInfo.dir_rel
+          ? mp.startsWith(`${pkgInfo.dir_rel}/`) || mp === pkgInfo.dir_rel
+          : matchBehavioralBindingPath(normTarget, mp)
+      )
+    );
+    if (bindings.length > 0) {
+      lines.push(`[contract-verified]  Behavioral test bindings (${bindings.length}):`);
+      for (const b of bindings) {
+        const filters = (b.test_filters || []).map((tf) => `${tf.package}::${tf.filter}`).join(', ');
+        lines.push(`  - ${b.id} [${b.match_paths.join(', ')}] -> ${filters}`);
+      }
+    }
     return lines.join('\n');
   }
 
-  if (target.startsWith('web-ui/')) {
+  if (normTarget.startsWith('web-ui/') || normTarget === 'web-ui') {
     const wb = contract.webui_boundaries;
-    const isApiOwner = (wb.raw_api_owners || []).includes(target);
-    const isLegacyTsx = (wb.legacy_tsx_api_callers || []).includes(target);
-    const guards = wb.required_hook_guards?.[target] || [];
-    lines.push(`=== INSPECT WEB-UI ${target} [compiler-confirmed] ===`);
+    const isApiOwner = (wb.raw_api_owners || []).includes(normTarget);
+    const isLegacyTsx = (wb.legacy_tsx_api_callers || []).includes(normTarget);
+    const guards = wb.required_hook_guards?.[normTarget] || [];
+    lines.push(`=== INSPECT WEB-UI ${normTarget} [compiler-confirmed] ===`);
     lines.push(`Layer Order:    ${wb.layer_order.join(' -> ')}`);
     lines.push(`fetch owners:   ${wb.fetch_owners.join(', ')}`);
     lines.push(`SSE owners:     ${wb.sse_owners.join(', ')}`);
-    lines.push(`API access:     ${isApiOwner ? 'authorized hook owner' : isLegacyTsx ? 'legacy TSX caller (extract to hook)' : 'must route via guarded hook'}`);
+    lines.push(`API access:     ${isApiOwner ? 'authorized .ts hook owner' : isLegacyTsx ? 'legacy TSX caller (banned)' : 'must route via guarded .ts hook (.tsx raw api permanently banned)'}`);
+    lines.push(`Shared domains: [${(wb.shared_component_domains || []).join(', ') || 'none'}] (ARCH-E048 cross-feature isolation: ${tsStats.featureCrossImports ?? 0} observed)`);
     lines.push(`AST UI guards:  [${guards.join(', ') || 'none required for this file'}]`);
     lines.push(`Workspace Web:  ${tsStats.prodFiles} prod files, ${tsStats.valueCycles} cycles`);
+    const webBindings = (contract.behavioral_test_bindings || []).filter((b) =>
+      (b.match_paths || []).some((mp) => matchBehavioralBindingPath(normTarget, mp))
+    );
+    if (webBindings.length > 0) {
+      lines.push(`Behavioral bindings (${webBindings.length}):`);
+      for (const b of webBindings) {
+        const filters = (b.test_filters || []).map((tf) => `${tf.package}::${tf.filter}`).join(', ');
+        lines.push(`  - ${b.id} [${b.match_paths.join(', ')}] -> ${filters}`);
+      }
+    }
+    return lines.join('\n');
+  }
+
+  const matchedBindings = (contract.behavioral_test_bindings || []).filter(
+    (b) =>
+      b.id === normTarget ||
+      normTarget === 'behavioral_test_bindings' ||
+      (b.match_paths || []).some((mp) => matchBehavioralBindingPath(normTarget, mp))
+  );
+  if (matchedBindings.length > 0) {
+    lines.push(`=== INSPECT BEHAVIORAL TEST BINDINGS FOR '${normTarget}' [contract-verified] ===`);
+    for (const b of matchedBindings) {
+      lines.push(`- ${b.id}:`);
+      lines.push(`  Paths:   ${(b.match_paths || []).join(', ')}`);
+      lines.push(`  Tests:   ${(b.test_filters || []).map((tf) => `${tf.package}::${tf.filter}`).join(', ')}`);
+      lines.push(`  Reason:  ${b.reason}`);
+    }
     return lines.join('\n');
   }
 
@@ -335,6 +481,8 @@ export function renderCockpitHtml(inventory, ast, tsStats, contract) {
       layers: tsStats.layers || {},
       prodFiles: tsStats.prodFiles || 0,
       valueCycles: tsStats.valueCycles || 0,
+      featureCrossImports: tsStats.featureCrossImports || 0,
+      sharedComponentDomains: contract.webui_boundaries?.shared_component_domains || [],
       fetchOwners: contract.webui_boundaries?.fetch_owners || [],
       sseOwners: contract.webui_boundaries?.sse_owners || [],
       rawApiOwners: contract.webui_boundaries?.raw_api_owners || [],
@@ -582,7 +730,7 @@ export function renderCockpitHtml(inventory, ast, tsStats, contract) {
   }).join('');
 
   const w = data.webui;
-  let wHtml = '<div style="margin-bottom:12px">Strict layer order: <code>' + esc(w.layer_order.join(' -> ')) + '</code> &nbsp; (<strong>' + esc(w.valueCycles) + '</strong> value cycles)</div>';
+  let wHtml = '<div style="margin-bottom:12px">Strict layer order: <code>' + esc(w.layer_order.join(' -> ')) + '</code> &nbsp; (<strong>' + esc(w.valueCycles) + '</strong> value cycles, <strong>' + esc(w.featureCrossImports || 0) + '</strong> cross-feature imports; shared domains: <code>' + esc((w.sharedComponentDomains || []).join(', ') || 'none') + '</code>)</div>';
   wHtml += '<table><thead><tr><th>Layer</th><th>Files</th><th>Policy</th></tr></thead><tbody>';
   const notes = {
     types: 'Pure TypeScript types',

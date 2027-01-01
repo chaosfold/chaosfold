@@ -186,11 +186,11 @@ describe('DynamicView & DynamicViewCanvas SSE & Race Contracts', () => {
 
     const { rerender } = render(<DynamicView refreshTick={0} onOpenMemory={vi.fn()} />);
 
-    // 1. Default Recent mode loads scope=all (including mount: ws!) and orders newest-first
+    // 1. Default Recent mode loads active scope (including mount: ws!) and orders newest-first
     await waitFor(() => {
       expect(screen.getByText('Views (2)')).toBeInTheDocument();
     });
-    expect(listSpy).toHaveBeenCalledWith({ scope: 'all' });
+    expect(listSpy).toHaveBeenCalledWith();
     expect(screen.getByRole('button', { name: 'Recent' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('WS')).toBeInTheDocument();
     expect(screen.getAllByText('Engineering / Benchmarks').length).toBeGreaterThanOrEqual(1);

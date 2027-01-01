@@ -12,7 +12,7 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 | :--- | :--- | :--- |
 | `config.toml` | Non-secret daemon, hook, transcript, dream, sync, mount, and space configuration | Machine-local (portable via `chaosfold config export --passphrase "<passphrase>"`; always pass `--passphrase` when exporting credentials or sync keys) |
 | `credentials.toml` | Secret keys (`chmod 0600`) for object mounts and private release mirrors | Machine-local only — never written to OpLog or synced to Git |
-| `sync.key` | Base64-encoded 32-byte `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (share via `chaosfold config export --passphrase "<passphrase>"` or `chaosfold sync keygen --passphrase "<passphrase>"`) |
+| `sync.key` | Base64-encoded random 256-bit `XChaCha20-Poly1305` encryption key (`chmod 0600`) | Machine-local (back up and transfer via Argon2id-encrypted `chaosfold config export --passphrase "<passphrase>"`) |
 | `store/` | Append-only ZSTD OpLog segments & baseline snapshots (authoritative Control Plane state) | Replicated when `[sync]` is enabled |
 | `cache/index.db` | Derived SQLite + FTS5 index | Disposable — Control Plane domain & FTS tables are 100% rebuildable from `store/` (`chaosfold doctor`); machine-local ephemeral tables (session state, cursors, LRU metadata) reset cleanly on rebuild |
 | `cache/skills/` | Materialized portable domain skill bundles (`skill://...`) | Local materialized cache (safe to delete once local edits are pushed or intentionally discarded) |
@@ -35,7 +35,7 @@ Chaosfold runs **100% locally by default** with zero configuration required. Whe
 | `allowed_hosts` | `[]` | Extra `Host` / `Origin` allowlist entries (bare hostnames or IPs, e.g. `["workstation.example.ts.net", "100.64.0.42"]`) for Tailscale or reverse-proxy access. |
 | `device_label` | `HOSTNAME` / `COMPUTERNAME` / `"local-device"` | Human-readable replica label shown in the Workbench and sync metadata. |
 | `release_repo` | `""` (`chaosfold/chaosfold`) | Optional GitHub `owner/repo` override for `chaosfold update`. |
-| `redact_mode` | `"block"` | Secret guard applied before persisting memories, todos, notes, and transcripts: `"block"` (reject write), `"mask"` (replace token with placeholder), or `"off"` (disable). |
+| `redact_mode` | `"block"` | Secret guard applied before persisting Control Plane writes (memories, todos, workstreams, notes, learnings, evals, recipes, and assets): `"block"` (reject write), `"mask"` (replace token with placeholder), or `"off"` (disable). Layer 0 transcript archiving and recall trace logging always enforce mandatory masking (`"mask"`) regardless of `redact_mode`. |
 | `scope_mode` | `"layered"` | Default recall scope visibility: `"layered"` (active project scope + `personal`) or `"unified"` (all scopes together). |
 | `wal_seal_ops` | `200` | Maximum OpLog operations buffered before sealing a segment. |
 | `wal_seal_idle_secs` | `300` | Idle seconds before sealing an open OpLog segment. |
@@ -76,15 +76,15 @@ Control Plane replication (OpLog segments and baseline snapshots):
 | `enabled` | `false` | Master switch for background Control Plane sync. |
 | `backend` | `"none"` | `"none"`, `"git"`, or `"opendal"`. |
 | `interval_secs` | `60` | Background sync reconciliation cadence in seconds. |
-| `encryption` | `"xchacha20poly1305"` | Mandatory client-side authenticated encryption (`XChaCha20-Poly1305`) for all remote Control Plane sync (`"none"` is rejected fail-closed). Requires a Base64-encoded 32-byte key created via `chaosfold sync keygen --passphrase "<passphrase>"` or `chaosfold sync keygen` (or supplied via `CHAOSFOLD_SYNC_KEY`). |
+| `encryption` | `"xchacha20poly1305"` | Mandatory client-side authenticated encryption (`XChaCha20-Poly1305`) for all remote Control Plane sync (`"none"` is rejected fail-closed). Requires a Base64-encoded random 256-bit key created via `chaosfold sync keygen` (or supplied via `CHAOSFOLD_SYNC_KEY`). See [security.md](security.md). |
 | `key_file` | `"sync.key"` | Path to the Base64-encoded 32-byte key file (resolved relative to `CHAOSFOLD_HOME`, or relative to `memory_dir` for a named `[spaces.<id>]`, or absolute; overridden by `CHAOSFOLD_SYNC_KEY` when set and non-empty). |
 | `compact_min_segments` | `200` | Minimum sealed OpLog segments before auto-compaction into a snapshot. |
 | `compact_min_interval_secs` | `86400` | Minimum interval (seconds) between automatic compactions. |
 | `compact_gc_grace_secs` | `600` | Grace period before pruning superseded remote segments after compaction. |
 | `compact_retention_days` | `90` | Age-based compaction retention window (days, applies during automatic local compaction too even when remote sync is off): prunes historical recall traces (excluding `missed`/`stale`), non-inbox learnings, and non-pending reflection proposals older than this window. Set `0` to disable age-based pruning (memories, workstreams, todos, views, and datasets are never pruned; covered OpLog segments are reclaimed separately once captured in a snapshot). |
 | `pull_concurrency` | `16` | Parallel download concurrency during remote pulls. |
-| `git.{url,branch,author_name,author_email,max_segment_mb}` | `""`, `"main"`, `"Chaosfold Sync"`, `"sync@chaosfold.local"`, `10` | Private Git mirror settings when `backend = "git"`. Configured via `chaosfold sync keygen --passphrase ...` followed by `chaosfold sync init --git <url>`. |
-| `opendal.{mount_name,provider,bucket,region,endpoint,root,mount_sentinel,access_key_id_env,secret_access_key_env,virtual_host_style,disable_write_with_if_match,single_writer}` | `""` / `false` | Gitless object-storage or synced-folder sync (`provider`: `"s3"`, `"r2"`, or `"fs"`, including local Dropbox / Google Drive / iCloud Drive folders marked offline-available). Can reference a named `[mounts.<name>]` via `mount_name` or specify inline fields. Set `single_writer = true` only when permitting remote compaction (or publishing an initial baseline snapshot from an already-locally-compacted workspace) from a single primary writer on a non-CAS backend (such as `fs`). Configured via `chaosfold sync init-opendal`. |
+| `git.{url,branch,author_name,author_email,max_segment_mb}` | `""`, `"main"`, `"Chaosfold Sync"`, `"sync@chaosfold.local"`, `10` | Private Git mirror settings when `backend = "git"`. Configured via `chaosfold sync keygen` followed by `chaosfold sync init --git <url>`. |
+| `opendal.{mount_name,provider,bucket,region,endpoint,root,mount_sentinel,access_key_id_env,secret_access_key_env,virtual_host_style,disable_write_with_if_match,single_writer}` | `""` / `false` | Gitless object-storage or synced-folder sync (`provider`: `"s3"`, `"r2"`, or `"fs"`, including local Dropbox / Google Drive / iCloud Drive folders marked offline-available). Can reference a named `[mounts.<name>]` via `mount_name` (which MUST set `access_mode = "read_write"`; the default `"read_only"` fails closed) or specify inline fields. Set `single_writer = true` only when permitting remote compaction (or publishing an initial baseline snapshot from an already-locally-compacted workspace) from a single primary writer on a non-CAS backend (such as `fs`). Configured via `chaosfold sync init-opendal`. |
 
 ### `[data_plane]`
 
@@ -94,7 +94,7 @@ Versioned Parquet datasets, crystallized tables, and optional encrypted cold tra
 | :--- | :--- | :--- |
 | `mode` | `"local"` | `"local"` (local disk only) or `"opendal"` (sync objects to configured bucket/filesystem). |
 | `share_sync_opendal` | `true` | Automatically reuse `[sync.opendal]` bucket & credentials when `sync.backend = "opendal"`. |
-| `mount_name`, `root`, `mount_sentinel` | `""` | Dedicated mount and prefix when not sharing `[sync.opendal]`. |
+| `mount_name`, `root`, `mount_sentinel` | `""` | Dedicated mount and prefix when not sharing `[sync.opendal]`. Named `[mounts.<name>]` entries used for Data Plane uploads/sync/purge (directly or via `share_sync_opendal = true`) MUST set `access_mode = "read_write"` (`"read_only"` permits read-only hydration and external asset reads only). |
 | `sync_transcripts` | `false` | Sync archived Layer 0 cold transcripts to the Data Plane. |
 | `transcript_encryption` | `"unset"` | Explicit-consent guardrail: `"unset"` blocks transcript upload until you explicitly choose `"xchacha20poly1305"` (recommended) or `"none"`. |
 | `sync_tables` | `true` | Sync versioned Parquet datasets & crystallized tables when `mode = "opendal"`. |
@@ -109,9 +109,9 @@ Named storage backends shared by zero-copy external Data Assets (`chaosfold asse
 
 | Key | Default | Values / Description |
 | :--- | :--- | :--- |
-| `backend` | `""` | `"s3"`, `"r2"`, `"fs"`, or `"http"`. |
+| `backend` | *Required* | `"s3"`, `"r2"`, `"fs"`, or `"http"`. |
 | `bucket`, `region`, `endpoint`, `root` | `""` | Bucket/path coordinates for object storage or local filesystem mounts. |
-| `access_mode` | `"read_only"` | `"read_only"` or `"read_write"`. |
+| `access_mode` | `"read_only"` | `"read_only"` (default: external asset reads and read-only Data Plane hydration only) or `"read_write"` (required for `[sync.opendal]` and writable `[data_plane]` sync/uploads). Unknown values are rejected fail-closed on both read and write paths. |
 | `access_key_id_env`, `secret_access_key_env` | `""` | Optional environment variable names holding credentials (alternative to `credentials.toml`). |
 | `virtual_host_style` | `false` | Force virtual-hosted-style S3 URLs (`<bucket>.<endpoint>`) instead of path-style. |
 | `disable_write_with_if_match` | `false` | Compatibility toggle for S3-compatible providers that do not support conditional `If-Match` writes. |
@@ -170,7 +170,7 @@ endpoint = "https://r2.example.com"
 | :--- | :--- |
 | `CHAOSFOLD_HOME` | Overrides `~/.chaosfold` (overridden in turn by `--home <dir>`). |
 | `CHAOSFOLD_SPACE` | Forces the active storage space ID (precedence: `--space` -> `CHAOSFOLD_SPACE` -> `git_remotes` -> `paths` -> `default`). |
-| `CHAOSFOLD_SCOPE` | Forces the logical project scope ID (precedence: `--scope` -> `CHAOSFOLD_SCOPE` -> Git remote -> local path). |
+| `CHAOSFOLD_SCOPE` | Forces the logical project scope ID (precedence: `--scope` -> `CHAOSFOLD_SCOPE` -> Git remote -> local path). Note: on `chaosfold locate`, `--scope` selects entity categories (`--scope all` still excludes transcripts, which require explicit `--scope transcripts`), while `--project-scope` controls project visibility (defaulting to all projects when omitted). |
 | `CHAOSFOLD_SESSION_ID` | Default session ID when `--session-id` is omitted (also checks host variables such as `ANTIGRAVITY_CONVERSATION_ID` and `CLAUDE_SESSION_ID`). |
 | `CHAOSFOLD_SYNC_KEY` | Base64-encoded 32-byte encryption key for sync/Data Plane operations; takes precedence over `sync.key_file` when set and non-empty (must be present in the daemon process environment if used instead of `sync.key`). |
 | `CHAOSFOLD_UI_DIR` | Overrides the embedded Workbench UI assets with a local `web-ui/dist` directory during development. |

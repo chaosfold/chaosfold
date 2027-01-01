@@ -636,11 +636,15 @@ async fn local_fs_symlink_escape_bounded_preview_and_workstream_path_guards() {
     let mut data_ast = sample_asset("local_fs", "", "", "", serde_json::json!({}));
     data_ast.id = "ast_huge_data".into();
     data_ast.uri = "data://shared/test/huge".into();
+    data_ast.kind = "structured_dataset".into();
     data_ast.storage_mode = "managed".into();
     data_ast.local_blob_sha256 = huge_sha.clone();
     data_ast.provenance = serde_json::json!({
         "versions": [{
+            "publication_id": "pub_huge_data_1",
             "version": "v1",
+            "kind": "structured_dataset",
+            "hlc_sort": "0000000000001-0000-rep_test",
             "local_blob_sha256": huge_sha,
             "blake3": huge_sha,
         }]

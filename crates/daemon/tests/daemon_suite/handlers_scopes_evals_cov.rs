@@ -473,3 +473,198 @@ async fn scopes_history_admin_and_eval_manage_cov() {
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[tokio::test]
+async fn linked_workstream_write_scope_and_scoped_sql_catalog_preserve_project_isolation() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store, 0).unwrap();
+    let app = build_router(state, false);
+
+    // 1. Create a project:alpha workstream, then log a milestone & learning under X-Chaosfold-Scope: all
+    let (st_ws, ws_res) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/workstreams/manage",
+        Some(json!({
+            "action": "create",
+            "slug": "alpha-release",
+            "title": "Alpha Release",
+            "goal": "Ship alpha"
+        })),
+        &[(kernel_core::protocol::HEADER_SCOPE, "project:alpha")],
+    )
+    .await;
+    assert_eq!(st_ws, StatusCode::OK);
+    assert_eq!(ws_res["workstream"]["scope_id"], "project:alpha");
+    let ws_id = ws_res["workstream"]["id"].as_str().unwrap().to_string();
+
+    let (st_tl, tl_res) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/timeline",
+        Some(json!({
+            "summary": "Alpha milestone from All scopes",
+            "workstream_id": ws_id,
+            "kind": "milestone"
+        })),
+        &[(kernel_core::protocol::HEADER_SCOPE, "all")],
+    )
+    .await;
+    assert_eq!(st_tl, StatusCode::OK);
+    let tml_id = tl_res["id"].as_str().unwrap().to_string();
+
+    let (st_lrn, lrn_res) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/learnings",
+        Some(json!({
+            "summary": "Alpha learning from All scopes",
+            "workstream_id": ws_id,
+            "learning_type": "insight"
+        })),
+        &[(kernel_core::protocol::HEADER_SCOPE, "all")],
+    )
+    .await;
+    assert_eq!(st_lrn, StatusCode::OK);
+    let lrn_id = lrn_res["id"].as_str().unwrap().to_string();
+
+    // Must appear in project:alpha activity & learnings, and MUST NOT leak into personal-only scope
+    let (st_act_alpha, act_alpha) = call_json(
+        &app,
+        Method::GET,
+        "/api/v1/activity?limit=20&scope=project:alpha",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_act_alpha, StatusCode::OK);
+    assert!(
+        act_alpha["items"].as_array().unwrap().iter().any(|i| i["id"] == tml_id),
+        "workstream milestone must be persisted in project:alpha: {act_alpha}"
+    );
+    let (st_act_pers, act_pers) = call_json(
+        &app,
+        Method::GET,
+        "/api/v1/activity?limit=20&scope=personal",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_act_pers, StatusCode::OK);
+    assert!(
+        !act_pers["items"].as_array().unwrap().iter().any(|i| i["id"] == tml_id),
+        "workstream milestone must NOT be persisted in personal: {act_pers}"
+    );
+
+    let (st_lrn_pers, lrn_pers) = call_json(
+        &app,
+        Method::GET,
+        "/api/v1/learnings?scope=personal",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_lrn_pers, StatusCode::OK);
+    assert!(
+        !lrn_pers["learnings"].as_array().unwrap().iter().any(|l| l["id"] == lrn_id),
+        "workstream learning must NOT be persisted in personal: {lrn_pers}"
+    );
+
+    // 2. Register queryable CSVs with colliding titles under project:alpha and project:beta;
+    //    catalog must respect scope while preserving deterministic space-wide SQL table names!
+    let data_dir = tempdir().unwrap();
+    let alpha_csv = data_dir.path().join("metrics.csv");
+    let beta_csv = data_dir.path().join("beta_metrics.csv");
+    fs::write(&alpha_csv, "k,v\na,1\n").unwrap();
+    fs::write(&beta_csv, "k,v\nb,2\n").unwrap();
+
+    for (csv_path, scope, title) in [
+        (&alpha_csv, "project:alpha", "Service Metrics"),
+        (&beta_csv, "project:beta", "Service Metrics"),
+    ] {
+        let (st_reg, _) = call_json(
+            &app,
+            Method::POST,
+            "/api/v1/assets/manage",
+            Some(json!({
+                "action": "register",
+                "source_url": csv_path.to_string_lossy(),
+                "title": title,
+                "scope": scope
+            })),
+            &[(kernel_core::protocol::HEADER_SCOPE, scope)],
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::OK);
+    }
+
+    let (st_cat_beta, cat_beta) = call_json(
+        &app,
+        Method::GET,
+        "/api/v1/query/catalog",
+        None,
+        &[(kernel_core::protocol::HEADER_SCOPE, "project:beta")],
+    )
+    .await;
+    assert_eq!(st_cat_beta, StatusCode::OK);
+    let beta_entries = cat_beta["catalog"].as_array().unwrap();
+    assert_eq!(beta_entries.len(), 1);
+    let beta_uri = beta_entries[0]["asset_uri"].as_str().unwrap().to_string();
+    let beta_table_scoped = beta_entries[0]["table_name"].as_str().unwrap().to_string();
+
+    let (st_post_cat, post_cat) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({ "action": "list_catalog", "scope": "project:beta" })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_post_cat, StatusCode::OK);
+    let post_entries = post_cat["catalog"].as_array().unwrap();
+    assert_eq!(post_entries.len(), 1);
+    assert_eq!(post_entries[0]["table_name"], beta_table_scoped);
+
+    let (st_cat_all, cat_all) = call_json(
+        &app,
+        Method::GET,
+        "/api/v1/query/catalog?scope=all",
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(st_cat_all, StatusCode::OK);
+    let all_entries = cat_all["catalog"].as_array().unwrap();
+    assert_eq!(all_entries.len(), 2);
+    let beta_in_all = all_entries
+        .iter()
+        .find(|e| e["asset_uri"] == beta_uri)
+        .expect("beta entry present in all");
+    assert_eq!(
+        beta_table_scoped, "service_metrics",
+        "scoped catalog must allocate table name within caller scope with zero cross-project collision oracle"
+    );
+    let (st_q_beta, q_beta) = call_json(
+        &app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({
+            "action": "query_sql",
+            "scope": "project:beta",
+            "sql": "SELECT k, v FROM service_metrics"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(st_q_beta, StatusCode::OK);
+    assert_eq!(q_beta["rows"][0]["k"], "b");
+    assert!(
+        beta_in_all["table_name"].as_str().is_some(),
+        "beta entry must remain addressable under scope=all"
+    );
+    assert_ne!(
+        all_entries[0]["table_name"], all_entries[1]["table_name"],
+        "colliding titles across scopes must allocate distinct SQL table names under scope=all"
+    );
+}

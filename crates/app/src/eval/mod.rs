@@ -6,4 +6,7 @@
 
 pub mod mutation;
 
-pub use mutation::{record_or_update_eval_case, EvalUpsertMode, RecordOrUpdateEvalInput};
+pub use mutation::{
+    record_or_update_eval_case, record_or_update_eval_case_with_cap, EvalUpsertMode,
+    RecordOrUpdateEvalInput,
+};

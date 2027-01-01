@@ -117,12 +117,16 @@ fn build_daily_get_path(
         qs.push(format!("tz_offset={}", tz));
     }
     push_opt_qs_encoded(&mut qs, "scope", scope);
-    let encoded_date: String = url::form_urlencoded::byte_serialize(date.as_bytes()).collect();
+    let encoded_date = super::encode_uri_path_segment(date);
     if qs.is_empty() {
         format!("/api/v1/daily/{}", encoded_date)
     } else {
         format!("/api/v1/daily/{}?{}", encoded_date, qs.join("&"))
     }
+}
+
+fn build_daily_note_path(date: &str) -> String {
+    format!("/api/v1/daily/{}", super::encode_uri_path_segment(date))
 }
 
 fn build_daily_note_payload(input: DailyNoteInput, stdin: &mut dyn Read) -> Result<Value> {
@@ -143,10 +147,11 @@ fn resolve_cli_transcript_dir_override(flag: &str, raw: Option<String>) -> Resul
     let Some(raw_val) = raw else {
         return Ok(None);
     };
-    if raw_val.trim().is_empty() {
+    let cp = kernel_core::config::ConfigPath::from(raw_val);
+    if cp.is_empty() {
         anyhow::bail!("{} must not be empty", flag);
     }
-    let expanded = kernel_core::space::expand_tilde(&raw_val);
+    let expanded = cp.try_expand_tilde()?;
     let resolved = if expanded.is_absolute() {
         expanded
     } else {
@@ -230,9 +235,7 @@ pub async fn run_daily_action(
                 },
                 &mut stdin,
             )?;
-            let encoded_date: String =
-                url::form_urlencoded::byte_serialize(date.as_bytes()).collect();
-            let path = format!("/api/v1/daily/{}", encoded_date);
+            let path = build_daily_note_path(&date);
             ctx.call(scope_ref.as_deref(), None, Method::PUT, &path, Some(payload))
                 .await
         }
@@ -254,5 +257,22 @@ pub async fn run_daily_action(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_get_and_note_paths_percent_encode_spaces_and_slashes_in_segment() {
+        let get_path = build_daily_get_path("2026 01/15", None, Some(0), Some("project:demo-lab"));
+        assert!(
+            get_path.starts_with("/api/v1/daily/2026%2001%2F15?"),
+            "expected RFC 3986 percent-encoded path segment, got: {get_path}"
+        );
+        assert!(!get_path.contains("2026+01"));
+        let note_path = build_daily_note_path("2026 01/15");
+        assert_eq!(note_path, "/api/v1/daily/2026%2001%2F15");
     }
 }

@@ -46,6 +46,8 @@ pub struct GraphNodeSummary {
     pub description: String,
     pub pattern_key: String,
     pub last_updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_at: Option<String>,
     #[serde(default)]
     pub revision: String,
     #[serde(default)]
@@ -67,6 +69,42 @@ pub struct GraphNodeSummary {
     pub related_files: Vec<String>,
     pub related_symbols: Vec<String>,
     pub aliases: Vec<String>,
+}
+
+/// Compare two RFC3339 timestamps by UTC instant (`lhs <= rhs`), falling back to lexicographic
+/// comparison only if either timestamp cannot be parsed as RFC3339.
+pub fn is_timestamp_not_after(lhs: &str, rhs: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(lhs.trim()),
+        chrono::DateTime::parse_from_rfc3339(rhs.trim()),
+    ) {
+        (Ok(a), Ok(b)) => a <= b,
+        _ => lhs.trim() <= rhs.trim(),
+    }
+}
+
+impl GraphNodeSummary {
+    /// Effective freshness timestamp combining content edits (`last_updated_at`) and explicit
+    /// `confirm_fresh` reviews (`last_confirmed_at`) compared as RFC3339 instants so fractional
+    /// seconds, timezone offsets, or malformed frontmatter strings never misorder freshness (`S4_14`).
+    pub fn effective_freshness_ts(&self) -> &str {
+        let Some(confirmed) = self
+            .last_confirmed_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return self.last_updated_at.as_str();
+        };
+        let Ok(confirmed_dt) = chrono::DateTime::parse_from_rfc3339(confirmed) else {
+            return self.last_updated_at.as_str();
+        };
+        match chrono::DateTime::parse_from_rfc3339(self.last_updated_at.trim()) {
+            Ok(updated_dt) if confirmed_dt > updated_dt => confirmed,
+            Err(_) => confirmed,
+            _ => self.last_updated_at.as_str(),
+        }
+    }
 }
 
 /// Immutable structural lookup indexes shared across Copy-on-Write activation patches via `Arc`.

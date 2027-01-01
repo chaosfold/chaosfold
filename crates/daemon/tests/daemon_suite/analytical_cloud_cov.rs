@@ -94,14 +94,15 @@ async fn cloud_prefix_truncation_heterogeneous_csv_crystallized_output_shadowing
     cfg.data_plane = DataPlaneConfig {
         mode: "opendal".into(),
         mount_name: "dp_fs".into(),
-        root: dp_root.path().to_string_lossy().to_string(),
+        root: dp_root.path().to_string_lossy().to_string().into(),
         ..Default::default()
     };
     cfg.mounts.insert(
         "dp_fs".into(),
         MountConfig {
             backend: "fs".into(),
-            root: dp_root.path().to_string_lossy().to_string(),
+            root: dp_root.path().to_string_lossy().to_string().into(),
+            access_mode: "read_write".into(),
             ..Default::default()
         },
     );
@@ -451,6 +452,363 @@ async fn cloud_prefix_truncation_heterogeneous_csv_crystallized_output_shadowing
     .await
     .unwrap();
     assert!(sub_standalone.ok);
+
+    // 7. S5_01: Cloud asset `#../../` traversal and empty prefix subpath fail closed via ConfinedCloudKey.
+    assert!(kernel_daemon::external_assets::ConfinedCloudKey::join(
+        "team-alpha/exports/",
+        Some("../../private/secrets.parquet")
+    )
+    .is_err());
+    assert!(kernel_daemon::external_assets::ConfinedCloudKey::join(
+        "team-alpha/exports/",
+        Some("sub\\..\\..\\private")
+    )
+    .is_err());
+    assert!(kernel_daemon::external_assets::ConfinedCloudKey::join(
+        "team-alpha/exports/",
+        Some("bad\0key")
+    )
+    .is_err());
+    assert_eq!(
+        kernel_daemon::external_assets::ConfinedCloudKey::join(
+            "team-alpha/exports/",
+            Some("part1.parquet")
+        )
+        .unwrap()
+        .as_str(),
+        "team-alpha/exports/part1.parquet"
+    );
+    let traversal_err = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT * FROM hetero_csv".into(),
+            assets: vec!["ast_hetero#../../private/secrets.csv".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        traversal_err.to_string().contains(".."),
+        "S5_01: expected '..' traversal error, got: {traversal_err}"
+    );
+    let empty_sub_err = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT * FROM hetero_csv".into(),
+            assets: vec!["ast_hetero#".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        empty_sub_err.to_string().contains("non-empty relative subpath"),
+        "S5_01: expected non-empty relative subpath error, got: {empty_sub_err}"
+    );
+
+    mock_srv.abort();
+}
+
+#[tokio::test]
+async fn wave_b_f12_stale_hardlink_replacement_empty_etag_revalidation_and_atomic_prefix_staging() {
+    use axum::body::Body;
+    use axum::http::{header, Method, StatusCode};
+    use kernel_core::config::{CredentialsFile, MountCredentials};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    // 1. Direct F12 unit regression: stale hard-linked view pointing at a truncated/old inode MUST
+    //    be atomically replaced once the cached file heals to a new inode, with zero leftover temps.
+    let f12_dir = tempdir().unwrap();
+    let cache_gen1 = f12_dir.path().join("cache_gen1.bin");
+    let cache_gen2 = f12_dir.path().join("cache_gen2.bin");
+    let view_file = f12_dir.path().join("views").join("abc.csv");
+    fs::write(&cache_gen1, b"k,v\nk1,100\n").unwrap();
+    kernel_daemon::analytical::stage_cached_file_or_bytes(
+        &cache_gen1,
+        Some(b"k,v\nk1,100\n"),
+        &view_file,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&view_file).unwrap(), b"k,v\nk1,100\n");
+
+    // Truncate the shared inode (simulating corrupt cached disk file) while cache heals to gen2!
+    fs::write(&cache_gen1, b"k,v\n").unwrap();
+    assert_eq!(fs::read(&view_file).unwrap(), b"k,v\n");
+    fs::write(&cache_gen2, b"k,v\nk1,100\n").unwrap();
+    kernel_daemon::analytical::stage_cached_file_or_bytes(
+        &cache_gen2,
+        Some(b"k,v\nk1,100\n"),
+        &view_file,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&view_file).unwrap(),
+        b"k,v\nk1,100\n",
+        "F12: stale truncated hard-linked view must be atomically replaced"
+    );
+    // Even same-length different inode on Unix MUST re-link to the healed inode!
+    let cache_gen3 = f12_dir.path().join("cache_gen3.bin");
+    fs::write(&cache_gen3, b"k,v\nk2,200\n").unwrap();
+    kernel_daemon::analytical::stage_cached_file_or_bytes(
+        &cache_gen3,
+        Some(b"k,v\nk2,200\n"),
+        &view_file,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        fs::read(&view_file).unwrap(),
+        b"k,v\nk2,200\n",
+        "F12: same-length different inode must re-link atomically on Unix"
+    );
+    let view_tmps: Vec<_> = fs::read_dir(view_file.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(view_tmps.is_empty(), "no sibling temp files may remain: {view_tmps:?}");
+
+    // 2. End-to-end cloud SQL: empty-ETag object MUST bypass L3 cache and never fall back to stale
+    //    `asset.etag`, AND heterogeneous CSV prefix directory staging leaves zero `.stage-*` dirs!
+    let live_rev = Arc::new(AtomicUsize::new(1));
+    let live_rev_srv = live_rev.clone();
+    let mock_router = axum::Router::new().fallback(axum::routing::any(
+        move |method: Method, uri: axum::http::Uri| {
+            let rev_ctr = live_rev_srv.clone();
+            async move {
+                let path = uri
+                    .path()
+                    .trim_start_matches('/')
+                    .trim_start_matches("mock-bkt")
+                    .trim_start_matches('/');
+                let query = uri.query().unwrap_or("");
+                if path.is_empty() && query.contains("list-type=2") {
+                    let xml = concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>mock-bkt</Name><IsTruncated>false</IsTruncated>"#,
+                        "<Contents><Key>pfx/p1.csv</Key><LastModified>2026-01-01T00:00:00Z</LastModified><Size>10</Size><ETag>\"e1\"</ETag></Contents>",
+                        "<Contents><Key>pfx/p2.csv</Key><LastModified>2026-01-01T00:00:00Z</LastModified><Size>16</Size><ETag>\"e2\"</ETag></Contents>",
+                        "</ListBucketResult>"
+                    );
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/xml")
+                        .body(Body::from(xml))
+                        .unwrap();
+                }
+                if path == "no_etag/live.csv" {
+                    let v = rev_ctr.load(Ordering::SeqCst);
+                    let data = format!("k,v\nk1,{v}\n");
+                    let body = if method == Method::HEAD {
+                        Body::empty()
+                    } else {
+                        Body::from(data.clone())
+                    };
+                    // Deliberately omit ETag header!
+                    return axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/csv")
+                        .header(header::CONTENT_LENGTH, data.len().to_string())
+                        .body(body)
+                        .unwrap();
+                }
+                let (etag, data) = if path == "pfx/p1.csv" {
+                    ("\"e1\"", "k,v\nk1,10\n")
+                } else if path == "pfx/p2.csv" {
+                    ("\"e2\"", "other_a,other_b\nx,y\n")
+                } else {
+                    return axum::response::Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::from("not found"))
+                        .unwrap();
+                };
+                let body = if method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(data)
+                };
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/csv")
+                    .header(header::CONTENT_LENGTH, data.len().to_string())
+                    .header(header::ETAG, etag)
+                    .body(body)
+                    .unwrap()
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.mounts.insert(
+        "mock_s3".into(),
+        MountConfig {
+            backend: "s3".into(),
+            bucket: "mock-bkt".into(),
+            endpoint: format!("http://{}", mock_addr),
+            region: "us-east-1".into(),
+            access_mode: "read_only".into(),
+            ..Default::default()
+        },
+    );
+    cfg.save(dir.path()).unwrap();
+    let mut creds = CredentialsFile::default();
+    creds.mounts.insert(
+        "mock_s3".into(),
+        MountCredentials {
+            access_key_id: "test-ak".into(),
+            secret_access_key: "test-sk".into(),
+            region: "us-east-1".into(),
+            endpoint: format!("http://{}", mock_addr),
+        },
+    );
+    creds.save_secure(dir.path()).unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let state = AppState::new(store.clone(), 0).unwrap();
+
+    store
+        .commit_ops(
+            ActorRef::default(),
+            Some("personal"),
+            vec![
+                OpPayload::AssetUpsert {
+                    id: "ast_live_no_etag".into(),
+                    uri: "s3://mock-bkt/no_etag/live.csv".into(),
+                    kind: "raw_blob".into(),
+                    storage_mode: "external".into(),
+                    title: "live_no_etag".into(),
+                    description: "Empty ETag cloud CSV".into(),
+                    source_url: "s3://mock-bkt/no_etag/live.csv".into(),
+                    mount_name: "mock_s3".into(),
+                    remote_prefix: "no_etag/live.csv".into(),
+                    local_blob_sha256: String::new(),
+                    mime_type: "text/csv".into(),
+                    etag: "stale-registered-etag".into(),
+                    byte_size: 10,
+                    object_count: 1,
+                    provenance: json!({}),
+                    schema: json!({}),
+                    descriptor: AssetDescriptor::default(),
+                    tags: vec![],
+                    derived_from: vec![],
+                    current_version: "v1".into(),
+                    verification_status: "verified".into(),
+                    timestamp: now_utc_rfc3339(),
+                },
+                OpPayload::AssetUpsert {
+                    id: "ast_pfx_atomic".into(),
+                    uri: "s3://mock-bkt/pfx/".into(),
+                    kind: "raw_blob".into(),
+                    storage_mode: "external".into(),
+                    title: "pfx_atomic".into(),
+                    description: "Atomic staged prefix CSV".into(),
+                    source_url: "s3://mock-bkt/pfx/".into(),
+                    mount_name: "mock_s3".into(),
+                    remote_prefix: "pfx/".into(),
+                    local_blob_sha256: String::new(),
+                    mime_type: "text/csv".into(),
+                    etag: "".into(),
+                    byte_size: 26,
+                    object_count: 2,
+                    provenance: json!({}),
+                    schema: json!({ "extension_counts": { "csv": 2 } }),
+                    descriptor: AssetDescriptor::default(),
+                    tags: vec![],
+                    derived_from: vec![],
+                    current_version: "v1".into(),
+                    verification_status: "verified".into(),
+                    timestamp: now_utc_rfc3339(),
+                },
+            ],
+        )
+        .unwrap();
+
+    let q1 = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT v FROM live_no_etag".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(q1.rows[0]["v"], json!(1));
+    assert_eq!(
+        state
+            .hydrated_cache
+            .status(&store, cfg.effective_max_cache_bytes())
+            .unwrap()
+            .entry_count,
+        0,
+        "empty-ETag object must never be stored in L3 cache"
+    );
+
+    // Mutate remote object (still omitting ETag) -> next SQL MUST observe v=2!
+    live_rev.store(2, Ordering::SeqCst);
+    let q2 = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT v FROM live_no_etag".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        q2.rows[0]["v"],
+        json!(2),
+        "empty-ETag cloud object must revalidate live instead of reusing stale asset.etag"
+    );
+
+    // Prefix directory view stages atomically after header filtering with zero `.stage-*` leftovers
+    let qp1 = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT k, v FROM pfx_atomic".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(qp1.rows.len(), 1);
+    assert_eq!(qp1.rows[0]["v"], json!(10));
+    assert!(qp1.truncated);
+
+    let views_root = store.hydrated_cache_dir().join("views");
+    let stage_leftovers: Vec<_> = fs::read_dir(&views_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".stage-"))
+        .collect();
+    assert!(
+        stage_leftovers.is_empty(),
+        "atomic prefix staging must leave zero .stage-* directories: {stage_leftovers:?}"
+    );
+    // Corrupt part_0000.csv inside the staged view dir -> re-query MUST repair it without ENOTEMPTY!
+    let view_dir = fs::read_dir(&views_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("staged prefix view dir");
+    fs::write(view_dir.join("part_0000.csv"), b"k,v\n").unwrap();
+    let qp2 = run_unified_sql(
+        &state,
+        &UnifiedSqlRequest {
+            sql: "SELECT k, v FROM pfx_atomic".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(qp2.rows.len(), 1);
+    assert_eq!(qp2.rows[0]["v"], json!(10));
 
     mock_srv.abort();
 }

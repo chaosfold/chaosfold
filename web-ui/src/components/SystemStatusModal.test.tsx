@@ -294,13 +294,14 @@ describe('SystemStatusModal', () => {
       expect(screen.getByText('Sync failed')).toBeInTheDocument();
     });
 
-    // Fallback when syncStatus rejects & active=false unmount cleanup on both resolve and reject
+    // Error banner when syncStatus rejects (must NOT conflate error with Local-Only Mode)
     vi.spyOn(api, 'syncStatus').mockRejectedValueOnce(new Error('offline'));
     const { unmount: unmountErr } = render(
       <SystemStatusModal open={true} status={sampleStatus} sseConnected={true} onClose={vi.fn()} />
     );
     await waitFor(() => {
-      expect(screen.getAllByText(/Local-Only Mode/)[0]).toBeInTheDocument();
+      expect(screen.getByText('offline')).toBeInTheDocument();
+      expect(screen.getByText(/Unable to query Control Plane sync status/)).toBeInTheDocument();
     });
     unmountErr();
 

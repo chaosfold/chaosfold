@@ -129,6 +129,42 @@ fn ast_security_validator_blocks_unsafe_sql() {
         "SELECT v.service FROM (v JOIN q ON v.service = q.service)"
     )
     .is_ok());
+
+    // S3_01: Block built-in DataFusion UDTFs, catalog schemas, file paths, and nested subqueries
+    // across BOTH `validate_readonly_sql` and `validate_strict_view_query_sql`.
+    let blocked_queries = [
+        "SELECT * FROM range(10)",
+        "SELECT * FROM generate_series(1, 5)",
+        "SELECT * FROM parquet_metadata('/etc/passwd')",
+        "SELECT * FROM information_schema.tables",
+        "SELECT * FROM pg_catalog.pg_tables",
+        "SELECT * FROM \"./secret.parquet\"",
+        "SELECT * FROM \"data.csv\"",
+        "SELECT (SELECT COUNT(*) FROM range(5)) AS n FROM v",
+        "SELECT service FROM v WHERE EXISTS (SELECT 1 FROM generate_series(1, 3))",
+        "SELECT service FROM v WHERE service IN (SELECT value FROM range(3))",
+        "SELECT service FROM v GROUP BY service HAVING COUNT(*) > (SELECT COUNT(*) FROM range(2))",
+        "SELECT v.service FROM v JOIN q ON v.service = q.service AND EXISTS (SELECT 1 FROM range(2))",
+        "SELECT service FROM v ORDER BY (SELECT MAX(value) FROM range(2))",
+    ];
+    for sql in blocked_queries {
+        assert!(
+            kernel_data::validate_readonly_sql(sql).is_err(),
+            "validate_readonly_sql must block: {sql}"
+        );
+        assert!(
+            validate_strict_view_query_sql(sql).is_err(),
+            "validate_strict_view_query_sql must block: {sql}"
+        );
+    }
+    // Positive controls: legitimate table/CTE names containing csv/json/reader-fn words & EXPLAIN SELECT
+    assert!(kernel_data::validate_readonly_sql("SELECT * FROM csv_metrics").is_ok());
+    assert!(kernel_data::validate_readonly_sql("SELECT * FROM json_events").is_ok());
+    assert!(kernel_data::validate_readonly_sql("WITH csv_scan AS (SELECT 1 AS n) SELECT n FROM csv_scan").is_ok());
+    assert!(kernel_data::validate_readonly_sql("EXPLAIN SELECT * FROM csv_metrics").is_ok());
+    assert!(kernel_data::validate_readonly_sql("EXPLAIN ANALYZE SELECT * FROM csv_metrics").is_err());
+    assert!(validate_strict_view_query_sql("SELECT * FROM csv_metrics").is_ok());
+    assert!(validate_strict_view_query_sql("WITH csv_scan AS (SELECT 1 AS n) SELECT n FROM csv_scan").is_ok());
 }
 
 #[tokio::test]
@@ -569,4 +605,139 @@ async fn p1_03_decode_scalar_parquet_rows_fails_closed_at_cap_plus_one_without_t
         err_over.contains("exceeding the --pk merge limit"),
         "unexpected overflow error: {err_over}"
     );
+}
+
+#[tokio::test]
+async fn stage_b_kpi_strip_preserves_exact_decimal_precision_for_sum_avg_min_max() {
+    let src = parquet_source(
+        "d",
+        "data://shared/ops/ledger",
+        "v1",
+        json!([{ "id": 1 }]),
+    )
+    .await;
+    let spec = parse_spec(json!({
+        "schema_v": 1,
+        "inputs": { "d": "data://shared/ops/ledger" },
+        "queries": {
+            "main": {
+                "sql": "SELECT CAST('9007199254740993.00' AS DECIMAL(20, 2)) AS amt FROM d UNION ALL SELECT CAST('-9007199254740992.00' AS DECIMAL(20, 2)) AS amt FROM d"
+            }
+        },
+        "blocks": [{
+            "id": "k",
+            "type": "kpi_strip",
+            "query": "main",
+            "items": [
+                { "label": "Net", "agg": "sum", "column": "amt", "format": "number:2" },
+                { "label": "Avg", "agg": "avg", "column": "amt", "format": "number:2" },
+                { "label": "Max", "agg": "max", "column": "amt", "format": "number:2" },
+                { "label": "Min", "agg": "min", "column": "amt", "format": "number:2" }
+            ]
+        }]
+    }));
+    let snap = compile_and_run_view(
+        "view://shared/ops/exact_decimal",
+        "Exact Decimal KPI",
+        "",
+        1,
+        "rev1",
+        &spec,
+        &[src],
+        None,
+    )
+    .await
+    .unwrap();
+    let kpis = &snap.block_kpis["k"];
+    assert_eq!(kpis[0].value, json!("1.00"));
+    assert_eq!(kpis[1].value, json!("0.50"));
+    assert_eq!(kpis[2].value, json!("9007199254740993.00"));
+    assert_eq!(kpis[3].value, json!("-9007199254740992.00"));
+
+    // Verify exact sub-cent AVG expansion and half-away-from-zero rounding (0.01 & 0.02 -> "0.015", 0.05/3 -> "0.016667")
+    let avg_spec = parse_spec(json!({
+        "schema_v": 1,
+        "inputs": { "d": "data://shared/ops/ledger" },
+        "queries": {
+            "half": { "sql": "SELECT CAST('0.01' AS DECIMAL(10, 2)) AS amt FROM d UNION ALL SELECT CAST('0.02' AS DECIMAL(10, 2)) AS amt FROM d" },
+            "third": { "sql": "SELECT CAST('0.01' AS DECIMAL(10, 2)) AS amt FROM d UNION ALL SELECT CAST('0.02' AS DECIMAL(10, 2)) AS amt FROM d UNION ALL SELECT CAST('0.02' AS DECIMAL(10, 2)) AS amt FROM d" },
+            "neg_third": { "sql": "SELECT CAST('-0.01' AS DECIMAL(10, 2)) AS amt FROM d UNION ALL SELECT CAST('-0.02' AS DECIMAL(10, 2)) AS amt FROM d UNION ALL SELECT CAST('-0.02' AS DECIMAL(10, 2)) AS amt FROM d" }
+        },
+        "blocks": [
+            { "id": "kh", "type": "kpi_strip", "query": "half", "items": [{ "label": "AvgHalf", "agg": "avg", "column": "amt", "format": "percent:2" }] },
+            { "id": "kt", "type": "kpi_strip", "query": "third", "items": [{ "label": "AvgThird", "agg": "avg", "column": "amt", "format": "number:2" }] },
+            { "id": "kn", "type": "kpi_strip", "query": "neg_third", "items": [{ "label": "AvgNegThird", "agg": "avg", "column": "amt", "format": "number:2" }] }
+        ]
+    }));
+    let src2 = parquet_source("d", "data://shared/ops/ledger", "v1", json!([{ "id": 1 }])).await;
+    let avg_snap = compile_and_run_view(
+        "view://shared/ops/exact_decimal_avg",
+        "Exact Decimal Avg",
+        "",
+        1,
+        "rev2",
+        &avg_spec,
+        &[src2],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(avg_snap.block_kpis["kh"][0].value, json!("0.015"));
+    assert_eq!(avg_snap.block_kpis["kt"][0].value, json!("0.016667"));
+    assert_eq!(avg_snap.block_kpis["kn"][0].value, json!("-0.016667"));
+
+    // Verify DECIMAL(38, 19) (scale > 18) and huge DECIMAL(38, 2) sums exceeding i128 stay exact without f64 fallback
+    let hi_spec = parse_spec(json!({
+        "schema_v": 1,
+        "inputs": { "d": "data://shared/ops/ledger" },
+        "queries": {
+            "d38_19": {
+                "sql": "SELECT CAST('9007199254740993.0000000000000000000' AS DECIMAL(38, 19)) AS amt FROM d UNION ALL SELECT CAST('-9007199254740992.0000000000000000000' AS DECIMAL(38, 19)) AS amt FROM d"
+            },
+            "huge_sum": {
+                "sql": "SELECT CAST('999999999999999999999999999999999999.99' AS DECIMAL(38, 2)) AS amt FROM d UNION ALL SELECT CAST('999999999999999999999999999999999999.99' AS DECIMAL(38, 2)) AS amt FROM d"
+            }
+        },
+        "blocks": [
+            {
+                "id": "hi19",
+                "type": "kpi_strip",
+                "query": "d38_19",
+                "items": [
+                    { "label": "Net19", "agg": "sum", "column": "amt", "format": "number:2" },
+                    { "label": "Avg19", "agg": "avg", "column": "amt", "format": "number:2" },
+                    { "label": "Max19", "agg": "max", "column": "amt", "format": "number:2" },
+                    { "label": "Min19", "agg": "min", "column": "amt", "format": "number:2" }
+                ]
+            },
+            {
+                "id": "huge",
+                "type": "kpi_strip",
+                "query": "huge_sum",
+                "items": [
+                    { "label": "HugeSum", "agg": "sum", "column": "amt", "format": "number:2" },
+                    { "label": "HugeAvg", "agg": "avg", "column": "amt", "format": "number:2" }
+                ]
+            }
+        ]
+    }));
+    let src3 = parquet_source("d", "data://shared/ops/ledger", "v1", json!([{ "id": 1 }])).await;
+    let hi_snap = compile_and_run_view(
+        "view://shared/ops/exact_decimal_38",
+        "Exact Decimal 38",
+        "",
+        1,
+        "rev3",
+        &hi_spec,
+        &[src3],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hi_snap.block_kpis["hi19"][0].value, json!("1.0000000000000000000"));
+    assert_eq!(hi_snap.block_kpis["hi19"][1].value, json!("0.5000000000000000000"));
+    assert_eq!(hi_snap.block_kpis["hi19"][2].value, json!("9007199254740993.0000000000000000000"));
+    assert_eq!(hi_snap.block_kpis["hi19"][3].value, json!("-9007199254740992.0000000000000000000"));
+    assert_eq!(hi_snap.block_kpis["huge"][0].value, json!("1999999999999999999999999999999999999.98"));
+    assert_eq!(hi_snap.block_kpis["huge"][1].value, json!("999999999999999999999999999999999999.99"));
 }
