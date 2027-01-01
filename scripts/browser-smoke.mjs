@@ -2660,10 +2660,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict'))`
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Reload Latest' && !b.disabled)`
       ),
-    5000,
-    'Save rejected with 409 Conflict instead of silently overwriting remote current_state'
+    6000,
+    'Save rejected with 409 Conflict and enabled Reload Latest button'
   );
   recordExpectedHttpErrorAfter(cdp, wsConflictBeforeIdx, expectedHttpErrors, {
     method: 'POST',
@@ -3077,10 +3077,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('input[aria-label="Edit todo title"]')?.value === 'Local OCC Todo Draft'`
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('input[aria-label="Edit todo title"]')?.value === 'Local OCC Todo Draft' && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Overwrite with My Draft' && !b.disabled)`
       ),
     6000,
-    'Todo 409 conflict alert preserved unsaved title draft'
+    'Todo 409 conflict alert preserved unsaved title draft with enabled Overwrite button'
   );
   recordExpectedHttpErrorAfter(cdp, todoConflictBeforeIdx, expectedHttpErrors, {
     method: 'POST',
@@ -3144,10 +3144,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('.fixed input:not([type="checkbox"])')?.value === 'Unsaved Memory Conflict Draft'`
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('.fixed input:not([type="checkbox"])')?.value === 'Unsaved Memory Conflict Draft' && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Reload Latest' && !b.disabled)`
       ),
     6000,
-    'MemoryInspector 409 preserved local draft and surfaced Reload/Overwrite banner'
+    'MemoryInspector 409 preserved local draft and surfaced enabled Reload Latest button'
   );
   recordExpectedHttpErrorAfter(cdp, memConflictBeforeIdx, expectedHttpErrors, {
     method: 'PUT',
@@ -3204,10 +3204,10 @@ try {
   await waitFor(
     () =>
       cdp.eval(
-        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('input[aria-label="Daily headline"]')?.value === 'Unsaved Daily Conflict Draft'`
+        `Boolean(document.querySelector('[role="alert"]')?.innerText.includes('409 Conflict')) && document.querySelector('input[aria-label="Daily headline"]')?.value === 'Unsaved Daily Conflict Draft' && Array.from(document.querySelectorAll('button')).some((b) => b.innerText.trim() === 'Overwrite with My Draft' && !b.disabled)`
       ),
     6000,
-    'DailyView 409 preserved local headline draft and surfaced conflict banner'
+    'DailyView 409 preserved local headline draft and surfaced enabled Overwrite button'
   );
   recordExpectedHttpErrorAfter(cdp, dailyConflictBeforeIdx, expectedHttpErrors, {
     method: 'PUT',
