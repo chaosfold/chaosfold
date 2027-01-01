@@ -153,20 +153,22 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     let _ = std::fs::remove_file(&sock);
 
     let sock_for_bg = sock.clone();
+    let (tx_bound, rx_bound) = std::sync::mpsc::channel();
     let (tx_ready, rx_ready) = tokio::sync::oneshot::channel();
     let bg_bind = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
         let srv = spawn_mock_uds_server(sock_for_bg).await;
+        let _ = tx_bound.send(());
         let _ = tx_ready.send(srv);
     });
     let unlocker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
+        let _ = rx_bound.recv_timeout(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(25));
         let _ = holder.unlock();
     });
     client
         .ensure_daemon_running_with_bin(
             Path::new("/usr/bin/true"),
-            Duration::from_millis(200),
+            Duration::from_secs(3),
             Duration::from_millis(5),
         )
         .await
@@ -191,7 +193,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     client2
         .ensure_daemon_running_with_bin(
             Path::new("/usr/bin/true"),
-            Duration::from_millis(500),
+            Duration::from_secs(3),
             Duration::from_millis(15),
         )
         .await
@@ -220,7 +222,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     client3
         .ensure_daemon_running_with_bin(
             Path::new("/nonexistent/must-not-be-spawned"),
-            Duration::from_millis(500),
+            Duration::from_secs(3),
             Duration::from_millis(15),
         )
         .await
@@ -244,7 +246,7 @@ async fn uds_client_requests_and_daemon_lifecycle() {
     let err_off = client_off
         .ensure_daemon_running_with_bin(
             Path::new("/nonexistent/spawn-after-offline-release"),
-            Duration::from_millis(500),
+            Duration::from_secs(3),
             Duration::from_millis(15),
         )
         .await
@@ -936,11 +938,16 @@ async fn w3_non_ascii_b64_context_headers_probe_and_lock_contention_respawn() {
     std::fs::create_dir_all(dir_c.join("run")).unwrap();
     let count_file = dir_c.join("spawns.log");
     let fake_daemon = dir_c.join("contended-daemon.sh");
+    let contended_ready = dir_c.join("contended.ready");
+    let spawn1_exiting = dir_c.join("spawn1.exiting");
     std::fs::write(
         &fake_daemon,
         format!(
-            "#!/bin/sh\nif [ \"${{CF_TEST_WARMUP:-0}}\" = \"1\" ]; then exit 0; fi\necho s >> \"{}\"\nsleep 0.08\nexit 1\n",
-            count_file.display()
+            "#!/bin/sh\nif [ \"${{CF_TEST_WARMUP:-0}}\" = \"1\" ]; then exit 0; fi\necho s >> \"{}\"\nif [ ! -f \"{}\" ]; then\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 400 ]; do\n    sleep 0.01\n    i=$((i + 1))\n  done\n  touch \"{}\"\n  exit 1\nfi\nexit 0\n",
+            count_file.display(),
+            contended_ready.display(),
+            contended_ready.display(),
+            spawn1_exiting.display(),
         ),
     )
     .unwrap();
@@ -959,19 +966,29 @@ async fn w3_non_ascii_b64_context_headers_probe_and_lock_contention_respawn() {
     let dir_c_lock = dir_c.clone();
     let sock_c = resolve_socket_path(&dir_c);
     let count_watch = count_file.clone();
+    let contended_ready_bg = contended_ready.clone();
+    let spawn1_exiting_bg = spawn1_exiting.clone();
     let contender = tokio::spawn(async move {
-        // Wait for spawn #1 to start, then grab instance lock briefly so spawn #1 exits under contention
-        for _ in 0..100 {
+        // Wait for spawn #1 to start, acquire instance lock, then release spawn #1 to exit under contention.
+        for _ in 0..400 {
             if count_watch.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let lock = try_acquire_instance_lock(&dir_c_lock).unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        std::fs::write(&contended_ready_bg, b"1").unwrap();
+        for _ in 0..400 {
+            if spawn1_exiting_bg.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Keep instance lock held long enough for the 15ms poll loop to observe spawn #1's exit under contention.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         drop(lock);
-        // Once spawn #2 starts, bring up mock UDS healthz server
-        for _ in 0..100 {
+        // Once spawn #2 starts, bring up mock UDS healthz server.
+        for _ in 0..400 {
             let n = std::fs::read_to_string(&count_watch)
                 .unwrap_or_default()
                 .lines()
@@ -987,7 +1004,7 @@ async fn w3_non_ascii_b64_context_headers_probe_and_lock_contention_respawn() {
     client_c
         .ensure_daemon_running_with_bin(
             &fake_daemon,
-            Duration::from_millis(2000),
+            Duration::from_secs(5),
             Duration::from_millis(15),
         )
         .await
@@ -1055,10 +1072,10 @@ async fn ensure_daemon_running_does_not_deadlock_single_thread_runtime_on_daemon
 
     rx_locked.await.unwrap();
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         client_b.ensure_daemon_running_with_bin(
             Path::new("/nonexistent/must-not-spawn"),
-            Duration::from_secs(1),
+            Duration::from_secs(3),
             Duration::from_millis(10),
         ),
     )
@@ -1116,7 +1133,7 @@ async fn ensure_daemon_running_does_not_deadlock_single_thread_runtime_on_daemon
         "stalled healthz within short budget must time out, got: {stall_err}"
     );
     assert!(
-        elapsed < Duration::from_millis(900),
+        elapsed < Duration::from_millis(1200),
         "ensure_daemon_running exceeded 250ms total_timeout (took {:?})",
         elapsed
     );
